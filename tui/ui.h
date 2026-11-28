@@ -2,18 +2,17 @@
 #include "arena.h"
 #include <opentui.h>
 
-enum {
-    INK = 0x0f0f0f,
-    PANEL = 0x15141b,
-    RAISED = 0x201e29,
-    BORDER = 0x2d2d2d,
-    MUTED = 0x959099,
-    TEXT = 0xedecee,
-    PURPLE = 0xa277ff,
-    MINT = 0x61ffca,
-    RED = 0xff6767
-};
-typedef enum { CHAT, TODO, ACTIVITY, DIFF } Page;
+typedef enum { INK, PANEL, RAISED, BORDER, MUTED, TEXT, ACCENT, ADDED, REMOVED, COLOR_COUNT } Color;
+typedef struct {
+    const char *name;
+    int rgb[COLOR_COUNT];
+} Theme;
+extern const Theme themes[];
+extern const int theme_count;
+int theme_load(void);
+bool theme_save(int index, GError **error);
+int blend(int a, int b, double amount);
+typedef enum { CHAT, TODO, ACTIVITY, DIFF, SESSIONS, THEMES } Page;
 typedef struct {
     int x, y, w, turn;
     Page page;
@@ -27,9 +26,18 @@ typedef struct {
 } DiffJob;
 typedef struct TurnWork TurnWork;
 typedef struct {
+    int x, y, w, h;
+} Area;
+typedef struct {
+    Area area;
+    int x1, y1, x2, y2;
+    bool pressed, dragged;
+} TextSelection;
+typedef struct {
     ot_context *ctx;
     ot_handle session, buffer;
     int w, h;
+    int theme;
     ot_status error;
 } Canvas;
 typedef struct {
@@ -37,17 +45,27 @@ typedef struct {
     Canvas canvas;
     GString *input;
     GByteArray *paste;
-    size_t cursor;
-    GPtrArray *events, *rows, *details, *todo_rows;
+    size_t cursor, draft_cursor;
+    GPtrArray *events, *rows, *details, *chat_rows, *sessions, *sidebar_rows;
     GArray *hits;
-    char *todo, *status, *notice, *project;
+    Area chat_area, side_area, modal_area;
+    TextSelection selected;
+    gint64 copied_until;
+    bool copy_ok;
+    bool host_clipboard;
+    ot_handle clipboard_op;
+    char *clipboard_text, *clipboard_next;
+    char *todo, *status, *notice, *project, *draft, *title;
     Page page;
     DiffJob diff;
     TurnWork *work;
-    int detail_turn, chat_scroll, done_count, todo_count, todo_width, active_row;
+    int detail_turn, chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task,
+        saved_scroll;
+    int picked, saved_theme, pending_delete;
     int selection, scroll, max_scroll, layout_width, demo_step;
-    bool quit, dirty, motion, paste_too_large, orbit_visible;
-    gint64 start, demo_due, palette_opened;
+    bool quit, dirty, motion, paste_too_large, art_moving;
+    double art_amount, art_angle;
+    gint64 art_last, demo_due, palette_opened;
 } UI;
 typedef struct {
     const char *name, *description;
@@ -63,9 +81,17 @@ bool diff_tick(DiffJob *d, gint64 now);
 void diff_close(DiffJob *d);
 void key_event(UI *u, ot_input_event e, const uint8_t *payload);
 void demo_tick(UI *u, gint64 now);
+extern const int demo_step_count;
+const char *demo_latest(int step, const char *kind);
+GPtrArray *demo_events(int step, bool details);
 void finish_work(UI *u);
+bool selection_mouse(UI *u, ot_input_event e);
+void selection_paint(UI *u);
+void clipboard_tick(UI *u);
+void clipboard_close(UI *u);
 void view(UI *u, gint64 now);
-void amphitheatre(Canvas *c, int x, int y, int width, int height, double yaw, bool faint);
+void amphitheatre(Canvas *c, int x, int y, int width, int height, double amount, double angle);
 void rect(Canvas *c, int x, int y, int w, int h, int color);
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text);
+void label_rgb(Canvas *c, int x, int y, int w, int rgb, bool bold, const char *text);
 int run_tui(Session *session, bool motion);

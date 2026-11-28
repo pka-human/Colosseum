@@ -66,10 +66,12 @@ static int depth_order(const void *a, const void *b) {
     const Bay *left = a, *right = b;
     return (left->depth > right->depth) - (left->depth < right->depth);
 }
-void amphitheatre(Canvas *c, int x, int y, int width, int height, double yaw, bool faint) {
+void amphitheatre(Canvas *c, int x, int y, int width, int height, double amount, double angle) {
     if (width < 12 || height < 4) {
         return;
     }
+    double ease = amount * amount * (3 - 2 * amount);
+    double yaw = .18 + angle - .28 * (1 - ease);
     Plate p = {.w = width * 2, .h = height * 4, .cosine = cos(yaw), .sine = sin(yaw)};
     p.cx = (p.w - 1) * .5;
     p.rx = p.w * .47;
@@ -92,8 +94,13 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double yaw, bo
         int tiers = n < 10 || n >= 28 ? 1 : (n < 13 || n >= 25 ? 2 : 3);
         bay(&p, n, tiers, bays[i].depth < 0 ? 1 : 2);
     }
-    const int pens[] = {INK, faint ? 0x1c191f : 0x28242f, faint ? 0x26212c : 0x372f43,
-                        faint ? 0x302936 : 0x493d59};
+    const int *rgb = themes[c->theme].rgb;
+    const int stone[] = {0x28242f, 0x372f43, 0x493d59};
+    int pens[] = {rgb[INK], 0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        int shade = c->theme == 0 ? stone[i] : blend(rgb[INK], rgb[ACCENT], .16 + .12 * i);
+        pens[i + 1] = blend(rgb[INK], shade, ease);
+    }
     const int dots[4][2] = {{1, 8}, {2, 16}, {4, 32}, {64, 128}};
     for (int row = 0; row < height; row++) {
         g_autoptr(GString) run = g_string_new(NULL);
@@ -113,8 +120,8 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double yaw, bo
             }
             int color = pens[pen];
             if (color != previous || col == width) {
-                if (run->len && previous != INK) {
-                    label(c, x + start, y + row, col - start, previous, false, run->str);
+                if (run->len && previous != rgb[INK]) {
+                    label_rgb(c, x + start, y + row, col - start, previous, false, run->str);
                 }
                 g_string_truncate(run, 0);
                 previous = color;

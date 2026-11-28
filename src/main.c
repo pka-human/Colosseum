@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
             puts("Colosseum 0.1 · local harness\ncolosseum [--root DIR] [--memory] "
                  "[--no-motion]\ncolosseum --replay FILE|- [--verbose] [--finish "
                  "complete|length|error|filter|unknown]\n\nInside the TUI: / opens commands, /demo "
-                 "plays a trace, Ctrl+Q quits.");
+                 "replays a sample coding session, Ctrl+Q quits.");
             return 0;
         default:
             return 2;

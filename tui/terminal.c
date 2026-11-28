@@ -32,10 +32,13 @@ void rect(Canvas *c, int x, int y, int w, int h, int color) {
                              .y = y,
                              .width = w,
                              .height = h};
-    color16(r.background, color);
+    color16(r.background, themes[c->theme].rgb[color]);
     c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, NULL, 0, NULL, 0);
 }
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
+    label_rgb(c, x, y, w, themes[c->theme].rgb[color], bold, text);
+}
+void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
     if (c->error || w <= 0 || !*text || y < 0 || y >= c->h) {
         return;
     }
@@ -183,6 +186,7 @@ static ot_status loop(UI *u) {
         }
         if (resized) {
             resized = 0;
+            u->selected = (TextSelection){0};
             dimensions(&c->w, &c->h);
             if ((err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h))) {
                 return err;
@@ -193,13 +197,18 @@ static ot_status loop(UI *u) {
             u->dirty = true;
         }
         demo_tick(u, now);
+        clipboard_tick(u);
+        if (u->copied_until && now >= u->copied_until) {
+            u->copied_until = 0;
+            u->dirty = true;
+        }
         if (diff_tick(&u->diff, now)) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
             u->dirty = true;
         }
         bool reveal = u->palette_opened && now < u->palette_opened + 180000;
         bool moving =
-            u->motion && (u->orbit_visible || u->work || u->demo_due || u->diff.pid || reveal);
+            u->motion && (u->art_moving || u->work || u->demo_due || u->diff.pid || reveal);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             view(u, now);
             if (c->error) {
@@ -227,9 +236,12 @@ static ot_status loop(UI *u) {
             continue;
         }
         int wait = 1000;
-        if (moving || (u->motion && (u->palette_opened == now || u->orbit_visible)) ||
-            u->diff.pid || u->work) {
-            wait = reveal ? 24 : 80;
+        if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
+            u->work) {
+            wait = reveal || (u->art_moving && u->art_amount < 1) ? 24 : 80;
+        }
+        if (u->clipboard_text) {
+            wait = MIN(wait, 20);
         }
         if (u->demo_due && !u->work) {
             wait = MIN(wait, MAX(1, (int)((u->demo_due - now) / 1000)));
@@ -289,13 +301,17 @@ int run_tui(Session *session, bool motion) {
             .input = g_string_new(NULL),
             .paste = g_byte_array_new(),
             .hits = g_array_new(false, false, sizeof(Hit)),
-            .start = g_get_monotonic_time(),
             .project = g_filename_display_name(name)};
+    u.canvas.theme = u.saved_theme = theme_load();
     refresh(&u);
     ot_status err = start(&u.canvas);
     if (!err) {
+        if (g_getenv("WAYLAND_DISPLAY") || g_getenv("DISPLAY")) {
+            u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 2, 2, NULL, 0) == 0;
+        }
         err = loop(&u);
     }
+    clipboard_close(&u);
     stop(&u.canvas);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
     finish_work(&u);
@@ -304,13 +320,17 @@ int run_tui(Session *session, bool motion) {
     g_array_unref(u.hits);
     g_clear_pointer(&u.details, g_ptr_array_unref);
     g_clear_pointer(&u.rows, g_ptr_array_unref);
-    g_clear_pointer(&u.todo_rows, g_ptr_array_unref);
+    g_clear_pointer(&u.chat_rows, g_ptr_array_unref);
+    g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);
+    g_clear_pointer(&u.sessions, g_ptr_array_unref);
     g_string_free(u.input, true);
     g_byte_array_unref(u.paste);
     g_free(u.todo);
     g_free(u.status);
     g_free(u.project);
+    g_free(u.title);
     g_free(u.notice);
+    g_free(u.draft);
     if (err) {
         fprintf(stderr, "OpenTUI error: %d\n", err);
     }

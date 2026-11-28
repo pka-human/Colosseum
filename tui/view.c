@@ -4,6 +4,7 @@
 typedef struct {
     const char *mark;
     int color, ink, indent, turn;
+    bool live;
 } Style;
 typedef struct {
     Style style;
@@ -47,6 +48,7 @@ static void wrap(GPtrArray *rows, const char *s, int width, Style style) {
         }
         row(rows, style, s, p - s);
         style.mark = NULL;
+        style.live = false;
         s = p + (*p == '\n' || *p == ' ');
     }
 }
@@ -59,6 +61,11 @@ static void hit(UI *u, int x, int y, int w, Page page, int turn) {
 }
 static void paint_row(UI *u, Row *r, int x, int y, int w) {
     Style s = r->style;
+    if (s.live && (u->work || u->demo_due)) {
+        static const char *const spinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+        s.mark = spinner[u->motion ? (g_get_monotonic_time() / 80000) % G_N_ELEMENTS(spinner) : 0];
+        s.ink = ACCENT;
+    }
     if (s.mark) {
         label(&u->canvas, x, y, s.indent, s.ink, true, s.mark);
     }
@@ -81,32 +88,19 @@ static void todo_rows(UI *u, GPtrArray *rows, int width) {
         Style style = {.indent = 3, .color = TEXT, .ink = MUTED, .mark = "☐"};
         if (state == '~') {
             style.mark = "▣";
-            style.ink = PURPLE;
+            style.ink = ACCENT;
         }
         if (state == 'x') {
             style.mark = "☑";
-            style.ink = MINT;
+            style.ink = ADDED;
             style.color = MUTED;
         }
         wrap(rows, *p + 4, width, style);
     }
 }
-static GPtrArray *preview_items(UI *u, int width) {
-    if (!u->todo_rows || width != u->todo_width) {
-        g_clear_pointer(&u->todo_rows, g_ptr_array_unref);
-        u->todo_rows = g_ptr_array_new_with_free_func(g_free);
-        u->todo_width = width;
-        u->active_row = 0;
-        todo_rows(u, u->todo_rows, width);
-        for (guint i = 0; i < u->todo_rows->len; i++) {
-            Row *r = u->todo_rows->pdata[i];
-            if (r->style.ink == PURPLE) {
-                u->active_row = (int)i;
-                break;
-            }
-        }
-    }
-    return u->todo_rows;
+static void status_row(GPtrArray *rows, const char *text, int width, bool live) {
+    g_autofree char *line = g_strdup_printf("%s...", text);
+    wrap(rows, line, width, (Style){"·", MUTED, MUTED, 3, 0, live});
 }
 static void chat_rows(UI *u, GPtrArray *rows, int width) {
     for (guint first = 0; first < u->events->len;) {
@@ -118,37 +112,43 @@ static void chat_rows(UI *u, GPtrArray *rows, int width) {
                 break;
             }
             if (!strcmp(e->kind, "user")) {
-                wrap(rows, e->body, width, (Style){"›", TEXT, PURPLE, 3, 0});
-                gap(rows);
+                wrap(rows, e->body, width, (Style){"›", TEXT, ACCENT, 3, 0, false});
             } else if (!strcmp(e->kind, "say")) {
-                wrap(rows, e->body, width, (Style){"●", TEXT, MUTED, 3, 0});
-                gap(rows);
+                wrap(rows, e->body, width, (Style){"●", TEXT, MUTED, 3, 0, false});
             } else if (!strcmp(e->kind, "partial")) {
                 const char *body = strchr(e->body, ' ');
                 g_autofree char *partial =
                     g_strdup_printf("%s  (incomplete)", body ? body + 1 : e->body);
-                wrap(rows, partial, width, (Style){"◌", MUTED, PURPLE, 3, 0});
-                gap(rows);
+                wrap(rows, partial, width, (Style){"◌", MUTED, ACCENT, 3, 0, false});
             }
             end++;
         }
+        for (guint i = first; i < end; i++) {
+            Event *e = u->events->pdata[i];
+            if (!strcmp(e->kind, "status")) {
+                status_row(rows, e->body, width, end == u->events->len && !u->work);
+            }
+        }
         g_autofree char *summary = activity_summary(u->events, first, end);
         if (summary) {
-            wrap(rows, summary, width, (Style){"▸", MUTED, PURPLE, 3, head->turn});
-            gap(rows);
+            wrap(rows, summary, width, (Style){"▸", MUTED, ACCENT, 3, head->turn, false});
         }
+        gap(rows);
         first = end;
+    }
+    if (u->work && u->status) {
+        status_row(rows, u->status, width, true);
     }
 }
 static int diff_color(const char *line) {
     if (*line == '+') {
-        return MINT;
+        return ADDED;
     }
     if (*line == '-') {
-        return RED;
+        return REMOVED;
     }
     if (g_str_has_prefix(line, "@@") || g_str_has_prefix(line, "diff --git")) {
-        return PURPLE;
+        return ACCENT;
     }
     return MUTED;
 }
@@ -176,7 +176,7 @@ static void activity_rows(UI *u, GPtrArray *rows, int width) {
             if (i) {
                 gap(rows);
             }
-            wrap(rows, e->body, width, (Style){"›", TEXT, PURPLE, 2, 0});
+            wrap(rows, e->body, width, (Style){"›", TEXT, ACCENT, 2, 0, false});
         } else if (!strcmp(e->kind, "out")) {
             const char *nl = strchr(e->body, '\n');
             g_autofree char *header =
@@ -191,84 +191,71 @@ static void activity_rows(UI *u, GPtrArray *rows, int width) {
             patch_rows(rows, e->body, width, false);
         } else {
             g_autofree char *message = g_strdup_printf("%s: %s", e->kind, e->body);
-            wrap(rows, message, width, (Style){.color = RED, .indent = 2});
+            wrap(rows, message, width, (Style){.color = REMOVED, .indent = 2});
         }
     }
 }
-static void timeline(UI *u, int x, int y, int w, int h) {
-    if (!u->rows || u->layout_width != w) {
-        g_clear_pointer(&u->rows, g_ptr_array_unref);
-        u->rows = g_ptr_array_new_with_free_func(g_free);
-        u->layout_width = w;
-        switch (u->page) {
-        case CHAT:
-            chat_rows(u, u->rows, w);
-            break;
-        case TODO:
-            todo_rows(u, u->rows, w);
-            break;
-        case ACTIVITY:
-            activity_rows(u, u->rows, w);
-            break;
-        case DIFF:
-            if (u->diff.text) {
-                patch_rows(u->rows, u->diff.text, w, false);
-            }
-            break;
-        }
+static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool chat) {
+    int max = MAX(0, (int)rows->len - h);
+    if (!chat || u->page == CHAT) {
+        u->max_scroll = max;
     }
-    u->max_scroll = MAX(0, (int)u->rows->len - h);
-    u->scroll = CLAMP(u->scroll, 0, u->max_scroll);
-    int first = u->page == CHAT ? u->max_scroll - u->scroll : u->scroll;
-    for (int i = 0; i < h && first + i < (int)u->rows->len; i++) {
-        paint_row(u, u->rows->pdata[first + i], x, y + i, w);
+    int *scroll = chat ? &u->chat_scroll : &u->scroll;
+    *scroll = CLAMP(*scroll, 0, max);
+    int first = chat ? max - *scroll : *scroll;
+    for (int i = 0; i < h && first + i < (int)rows->len; i++) {
+        paint_row(u, rows->pdata[first + i], x, y + i, w);
     }
-    if (u->max_scroll) {
-        int thumb = MAX(1, h * h / (int)u->rows->len);
+    if (max) {
+        int thumb = MAX(1, h * h / (int)rows->len);
         rect(&u->canvas, x + w, y, 1, h, PANEL);
-        rect(&u->canvas, x + w, y + (h - thumb) * first / u->max_scroll, 1, thumb, BORDER);
+        rect(&u->canvas, x + w, y + (h - thumb) * first / max, 1, thumb, BORDER);
     }
 }
-static double orbit_angle(UI *u, gint64 now) {
-    return .18 + (u->motion ? (now - u->start) / 11000000. : 0);
-}
-static void welcome(UI *u, int x, int y, int w, int h, gint64 now) {
+static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     Canvas *c = &u->canvas;
     int artw = MIN(53, w * 5 / 9), arth = MIN(14, h);
-    if (w >= 64 && h >= 6) {
-        u->orbit_visible = true;
-        amphitheatre(c, x + w - artw, y + (h - arth) / 2, artw, arth, orbit_angle(u, now), false);
+    bool stacked = w < 64;
+    if (stacked) {
+        artw = MIN(40, w);
+        arth = MIN(10, h - 5);
+    }
+    double target = empty && u->page == CHAT && arth >= 4 ? 1 : 0;
+    // Cap the first frame after idle: a long pause mustn't skip the exit transition.
+    double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
+    u->art_last = now;
+    if (!u->motion || u->page != CHAT) {
+        u->art_amount = target;
+    } else if (target > 0) {
+        u->art_amount = MIN(target, u->art_amount + dt / .64);
+    } else {
+        u->art_amount = MAX(target, u->art_amount - dt / .32);
+    }
+    u->art_moving = u->motion && (target > 0 || u->art_amount > 0);
+    if (u->art_moving) {
+        u->art_angle += dt / 11.;
+    }
+    if (!u->art_amount) {
+        u->art_angle = 0;
+    }
+    if (u->art_amount > 0) {
+        amphitheatre(c, x + (stacked ? (w - artw) / 2 : w - artw),
+                     y + (stacked ? 0 : (h - arth) / 2), artw, arth, u->art_amount, u->art_angle);
+    }
+    if (!empty) {
+        return;
     }
     int left = x + (w >= 64 ? w / 12 : 0), top = y + MAX(0, (h - 5) / 2);
-    label(c, left, top, w - 2, PURPLE, true, "Workspace ready.");
+    if (stacked && arth >= 4) {
+        top = y + arth;
+    }
+    label(c, left, top, w - 2, ACCENT, true, "Workspace ready.");
     if (top + 2 < y + h) {
-        label(c, left, top + 2, w - 3, TEXT, false, "/demo   Play a local trace");
+        label(c, left, top + 2, w - 3, TEXT, false, "/demo   Replay a sample session");
     }
     if (top + 3 < y + h) {
         label(c, left, top + 3, w - 3, MUTED, false, "/read   Inspect a file");
     }
-}
-static int todo_panel(UI *u, int x, int y, int w, int h) {
-    Canvas *c = &u->canvas;
-    GPtrArray *list = preview_items(u, w - 4);
-    h = MIN(h, 5 + (int)list->len);
-    rect(c, x, y, w, h, PANEL);
-    g_autofree char *title = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
-    label(c, x + 2, y + 1, w - 4, TEXT, true, title);
-    hit(u, x, y + 1, w, TODO, 0);
-    int track = w - 4;
-    rect(c, x + 2, y + 2, track, 1, RAISED);
-    rect(c, x + 2, y + 2, track * u->done_count / MAX(1, u->todo_count), 1, 0x325347);
-    int available = h - 4;
-    for (int i = 0; i < available && i < (int)list->len; i++) {
-        if (i == available - 1 && (int)list->len > available) {
-            label(c, x + 2, y + 4 + i, w - 4, MUTED, false, "Open full Todo ›");
-        } else {
-            paint_row(u, list->pdata[i], x + 2, y + 4 + i, w - 4);
-        }
-        hit(u, x, y + 4 + i, w, TODO, 0);
-    }
-    return h;
 }
 static void overlays(UI *u, int x, int base, int width, gint64 now) {
     Canvas *c = &u->canvas;
@@ -284,18 +271,20 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         }
         int start = MAX(0, sel - shown + 1), y = base - shown - 2;
         rect(c, x, y, w, shown + 2, RAISED);
-        label(c, x + 2, y, w - 4, PURPLE, true, "Commands");
+        label(c, x + 2, y, w - 4, ACCENT, true, "Commands");
         for (int i = 0; i < shown; i++) {
             const Command *cmd = &commands[list[start + i]];
             bool selected = start + i == sel;
             if (selected) {
-                rect(c, x, y + i + 1, w, 1, 0x30283d);
+                rect(c, x, y + i + 1, w, 1, BORDER);
             }
-            label(c, x + 1, y + i + 1, 1, PURPLE, true, selected ? "›" : " ");
+            label(c, x + 1, y + i + 1, 1, ACCENT, true, selected ? "›" : " ");
             label(c, x + 3, y + i + 1, 11, TEXT, selected, cmd->name);
             label(c, x + 15, y + i + 1, w - 16, MUTED, false, cmd->description);
         }
-        label(c, x + 2, base - 1, w - 4, MUTED, false, "↑↓ select   Enter use   Esc close");
+        label(c, x + 2, base - 1, w - 4, MUTED, false,
+              w < 44 ? "Tab complete   Enter use"
+                     : "↑↓ select   Tab complete   Enter use   Esc close");
     } else {
         u->palette_opened = 0;
         if (!u->notice) {
@@ -314,8 +303,8 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
 static void composer(UI *u, int x, int y, int w) {
     Canvas *c = &u->canvas;
     rect(c, x, y, w, 3, PANEL);
-    rect(c, x, y, 1, 3, PURPLE);
-    label(c, x + 2, y + 1, 1, PURPLE, true, "›");
+    rect(c, x, y, 1, 3, ACCENT);
+    label(c, x + 2, y + 1, 1, ACCENT, true, "›");
     if (!u->input->len) {
         label(c, x + 4, y + 1, w - 6, MUTED, false, "Message or /command");
         return;
@@ -333,31 +322,157 @@ static void composer(UI *u, int x, int y, int w) {
     const char *end = strchr(cursor, '\n');
     g_autofree char *visible = g_strndup(start, end ? (size_t)(end - start) : strlen(start));
     label(c, x + 4, y + 1, w - 5, TEXT, false, visible);
-    rect(c, x + 4 + before, y + 1, 1, 1, PURPLE);
+    rect(c, x + 4 + before, y + 1, 1, 1, ACCENT);
     if (*cursor && *cursor != '\n') {
         g_autofree char *ch = g_strndup(cursor, g_utf8_next_char(cursor) - cursor);
         label(c, x + 4 + before, y + 1, 2, INK, true, ch);
     }
     if (strchr(s, '\n')) {
-        label(c, x + 4, y, w - 6, PURPLE, false, "Multiline input");
+        label(c, x + 4, y, w - 6, ACCENT, false, "Multiline input");
     }
 }
-static void nav(UI *u, int x, int w, Page page, const char *text) {
-    bool selected = u->page == page;
-    if (selected) {
-        rect(&u->canvas, x, 2, w, 1, RAISED);
+static void modal(UI *u) {
+    Canvas *c = &u->canvas;
+    int w = MIN(u->chat_area.w, u->page == DIFF ? 94 : 72), body = w - 6;
+    bool picker = u->page == SESSIONS || u->page == THEMES;
+    int count = 0;
+    const char *hint = "↑↓ scroll", *title = NULL;
+    g_autofree char *heading = NULL;
+    if (picker) {
+        bool sessions = u->page == SESSIONS;
+        count = sessions ? (int)u->sessions->len : theme_count;
+        title = sessions ? "Workspace sessions" : "Color theme";
+        hint = sessions ? "↑↓ select   Enter open   Del delete" : "↑↓ preview   Enter save";
+    } else {
+        if (!u->rows || u->layout_width != body) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            u->rows = g_ptr_array_new_with_free_func(g_free);
+            u->layout_width = body;
+            if (u->page == TODO) {
+                todo_rows(u, u->rows, body);
+            }
+            if (u->page == ACTIVITY) {
+                activity_rows(u, u->rows, body);
+            }
+            if (u->page == DIFF && u->diff.text) {
+                patch_rows(u->rows, u->diff.text, body, false);
+            }
+            if (u->page == DIFF && !u->diff.text) {
+                wrap(u->rows, "Loading staged changes…", body, (Style){.color = MUTED});
+            }
+        }
+        count = u->rows->len;
+        if (u->page == TODO) {
+            heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
+        }
+        if (u->page == ACTIVITY) {
+            heading = g_strdup_printf("Activity  /  turn %d", u->detail_turn);
+        }
+        title = heading ? heading : (u->demo_step ? "Sample patch" : "Staged changes");
     }
-    label(&u->canvas, x + 1, 2, w - 1, selected ? PURPLE : MUTED, selected, text);
-    hit(u, x, 2, w, page, 0);
+    if (u->pending_delete) {
+        count = 2;
+    }
+    int room = c->h - u->chat_area.y;
+    int shown = CLAMP(count, 1, room - 5), h = shown + 5;
+    int x = u->chat_area.x + (u->chat_area.w - w) / 2, y = u->chat_area.y + (room - h) / 2;
+    u->modal_area = (Area){x + 2, y + 1, w - 4, h - 2};
+    g_array_set_size(u->hits, 0);
+    rect(c, x, y, w, h, PANEL);
+    int close_width = w < 44 ? 5 : 11;
+    label(c, x + 3, y + 1, w - close_width - 4, ACCENT, true, title);
+    label(c, x + w - close_width, y + 1, close_width - 1, MUTED, false,
+          w < 44 ? "Esc" : "Esc close");
+    if (u->pending_delete) {
+        g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
+        label(c, x + 3, y + 3, body, REMOVED, true, prompt);
+        label(c, x + 3, y + 4, body, TEXT, false, "Its saved turns will be erased.");
+        hint = "Y delete   Esc cancel";
+    } else if (picker) {
+        int first = MAX(0, u->picked - shown + 1);
+        for (int i = first; i < MIN(count, first + shown); i++) {
+            int line = y + 2 + i - first;
+            bool selected = i == u->picked;
+            if (selected) {
+                rect(c, x + 1, line, w - 2, 1, RAISED);
+            }
+            label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
+            if (u->page == THEMES) {
+                label(c, x + 4, line, body - 6, TEXT, selected, themes[i].name);
+                label_rgb(c, x + w - 9, line, 2, themes[i].rgb[ACCENT], true, "●");
+                label_rgb(c, x + w - 7, line, 2, themes[i].rgb[ADDED], true, "●");
+                label_rgb(c, x + w - 5, line, 2, themes[i].rgb[REMOVED], true, "●");
+            } else {
+                SessionInfo *s = u->sessions->pdata[i];
+                g_autofree char *text = g_strdup_printf(
+                    "#%03d %s %s", s->id, s->id == u->session->id ? "◆" : "·",
+                    s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
+                label(c, x + 4, line, body - 1, TEXT, selected, text);
+            }
+            hit(u, x + 1, line, w - 2, u->page, i);
+        }
+    } else {
+        timeline(u, u->rows, x + 3, y + 2, body, shown, false);
+    }
+    label(c, x + 3, y + h - 2, body, MUTED, false, hint);
+}
+static void sidebar(UI *u, int x, int y, int w, int h, bool compact) {
+    Canvas *c = &u->canvas;
+    u->side_area = (Area){x, y, w, h};
+    rect(c, x, y, w, h, PANEL);
+    int inset = compact ? 1 : 2;
+    int inner = w - 2 * inset;
+    int title_y = y + (compact ? 0 : 2);
+    if (!compact) {
+        label(c, x + inset, y + 1, inner, MUTED, false, "Conversation");
+    }
+    label(c, x + inset, title_y, inner, TEXT, true, u->title);
+    int heading = title_y + (compact ? 1 : 3);
+    g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
+    label(c, x + inset, heading, inner, ACCENT, true, progress);
+    hit(u, x, heading, w, TODO, 0);
+    int first_y = heading + 2, item_x = x + inset, item_w = inner;
+    if (compact) {
+        first_y = heading;
+        item_x += 13;
+        item_w -= 13;
+    } else {
+        const char *track = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
+        label(c, x + inset, heading + 1, inner, BORDER, false, track);
+        label(c, x + inset, heading + 1, inner * u->done_count / MAX(1, u->todo_count), ADDED,
+              false, track);
+        first_y++;
+    }
+    if (!u->sidebar_rows || u->sidebar_width != item_w) {
+        g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
+        u->sidebar_rows = g_ptr_array_new_with_free_func(g_free);
+        u->sidebar_width = item_w;
+        todo_rows(u, u->sidebar_rows, item_w);
+        u->active_task = 0;
+        for (guint i = 0; i < u->sidebar_rows->len; i++) {
+            Row *r = u->sidebar_rows->pdata[i];
+            if (r->style.mark && r->style.ink == ACCENT) {
+                u->active_task = i;
+                break;
+            }
+        }
+    }
+    int available = MAX(0, y + h - first_y);
+    int start = MAX(0, u->active_task - available + 1);
+    for (int i = 0; i < available && start + i < (int)u->sidebar_rows->len; i++) {
+        paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w);
+        hit(u, item_x, first_y + i, item_w, TODO, 0);
+    }
 }
 void view(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     int w = c->w, h = c->h;
-    u->orbit_visible = false;
+    u->art_moving = false;
     g_array_set_size(u->hits, 0);
     rect(c, 0, 0, w, h, INK);
     if (w < 28 || h < 12) {
-        label(c, 0, 0, w, PURPLE, true, "Colosseum needs 28×12 cells");
+        u->chat_area = u->side_area = u->modal_area = (Area){0};
+        label(c, 0, 0, w, ACCENT, true, "Colosseum needs 28×12 cells");
         return;
     }
     int dx = MAX(1, (w - 128) / 2), width = w - 2 * dx;
@@ -366,67 +481,48 @@ void view(UI *u, gint64 now) {
         label(c, dx + 14, 0, 1, BORDER, false, "/");
         label(c, dx + 17, 0, width - 32, MUTED, false, u->project);
     }
-    g_autofree char *id = g_strdup_printf("local · #%03d", u->session->id);
+    g_autofree char *id =
+        u->demo_step ? g_strdup("sample replay") : g_strdup_printf("local · #%03d", u->session->id);
     label(c, dx + width - 13, 0, 13, MUTED, false, id);
-    nav(u, dx, 7, CHAT, u->page == ACTIVITY ? "‹ Chat" : "Chat");
-    nav(u, dx + 7, 7, TODO, "Todo");
-    nav(u, dx + 14, 12, DIFF, "Staged diff");
-    int top = 4, bottom = h - 6, main = width;
-    if (u->page == CHAT && u->todo_count && width >= 82 && h >= 19) {
-        int side = CLAMP(width / 3, 26, 34);
-        main -= side + 3;
-        int right = dx + main + 3, card = todo_panel(u, right, top, side, bottom - top);
-        int art_h = MIN(9, bottom - top - card - 3);
-        if (art_h >= 6) {
-            u->orbit_visible = true;
-            amphitheatre(c, right + 1, bottom - art_h, side - 2, art_h, orbit_angle(u, now), true);
-        }
-    } else if (u->page == CHAT && u->todo_count && bottom - top >= 5) {
-        int dock = MIN(3, (bottom - top) / 3);
-        bottom -= dock + 1;
-        rect(c, dx, bottom + 1, width, dock, PANEL);
-        g_autofree char *title = g_strdup_printf("Todo  %d/%d ›", u->done_count, u->todo_count);
-        label(c, dx + 1, bottom + 1, width - 2, PURPLE, true, title);
-        hit(u, dx, bottom + 1, width, TODO, 0);
-        if (dock > 1) {
-            GPtrArray *items = preview_items(u, width - 3);
-            int first = u->active_row;
-            for (int i = 0; i < dock - 1 && first + i < (int)items->len; i++) {
-                paint_row(u, items->pdata[first + i], dx + 1, bottom + 2 + i, width - 3);
-                hit(u, dx, bottom + 2 + i, width, TODO, 0);
-            }
-        }
-    }
-    if (u->page != CHAT) {
-        g_autofree char *title = NULL;
-        if (u->page == ACTIVITY) {
-            title = g_strdup_printf("Activity  /  turn %d", u->detail_turn);
-        } else if (u->page == TODO) {
-            title = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
-        } else {
-            title = g_strdup("Staged changes");
-        }
-        label(c, dx + 1, top++, width - 2, TEXT, true, title);
-    }
-    if (u->page == CHAT && !u->events->len && !u->todo_count) {
-        welcome(u, dx, top, main, bottom - top, now);
+    int top = 2;
+    if (width >= 76 && h >= 15) {
+        int side = CLAMP(width / 3, 25, 34);
+        width -= side + 2;
+        sidebar(u, dx + width + 2, top, side, h - top - 1, false);
     } else {
-        timeline(u, dx + 1, top, main - 3, bottom - top);
+        sidebar(u, dx, top, width, 2, true);
+        top += 3;
     }
-    bool busy = u->demo_due || u->diff.pid || u->work;
-    if (busy || *u->status) {
-        static const char *const spinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-        guint frame = u->motion ? (now / 80000) % G_N_ELEMENTS(spinner) : 0;
-        label(c, dx + 1, h - 5, 1, busy ? PURPLE : MUTED, false, busy ? spinner[frame] : "·");
-        const char *status =
-            u->diff.pid ? "Loading staged changes" : (*u->status ? u->status : "Working");
-        g_autofree char *line = g_strdup_printf("%s...", status);
-        label(c, dx + 4, h - 5, width - 5, MUTED, false, line);
+    int available = h - 4 - top, chat_width = width - 3;
+    u->chat_area = (Area){dx + 1, top, chat_width, available};
+    bool empty = !u->events->len && !u->todo_count && !u->work;
+    welcome(u, dx, top, width, available, now, empty);
+    if (!empty) {
+        if (!u->chat_rows || u->chat_width != chat_width) {
+            g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+            u->chat_rows = g_ptr_array_new_with_free_func(g_free);
+            u->chat_width = chat_width;
+            chat_rows(u, u->chat_rows, chat_width);
+        }
+        timeline(u, u->chat_rows, dx + 1, top, chat_width, available, true);
     }
     composer(u, dx, h - 4, width);
-    label(c, dx + 1, h - 1, width - 2, MUTED, false,
-          u->page == CHAT ? (width < 56 ? "/ commands   Tab Todo"
-                                        : "/ commands     Tab Todo     Click ▸ to inspect activity")
-                          : "Esc back     PgUp / PgDn scroll");
-    overlays(u, dx, h - 4, width, now);
+    if (u->copied_until > now) {
+        label(c, dx + 1, h - 1, width - 2, u->copy_ok ? ADDED : REMOVED, false,
+              u->copy_ok ? "Selection sent to clipboard" : "Clipboard unavailable");
+    } else if (u->demo_step) {
+        g_autofree char *progress =
+            g_strdup_printf("Sample  %d/%d     Esc return", u->demo_step, demo_step_count);
+        label(c, dx + 1, h - 1, width - 2, ACCENT, false, progress);
+    } else {
+        label(c, dx + 1, h - 1, width - 2, MUTED, false,
+              width < 56 ? "/ commands   Drag to copy"
+                         : "/ commands     Click ▸ to inspect     Drag to copy");
+    }
+    if (u->page != CHAT) {
+        modal(u);
+    } else {
+        overlays(u, dx, h - 4, width, now);
+    }
+    selection_paint(u);
 }

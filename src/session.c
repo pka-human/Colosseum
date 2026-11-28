@@ -24,16 +24,21 @@ static bool done(Session *s, sqlite3_stmt *stmt) {
     sqlite3_finalize(stmt);
     return ok;
 }
+// Keep IDs stable even when two open terminals outlive the highest-numbered session.
+static bool insert_session(Session *s) {
+    return sql(s, "UPDATE session_sequence SET high=max(high,(SELECT max(id) FROM sessions))+1;"
+                  "INSERT INTO sessions SELECT high FROM session_sequence");
+}
 bool session_new(Session *s) {
     if (!sql(s, "BEGIN IMMEDIATE")) {
         return false;
     }
-    if (!sql(s, "INSERT INTO sessions DEFAULT VALUES; UPDATE workspace SET "
-                "active=last_insert_rowid(); COMMIT")) {
+    if (!insert_session(s) || !sql(s, "UPDATE workspace SET active=last_insert_rowid(); COMMIT")) {
         sql(s, "ROLLBACK");
         return false;
     }
     s->id = (int)sqlite3_last_insert_rowid(s->db);
+    s->last_turn = 0;
     return true;
 }
 bool session_resume(Session *s, int id) {
@@ -50,6 +55,7 @@ bool session_resume(Session *s, int id) {
         return fail(s, "Session not found");
     }
     s->id = id;
+    s->last_turn = 0;
     return true;
 }
 bool session_open(Session *s, const char *root, const char *database) {
@@ -81,6 +87,10 @@ bool session_open(Session *s, const char *root, const char *database) {
                 "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
                 "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
                 "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
+                "CREATE TABLE IF NOT EXISTS session_sequence(high INTEGER NOT NULL "
+                "CHECK(high<=2147483647));"
+                "INSERT INTO session_sequence SELECT max(id) FROM sessions HAVING NOT EXISTS"
+                "(SELECT 1 FROM session_sequence);"
                 "CREATE TABLE IF NOT EXISTS workspace(slot INTEGER PRIMARY KEY CHECK(slot=1), "
                 "active INTEGER NOT NULL REFERENCES sessions);"
                 "INSERT OR IGNORE INTO workspace SELECT 1,MAX(id) FROM sessions; COMMIT")) {
@@ -134,6 +144,55 @@ static bool finish_turn(Session *s, bool ok) {
     }
     sql(s, "ROLLBACK");
     return false;
+}
+static bool execute_id(Session *s, const char *query, int id) {
+    sqlite3_stmt *q = prepare(s, query);
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, id);
+    return done(s, q);
+}
+bool session_delete(Session *s, int id) {
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    int next = s->id;
+    sqlite3_stmt *q = prepare(s, "SELECT active, (SELECT max(id) FROM sessions WHERE id<>?1) "
+                                 "FROM workspace WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1)");
+    bool ok = false;
+    if (q) {
+        sqlite3_bind_int(q, 1, id);
+        int rc = sqlite3_step(q);
+        if (rc == SQLITE_ROW) {
+            int active = sqlite3_column_int(q, 0), other = sqlite3_column_int(q, 1);
+            sqlite3_finalize(q);
+            q = NULL;
+            ok = other || insert_session(s);
+            if (ok && active == id) {
+                active = other ? other : (int)sqlite3_last_insert_rowid(s->db);
+                ok = execute_id(s, "UPDATE workspace SET active=?", active);
+            }
+            if (next == id) {
+                next = active;
+            }
+        } else {
+            fail(s, rc == SQLITE_DONE ? "Session not found" : sqlite3_errmsg(s->db));
+        }
+        sqlite3_finalize(q);
+    }
+    ok = ok &&
+         execute_id(s, "DELETE FROM events WHERE turn IN (SELECT id FROM turns WHERE sid=?)", id) &&
+         execute_id(s, "DELETE FROM turns WHERE sid=?", id) &&
+         execute_id(s, "DELETE FROM sessions WHERE id=?", id);
+    if (!finish_turn(s, ok)) {
+        return false;
+    }
+    if (next != s->id) {
+        s->last_turn = 0;
+    }
+    s->id = next;
+    return true;
 }
 bool session_note(Session *s, const char *text) {
     size_t len = strlen(text);
@@ -234,7 +293,7 @@ GPtrArray *session_events(Session *s, int limit) {
 GPtrArray *session_chat(Session *s, int turn_limit) {
     return collect(
         s,
-        "SELECT id,turn,kind,CASE WHEN kind IN ('say','user','partial') THEN body "
+        "SELECT id,turn,kind,CASE WHEN kind IN ('say','user','partial','status') THEN body "
         "ELSE substr(body,1,8) END FROM events WHERE turn IN (SELECT id FROM turns "
         "WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('thoughts','plan','todo') "
         "ORDER BY turn,id",
@@ -342,15 +401,41 @@ char *session_latest(Session *s, const char *kind) {
     }
     return result ? result : g_strdup("");
 }
-char *session_list(Session *s) {
-    GString *out = g_string_new("Recent workspace sessions");
-    sqlite3_stmt *q = prepare(s, "SELECT s.id,count(t.id) FROM sessions s LEFT JOIN turns t ON "
-                                 "s.id=t.sid GROUP BY s.id ORDER BY s.id DESC LIMIT 12");
+static void free_info(gpointer data) {
+    SessionInfo *info = data;
+    g_free(info->title);
+    g_free(info);
+}
+#define CHAT_TITLE                                                                                 \
+    "(SELECT substr(e.body,1,100) FROM turns t2 JOIN events e ON e.turn=t2.id "                    \
+    "WHERE t2.sid=s.id AND e.kind IN ('user','say') ORDER BY t2.id,e.id LIMIT 1)"
+char *session_title(Session *s) {
+    sqlite3_stmt *q = prepare(s, "SELECT " CHAT_TITLE " FROM sessions s WHERE s.id=?");
+    char *title = NULL;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            title = g_strdup((const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+    }
+    if (title) {
+        title[strcspn(title, "\r\n")] = 0;
+    }
+    return title ? title : g_strdup("New conversation");
+}
+GPtrArray *session_list(Session *s) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(free_info);
+    sqlite3_stmt *q =
+        prepare(s, "SELECT s.id,count(t.id)," CHAT_TITLE " FROM sessions s LEFT JOIN turns t ON "
+                   "s.id=t.sid GROUP BY s.id ORDER BY s.id DESC");
     while (q && sqlite3_step(q) == SQLITE_ROW) {
-        int id = sqlite3_column_int(q, 0);
-        g_string_append_printf(out, "\n%s #%03d   turns: %d", id == s->id ? "◆" : "◇", id,
-                               sqlite3_column_int(q, 1));
+        SessionInfo *info = g_new0(SessionInfo, 1);
+        info->id = sqlite3_column_int(q, 0);
+        info->turns = sqlite3_column_int(q, 1);
+        info->title = g_strdup((const char *)sqlite3_column_text(q, 2));
+        g_ptr_array_add(out, info);
     }
     sqlite3_finalize(q);
-    return g_string_free(out, false);
+    return out;
 }

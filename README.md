@@ -1,8 +1,8 @@
 # Colosseum
 
-A local workbench for the Colosseum v4 text protocol. Type a message, replay a recorded turn, or watch a trace read the current workspace. The same C23 core handles all three paths. No model, credentials, network service, or JavaScript runtime is needed to use it.
+A local C23 workbench for the Colosseum v4 text protocol. Journal a conversation, inspect workspace files, or replay a sample coding session. No model, credentials, network service, or JavaScript runtime is needed to use it.
 
-![A terminal recording of the amphitheatre, command palette, and workspace inspection trace](docs/terminal.gif)
+![Colosseum replaying a rate-limit configuration change, with inline status updates, Todo progress, and a manually opened diff](docs/terminal.gif)
 
 ## Build and run
 
@@ -19,21 +19,26 @@ The first configure fetches the official [OpenTUI v0.9.9 native release](https:/
 
 ## First session
 
-Type **`/demo`** and press Enter. Watch the status spinner and Todo checklist as the trace reads your workspace. The conversation shows replies and a small **▸ 1 read** entry. Click that entry for the exact command and its recorded directory listing; **Esc** takes you back. Opening an entry never reruns the command. Technical plans and thoughts stay in session storage.
+Type **`/demo`** to replay a nine-step coding session adapted from §10.4 of the v4 specification. A user asks for a default API rate limit of 60. An edit matches two classes; the agent checks both, narrows the change, documents the setting, and verifies it with a regression test. Commands, output, and the patch are sample data. The replay runs in memory, without reading files, executing commands, or writing to your session journal. **Esc** returns to your original conversation.
+
+Chat shows each status between its reply and folded activity. Click **▸ 1 read** to inspect the exact command and recorded output. The sidebar keeps the conversation title, checklist, and progress visible; narrow terminals pin a compact summary above chat. Dialogs open on request and close with Esc. Technical plans and thoughts stay in session storage.
 
 | Input | Result |
 | --- | --- |
-| `/` or Ctrl+P | Open the filterable command palette. Use ↑/↓ and Enter. |
+| `/` or Ctrl+P | Open the command palette. Type a prefix, use ↑/↓ to select, and **Tab** to complete without running. For example, `/rea` + Tab inserts `/read `, ready for a path. Enter runs the command. Ctrl+P keeps your unfinished message while you inspect the workspace. |
 | `/read README.md:1-12` | Read numbered lines inside the workspace. Double-quote a path containing spaces. |
 | `&say Hello` | Submit a protocol message. Paste a block or use Ctrl+J for a new line. |
 | Plain text | Append a user message to the journal. |
-| `/todo`, `/log`, Tab | Switch between Todo and the conversation. |
+| `/todo` | Open the checklist over chat. Click the completion count for the same dialog. Esc returns to your place in chat. |
 | `/activity` | Inspect the latest activity. Click an older summary to inspect that turn. PgUp/PgDn or the mouse wheel scroll the view. |
-| `/diff` or **Staged diff** | Open a colorized, read-only preview of this workspace’s staged Git changes. Git is optional. A `.patch` or `.diff` read also displays in color inside its activity entry. |
-| `/new`, `/sessions`, `/resume 1` | Start, list, or resume a workspace session. |
+| `/diff` | Inspect the staged Git patch in a scrollable dialog. Git is optional. A `.patch` or `.diff` read also displays in color inside its activity entry. |
+| Drag to select | Drag across text in chat, the sidebar, or an open dialog. Release to copy the selection to the desktop clipboard, with OSC 52 as a fallback on supporting terminals. A single click on activity opens it. |
+| `/sessions` | Pick a session with ↑/↓ and Enter. Delete asks for confirmation: Y erases the selected transcript, Esc cancels. |
+| `/new`, `/resume 1` | Start an empty session or resume one by number. |
+| `/theme` | Preview colors with ↑/↓. Enter saves the theme across workspaces; Esc restores the previous one. |
 | `/motion`, `/help`, `/quit` | Toggle animation, see controls, or exit. Ctrl+Q also exits. |
 
-The default palette draws on [OpenCode’s Aura theme](https://github.com/anomalyco/opencode/blob/dev/packages/tui/src/theme/assets/aura.json): near-black panels, violet focus and mint checkmarks. Wide terminals place Todo beside the conversation; compact layouts show a checklist preview above the prompt. A quiet, rotating Braille amphitheatre occupies spare space. `--no-motion`, `/motion` or `COLOSSEUM_REDUCED_MOTION=1` freezes the backdrop, uses a static busy indicator and opens menus immediately.
+The eight bundled [OpenCode palettes](https://github.com/anomalyco/opencode/tree/2204311ec6e966db8d67988ab3638ad95a811a46/packages/tui/src/theme/assets) are Aura (default), Catppuccin, Dracula, Nord, Gruvbox, Tokyo Night, GitHub Light and Solarized. The selected name is stored in `$XDG_CONFIG_HOME/colosseum/theme` (normally `~/.config/colosseum/theme`). The Braille amphitheatre fades in and rotates on the welcome screen. It fades out when the conversation starts. `--no-motion`, `/motion` or `COLOSSEUM_REDUCED_MOTION=1` freezes the model, makes transitions instant, and uses a static busy indicator.
 
 ### Replay without a terminal
 

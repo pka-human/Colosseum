@@ -42,35 +42,90 @@ def exercise(exe, root, env):
     def click(column, row):
         os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
 
+    def escape():
+        # The renderer only repaints damaged cells; the chat behind a dialog can
+        # be unchanged. Wait for a new frame, not a repeated copy of its text.
+        while select.select([master], [], [], .03)[0]:
+            received.extend(os.read(master, 65536))
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
     try:
         until('Workspace ready.')
         os.write(master, b'/')
         until('Commands')
         os.write(master, b'\r')  # first palette command: /demo
-        until('The directory listing is ready.')
+        until('2 reads')
         for hidden in ('example.txt', '&plan', '&thoughts', '§out', '&read .'):
             assert hidden.encode() not in received, f'{hidden} leaked into chat'
-        click(4, 7)  # the demo's read summary, between the two replies
-        until('&read .')
-        until('example.txt')
-        click(18, 3)
-        until('+second')
+        until('1 edit, 1 error')
+        until('Comparing the matching settings')
+        until('Applying the scoped edit')
+        until('Documenting the new default')
+        until('Adding a regression test')
+        until('Review complete...')
+        for marker in ('Activity  /', 'Esc close', 'Staged changes', 'Fixture project brief', '§out'):
+            assert marker.encode() not in received[received.index(b'2 reads'):], marker
+        os.write(master, b'/activity\r')
+        until('pytest -q tests/test_config.py')
+        until('2 passed in 0.12s')
+        os.write(master, b'/new\r')  # modal owns the keyboard
+        escape()
+        os.write(master, b'/diff\r')
+        until('+    RATE_LIMIT_PER_MIN = 60')
         assert b'PRIVATE_SENTINEL' not in received
         size(45, 18)
         proc.send_signal(signal.SIGWINCH)
+        escape()
         os.write(master, b'/todo\r')
-        until('2/2')
+        until('Todo   4/4')
+        escape()
+        escape()  # return to the empty real session
+        os.write(master, b'/diff\r')
+        until('+first')
+        os.write(master, b'\x1b[6~')
+        until('+third')
+        escape()
         os.write(master, b'/new\r')
-        until('Play a local trace')
+        size(95, 28)
+        proc.send_signal(signal.SIGWINCH)
+        until('Workspace ready.')
         os.write(master, b'\x1b[200~&plan Manual plan\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
-        os.write(master, b'/read example.txt:2-2\r')
+        os.write(master, b'/r\t')  # complete the selected /read, including the space
+        os.write(master, b'example.txt:2-2\r')
         until('1 read')
-        os.write(master, b'/activity\r')
+        click(4, 5)
         until('&read example.txt:2-2')
         until('second')
+        escape()
+        os.write(master, b'\x1b[<0;11;3M\x1b[<32;6;3M\x1b[<0;6;3m')
+        until('\x1b]52;c;UGFzdGVk\x07')  # reverse-drag just "Pasted"
         os.write(master, b'/resume 1\r')
-        until('The directory list')
+        until('Workspace ready.')
+        os.write(master, b'/sessions\r')
+        until('Workspace sessions')
+        os.write(master, b'\x1b[3~')
+        until('Delete session #001?')
+        escape()
+        os.write(master, b'\x1b[A\x1b[3~')
+        until('Delete session #002?')
+        os.write(master, b'y')
+        until('#001')
+        escape()
+        # /t matches /todo and /theme. Complete the second choice, then edit the
+        # inserted command before executing it. Tab must not have opened a dialog.
+        os.write(master, b'/t\x1b[B\t\x7fe\r')
+        until('Color theme')
+        os.write(master, b'\x1b[B\r')
+        until('48;2;30;30;46m')
+        os.write(master, b'/theme\r')
+        until('Color theme')
+        os.write(master, b'\x1b[B')
+        until('48;2;40;42;54m')
+        escape()
+        assert pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/theme').read_text() == 'Catppuccin'
         os.write(master, b'\x11')
         until('\x1b[?1049l')
         assert proc.wait(timeout=2) == 0
@@ -131,11 +186,14 @@ def main():
         root = pathlib.Path(tmp, 'arena')
         root.mkdir()
         (root / 'example.txt').write_text('first\nsecond\nthird\n')
+        (root / 'README.md').write_text('# Fixture project brief\n')
         (root / '.env').write_text('PRIVATE_SENTINEL\n')
         subprocess.run(['git', 'init', '-q', root], check=True)
         subprocess.run(['git', '-C', root, 'add', '-f', 'example.txt', '.env'], check=True)
-        env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp}
+        env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp, 'XDG_CONFIG_HOME': tmp}
         env.pop('COLOSSEUM_REDUCED_MOTION', None)
+        env.pop('WAYLAND_DISPLAY', None)
+        env.pop('DISPLAY', None)  # exercise the terminal clipboard fallback
         exercise(exe, root, env)
         result = subprocess.run([exe, '--root', root, '--replay', '-', '--finish', 'unknown'],
                                 input=b'&read example.txt\n&end\n', capture_output=True, env=env, check=True)
@@ -145,10 +203,11 @@ def main():
         assert '§out read example.txt lines=1-3/3' in verbose.stdout.decode()
         dbfile, = pathlib.Path(tmp, 'colosseum').glob('*.sqlite3')
         with sqlite3.connect(dbfile) as db:
-            assert db.execute('select count(*) from sessions').fetchone() == (2,)
+            assert db.execute('select count(*) from sessions').fetchone() == (1,)
+            assert db.execute('select count(*) from turns').fetchone() == (1,), 'sample leaked into journal'
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
-            assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (1,)
-        assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'example.txt']
+            assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (0,)
+        assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'README.md', 'example.txt']
         for reduced in (False, True):
             spinner(exe, root, env, reduced)
 

@@ -159,6 +159,37 @@ static void activity(void) {
     g_assert_cmpuint(other->len, ==, 0);
     session_close(&s);
 }
+static void deletion(void) {
+    Session s;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    int first = s.id;
+    g_assert_true(session_note(&s, "Keep this session"));
+    g_assert_true(session_new(&s));
+    int second = s.id;
+    g_assert_true(session_note(&s, "Remove this transcript"));
+    g_assert_cmpint(sqlite3_exec(s.db,
+                                 "CREATE TRIGGER reject_delete BEFORE DELETE ON sessions "
+                                 "BEGIN SELECT RAISE(ABORT,'fault'); END",
+                                 NULL, NULL, NULL),
+                    ==, SQLITE_OK);
+    g_assert_false(session_delete(&s, second));
+    g_assert_cmpint(s.id, ==, second);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM events"), ==, 2);
+    g_assert_cmpint(scalar(&s, "SELECT active FROM workspace"), ==, second);
+    g_assert_cmpint(sqlite3_exec(s.db, "DROP TRIGGER reject_delete", NULL, NULL, NULL), ==,
+                    SQLITE_OK);
+    g_assert_true(session_delete(&s, second));
+    g_assert_cmpint(s.id, ==, first);
+    g_assert_false(session_delete(&s, second));
+    g_autofree char *kept = session_latest(&s, "user");
+    g_assert_cmpstr(kept, ==, "Keep this session");
+    g_assert_true(session_delete(&s, first));
+    g_assert_cmpint(s.id, >, second);
+    g_assert_cmpint(scalar(&s, "SELECT active FROM workspace"), ==, s.id);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM turns"), ==, 0);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM events"), ==, 0);
+    session_close(&s);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
@@ -166,5 +197,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
+    g_test_add_func("/session/delete", deletion);
     return g_test_run();
 }
