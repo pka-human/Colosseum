@@ -1,12 +1,12 @@
 #include "arena.h"
 #include <string.h>
 
-enum { CMD_THOUGHTS, CMD_STATUS, CMD_PLAN, CMD_TODO, CMD_SAY, CMD_READ, CMD_END };
+enum { CMD_THOUGHTS, CMD_STATUS, CMD_PLAN, CMD_TODO, CMD_SAY, CMD_READ, CMD_ASK, CMD_END };
 static const char *const names[] = {
-    "thoughts", "status", "plan",   "todo",    "say",    "read",  "end",   "skill",
-    "handover", "ask",    "find",   "grep",    "write",  "edit",  "patch", "mv",
-    "rm",       "bash",   "bg",     "bglog",   "bgkill", "timer", "wait",  "web",
-    "fetch",    "sub",    "submsg", "subfree", "report", "look",  "digest"};
+    "thoughts", "status",   "plan",   "todo",    "say",    "read",  "ask",   "end",
+    "skill",    "handover", "find",   "grep",    "write",  "edit",  "patch", "mv",
+    "rm",       "bash",     "bg",     "bglog",   "bgkill", "timer", "wait",  "web",
+    "fetch",    "sub",      "submsg", "subfree", "report", "look",  "digest"};
 static const char *const finishes[] = {"complete", "length", "error", "filter", "unknown"};
 const char *finish_name(Finish f) {
     return finishes[f];
@@ -115,7 +115,7 @@ static const char *validate(Block *b, int *order) {
     while (names[k] != b->name) {
         k++;
     }
-    if (k > CMD_READ) {
+    if (k > CMD_ASK) {
         return "command unavailable in the local profile";
     }
     if (k < *order) {
@@ -152,6 +152,19 @@ static const char *validate(Block *b, int *order) {
             }
         } else if (strpbrk(arg, " \t\"")) {
             return "enclose paths containing spaces in double quotes";
+        }
+    }
+    if (k == CMD_ASK) {
+        g_auto(GStrv) options = g_strsplit(b->body->str, "\n", -1);
+        guint count = g_strv_length(options);
+        if (!*b->argument || count < 2 || count > 5) {
+            return "&ask needs a question and 2–5 options";
+        }
+        for (guint i = 0; i < count; i++) {
+            options[i][strcspn(options[i], "|")] = 0;
+            if (!*g_strstrip(options[i])) {
+                return "empty &ask option";
+            }
         }
     }
     return NULL;
@@ -278,10 +291,13 @@ Batch *protocol_parse(const char *raw, size_t size, Finish finish) {
         diagnostic(b, "parse", 1, "empty message");
         return b;
     }
-    int order = 0;
+    int order = 0, questions = 0;
     for (guint i = 0; i < b->blocks->len; i++) {
         Block *block = b->blocks->pdata[i];
         const char *err = validate(block, &order);
+        if (block->name == names[CMD_ASK] && ++questions > 4) {
+            err = "at most four questions per turn";
+        }
         if (err) {
             diagnostic(b, "parse", block->line, err);
             g_clear_pointer(&b->partial, g_free);

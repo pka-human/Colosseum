@@ -1,100 +1,149 @@
 #include "ui.h"
 #include <string.h>
 
-// Adapted from the ambiguous edit in §10.4 of the Colosseum v4 specification.
-// These are display events, not protocol input. Nothing here is dispatched or journaled.
-static Event example[] = {
-    {"user",
-     "Set the default API rate limit to 60 requests per minute. Document it and add a test.", 1},
-    {"say", "I’ll find the settings class and check how defaults are tested.", 2},
-    {"status", "Locating the configuration", 2},
-    {"todo",
-     "[~] Locate settings\n[ ] Set the default\n[ ] Document the limit\n[ ] Verify with tests", 2},
-    {"command", "&read src/config.py:10-12", 2},
-    {"out",
-     "read src/config.py lines=10-12/52\n10\tclass Settings:\n11\t    ENV = 'production'\n12\t    "
-     "DEBUG = False",
-     2},
-    {"command", "&read tests/test_config.py", 2},
-    {"out",
-     "read tests/test_config.py lines=1-4/4\n1\tfrom src.config import Settings\n2\t\n3\tdef "
-     "test_debug_default():\n4\t    assert Settings.DEBUG is False",
-     2},
-    {"status", "Adding the rate-limit default", 3},
-    {"todo",
-     "[x] Locate settings\n[~] Set the default\n[ ] Document the limit\n[ ] Verify with tests", 3},
-    {"command",
-     "&edit src/config.py\n&search\n    DEBUG = False\n&replace\n    DEBUG = False\n    "
-     "RATE_LIMIT_PER_MIN = 60",
-     3},
-    {"err", "edit ambiguous: two matches in src/config.py (lines 12 and 48); no changes applied",
-     3},
-    {"say", "That edit matched twice. I’ll check the second class before changing either default.",
-     4},
-    {"status", "Comparing the matching settings", 4},
-    {"command", "&read src/config.py:46-48", 4},
-    {"out",
-     "read src/config.py lines=46-48/52\n46\tclass WorkerSettings:\n47\t    QUEUE = 'jobs'\n48\t   "
-     " DEBUG = False",
-     4},
-    {"say", "The second match is WorkerSettings. Only the API settings need the new limit.", 5},
-    {"status", "Applying the scoped edit", 5},
-    {"command",
-     "&edit src/config.py\n&search\nclass Settings:\n    ENV = 'production'\n    DEBUG = "
-     "False\n&replace\nclass Settings:\n    ENV = 'production'\n    DEBUG = False\n    "
-     "RATE_LIMIT_PER_MIN = 60",
-     5},
-    {"out", "edit src/config.py: one match, one line added", 5},
-    {"diff",
-     "diff --git a/src/config.py b/src/config.py\n--- a/src/config.py\n+++ b/src/config.py\n@@ "
-     "-10,3 +10,4 @@\n class Settings:\n     ENV = 'production'\n     DEBUG = False\n+    "
-     "RATE_LIMIT_PER_MIN = 60",
-     5},
-    {"status", "Documenting and testing the limit", 6},
-    {"todo",
-     "[x] Locate settings\n[x] Set the default\n[~] Document the limit\n[ ] Verify with tests", 6},
-    {"command",
-     "&write docs/limits.md\n# API limits\n\nThe default API limit is 60 requests per minute.", 6},
-    {"out", "write docs/limits.md: created, 3 lines", 6},
-    {"todo",
-     "[x] Locate settings\n[x] Set the default\n[x] Document the limit\n[~] Verify with tests", 7},
-    {"command",
-     "&edit tests/test_config.py\n&search\n    assert Settings.DEBUG is False\n&replace\n    "
-     "assert Settings.DEBUG is False\n\n\ndef test_default_rate_limit():\n    assert "
-     "Settings.RATE_LIMIT_PER_MIN == 60",
-     7},
-    {"out", "edit tests/test_config.py: added test_default_rate_limit", 7},
-    {"command", "&bash 60\npytest -q tests/test_config.py", 8},
-    {"out", "bash (exit 0, 0.12s):\n..  [100%]\n2 passed in 0.12s", 8},
-    {"say",
-     "The API default is 60 requests per minute. WorkerSettings is unchanged. The docs and "
-     "regression test are in place; both config tests passed.",
-     9},
-    {"status", "Review complete", 9},
-    {"todo",
-     "[x] Locate settings\n[x] Set the default\n[x] Document the limit\n[x] Verify with tests", 9},
+// §11.1, replayed from display data only. Each result has its own arrival.
+// Recorded seconds are independent of the accelerated presentation clock.
+typedef struct {
+    int step;
+    const char *kind, *body;
+} Sample;
+static const Sample sample[] = {
+    {1, "user",
+     "Build a small service to receive webhooks. Verify the signature and show me that it works."},
+    {2, "say",
+     "I’ll check the workspace first. Two choices will determine the shape of the receiver."},
+    {3, "status", "Inspecting the workspace"},
+    {3, "todo",
+     "[~] Confirm the contract\n[ ] Build the receiver\n[ ] Test signatures\n[ ] Verify a live "
+     "request"},
+    {4, "command", "&read ."},
+    {4, "out", "read .: 0 items"},
+    {5, "ask",
+     "Which framework should receive the webhook?\nFastAPI + Uvicorn | Typed async endpoint\nFlask "
+     "| Synchronous endpoint\nAiohttp | Async request handler"},
+    {6, "ask",
+     "How should requests be authenticated?\nHMAC-SHA256 | Sign the exact request bytes\nBearer "
+     "token | Match a shared credential"},
+    {7, "say",
+     "I’ll use **FastAPI** and verify `X-Signature` against the raw body before accepting an "
+     "event."},
+    {8, "status", "Building and testing the receiver"},
+    {8, "todo",
+     "[x] Confirm the contract\n[~] Build the receiver\n[ ] Test signatures\n[ ] Verify a live "
+     "request"},
+    {9, "command",
+     "&write app.py\nimport hashlib\nimport hmac\nimport os\nfrom fastapi import FastAPI, Header, "
+     "HTTPException, Request\n\napp = FastAPI()\nsecret = "
+     "os.environ['WEBHOOK_SECRET'].encode()\n\n@app.post('/webhook')\nasync def webhook(request: "
+     "Request, x_signature: str = Header('')):\n    body = await request.body()\n    digest = "
+     "hmac.new(secret, body, hashlib.sha256).hexdigest()\n    if not hmac.compare_digest(digest, "
+     "x_signature):\n        raise HTTPException(401, 'bad signature')\n    return {'ok': True}"},
+    {9, "out", "write app.py: receiver created"},
+    {10, "todo",
+     "[x] Confirm the contract\n[x] Build the receiver\n[~] Test signatures\n[ ] Verify a live "
+     "request"},
+    {10, "command",
+     "&write test_app.py\nimport hashlib, hmac\nfrom fastapi.testclient import TestClient\nfrom "
+     "app import app, secret\n\nclient = TestClient(app)\nbody = b'{\"event\":\"ping\"}'\n\ndef "
+     "test_valid_signature():\n    sig = hmac.new(secret, body, hashlib.sha256).hexdigest()\n    "
+     "assert client.post('/webhook', content=body, headers={'X-Signature': sig}).status_code == "
+     "200\n\ndef test_bad_signature():\n    assert client.post('/webhook', content=body, "
+     "headers={'X-Signature': 'nope'}).status_code == 401\n\ndef test_missing_signature():\n    "
+     "assert client.post('/webhook', content=body).status_code == 401"},
+    {10, "out", "write test_app.py: three signature cases created"},
+    {11, "command", "&bash 90\npytest -q test_app.py"},
+    {11, "out", "bash (exit 0, 6.1s):\n...  [100%]\n3 passed in 0.41s"},
+    {12, "say",
+     "All three signature tests pass. Next I’ll send a signed request to a running server."},
+    {13, "status", "Verifying the live endpoint"},
+    {13, "todo",
+     "[x] Confirm the contract\n[x] Build the receiver\n[x] Test signatures\n[~] Verify a live "
+     "request"},
+    {14, "command", "&bg apisrv ready=\"Uvicorn running\"\nuvicorn app:app --port 8080"},
+    {14, "out", "bg apisrv: ready (2.4s)"},
+    {15, "command",
+     "&bash 15\nbody='{\"event\":\"ping\"}'\nsig=$(printf %s \"$body\" | openssl dgst -sha256 "
+     "-hmac \"$WEBHOOK_SECRET\" -r | cut -d' ' -f1)\ncurl -s -w '\\nHTTP %{http_code}\\n' -H "
+     "\"X-Signature: $sig\" -d \"$body\" "
+     "localhost:8080/webhook"},
+    {15, "out", "bash (exit 0, 0.2s):\n{\"ok\":true}\nHTTP 200"},
+    {16, "command", "&bgkill apisrv"},
+    {16, "out", "bgkill apisrv: stopped"},
+    {17, "todo",
+     "[x] Confirm the contract\n[x] Build the receiver\n[x] Test signatures\n[x] Verify a live "
+     "request"},
+    {17, "say",
+     "### Webhook receiver ready\n\n- **3 tests passed:** valid, invalid and missing "
+     "signatures.\n- The live `POST /webhook` returned **HTTP 200**. The test server is "
+     "stopped.\n\nSet `WEBHOOK_SECRET` and start the receiver:\n\n```sh\nuvicorn app:app --port "
+     "8080\n```"},
 };
-const int demo_step_count = 9;
+static const int seconds[] = {0, 0, 2, 0, 3, 4, 5, 2, 0, 14, 12, 6, 2, 0, 3, 1, 1, 2};
+const int demo_step_count = G_N_ELEMENTS(seconds) - 1;
+char *demo_diff(int step) {
+    GString *patch = g_string_new(NULL);
+    for (guint i = 0; i < G_N_ELEMENTS(sample) && sample[i].step <= step; i++) {
+        const Sample *s = &sample[i];
+        if (strcmp(s->kind, "command") || !g_str_has_prefix(s->body, "&write ")) {
+            continue;
+        }
+        const char *path = s->body + strlen("&write "), *nl = strchr(path, '\n');
+        g_autofree char *name = g_strndup(path, nl - path);
+        g_auto(GStrv) lines = g_strsplit(nl + 1, "\n", -1);
+        g_string_append_printf(patch,
+                               "diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%u @@\n",
+                               name, name, name, g_strv_length(lines));
+        for (char **line = lines; *line; line++) {
+            g_string_append_printf(patch, "+%s\n", *line);
+        }
+    }
+    if (!patch->len) {
+        g_string_assign(patch, "No sample edit yet.");
+    }
+    return g_string_free(patch, false);
+}
 const char *demo_latest(int step, const char *kind) {
-    for (int i = G_N_ELEMENTS(example) - 1; i >= 0; i--) {
-        if (example[i].turn <= step && !strcmp(example[i].kind, kind)) {
-            return example[i].body;
+    for (int i = G_N_ELEMENTS(sample) - 1; i >= 0; i--) {
+        if (sample[i].step <= step && !strcmp(sample[i].kind, kind)) {
+            return sample[i].body;
         }
     }
     return "";
 }
 GPtrArray *demo_events(int step, bool details) {
-    GPtrArray *result = g_ptr_array_new();
-    for (guint i = 0; i < G_N_ELEMENTS(example); i++) {
-        Event *e = &example[i];
-        if (e->turn > step) {
+    GPtrArray *events = g_ptr_array_new_with_free_func(g_free);
+    gint64 cycle = 0;
+    int turn = 0;
+    for (guint i = 0; i < G_N_ELEMENTS(sample); i++) {
+        const Sample *s = sample + i;
+        if (s->step > step) {
             break;
         }
-        if (!details ||
-            (e->turn == step && (!strcmp(e->kind, "command") || !strcmp(e->kind, "out") ||
-                                 !strcmp(e->kind, "err") || !strcmp(e->kind, "diff")))) {
-            g_ptr_array_add(result, e);
+        if (s->step != turn) {
+            turn = s->step;
+            cycle += seconds[turn] * G_USEC_PER_SEC;
+        }
+        if (details && s->step != step) {
+            continue;
+        }
+        bool extra = !strcmp(s->kind, "command");
+        if (details ? (!extra && strcmp(s->kind, "out")) : extra) {
+            continue;
+        }
+        Event *e = g_new0(Event, 1);
+        *e = (Event){.kind = (char *)s->kind,
+                     .body = (char *)s->body,
+                     .turn = turn,
+                     .elapsed_us = seconds[turn] * G_USEC_PER_SEC,
+                     .cycle_us = cycle,
+                     .id = (int)i + 1};
+        if (!strcmp(s->kind, "ask") && step > turn) {
+            e->answer = turn == 5 ? "FastAPI + Uvicorn" : "HMAC-SHA256";
+        }
+        g_ptr_array_add(events, e);
+        if (!strcmp(s->kind, "say")) {
+            cycle = 0;
         }
     }
-    return result;
+    return events;
 }

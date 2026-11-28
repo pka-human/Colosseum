@@ -2,11 +2,11 @@
 
 A local C23 workbench for the Colosseum v4 text protocol. Journal a conversation, inspect workspace files, or replay a sample coding session. No model, credentials, network service, or JavaScript runtime is needed to use it.
 
-![A rate-limit change in Colosseum: the conversation sidebar slides in, action counts grow beside the status, and a click expands the recorded commands in chat](docs/terminal.gif)
+![Colosseum replays a signed webhook receiver: Ask cards, a timed build, Markdown replies, an inline command trace and theme previews](docs/terminal.gif)
 
 ## Build and run
 
-Linux (glibc, x86-64 or arm64), a C23 compiler, CMake 3.24+, pkg-config, GLib 2.72+, SQLite 3 and Python 3 for the terminal test. Ninja is optional.
+Linux (glibc, x86-64 or arm64), a C23 compiler, CMake 3.24+, pkg-config, GLib 2.72+, SQLite 3, libcmark (CommonMark) and Python 3 for the terminal test. Ninja is optional.
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -19,24 +19,27 @@ The first configure fetches the official [OpenTUI v0.9.9 native release](https:/
 
 ## First session
 
-Type **`/demo`** to replay a nine-step coding session adapted from §10.4 of the v4 specification. A user asks for a default API rate limit of 60. An edit matches two classes; the agent checks both, narrows the change, documents the setting, and verifies it with a regression test. Commands, output, and the patch are sample data. The replay runs in memory, without reading files, executing commands, or writing to your session journal. **Esc** returns to your original conversation.
+Type **`/demo`** for the 17-step webhook receiver from §11.1 of the v4 specification. Watch the agent ask about the framework and signature scheme, write the endpoint, test valid and invalid signatures, then verify a signed request against a running server. Replies stream word by word; statuses appear immediately and counts advance as each recorded result arrives. The replay, including its choices, timings and patch, is sample data. It executes no commands and neither reads workspace files nor writes journal entries. **Esc** returns to your conversation.
 
-Chat groups recorded actions under their status: **▸ Documenting and testing the limit... (2 edits, 1 tool)**. Counts grow as more actions arrive. Hover to highlight the row; click to unfold commands and output directly below it, then click again to fold it. Each group opens independently. The welcome screen has no sidebar. In a conversation, the sidebar slides in and its title decodes letter by letter above the checklist; narrow terminals show a compact version above chat. Reduced motion shows the final panel and title immediately.
+Chat groups actions under their status: **▸ Building and testing the receiver... (2 edits, 1 tool, 32s)**. Click to unfold the commands and output in place. Status times measure local execution; the **Cycle** below a reply includes elapsed time since the user message or the start of the next response cycle. Older journals without timings are still readable. The welcome artwork stays in place as the conversation sidebar enters; narrow terminals move the checklist above chat.
+
+The header reads `Colosseum / <workspace>`. **Model: offline** means no model is connected; **Model: replay** identifies the sample. If another model supplies your protocol text, `--model NAME` or `COLOSSEUM_MODEL` labels its source without making an API call.
 
 | Input | Result |
 | --- | --- |
 | `/` or Ctrl+P | Open the command palette. Type a prefix, use ↑/↓ to select, and **Tab** to complete without running. For example, `/rea` + Tab inserts `/read `, ready for a path. Enter runs the command. Ctrl+P keeps your unfinished message while you inspect the workspace. |
 | `/read README.md:1-12` | Read numbered lines inside the workspace. Double-quote a path containing spaces. |
-| `&say Hello` | Submit a protocol message. Paste a block or use Ctrl+J for a new line. |
-| Plain text | Append a user message to the journal. |
+| `&say Hello` | Render a CommonMark reply: headings, emphasis, lists, quotes, links, inline code and syntax-colored code blocks. Paste a block or use Ctrl+J for a new line. |
+| `&ask Framework?` | Put 2–5 options on the following lines, optionally as `label \| explanation`. Click or use ↑/↓ and Enter, type a custom answer, or dismiss with Esc. With ` [multi]` after the question, Space marks choices. Up to four consecutive questions appear in order. Outside the TUI, replay records the recommended first choice as automatic. |
+| Plain text | Append a shaded user message to the journal. ↑/↓ recalls submitted messages and protocol input from this run and restores your unsent draft. |
 | `/todo` | Open the checklist over chat. Click the completion count for the same dialog. Esc returns to your place in chat. |
-| `/activity` | Expand or fold the latest activity group in chat. Scroll the conversation with PgUp/PgDn or the mouse wheel. |
+| `/activity` | Expand or fold the latest activity group. Drag the scrollbar beside the sidebar, click its track, use PgUp/PgDn, or turn the mouse wheel. |
 | `/diff` | Inspect the staged Git patch in a scrollable dialog. Git is optional. A `.patch` or `.diff` read also displays in color inside its activity entry. |
 | Drag to select | Drag across text and release to copy. On Wayland and X11 the app serves subsequent paste requests while running. With no desktop clipboard it sends OSC 52; the terminal must allow clipboard writes. The footer shows which path was used. |
 | `/sessions` | Pick a session with ↑/↓ and Enter. Delete asks for confirmation: Y erases the selected transcript, Esc cancels. |
 | `/new`, `/resume 1` | Start an empty session or resume one by number. |
-| `/theme` | Preview colors with ↑/↓. Enter saves the theme across workspaces; Esc restores the previous one. |
-| `/motion`, `/help`, `/quit` | Toggle animation, see controls, or exit. Ctrl+Q also exits. |
+| `/theme` | Compare background and accent swatches; wider pickers also show their HEX values. ↑/↓ previews, Enter saves and Esc restores the previous theme. |
+| `/motion`, `/help`, `/quit` | Toggle animation, see controls, or exit. `/exit`, `exit` and Ctrl+Q also close the arena. Reduced motion skips the closing animation. |
 
 The eight bundled [OpenCode palettes](https://github.com/anomalyco/opencode/tree/2204311ec6e966db8d67988ab3638ad95a811a46/packages/tui/src/theme/assets) are Aura (default), Catppuccin, Dracula, Nord, Gruvbox, Tokyo Night, GitHub Light and Solarized. The selected name is stored in `$XDG_CONFIG_HOME/colosseum/theme` (normally `~/.config/colosseum/theme`). The Braille amphitheatre fades in and rotates on the welcome screen. It fades out when the conversation starts. `--no-motion`, `/motion` or `COLOSSEUM_REDUCED_MOTION=1` freezes the model, makes transitions instant, and uses a static busy indicator.
 
@@ -51,7 +54,7 @@ printf '&status Inspecting the project\n&read README.md:1-3\n&end\n' |
 
 ## Core behavior in this milestone
 
-- **Parse before running.** The local profile accepts `&thoughts`, `&status`, `&plan`, `&todo`, `&say`, `&read`, and `&end`. BOM/CRLF normalization, column-zero recognition, escaping, quoted paths, typo detection, and block ordering apply to the whole message. A syntax error executes nothing. `&thoughts` remains in storage and is omitted from the journal view.
+- **Parse before running.** The local profile accepts `&thoughts`, `&status`, `&plan`, `&todo`, `&say`, `&read`, `&ask`, and `&end`. BOM/CRLF normalization, column-zero recognition, escaping, quoted paths, typo detection, and block ordering apply to the whole message. A syntax error executes nothing. `&thoughts` remains in storage and is omitted from the journal view.
 - **Gate incomplete input.** A truncated finish drops the last recognized command; `unknown` needs a trailing `&end`. A column-zero `§` cuts the message before that line. A partial `&say` or `&status` is marked incomplete and never becomes the active status. Execution stops after the first failed action and records the remaining commands in `§aborted`.
 - **Read the workspace.** `&read` opens files and lists directories relative to a pinned root. It rejects absolute paths, `..`, symlinks, special files, and private paths (`.git`, `.colosseum`, `.env`, `.env.*`). Reads are bounded: 2 MiB per file, up to 300 lines, 2,000 characters per line and 20,000 content characters per result. Directories show the first 100 entries in sorted order.
 - **Keep the evidence.** SQLite stores raw messages and projected events separately, in one transaction per turn. A cut stores only the raw prefix. The latest `&plan` and `&todo` replace their previous projections. Chat summarizes the most recent 120 turns and loads full action output on demand; the entire transcript stays on disk. Restarting opens the selected session without re-executing tools.
@@ -64,7 +67,7 @@ Workspace state lives in `$XDG_STATE_HOME/colosseum/` (normally `~/.local/state/
 | --- | --- | --- |
 | **Local workbench — implemented** | Strict local protocol profile (`src/protocol.c`), confined reader (`src/workspace.c`), session journal (`src/session.c`), native OpenTUI host and views (`tui/`). | Grammar cases, truncation at every byte, traversal rejection, transaction rollback, and a real PTY workflow covering resize, paste, resume and terminal restoration. |
 | **Workspace changes** | Add the file-read registry and stale checks; then permissions, plan gate, atomic `&write`/`&edit`, and checkpoints (spec §§4.3, 4.8, 6). | A stale or denied edit leaves the file intact; multi-edit failure changes nothing. |
-| **Turn lifecycle** | Add incremental stream projection, `&ask`/away, process supervision, timers and waits (spec §§2, 4). | A cancelled question or process, a late event, and a restarted session reach the expected state. |
+| **Turn lifecycle** | Add incremental provider streams, away-timeout policy, process supervision, timers and waits (spec §§2, 4). | A cancelled process, a late event, and a restarted session reach the expected state. |
 | **Context and providers** | Add epochs and mechanical handover before connecting an optional model adapter (spec §§8–9). | Recorded sessions survive compaction; transport-specific finish reasons pass the same gate as local replay. |
 
 The local profile is deliberately smaller than the full v4 grammar. Unsupported v4 actions are reported as unavailable rather than simulated.

@@ -13,6 +13,7 @@ const Command commands[] = {{"/demo", "Replay a sample coding session", false},
                             {"/motion", "Toggle animation", false},
                             {"/help", "Show keys and protocol input", false},
                             {"/quit", "Close the harness", false},
+                            {"/exit", "Close the harness", false},
                             {NULL, NULL, false}};
 int palette(UI *u, int *matches) {
     const char *s = u->input->str;
@@ -28,6 +29,8 @@ int palette(UI *u, int *matches) {
     return n;
 }
 void refresh(UI *u) {
+    int previous_question = u->question ? u->question->id : 0;
+    u->question = NULL;
     g_clear_pointer(&u->events, g_ptr_array_unref);
     g_clear_pointer(&u->rows, g_ptr_array_unref);
     g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
@@ -35,7 +38,7 @@ void refresh(UI *u) {
     int conversation = u->demo_step ? -1 : u->session->id;
     bool same = u->conversation == conversation;
     g_autofree char *title =
-        u->demo_step ? g_strdup("API rate-limit default") : session_title(u->session);
+        u->demo_step ? g_strdup("Signed webhook receiver") : session_title(u->session);
     if (!same || g_strcmp0(title, u->title)) {
         g_free(u->title);
         u->title = g_steal_pointer(&title);
@@ -44,9 +47,22 @@ void refresh(UI *u) {
     if (!same) {
         u->anchor_turn = 0;
         u->sidebar_amount = 0;
+        u->grabbing = false;
+        u->reveal_turn = 0;
     }
     u->conversation = conversation;
     u->events = u->demo_step ? demo_events(u->demo_step, false) : session_chat(u->session, 120);
+    for (guint i = 0; i < u->events->len; i++) {
+        Event *e = u->events->pdata[i];
+        if (!strcmp(e->kind, "ask") && !e->answer) {
+            u->question = e;
+            break;
+        }
+    }
+    if (!same || (u->question && u->question->id != previous_question)) {
+        u->ask_start = g_get_monotonic_time();
+        u->option = u->checked = 0;
+    }
     chat_project(u, same);
     g_free(u->todo);
     u->todo = u->demo_step ? g_strdup(demo_latest(u->demo_step, "todo"))
@@ -62,7 +78,7 @@ void refresh(UI *u) {
         line = nl ? nl + 1 : NULL;
     }
     g_clear_pointer(&u->status, g_free);
-    if (u->page == CHAT) {
+    if (u->page == CHAT && (!same || !u->demo_step)) {
         u->chat_scroll = 0;
     }
     u->dirty = true;
@@ -118,12 +134,17 @@ void demo_tick(UI *u, gint64 now) {
     if (!u->demo_due || now < u->demo_due) {
         return;
     }
-    if (u->page != CHAT || u->selected.pressed || u->selected.dragged || u->input->str[0] == '/') {
+    if (u->page != CHAT || u->selected.pressed || u->grabbing || u->input->str[0] == '/') {
         u->demo_due = now + 500000;
         return;
     }
     u->demo_step++;
-    u->demo_due = u->demo_step < demo_step_count ? now + 1350000 : 0;
+    u->demo_start = now;
+    gint64 hold = u->motion ? 1400000 : 580000;
+    if (u->motion && (u->demo_step == 5 || u->demo_step == 6)) {
+        hold = 2400000;
+    }
+    u->demo_due = u->demo_step < demo_step_count ? now + hold : 0;
     refresh(u);
 }
 void finish_work(UI *u) {
@@ -145,6 +166,7 @@ static void reset_input(UI *u) {
     g_string_truncate(u->input, 0);
     u->cursor = 0;
     u->selection = 0;
+    u->command_pressed = 0;
     u->dirty = true;
 }
 static void close_command_input(UI *u) {
@@ -167,10 +189,10 @@ static void open_page(UI *u, Page page) {
         diff_close(&u->diff);
     }
     u->page = page;
+    u->grabbing = false;
     if (page == DIFF) {
         if (u->demo_step) {
-            const char *sample = demo_latest(u->demo_step, "diff");
-            u->diff.text = g_strdup(*sample ? sample : "No sample edit yet.");
+            u->diff.text = demo_diff(u->demo_step);
         } else {
             diff_start(&u->diff, u->session->path);
         }
@@ -205,6 +227,44 @@ static void complete_command(UI *u, const Command *cmd) {
     u->selection = 0;
     u->dirty = true;
 }
+static bool multi_question(UI *u) {
+    const char *nl = strchr(u->question->body, '\n');
+    return nl && nl - u->question->body >= 8 && !memcmp(nl - 8, " [multi]", 8);
+}
+static int option_count(UI *u) {
+    int n = 0;
+    for (const char *p = u->question->body; *p; p++) {
+        n += *p == '\n';
+    }
+    return n;
+}
+static void answer(UI *u, bool dismiss) {
+    g_auto(GStrv) lines = g_strsplit(u->question->body, "\n", -1);
+    int options = g_strv_length(lines) - 1;
+    g_autoptr(GString) result = g_string_new(NULL);
+    if (dismiss) {
+        g_string_append(result, "dismissed");
+    } else if (u->input->len) {
+        g_string_assign(result, u->input->str);
+    } else if (u->option < options || u->checked) {
+        int choices = u->checked ? u->checked : 1 << u->option;
+        for (int i = 0; i < options; i++) {
+            if (choices & (1 << i)) {
+                char *option = lines[i + 1];
+                option[strcspn(option, "|")] = 0;
+                g_string_append_printf(result, "%s%s", result->len ? ", " : "", g_strstrip(option));
+            }
+        }
+    } else {
+        return;
+    }
+    if (!session_answer(u->session, u->question->id, result->str)) {
+        notice(u, u->session->error);
+    } else {
+        reset_input(u);
+    }
+    refresh(u);
+}
 void submit(UI *u) {
     int previous_session = u->session->id;
     int matches[32], count = palette(u, matches);
@@ -216,13 +276,30 @@ void submit(UI *u) {
         }
     }
     const char *s = u->input->str;
+    if (!strcmp(s, "/quit") || !strcmp(s, "/exit") || !strcmp(s, "exit")) {
+        u->quit = true;
+        return;
+    }
+    if (!u->work && u->question && !u->demo_step && *s != '/') {
+        answer(u, false);
+        return;
+    }
     if (!*s) {
         return;
     }
-    if (u->work && strcmp(s, "/quit")) {
+    if (u->work) {
         notice(u, "A turn is running. Your input is ready to send when it finishes.");
         return;
     }
+    if (*s != '/' && !u->demo_step &&
+        (!u->history->len || strcmp(s, u->history->pdata[u->history->len - 1]))) {
+        if (u->history->len >= 100) {
+            g_ptr_array_remove_index(u->history, 0);
+        }
+        g_ptr_array_add(u->history, g_strdup(s));
+    }
+    u->history_index = u->history->len;
+    g_clear_pointer(&u->history_draft, g_free);
     notice(u, NULL);
     if (u->demo_step && (*s != '/' || g_str_has_prefix(s, "/read "))) {
         notice(u, "This is a sample session. Press Esc to return to your workspace.");
@@ -274,6 +351,8 @@ void submit(UI *u) {
                 u->saved_scroll = u->chat_scroll;
             }
             u->demo_step = 1;
+            u->demo_start = g_get_monotonic_time();
+            u->chat_scroll = 0;
             u->conversation = 0;
             u->demo_due = g_get_monotonic_time() + 1200000;
             refresh(u);
@@ -301,7 +380,7 @@ void submit(UI *u) {
             } else {
                 notice(u, u->session->error);
             }
-        } else if (!strcmp(copy, "/quit")) {
+        } else if (!strcmp(copy, "/quit") || !strcmp(copy, "/exit")) {
             u->quit = true;
         } else if (!strcmp(copy, "/help")) {
             notice(u, "Controls\n/ or Ctrl+P   Open commands\nEsc   Close a dialog     "
@@ -316,6 +395,46 @@ void submit(UI *u) {
         g_clear_pointer(&u->draft, g_free);
     }
     close_command_input(u);
+}
+static void history_move(UI *u, int delta) {
+    int count = u->history->len;
+    if (!count || (u->history_index == count && delta > 0)) {
+        return;
+    }
+    if (u->history_index == count) {
+        g_free(u->history_draft);
+        u->history_draft = g_strdup(u->input->str);
+    }
+    u->history_index = CLAMP(u->history_index + delta, 0, count);
+    g_string_assign(u->input, u->history_index == count ? u->history_draft
+                                                        : u->history->pdata[u->history_index]);
+    u->cursor = u->input->len;
+    u->selection = 0;
+}
+static bool scroll_mouse(UI *u, ot_input_event e) {
+    if (e.action == OT_INPUT_MOUSE_DOWN && e.code == 0 && u->track.h && e.x == u->track.x &&
+        e.y >= u->track.y && e.y < u->track.y + u->track.h) {
+        u->grabbing = true;
+        u->grab_offset =
+            e.y >= u->thumb_y && e.y < u->thumb_y + u->thumb_h ? e.y - u->thumb_y : u->thumb_h / 2;
+    }
+    if (!u->grabbing) {
+        return false;
+    }
+    int travel = MAX(1, u->track.h - u->thumb_h),
+        pos = CLAMP(e.y - u->track.y - u->grab_offset, 0, travel);
+    int first = ((gint64)pos * u->max_scroll + travel / 2) / travel;
+    if (u->page == CHAT) {
+        u->chat_scroll = u->max_scroll - first;
+    } else {
+        u->scroll = first;
+    }
+    if (e.action == OT_INPUT_MOUSE_UP) {
+        u->grabbing = false;
+    }
+    u->dirty = true;
+    u->anchor_turn = 0;
+    return true;
 }
 static void pick(UI *u, int index) {
     int n = u->page == THEMES ? theme_count : (int)u->sessions->len;
@@ -408,6 +527,9 @@ static void insert(UI *u, const char *s, size_t len) {
     u->selection = 0;
 }
 void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
+    if (u->quit) {
+        return;
+    }
     if (e.kind == OT_INPUT_MOUSE) {
         if (e.x != u->hover_x || e.y != u->hover_y) {
             u->hover_x = e.x;
@@ -415,10 +537,33 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             u->dirty = true;
         }
         int matches[32];
-        if (u->pending_delete || (u->page == CHAT && (palette(u, matches) || u->notice))) {
+        int count = u->page == CHAT ? palette(u, matches) : 0;
+        if (count) {
+            Area a = u->command_items;
+            int row = e.y - a.y;
+            int item = (row >= 0 && row < a.h && e.x >= a.x && e.x < a.x + a.w)
+                           ? u->command_first + row
+                           : -1;
+            if (e.action == OT_INPUT_MOUSE_DOWN && e.code == 0) {
+                u->command_pressed = item + 1;
+            }
+            if (e.action == OT_INPUT_MOUSE_UP && e.code == 0) {
+                if (item >= 0 && item < count && u->command_pressed == item + 1) {
+                    u->selection = item;
+                    submit(u);
+                }
+                u->command_pressed = 0;
+            }
+            if (e.action == OT_INPUT_MOUSE_SCROLL && e.code < 2) {
+                u->selection = CLAMP(u->selection + (e.code ? 1 : -1), 0, count - 1);
+            }
+            u->dirty = true;
             return;
         }
-        if (selection_mouse(u, e)) {
+        if (u->pending_delete || (u->page == CHAT && u->notice)) {
+            return;
+        }
+        if (scroll_mouse(u, e) || selection_mouse(u, e)) {
             return;
         }
         if (e.action == OT_INPUT_MOUSE_SCROLL && e.code < 2) {
@@ -437,6 +582,20 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 if (e.y == hit.y && e.x >= hit.x && e.x < hit.x + hit.w) {
                     if (u->page == SESSIONS || u->page == THEMES) {
                         pick(u, hit.turn);
+                    } else if (hit.page == ASK) {
+                        if (!u->question || u->work || u->demo_step) {
+                            break;
+                        }
+                        u->option = hit.turn;
+                        if (multi_question(u)) {
+                            if (hit.turn < option_count(u)) {
+                                u->checked ^= 1 << hit.turn;
+                            }
+                        } else {
+                            answer(u, false);
+                        }
+                        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+                        u->dirty = true;
                     } else if (hit.page == ACTIVITY) {
                         if (!toggle_activity(u, hit.turn, hit.y)) {
                             notice(u, "Activity is available when the current turn finishes.");
@@ -518,6 +677,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     } else if (ctrl && e.code == 'j') {
         insert(u, "\n", 1);
     } else if (e.code == OT_INPUT_KEY_ESCAPE) {
+        if (!u->notice && u->question && !u->demo_step && *s != '/' && !u->work) {
+            answer(u, true);
+            return;
+        }
         if (!u->notice && (*s == '/' || u->draft)) {
             close_command_input(u);
         } else if (!u->notice && u->demo_step) {
@@ -534,6 +697,18 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         u->selection = (u->selection + 1) % count;
     } else if (count && e.code == OT_INPUT_KEY_UP) {
         u->selection = (u->selection + count - 1) % count;
+    } else if (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN) {
+        int delta = e.code == OT_INPUT_KEY_UP ? -1 : 1;
+        if (u->question && !u->demo_step) {
+            u->option = CLAMP(u->option + delta, 0, option_count(u));
+            g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+        } else {
+            history_move(u, delta);
+        }
+    } else if (e.code == ' ' && u->question && !u->demo_step && !u->input->len &&
+               multi_question(u) && u->option < option_count(u)) {
+        u->checked ^= 1 << u->option;
+        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
     } else if (e.code == OT_INPUT_KEY_PAGE_UP || e.code == OT_INPUT_KEY_PAGE_DOWN) {
         int delta = MAX(1, u->canvas.h - 11);
         if ((e.code == OT_INPUT_KEY_PAGE_DOWN) == (u->page == CHAT)) {

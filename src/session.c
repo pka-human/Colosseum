@@ -78,22 +78,30 @@ bool session_open(Session *s, const char *root, const char *database) {
         return fail(s, sqlite3_errmsg(s->db));
     }
     sqlite3_busy_timeout(s->db, 2500);
-    if (!sql(s, "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
-                "CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);"
-                "CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY,sid INTEGER NOT NULL "
-                "REFERENCES sessions,role TEXT NOT NULL,raw BLOB NOT NULL,finish TEXT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,turn INTEGER NOT NULL "
-                "REFERENCES turns,kind TEXT NOT NULL,body TEXT NOT NULL);"
-                "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
-                "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
-                "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
-                "CREATE TABLE IF NOT EXISTS session_sequence(high INTEGER NOT NULL "
-                "CHECK(high<=2147483647));"
-                "INSERT INTO session_sequence SELECT max(id) FROM sessions HAVING NOT EXISTS"
-                "(SELECT 1 FROM session_sequence);"
-                "CREATE TABLE IF NOT EXISTS workspace(slot INTEGER PRIMARY KEY CHECK(slot=1), "
-                "active INTEGER NOT NULL REFERENCES sessions);"
-                "INSERT OR IGNORE INTO workspace SELECT 1,MAX(id) FROM sessions; COMMIT")) {
+    if (!sql(
+            s,
+            "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
+            "CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);"
+            "CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY,sid INTEGER NOT NULL "
+            "REFERENCES sessions,role TEXT NOT NULL,raw BLOB NOT NULL,finish TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,turn INTEGER NOT NULL "
+            "REFERENCES turns,kind TEXT NOT NULL,body TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS timing(turn INTEGER PRIMARY KEY REFERENCES turns ON DELETE "
+            "CASCADE, started INTEGER NOT NULL, elapsed INTEGER NOT NULL, cycle INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS status_time(status INTEGER PRIMARY KEY REFERENCES events "
+            "ON DELETE CASCADE, elapsed INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS ask_answers(question INTEGER PRIMARY KEY REFERENCES events "
+            "ON DELETE CASCADE, answer TEXT NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
+            "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
+            "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
+            "CREATE TABLE IF NOT EXISTS session_sequence(high INTEGER NOT NULL "
+            "CHECK(high<=2147483647));"
+            "INSERT INTO session_sequence SELECT max(id) FROM sessions HAVING NOT EXISTS"
+            "(SELECT 1 FROM session_sequence);"
+            "CREATE TABLE IF NOT EXISTS workspace(slot INTEGER PRIMARY KEY CHECK(slot=1), "
+            "active INTEGER NOT NULL REFERENCES sessions);"
+            "INSERT OR IGNORE INTO workspace SELECT 1,MAX(id) FROM sessions; COMMIT")) {
         return false;
     }
     sqlite3_stmt *q = prepare(s, "SELECT active FROM workspace");
@@ -194,6 +202,33 @@ bool session_delete(Session *s, int id) {
     s->id = next;
     return true;
 }
+static bool record_time(Session *s, int turn, gint64 started, gint64 elapsed) {
+    // A reply closes the cycle. Start the next one at the user message (or first local turn).
+    sqlite3_stmt *q = prepare(
+        s,
+        "INSERT INTO timing SELECT id,?2,?3,CASE WHEN role='user' THEN 0 ELSE "
+        "max(?3,?2+?3-coalesce("
+        "(SELECT CASE WHEN EXISTS(SELECT 1 FROM events WHERE turn=t.id AND kind='say') THEN NULL "
+        "ELSE tm.started+tm.elapsed-tm.cycle END FROM turns t LEFT JOIN timing tm ON tm.turn=t.id "
+        "WHERE t.sid=?4 AND t.id<?1 ORDER BY t.id DESC LIMIT 1),?2)) END FROM turns WHERE id=?1");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, turn);
+    sqlite3_bind_int64(q, 2, started);
+    sqlite3_bind_int64(q, 3, elapsed);
+    sqlite3_bind_int(q, 4, s->id);
+    return done(s, q);
+}
+static bool record_status_time(Session *s, int status, gint64 started, gint64 end) {
+    sqlite3_stmt *q = prepare(s, "INSERT INTO status_time VALUES(?,?)");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, status);
+    sqlite3_bind_int64(q, 2, MAX(1, end - started));
+    return done(s, q);
+}
 bool session_note(Session *s, const char *text) {
     size_t len = strlen(text);
     if (len > MESSAGE_LIMIT || !g_utf8_validate(text, len, NULL)) {
@@ -203,7 +238,40 @@ bool session_note(Session *s, const char *text) {
         return false;
     }
     int turn = start_turn(s, "user", text, len, "complete");
-    return finish_turn(s, turn && event(s, turn, "user", text));
+    return finish_turn(s, turn && event(s, turn, "user", text) &&
+                              record_time(s, turn, g_get_real_time(), 0));
+}
+static bool answer_question(Session *s, int question, const char *answer) {
+    sqlite3_stmt *q = prepare(
+        s, "INSERT INTO ask_answers SELECT e.id,?2 FROM events e JOIN turns t ON t.id=e.turn WHERE "
+           "e.id=?1 AND e.kind='ask' AND t.sid=?3 ON CONFLICT(question) DO NOTHING");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, question);
+    sqlite3_bind_text(q, 2, answer, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 3, s->id);
+    if (!done(s, q)) {
+        return false;
+    }
+    if (!sqlite3_changes(s->db)) {
+        return fail(s, "Question is no longer open.");
+    }
+    q = prepare(
+        s,
+        "INSERT INTO events(turn,kind,body) SELECT turn,'out','ask: '||?2 FROM events WHERE id=?1");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, question);
+    sqlite3_bind_text(q, 2, answer, -1, SQLITE_STATIC);
+    return done(s, q);
+}
+bool session_answer(Session *s, int question, const char *answer) {
+    if (!*answer || strlen(answer) > MESSAGE_LIMIT || !g_utf8_validate(answer, -1, NULL)) {
+        return fail(s, "Expected a nonempty UTF-8 answer, up to 256 KiB");
+    }
+    return sql(s, "BEGIN IMMEDIATE") && finish_turn(s, answer_question(s, question, answer));
 }
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted) {
     *accepted = false;
@@ -217,6 +285,9 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
 }
 bool session_apply_batch(Session *s, const char *raw, const Batch *b, Finish finish,
                          bool *accepted) {
+    gint64 started = g_get_real_time(), clock = g_get_monotonic_time();
+    gint64 status_start = clock;
+    int status_id = 0;
     *accepted = false;
     if (!sql(s, "BEGIN IMMEDIATE")) {
         return false;
@@ -245,15 +316,35 @@ bool session_apply_batch(Session *s, const char *raw, const Batch *b, Finish fin
                 }
                 break;
             }
+        } else if (g_str_equal(block->name, "ask")) {
+            g_autofree char *question = g_strconcat(block->argument, "\n", block->body->str, NULL);
+            ok = event(s, turn, "ask", question);
+            if (ok && !s->interactive) {
+                g_autofree char *first =
+                    g_strndup(block->body->str, strcspn(block->body->str, "|\n"));
+                g_autofree char *answer = g_strconcat(g_strstrip(first), " (auto)", NULL);
+                ok = answer_question(s, sqlite3_last_insert_rowid(s->db), answer);
+            }
+        } else if (g_str_equal(block->name, "status")) {
+            if (status_id) {
+                gint64 now = g_get_monotonic_time();
+                ok = record_status_time(s, status_id, status_start, now);
+                status_start = now;
+            }
+            ok = ok && event(s, turn, "status", block->argument);
+            status_id = sqlite3_last_insert_rowid(s->db);
         } else {
-            ok = event(s, turn, block->name,
-                       g_str_equal(block->name, "status") ? block->argument : block->body->str);
+            ok = event(s, turn, block->name, block->body->str);
         }
     }
     if (ok && b->partial) {
         ok = event(s, turn, "partial", b->partial);
     }
-    ok = finish_turn(s, ok);
+    gint64 end = g_get_monotonic_time();
+    if (ok && status_id) {
+        ok = record_status_time(s, status_id, status_start, end);
+    }
+    ok = finish_turn(s, ok && record_time(s, turn, started, MAX(1, end - clock)));
     *accepted = ok && !b->issue && !failed;
     if (ok) {
         s->last_turn = turn;
@@ -264,6 +355,7 @@ static void free_event(gpointer data) {
     Event *e = data;
     g_free(e->kind);
     g_free(e->body);
+    g_free(e->answer);
     g_free(e);
 }
 static GPtrArray *collect(Session *s, const char *query, int id, int limit) {
@@ -276,9 +368,15 @@ static GPtrArray *collect(Session *s, const char *query, int id, int limit) {
     sqlite3_bind_int(q, 2, limit);
     while (sqlite3_step(q) == SQLITE_ROW) {
         Event *e = g_new0(Event, 1);
+        e->id = sqlite3_column_int(q, 0);
         e->turn = sqlite3_column_int(q, 1);
         e->kind = g_strdup((const char *)sqlite3_column_text(q, 2));
         e->body = g_strdup((const char *)sqlite3_column_text(q, 3));
+        if (sqlite3_column_count(q) > 4) {
+            e->elapsed_us = sqlite3_column_int64(q, 4);
+            e->cycle_us = sqlite3_column_int64(q, 5);
+            e->answer = g_strdup((const char *)sqlite3_column_text(q, 6));
+        }
         g_ptr_array_add(events, e);
     }
     sqlite3_finalize(q);
@@ -293,10 +391,13 @@ GPtrArray *session_events(Session *s, int limit) {
 GPtrArray *session_chat(Session *s, int turn_limit) {
     return collect(
         s,
-        "SELECT id,turn,kind,CASE WHEN kind IN ('say','user','partial','status') THEN body "
-        "ELSE substr(body,1,8) END FROM events WHERE turn IN (SELECT id FROM turns "
+        "SELECT e.id,e.turn,kind,CASE WHEN kind IN ('say','user','partial','status','ask') THEN "
+        "body "
+        "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM events e "
+        "LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON st.status=e.id LEFT "
+        "JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT id FROM turns "
         "WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('thoughts','plan','todo') "
-        "ORDER BY turn,id",
+        "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id",
         s->id, turn_limit);
 }
 static bool event_is_read(const Event *e) {
@@ -357,7 +458,8 @@ GPtrArray *session_activity(Session *s, int turn) {
         g_autoptr(GPtrArray) saved =
             collect(s,
                     "SELECT id,turn,kind,body FROM events WHERE turn=? "
-                    "AND kind IN ('out','err','aborted','diff') ORDER BY id LIMIT ?",
+                    "AND kind IN ('out','err','aborted','diff') AND NOT(kind='out' AND body LIKE "
+                    "'ask: %') ORDER BY id LIMIT ?",
                     turn, -1);
         const char *raw = (const char *)sqlite3_column_text(q, 0);
         g_auto(GStrv) lines = g_strsplit(raw ? raw : "", "\n", -1);

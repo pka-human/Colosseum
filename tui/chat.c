@@ -46,9 +46,18 @@ void chat_project(UI *u, bool same_conversation) {
             }
             end++;
         }
+        int timed_turn = 0;
         for (guint i = first; i < end; i++) {
             Event *e = u->events->pdata[i];
             bool status = !strcmp(e->kind, "status");
+            if (!strcmp(e->kind, "ask")) {
+                if (e->answer || u->question == e) {
+                    ChatEntry message = {.message = e};
+                    g_array_append_val(u->entries, message);
+                }
+                group = NULL;
+                continue;
+            }
             if (!status && strcmp(e->kind, "out") && strcmp(e->kind, "err")) {
                 continue;
             }
@@ -58,6 +67,10 @@ void chat_project(UI *u, bool same_conversation) {
                 group = &g_array_index(u->entries, ChatEntry, u->entries->len - 1);
             }
             group->end = i + 1;
+            if (status || timed_turn != e->turn) {
+                group->elapsed_us += e->elapsed_us;
+                timed_turn = e->turn;
+            }
             if (!status && !group->turn) {
                 group->turn = e->turn;
             }
@@ -101,6 +114,8 @@ bool toggle_activity(UI *u, int turn, int screen_y) {
             e->loaded_through = 0;
         } else if (!u->work) {
             load_details(u, e);
+            u->reveal_turn = e->turn;
+            u->reveal_start = g_get_monotonic_time();
         } else {
             return false;
         }

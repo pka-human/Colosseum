@@ -24,6 +24,9 @@ static void color16(uint16_t out[4], int rgb) {
     out[3] = 255;
 }
 void rect(Canvas *c, int x, int y, int w, int h, int color) {
+    rect_rgb(c, x, y, w, h, themes[c->theme].rgb[color]);
+}
+void rect_rgb(Canvas *c, int x, int y, int w, int h, int rgb) {
     if (c->error || w <= 0 || h <= 0) {
         return;
     }
@@ -32,7 +35,7 @@ void rect(Canvas *c, int x, int y, int w, int h, int color) {
                              .y = y,
                              .width = w,
                              .height = h};
-    color16(r.background, themes[c->theme].rgb[color]);
+    color16(r.background, rgb);
     c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, NULL, 0, NULL, 0);
 }
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
@@ -174,8 +177,16 @@ static ot_status feed(UI *u, const uint8_t *bytes, size_t len, uint64_t *deadlin
 static ot_status loop(UI *u) {
     Canvas *c = &u->canvas;
     uint64_t input_deadline = 0;
-    while (!u->quit && !stopped) {
+    while (!stopped) {
         gint64 now = g_get_monotonic_time();
+        if (u->quit) {
+            if (!u->motion || (u->closing && now - u->closing >= 480000)) {
+                break;
+            }
+            if (!u->closing) {
+                u->closing = now;
+            }
+        }
         ot_session_pump_result result = {ABI(ot_session_pump_result)};
         ot_status err = ot_session_pump(c->ctx, &c->session, now * 1000, 64, &result);
         if (err || (err = drain(c))) {
@@ -188,6 +199,7 @@ static ot_status loop(UI *u) {
         if (resized) {
             resized = 0;
             u->selected = (TextSelection){0};
+            u->grabbing = false;
             dimensions(&c->w, &c->h);
             if ((err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h))) {
                 return err;
@@ -197,7 +209,9 @@ static ot_status loop(UI *u) {
             }
             u->dirty = true;
         }
-        demo_tick(u, now);
+        if (!u->closing) {
+            demo_tick(u, now);
+        }
         clipboard_tick(u);
         if (u->copied_until && now >= u->copied_until) {
             u->copied_until = 0;
@@ -207,11 +221,15 @@ static ot_status loop(UI *u) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
             u->dirty = true;
         }
-        bool reveal = u->palette_opened && now < u->palette_opened + 180000;
+        bool reveal = u->palette_opened && now < u->palette_opened + 310000;
         bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work || u->demo_due ||
-                                    u->diff.pid || reveal);
+                                    u->diff.pid || reveal || u->animating || u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
-            view(u, now);
+            if (u->closing) {
+                exit_frame(u, now);
+            } else {
+                view(u, now);
+            }
             if (c->error) {
                 return c->error;
             }
@@ -241,7 +259,7 @@ static ot_status loop(UI *u) {
             u->work) {
             wait = reveal || (u->art_moving && u->art_amount < 1) ? 24 : 80;
         }
-        if (u->sidebar_moving) {
+        if (u->sidebar_moving || u->animating || u->closing) {
             wait = MIN(wait, 24);
         }
         if (u->clipboard_serving) {
@@ -280,7 +298,8 @@ static ot_status loop(UI *u) {
     }
     return OT_OK;
 }
-int run_tui(Session *session, bool motion) {
+int run_tui(Session *session, bool motion, const char *model) {
+    session->interactive = true;
     struct termios original, raw;
     if (!isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &original) < 0) {
         fputs("The TUI needs a terminal. Use --replay FILE or --help.\n", stderr);
@@ -304,10 +323,12 @@ int run_tui(Session *session, bool motion) {
     }
     g_autofree char *name = g_path_get_basename(session->path);
     UI u = {.session = session,
+            .model = model,
             .motion = motion,
             .hover_x = -1,
             .hover_y = -1,
             .input = g_string_new(NULL),
+            .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
             .hits = g_array_new(false, false, sizeof(Hit)),
             .project = g_filename_display_name(name)};
@@ -340,6 +361,8 @@ int run_tui(Session *session, bool motion) {
     g_free(u.title);
     g_free(u.notice);
     g_free(u.draft);
+    g_free(u.history_draft);
+    g_ptr_array_unref(u.history);
     if (err) {
         fprintf(stderr, "OpenTUI error: %d\n", err);
     }

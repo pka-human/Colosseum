@@ -22,7 +22,7 @@ def exercise(exe, root, env):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 
     size(110, 32)
-    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion', '--model', 'local-fixture'], stdin=slave,
                             stdout=slave, stderr=slave, env=env)
     pending = bytearray()
     received = bytearray()
@@ -53,28 +53,29 @@ def exercise(exe, root, env):
 
     try:
         until('Workspace ready.')
+        assert b'Model: local-fixture' in received
         assert b'\x1b[?1003h' in received, 'terminal did not enable pointer motion'
         assert b'Conversation' not in received and b'Todo  0/0' not in received
         os.write(master, b'/')
         until('Commands')
         os.write(master, b'\r')  # first palette command: /demo
-        until('Locating the configuration... (2 tools)')
+        until('Inspecting the workspace...')
         for hidden in ('example.txt', '&plan', '&thoughts', '§out', '&read .'):
             assert hidden.encode() not in received, f'{hidden} leaked into chat'
-        until('1 edit, 1 error')
-        until('Comparing the matching settings')
-        until('Applying the scoped edit')
-        until('Documenting and testing the limit... (1 edit)')
-        until('1 tool)')  # same status now owns two edits and the test command
-        until('Review complete...')
+        until('Which framework should receive the webhook?')
+        until('How should requests be authenticated?')
+        until('Building and testing the receiver...')
+        until('Verifying the live endpoint...')
+        until('Webhook receiver ready')
         for marker in ('Activity  /', 'Esc close', 'Staged changes', 'Fixture project brief', '§out'):
-            assert marker.encode() not in received[received.index(b'2 tools'):], marker
+            assert marker.encode() not in received[received.index(b'Inspecting the workspace'):], marker
         os.write(master, b'/activity\r')
-        until('&write docs/limits.md')
-        until('pytest -q tests/test_config.py')
+        until('uvicorn')
+        os.write(master, b'\x1b[6~')
+        until('&bgkill apisrv')
         os.write(master, b'/activity\r')  # folding leaves the composer active
         os.write(master, b'/diff\r')
-        until('+    RATE_LIMIT_PER_MIN = 60')
+        until('+@app.post')
         assert b'PRIVATE_SENTINEL' not in received
         size(45, 18)
         proc.send_signal(signal.SIGWINCH)
@@ -96,22 +97,35 @@ def exercise(exe, root, env):
         until('Checking saved text...')
         os.write(master, b'/r\t')  # complete the selected /read, including the space
         os.write(master, b'example.txt:2-2\r')
-        until('(1 tool)')
-        os.write(master, b'\x1b[<35;4;5M')  # hover without pressing a button
+        until('1 tool,')
+        os.write(master, b'\x1b[<35;4;6M')  # hover without pressing a button
         until('48;2;45;45;45m')
-        click(4, 5)
+        click(4, 6)
         until('&read example.txt:2-2')
         until('second')
-        click(4, 5)
+        click(4, 6)
         until('▸')
         os.write(master, b'\x1b[<0;11;3M\x1b[<32;6;3M\x1b[<0;6;3m')
         until('\x1b]52;c;UGFzdGVk\x07')  # reverse-drag just "Pasted"
         os.write(master, b'/read example.txt:3-3\r')
-        until('s)')  # the renderer repaints only the changed digit and plural suffix
-        click(4, 5)
+        until('s,')  # the renderer repaints only the changed digit and plural suffix
+        click(4, 6)
         until('&read example.txt:2-2')
         until('&read example.txt:3-3')
         until('third')
+        os.write(master,b'\x1b[200~&ask Pick a framework\nFastAPI | async\nFlask | sync\x1b[201~\r')
+        until('Pick a framework')
+        os.write(master,b'\x1b[B\r')
+        until('ANSWERED')
+        offset = len(received)
+        os.write(master,b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
+        until('Markdown fixture')
+        until('42')
+        assert b'38;2;246;148;255' in received[offset:], 'missing OpenCode Aura keyword color'
+        assert b'```python' not in received[offset:]
+        os.write(master,b'unsent draft\x1b[A\x1b[B')
+        until('unsent draft')
+        os.write(master,b'\x15')
         os.write(master, b'/resume 1\r')
         until('Workspace ready.')
         os.write(master, b'/sessions\r')
@@ -128,6 +142,10 @@ def exercise(exe, root, env):
         # inserted command before executing it. Tab must not have opened a dialog.
         os.write(master, b'/t\x1b[B\t\x7fe\r')
         until('Color theme')
+        until('Background')
+        until('Accent')
+        until('#0F0F0F')
+        until('#A277FF')
         os.write(master, b'\x1b[B\r')
         until('48;2;30;30;46m')
         os.write(master, b'/theme\r')
@@ -136,7 +154,7 @@ def exercise(exe, root, env):
         until('48;2;40;42;54m')
         escape()
         assert pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/theme').read_text() == 'Catppuccin'
-        os.write(master, b'\x11')
+        os.write(master, b'exit\r')
         until('\x1b[?1049l')
         assert proc.wait(timeout=2) == 0
         assert termios.tcgetattr(slave) == initial, 'terminal flags not restored'
@@ -181,6 +199,47 @@ def spinner(exe, root, env, reduced):
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
         collect(4, b'1 tool')
         os.write(master, b'\x11')
+        closing = collect(3, b'\x1b[?1049l')
+        assert ('◒'.encode() in closing) == (not reduced)
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def drag_scrollbar(exe, root, env, cols, rows, rail, top):
+    env = {**env, 'XDG_STATE_HOME': str(root.parent / f'scroll-{cols}')}
+    paragraphs = ['Scrollbar fixture', 'Upper edge'] + [f'Paragraph {i}' for i in range(100)] + ['Lower edge']
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=('&say ' + '\n\n'.join(paragraphs)).encode(),
+                   capture_output=True, env=env, check=True)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave, stdout=slave, stderr=slave, env=env)
+
+    def wait(marker):
+        data = bytearray()
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], .1)[0]:
+                data.extend(os.read(master, 65536))
+                assert b'\x1b]52;' not in data, 'scrollbar drag copied text'
+                if marker in data:
+                    return
+        raise AssertionError(f'Could not reach {marker!r} on column {rail}')
+
+    def drag(start, end):
+        os.write(master, f'\x1b[<0;{rail};{start}M\x1b[<32;{rail};{end}M\x1b[<0;{rail};{end}m'.encode())
+
+    try:
+        wait(b'Lower edge')
+        drag(rows - 4, top)
+        wait(b'Upper edge')
+        drag(top, rows - 4)
+        wait(b'Lower edge')
+        os.write(master, b'/exit\r')
         assert proc.wait(timeout=3) == 0
     finally:
         if proc.poll() is None:
@@ -221,6 +280,8 @@ def main():
         assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'README.md', 'example.txt']
         for reduced in (False, True):
             spinner(exe, root, env, reduced)
+        drag_scrollbar(exe, root, env, 200, 52, 165, 3)  # flush with the sidebar
+        drag_scrollbar(exe, root, env, 58, 24, 57, 6)  # compact sidebar above chat
 
 
 if __name__ == '__main__':

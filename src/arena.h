@@ -27,10 +27,14 @@ char *workspace_read(int root, const char *argument, const char **kind);
 typedef struct {
     char *kind, *body;
     int turn;
+    gint64 elapsed_us, cycle_us;
+    int id;
+    char *answer;
 } Event;
 typedef struct {
     sqlite3 *db;
     int root, id, last_turn;
+    bool interactive;
     char *path;
     char error[256];
 } Session;
@@ -44,6 +48,7 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
 bool session_apply_batch(Session *s, const char *raw, const Batch *batch, Finish finish,
                          bool *accepted);
 bool session_note(Session *s, const char *text);
+bool session_answer(Session *s, int question, const char *answer);
 GPtrArray *session_events(Session *s, int limit);
 GPtrArray *session_chat(Session *s, int turn_limit);
 GPtrArray *session_turn_events(Session *s);

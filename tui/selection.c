@@ -156,6 +156,7 @@ bool selection_mouse(UI *u, ot_input_event e) {
             return false; // A plain release activates the original click target.
         }
         g_autofree char *text = selected_text(u);
+        *s = (TextSelection){0};
         if (text && *text) {
             g_free(u->clipboard_next);
             u->clipboard_next = g_steal_pointer(&text);

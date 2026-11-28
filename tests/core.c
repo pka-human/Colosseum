@@ -190,6 +190,41 @@ static void deletion(void) {
     g_assert_cmpint(scalar(&s, "SELECT count(*) FROM events"), ==, 0);
     session_close(&s);
 }
+static void ask_and_timing(void) {
+    Session s;
+    bool accepted;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    s.interactive = true;
+    g_assert_true(session_note(&s, "Choose a receiver"));
+    // Simulate a two-second wait without sleeping in the suite.
+    g_assert_cmpint(
+        sqlite3_exec(s.db, "UPDATE timing SET started=started-2000000", NULL, NULL, NULL), ==,
+        SQLITE_OK);
+    const char *raw = "&status Inspecting\n&status Comparing\n&say **Two choices**\n&ask "
+                      "Framework?\nFastAPI | async\nFlask | sync";
+    g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
+    g_assert_true(accepted);
+    g_autoptr(GPtrArray) chat = session_chat(&s, 1);
+    g_assert_cmpuint(chat->len, ==, 4);
+    Event *question = chat->pdata[3];
+    g_assert_cmpint(question->cycle_us, >=, 2000000);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM status_time WHERE elapsed>0"), ==, 2);
+    g_assert_null(question->answer);
+    g_assert_true(session_new(&s));
+    g_assert_false(session_answer(&s, question->id, "Wrong session"));
+    g_assert_true(session_resume(&s, 1));
+    g_assert_true(session_answer(&s, question->id, "Flask"));
+    g_assert_false(session_answer(&s, question->id, "Duplicate"));
+    g_autoptr(GPtrArray) saved = session_chat(&s, 1);
+    g_assert_cmpstr(((Event *)saved->pdata[3])->answer, ==, "Flask");
+    s.interactive = false;
+    raw = "&ask Storage?\nSQLite | local\nFiles";
+    g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
+    g_assert_true(accepted);
+    g_autofree char *answer = session_latest(&s, "out");
+    g_assert_cmpstr(answer, ==, "ask: SQLite (auto)");
+    session_close(&s);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
@@ -198,5 +233,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
     g_test_add_func("/session/delete", deletion);
+    g_test_add_func("/session/ask-and-timing", ask_and_timing);
     return g_test_run();
 }
