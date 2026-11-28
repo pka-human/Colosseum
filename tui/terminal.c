@@ -1,0 +1,297 @@
+#include "ui.h"
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+#define ABI(T) .struct_size = sizeof(T), .abi_version = OT_CONTEXT_ABI_VERSION
+static volatile sig_atomic_t stopped, resized;
+static void on_signal(int sig) {
+    if (sig == SIGWINCH) {
+        resized = 1;
+    } else {
+        stopped = 1;
+    }
+}
+static void color16(uint16_t out[4], int rgb) {
+    out[0] = (rgb >> 16) & 255;
+    out[1] = (rgb >> 8) & 255;
+    out[2] = rgb & 255;
+    out[3] = 255;
+}
+void rect(Canvas *c, int x, int y, int w, int h, int color) {
+    if (c->error || w <= 0 || h <= 0) {
+        return;
+    }
+    ot_buffer_draw_fill r = {.header = {sizeof r, OT_CONTEXT_ABI_VERSION, OT_BUFFER_DRAW_FILL, 0},
+                             .x = x,
+                             .y = y,
+                             .width = w,
+                             .height = h};
+    color16(r.background, color);
+    c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, NULL, 0, NULL, 0);
+}
+void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text) {
+    if (c->error || w <= 0 || !*text || y < 0 || y >= c->h) {
+        return;
+    }
+    ot_buffer_draw_text_record r = {
+        .header = {sizeof r, OT_CONTEXT_ABI_VERSION, OT_BUFFER_DRAW_TEXT, 0},
+        .x = x,
+        .y = y,
+        .max_width = w,
+        .attributes = bold ? 1 : 0};
+    color16(r.foreground, color);
+    size_t len = strlen(text);
+    if (len > OT_BUFFER_TEXT_BYTES_MAX) {
+        len = OT_BUFFER_TEXT_BYTES_MAX;
+        while (((unsigned char)text[len] & 0xc0) == 0x80) {
+            len--;
+        }
+    }
+    c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, (const uint8_t *)text,
+                              (uint32_t)len, NULL, 0);
+}
+static void dimensions(int *w, int *h) {
+    struct winsize size = {0};
+    ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
+    *w = size.ws_col ? MIN(size.ws_col, 600) : 80;
+    *h = size.ws_row ? MIN(size.ws_row, 300) : 24;
+}
+static ot_status drain(Canvas *c) {
+    uint32_t sent;
+    ot_status status;
+    do {
+        status = ot_session_drain_stdout(c->ctx, &c->session, 65536, &sent);
+    } while (status == OT_OK && sent);
+    return status;
+}
+static ot_status start(Canvas *c) {
+    dimensions(&c->w, &c->h);
+    ot_context_options context = {ABI(ot_context_options), .object_capacity = 16,
+                                  .render_cells_max = 180000};
+    ot_session_options queue = {ABI(ot_session_options), .chunk_size = 4096, .span_capacity = 2048,
+                                .max_bytes = 8 * 1024 * 1024, .control_capacity = 16384};
+    ot_session_renderer_options render = {ABI(ot_session_renderer_options), .width = c->w,
+                                          .height = c->h};
+    ot_buffer_options buffer = {ABI(ot_buffer_options), .width = c->w, .height = c->h,
+                                .width_method = OT_WIDTH_METHOD_UNICODE};
+    ot_session_terminal_options term = {ABI(ot_session_terminal_options),
+                                        .flags = OT_TERMINAL_ALTERNATE_SCREEN |
+                                                 OT_TERMINAL_CLEAR_ON_CLOSE};
+    ot_status err = ot_context_create(&context, &c->ctx);
+    if (!err) {
+        err = ot_session_create(c->ctx, &queue, &c->session);
+    }
+    if (!err) {
+        err = ot_session_attach_renderer(c->ctx, &c->session, &render);
+    }
+    if (!err) {
+        err = ot_buffer_create(c->ctx, &buffer, &c->buffer);
+    }
+    if (!err) {
+        err = ot_session_setup_terminal(c->ctx, &c->session, &term);
+    }
+    if (!err) {
+        err = ot_session_input_expect(c->ctx, &c->session,
+                                      OT_INPUT_EXPECT_REPLIES | OT_INPUT_EXPECT_CURSOR_POSITION);
+    }
+    return err;
+}
+static void stop(Canvas *c) {
+    if (!c->ctx) {
+        return;
+    }
+    if (c->session.context_id) {
+        uint32_t state = OT_PUMP_AGAIN;
+        while (state != OT_PUMP_CLOSED) {
+            if (ot_session_pump_exit(c->ctx, &c->session, &state) != OT_OK || drain(c) != OT_OK) {
+                break;
+            }
+        }
+        if (ot_session_destroy(c->ctx, &c->session) != OT_OK) {
+            ot_session_cancel(c->ctx, &c->session);
+            ot_session_destroy(c->ctx, &c->session);
+        }
+    }
+    ot_context_destroy(c->ctx);
+}
+static ot_status feed(UI *u, const uint8_t *bytes, size_t len, uint64_t *deadline) {
+    Canvas *c = &u->canvas;
+    do {
+        uint8_t payload[8192];
+        ot_input_event events[64];
+        ot_input_drain d = {ABI(ot_input_drain)};
+        ot_status err =
+            ot_session_input_feed(c->ctx, &c->session, bytes, len, g_get_monotonic_time() * 1000,
+                                  events, G_N_ELEMENTS(events), payload, sizeof payload, &d);
+        if (err) {
+            return err;
+        }
+        for (uint32_t i = 0; i < d.count; i++) {
+            ot_input_event e = events[i];
+            if (e.kind == OT_INPUT_REPLY && !(e.flags & OT_INPUT_REPLY_FRAGMENT)) {
+                ot_session_control_options response = {ABI(ot_session_control_options),
+                                                       .kind = OT_CONTROL_CAPABILITY_RESPONSE};
+                ot_session_control(c->ctx, &c->session, &response, payload + e.raw_offset,
+                                   e.raw_len);
+            } else {
+                key_event(u, e, payload);
+            }
+        }
+        *deadline = d.deadline_ns;
+        if (bytes) {
+            bytes += d.consumed;
+        }
+        len -= d.consumed;
+    } while (len);
+    return OT_OK;
+}
+static ot_status loop(UI *u) {
+    Canvas *c = &u->canvas;
+    uint64_t input_deadline = 0;
+    gint64 animation_end = u->start + 1350000, last_flash = 0;
+    while (!u->quit && !stopped) {
+        gint64 now = g_get_monotonic_time();
+        ot_session_pump_result result = {ABI(ot_session_pump_result)};
+        ot_status err = ot_session_pump(c->ctx, &c->session, now * 1000, 64, &result);
+        if (err || (err = drain(c))) {
+            return err;
+        }
+        uint32_t phase;
+        if ((err = ot_session_get_terminal_state(c->ctx, &c->session, &phase))) {
+            return err;
+        }
+        if (resized) {
+            resized = 0;
+            dimensions(&c->w, &c->h);
+            if ((err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h))) {
+                return err;
+            }
+            if ((err = ot_buffer_resize(c->ctx, &c->buffer, c->w, c->h))) {
+                return err;
+            }
+            u->dirty = true;
+        }
+        demo_tick(u, now);
+        if (u->flash != last_flash) {
+            last_flash = u->flash;
+            animation_end = MAX(animation_end, u->flash + 360000);
+        }
+        bool moving = u->motion && (u->demo_due || (!u->events->len && now < u->start + 1350000) ||
+                                    (u->palette_opened && now < u->palette_opened + 210000) ||
+                                    now < animation_end);
+        if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
+            view(u, now);
+            if (c->error) {
+                return c->error;
+            }
+            if ((err = ot_session_draw_buffer(c->ctx, &c->session, &c->buffer, 0, 0))) {
+                return err;
+            }
+            uint32_t frame;
+            if ((err = ot_session_render(c->ctx, &c->session, 0, &frame))) {
+                return err;
+            }
+            if (frame == OT_RENDER_FAILED) {
+                return OT_OUTPUT_FAILED;
+            }
+            u->dirty = frame == OT_RENDER_SKIPPED;
+            if ((err = drain(c))) {
+                return err;
+            }
+        }
+        if (input_deadline && (uint64_t)now * 1000 >= input_deadline) {
+            if ((err = feed(u, NULL, 0, &input_deadline))) {
+                return err;
+            }
+            continue;
+        }
+        int wait = 1000;
+        if (moving || u->palette_opened == now) {
+            wait = 32;
+        }
+        if (u->demo_due) {
+            wait = MIN(wait, MAX(1, (int)((u->demo_due - now) / 1000)));
+        }
+        if (input_deadline) {
+            wait = MIN(wait, 20);
+        }
+        if (phase != OT_TERMINAL_ACTIVE || result.status == OT_PUMP_AGAIN || u->dirty) {
+            wait = 1;
+        }
+        struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+        int n = poll(&input, 1, wait);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 || input.revents & (POLLERR | POLLNVAL)) {
+            return OT_OUTPUT_FAILED;
+        }
+        if (n) {
+            uint8_t buf[4096];
+            ssize_t got = read(STDIN_FILENO, buf, sizeof buf);
+            if (got <= 0) {
+                break;
+            }
+            if ((err = feed(u, buf, (size_t)got, &input_deadline))) {
+                return err;
+            }
+        }
+    }
+    return OT_OK;
+}
+int run_tui(Session *session, bool motion) {
+    struct termios original, raw;
+    if (!isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &original) < 0) {
+        fputs("The TUI needs a terminal. Use --replay FILE or --help.\n", stderr);
+        return 2;
+    }
+    struct sigaction trap = {.sa_handler = on_signal};
+    sigemptyset(&trap.sa_mask);
+    int signals[] = {SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGWINCH};
+    for (size_t i = 0; i < G_N_ELEMENTS(signals); i++) {
+        sigaction(signals[i], &trap, NULL);
+    }
+    raw = original;
+    raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
+    raw.c_iflag &= ~(IXON | ICRNL | INLCR | ISTRIP);
+    raw.c_oflag &= ~OPOST;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) < 0) {
+        perror("tcsetattr");
+        return 1;
+    }
+    g_autofree char *name = g_path_get_basename(session->path);
+    UI u = {.session = session,
+            .motion = motion,
+            .input = g_string_new(NULL),
+            .paste = g_byte_array_new(),
+            .start = g_get_monotonic_time(),
+            .project = g_filename_display_name(name)};
+    refresh(&u);
+    ot_status err = start(&u.canvas);
+    if (!err) {
+        err = loop(&u);
+    }
+    stop(&u.canvas);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+    g_ptr_array_unref(u.events);
+    g_clear_pointer(&u.rows, g_ptr_array_unref);
+    g_string_free(u.input, true);
+    g_byte_array_unref(u.paste);
+    g_free(u.plan);
+    g_free(u.todo);
+    g_free(u.status);
+    g_free(u.project);
+    g_free(u.notice);
+    if (err) {
+        fprintf(stderr, "OpenTUI error: %d\n", err);
+    }
+    return err ? 1 : 0;
+}

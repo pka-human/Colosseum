@@ -1,0 +1,257 @@
+#include "arena.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static bool fail(Session *s, const char *message) {
+    g_strlcpy(s->error, message, sizeof s->error);
+    return false;
+}
+static bool sql(Session *s, const char *q) {
+    return sqlite3_exec(s->db, q, NULL, NULL, NULL) == SQLITE_OK || fail(s, sqlite3_errmsg(s->db));
+}
+static sqlite3_stmt *prepare(Session *s, const char *q) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, q, -1, &stmt, NULL) != SQLITE_OK) {
+        fail(s, sqlite3_errmsg(s->db));
+    }
+    return stmt;
+}
+static bool done(Session *s, sqlite3_stmt *stmt) {
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE || fail(s, sqlite3_errmsg(s->db));
+    sqlite3_finalize(stmt);
+    return ok;
+}
+bool session_new(Session *s) {
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    if (!sql(s, "INSERT INTO sessions DEFAULT VALUES; UPDATE workspace SET "
+                "active=last_insert_rowid(); COMMIT")) {
+        sql(s, "ROLLBACK");
+        return false;
+    }
+    s->id = (int)sqlite3_last_insert_rowid(s->db);
+    return true;
+}
+bool session_resume(Session *s, int id) {
+    sqlite3_stmt *q = prepare(
+        s, "UPDATE workspace SET active=?1 WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?1)");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, id);
+    if (!done(s, q)) {
+        return false;
+    }
+    if (!sqlite3_changes(s->db)) {
+        return fail(s, "Session not found");
+    }
+    s->id = id;
+    return true;
+}
+bool session_open(Session *s, const char *root, const char *database) {
+    *s = (Session){.root = -1};
+    s->path = realpath(root, NULL);
+    if (!s->path || (s->root = open(s->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
+        return fail(s, g_strerror(errno));
+    }
+    g_autofree char *file = NULL;
+    if (!database) {
+        g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "colosseum", NULL);
+        if (g_mkdir_with_parents(dir, 0700) < 0) {
+            return fail(s, g_strerror(errno));
+        }
+        g_autofree char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, s->path, -1);
+        file = g_strdup_printf("%s/%s.sqlite3", dir, hash);
+        database = file;
+    }
+    if (sqlite3_open(database, &s->db) != SQLITE_OK) {
+        return fail(s, sqlite3_errmsg(s->db));
+    }
+    sqlite3_busy_timeout(s->db, 2500);
+    if (!sql(s, "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
+                "CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);"
+                "CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY,sid INTEGER NOT NULL "
+                "REFERENCES sessions,role TEXT NOT NULL,raw BLOB NOT NULL,finish TEXT NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,turn INTEGER NOT NULL "
+                "REFERENCES turns,kind TEXT NOT NULL,body TEXT NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
+                "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
+                "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
+                "CREATE TABLE IF NOT EXISTS workspace(slot INTEGER PRIMARY KEY CHECK(slot=1), "
+                "active INTEGER NOT NULL REFERENCES sessions);"
+                "INSERT OR IGNORE INTO workspace SELECT 1,MAX(id) FROM sessions; COMMIT")) {
+        return false;
+    }
+    sqlite3_stmt *q = prepare(s, "SELECT active FROM workspace");
+    if (!q) {
+        return false;
+    }
+    bool ok = sqlite3_step(q) == SQLITE_ROW;
+    if (ok) {
+        s->id = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return ok || fail(s, sqlite3_errmsg(s->db));
+}
+void session_close(Session *s) {
+    if (s->db) {
+        sqlite3_close(s->db);
+    }
+    if (s->root >= 0) {
+        close(s->root);
+    }
+    free(s->path);
+}
+static int start_turn(Session *s, const char *role, const char *raw, size_t len,
+                      const char *finish) {
+    sqlite3_stmt *q = prepare(s, "INSERT INTO turns(sid,role,raw,finish) VALUES(?,?,?,?)");
+    if (!q) {
+        return 0;
+    }
+    sqlite3_bind_int(q, 1, s->id);
+    sqlite3_bind_text(q, 2, role, -1, SQLITE_STATIC);
+    sqlite3_bind_blob(q, 3, raw, (int)len, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, finish, -1, SQLITE_STATIC);
+    return done(s, q) ? (int)sqlite3_last_insert_rowid(s->db) : 0;
+}
+static bool event(Session *s, int turn, const char *kind, const char *body) {
+    sqlite3_stmt *q = prepare(s, "INSERT INTO events(turn,kind,body) VALUES(?,?,?)");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, turn);
+    sqlite3_bind_text(q, 2, kind, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, body, -1, SQLITE_STATIC);
+    return done(s, q);
+}
+static bool finish_turn(Session *s, bool ok) {
+    if (ok && sql(s, "COMMIT")) {
+        return true;
+    }
+    sql(s, "ROLLBACK");
+    return false;
+}
+bool session_note(Session *s, const char *text) {
+    size_t len = strlen(text);
+    if (len > MESSAGE_LIMIT || !g_utf8_validate(text, len, NULL)) {
+        return fail(s, "Expected UTF-8 text, up to 256 KiB");
+    }
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    int turn = start_turn(s, "user", text, len, "complete");
+    return finish_turn(s, turn && event(s, turn, "user", text));
+}
+bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted) {
+    *accepted = false;
+    if (size > MESSAGE_LIMIT) {
+        return fail(s, "Message exceeds 256 KiB");
+    }
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    Batch *b = protocol_parse(raw, size, finish);
+    int turn = start_turn(s, "assistant", raw, b->kept_bytes, finish_name(finish));
+    bool ok = turn != 0, failed = false;
+    if (ok && b->issue) {
+        g_autofree char *message = g_strdup_printf("%s: %s", b->issue, b->detail);
+        ok = event(s, turn, "err", message);
+    }
+    for (guint i = 0; ok && i < b->blocks->len; i++) {
+        Block *block = b->blocks->pdata[i];
+        if (g_str_equal(block->name, "read")) {
+            const char *kind;
+            g_autofree char *body = workspace_read(s->root, block->argument, &kind);
+            ok = event(s, turn, kind, body);
+            if (g_str_equal(kind, "err")) {
+                failed = true;
+                if (ok && i + 1 < b->blocks->len) {
+                    g_autoptr(GString) skipped = g_string_new(NULL);
+                    for (guint j = i + 1; j < b->blocks->len; j++) {
+                        Block *next = b->blocks->pdata[j];
+                        g_string_append_printf(skipped, "%s%s", j == i + 1 ? "" : ", ", next->name);
+                    }
+                    ok = event(s, turn, "aborted", skipped->str);
+                }
+                break;
+            }
+        } else {
+            ok = event(s, turn, block->name,
+                       g_str_equal(block->name, "status") ? block->argument : block->body->str);
+        }
+    }
+    if (ok && b->partial) {
+        ok = event(s, turn, "partial", b->partial);
+    }
+    ok = finish_turn(s, ok);
+    *accepted = ok && !b->issue && !failed;
+    if (ok) {
+        s->last_turn = turn;
+    }
+    batch_free(b);
+    return ok;
+}
+static void free_event(gpointer data) {
+    Event *e = data;
+    g_free(e->kind);
+    g_free(e->body);
+    g_free(e);
+}
+static GPtrArray *collect(Session *s, const char *query, int id, int limit) {
+    GPtrArray *events = g_ptr_array_new_with_free_func(free_event);
+    sqlite3_stmt *q = prepare(s, query);
+    if (!q) {
+        return events;
+    }
+    sqlite3_bind_int(q, 1, id);
+    sqlite3_bind_int(q, 2, limit);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        Event *e = g_new0(Event, 1);
+        e->turn = sqlite3_column_int(q, 1);
+        e->kind = g_strdup((const char *)sqlite3_column_text(q, 2));
+        e->body = g_strdup((const char *)sqlite3_column_text(q, 3));
+        g_ptr_array_add(events, e);
+    }
+    sqlite3_finalize(q);
+    return events;
+}
+GPtrArray *session_events(Session *s, int limit) {
+    return collect(s,
+                   "SELECT * FROM (SELECT e.id,e.turn,e.kind,e.body FROM events e JOIN turns t ON "
+                   "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
+                   s->id, limit);
+}
+GPtrArray *session_turn_events(Session *s) {
+    return collect(s, "SELECT id,turn,kind,body FROM events WHERE turn=? ORDER BY id LIMIT ?",
+                   s->last_turn, -1);
+}
+char *session_latest(Session *s, const char *kind) {
+    sqlite3_stmt *q = prepare(s, "SELECT body FROM events e JOIN turns t ON t.id=e.turn WHERE "
+                                 "sid=? AND kind=? ORDER BY e.id DESC LIMIT 1");
+    char *result = NULL;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        sqlite3_bind_text(q, 2, kind, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            result = g_strdup((const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+    }
+    return result ? result : g_strdup("");
+}
+char *session_list(Session *s) {
+    GString *out = g_string_new("Recent workspace sessions");
+    sqlite3_stmt *q = prepare(s, "SELECT s.id,count(t.id) FROM sessions s LEFT JOIN turns t ON "
+                                 "s.id=t.sid GROUP BY s.id ORDER BY s.id DESC LIMIT 12");
+    while (q && sqlite3_step(q) == SQLITE_ROW) {
+        int id = sqlite3_column_int(q, 0);
+        g_string_append_printf(out, "\n%s #%03d   turns: %d", id == s->id ? "◆" : "◇", id,
+                               sqlite3_column_int(q, 1));
+    }
+    sqlite3_finalize(q);
+    return g_string_free(out, false);
+}

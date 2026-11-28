@@ -1,0 +1,46 @@
+#pragma once
+#include <glib.h>
+#include <sqlite3.h>
+
+#define MESSAGE_LIMIT (256 * 1024)
+typedef enum { COMPLETE, LENGTH, STREAM_ERROR, FILTER, UNKNOWN } Finish;
+typedef struct {
+    const char *name;
+    char *argument;
+    GString *body;
+    int line;
+} Block;
+typedef struct {
+    GPtrArray *blocks;
+    size_t kept_bytes;    // Raw transcript prefix, before a forged section.
+    char *issue, *detail; // Gate diagnostic; parse errors clear the entire batch.
+    char *partial;        // Display only. Never becomes authoritative state.
+} Batch;
+Batch *protocol_parse(const char *data, size_t size, Finish finish);
+void batch_free(Batch *batch);
+const char *finish_name(Finish finish);
+bool finish_parse(const char *s, Finish *finish);
+
+// A single confined, read-only action. Result body already escapes protocol sigils.
+char *workspace_read(int root, const char *argument, const char **kind);
+
+typedef struct {
+    char *kind, *body;
+    int turn;
+} Event;
+typedef struct {
+    sqlite3 *db;
+    int root, id, last_turn;
+    char *path;
+    char error[256];
+} Session;
+bool session_open(Session *s, const char *root, const char *database);
+void session_close(Session *s);
+bool session_new(Session *s);
+bool session_resume(Session *s, int id);
+bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted);
+bool session_note(Session *s, const char *text);
+GPtrArray *session_events(Session *s, int limit);
+GPtrArray *session_turn_events(Session *s);
+char *session_latest(Session *s, const char *kind);
+char *session_list(Session *s);
