@@ -6,7 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-static int replay(Session *s, const char *path, Finish finish) {
+static int replay(Session *s, const char *path, Finish finish, bool verbose) {
     FILE *file = !strcmp(path, "-") ? stdin : fopen(path, "rb");
     if (!file) {
         perror(path);
@@ -35,9 +35,15 @@ static int replay(Session *s, const char *path, Finish finish) {
             continue;
         }
         bool section = !strcmp(kind, "err") || !strcmp(kind, "aborted") || !strcmp(kind, "out");
+        if (!verbose && strcmp(kind, "say") && strcmp(kind, "status") && strcmp(kind, "partial")) {
+            continue;
+        }
         if (!strcmp(kind, "partial")) {
             fputs("[incomplete] ", stdout);
-        } else {
+            if (!verbose && *body == '&' && strchr(body, ' ')) {
+                body = strchr(body, ' ') + 1;
+            }
+        } else if (verbose) {
             printf("%s%s ", section ? "§" : "&", kind);
         }
         for (const char *p = body; *p;) {
@@ -49,7 +55,13 @@ static int replay(Session *s, const char *path, Finish finish) {
             }
             p = next;
         }
-        putchar('\n');
+        puts(!verbose && !strcmp(kind, "status") ? "..." : "");
+    }
+    if (!verbose) {
+        g_autofree char *summary = activity_summary(events, 0, events->len);
+        if (summary) {
+            printf("- %s\n", summary);
+        }
     }
     return accepted ? 0 : 2;
 }
@@ -59,10 +71,11 @@ int main(int argc, char **argv) {
     const char *root = ".", *file = NULL, *db = NULL;
     bool motion = getenv("COLOSSEUM_REDUCED_MOTION") == NULL;
     Finish finish = COMPLETE;
+    bool verbose = false;
     const struct option options[] = {{"root", 1, NULL, 'r'},      {"replay", 1, NULL, 'p'},
                                      {"finish", 1, NULL, 'f'},    {"memory", 0, NULL, 'm'},
                                      {"no-motion", 0, NULL, 'n'}, {"help", 0, NULL, 'h'},
-                                     {NULL, 0, NULL, 0}};
+                                     {"verbose", 0, NULL, 'v'},   {NULL, 0, NULL, 0}};
     int opt;
     while ((opt = getopt_long(argc, argv, "", options, NULL)) != -1) {
         switch (opt) {
@@ -75,6 +88,9 @@ int main(int argc, char **argv) {
         case 'm':
             db = ":memory:";
             break;
+        case 'v':
+            verbose = true;
+            break;
         case 'n':
             motion = false;
             break;
@@ -86,7 +102,7 @@ int main(int argc, char **argv) {
             break;
         case 'h':
             puts("Colosseum 0.1 · local harness\ncolosseum [--root DIR] [--memory] "
-                 "[--no-motion]\ncolosseum --replay FILE|- [--finish "
+                 "[--no-motion]\ncolosseum --replay FILE|- [--verbose] [--finish "
                  "complete|length|error|filter|unknown]\n\nInside the TUI: / opens commands, /demo "
                  "plays a trace, Ctrl+Q quits.");
             return 0;
@@ -94,7 +110,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (optind != argc || (!file && finish != COMPLETE)) {
+    if (optind != argc || (!file && (finish != COMPLETE || verbose))) {
         fputs("See --help for usage\n", stderr);
         return 2;
     }
@@ -104,7 +120,7 @@ int main(int argc, char **argv) {
         session_close(&s);
         return 1;
     }
-    int code = file ? replay(&s, file, finish) : run_tui(&s, motion);
+    int code = file ? replay(&s, file, finish, verbose) : run_tui(&s, motion);
     session_close(&s);
     return code;
 }

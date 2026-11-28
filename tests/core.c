@@ -136,11 +136,35 @@ static void journal(void) {
     g_assert_cmpint(s.id, ==, 1);
     session_close(&s);
 }
+static void activity(void) {
+    Session s;
+    bool accepted;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    const char *raw = "\xef\xbb\xbf&thoughts private\r\n&plan internal\r\n&say Visible\r\n"
+                      "&read .\r\n&read \"no such activity test file\"\r\n&read .\r\n";
+    g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
+    g_assert_false(accepted);
+    int turn = s.last_turn;
+    g_autoptr(GPtrArray) chat = session_chat(&s, 1);
+    g_assert_cmpuint(chat->len, ==, 4);
+    g_autofree char *summary = activity_summary(chat, 0, chat->len);
+    g_assert_cmpstr(summary, ==, "2 reads, 1 error");
+    g_autoptr(GPtrArray) details = session_activity(&s, turn);
+    g_assert_cmpuint(details->len, ==, 5);
+    g_assert_cmpstr(((Event *)details->pdata[0])->body, ==, "&read .");
+    g_assert_cmpstr(((Event *)details->pdata[2])->body, ==, "&read \"no such activity test file\"");
+    g_assert_cmpstr(((Event *)details->pdata[4])->kind, ==, "aborted");
+    g_assert_true(session_new(&s));
+    g_autoptr(GPtrArray) other = session_activity(&s, turn);
+    g_assert_cmpuint(other->len, ==, 0);
+    session_close(&s);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/session/journal", journal);
+    g_test_add_func("/session/activity", activity);
     return g_test_run();
 }

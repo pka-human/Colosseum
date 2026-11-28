@@ -39,8 +39,14 @@ void session_close(Session *s);
 bool session_new(Session *s);
 bool session_resume(Session *s, int id);
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted);
+// Commit the batch returned by protocol_parse for these raw bytes (caller retains ownership).
+bool session_apply_batch(Session *s, const char *raw, const Batch *batch, Finish finish,
+                         bool *accepted);
 bool session_note(Session *s, const char *text);
 GPtrArray *session_events(Session *s, int limit);
+GPtrArray *session_chat(Session *s, int turn_limit);
 GPtrArray *session_turn_events(Session *s);
+GPtrArray *session_activity(Session *s, int turn);
+char *activity_summary(GPtrArray *events, guint first, guint end);
 char *session_latest(Session *s, const char *kind);
 char *session_list(Session *s);

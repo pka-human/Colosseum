@@ -1,20 +1,21 @@
 #include "ui.h"
 #include <math.h>
-#include <string.h>
+#include <stdlib.h>
 
 // A pen plot in Braille subcells. The back tiers are drawn first; each nearer
 // bay masks the masonry behind it. No font or terminal graphics protocol needed.
 typedef struct {
     int w, h;
     guint8 *pixels;
-    double cx, cy, rx, ry, tier;
+    double cx, cy, rx, ry, tier, cosine, sine;
 } Plate;
 typedef struct {
     double x, y;
 } Point;
 static Point project(Plate *p, double angle, double height, double radius) {
-    return (Point){p->cx + p->rx * cos(angle) * radius,
-                   p->cy + p->ry * sin(angle) * radius - height * p->tier};
+    double x = cos(angle) * radius, z = .78 * sin(angle) * radius;
+    return (Point){p->cx + p->rx * (x * p->cosine - z * p->sine),
+                   p->cy + p->ry * (x * p->sine + z * p->cosine) - height * p->tier};
 }
 static void stroke(Plate *p, Point a, Point b, int ink) {
     int n = (int)ceil(MAX(fabs(b.x - a.x), fabs(b.y - a.y)));
@@ -57,27 +58,42 @@ static void bay(Plate *p, int index, int tiers, int pen) {
     arc(p, a, b, tiers, .94, pen);
     stroke(p, project(p, a, tiers, 1), project(p, a, tiers, .94), 3);
 }
-void amphitheatre(Canvas *c, int x, int y, int width, int height, double reveal) {
+typedef struct {
+    int index;
+    double depth;
+} Bay;
+static int depth_order(const void *a, const void *b) {
+    const Bay *left = a, *right = b;
+    return (left->depth > right->depth) - (left->depth < right->depth);
+}
+void amphitheatre(Canvas *c, int x, int y, int width, int height, double yaw, bool faint) {
     if (width < 12 || height < 4) {
         return;
     }
-    Plate p = {.w = width * 2, .h = height * 4};
+    Plate p = {.w = width * 2, .h = height * 4, .cosine = cos(yaw), .sine = sin(yaw)};
     p.cx = (p.w - 1) * .5;
     p.rx = p.w * .47;
     p.ry = p.h * .142;
     p.cy = p.h * .81;
     p.tier = p.h * .205;
     p.pixels = g_malloc0_n(p.w, p.h);
-    for (int i = 16; i < 32; i++) {
-        bay(&p, i, i < 25 ? 3 : (i < 28 ? 2 : 1), 1);
+    Bay bays[32];
+    for (int i = 0; i < 32; i++) {
+        double a = (i + .5) * G_PI / 16.;
+        bays[i] = (Bay){i, cos(a) * p.sine + .78 * sin(a) * p.cosine};
     }
+    qsort(bays, 32, sizeof *bays, depth_order);
     for (int r = 5; r <= 8; r++) {
+        arc(&p, 0, G_PI, .16, r * .1, 1);
         arc(&p, G_PI, 2 * G_PI, .16, r * .1, 1);
     }
-    for (int i = 0; i < 16; i++) {
-        bay(&p, i, i < 10 ? 1 : (i < 13 ? 2 : 3), 2);
+    for (int i = 0; i < 32; i++) {
+        int n = bays[i].index;
+        int tiers = n < 10 || n >= 28 ? 1 : (n < 13 || n >= 25 ? 2 : 3);
+        bay(&p, n, tiers, bays[i].depth < 0 ? 1 : 2);
     }
-    const int pens[] = {INK, 0x7297ad, 0xbd966a, BRASS};
+    const int pens[] = {INK, faint ? 0x1c191f : 0x28242f, faint ? 0x26212c : 0x372f43,
+                        faint ? 0x302936 : 0x493d59};
     const int dots[4][2] = {{1, 8}, {2, 16}, {4, 32}, {64, 128}};
     for (int row = 0; row < height; row++) {
         g_autoptr(GString) run = g_string_new(NULL);
@@ -96,14 +112,6 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double reveal)
                 }
             }
             int color = pens[pen];
-            double d = (double)col / width - reveal;
-            if (pen && reveal < 1.1) {
-                if (d > .06) {
-                    color = EDGE;
-                } else if (d > -.07) {
-                    color = MARBLE;
-                }
-            }
             if (color != previous || col == width) {
                 if (run->len && previous != INK) {
                     label(c, x + start, y + row, col - start, previous, false, run->str);

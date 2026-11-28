@@ -14,7 +14,7 @@ target_include_directories(arena_core PUBLIC src)
 target_link_libraries(arena_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE)
 
 include(cmake/OpenTUI.cmake)
-add_executable(colosseum src/main.c tui/terminal.c tui/view.c tui/art.c tui/commands.c)
+add_executable(colosseum src/main.c tui/terminal.c tui/view.c tui/art.c tui/commands.c tui/diff.c)
 target_include_directories(colosseum PRIVATE tui)
 target_link_libraries(colosseum PRIVATE arena_core OpenTUI m)
 

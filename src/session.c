@@ -151,10 +151,17 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
     if (size > MESSAGE_LIMIT) {
         return fail(s, "Message exceeds 256 KiB");
     }
+    Batch *b = protocol_parse(raw, size, finish);
+    bool ok = session_apply_batch(s, raw, b, finish, accepted);
+    batch_free(b);
+    return ok;
+}
+bool session_apply_batch(Session *s, const char *raw, const Batch *b, Finish finish,
+                         bool *accepted) {
+    *accepted = false;
     if (!sql(s, "BEGIN IMMEDIATE")) {
         return false;
     }
-    Batch *b = protocol_parse(raw, size, finish);
     int turn = start_turn(s, "assistant", raw, b->kept_bytes, finish_name(finish));
     bool ok = turn != 0, failed = false;
     if (ok && b->issue) {
@@ -192,7 +199,6 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
     if (ok) {
         s->last_turn = turn;
     }
-    batch_free(b);
     return ok;
 }
 static void free_event(gpointer data) {
@@ -224,6 +230,99 @@ GPtrArray *session_events(Session *s, int limit) {
                    "SELECT * FROM (SELECT e.id,e.turn,e.kind,e.body FROM events e JOIN turns t ON "
                    "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
                    s->id, limit);
+}
+GPtrArray *session_chat(Session *s, int turn_limit) {
+    return collect(
+        s,
+        "SELECT id,turn,kind,CASE WHEN kind IN ('say','user','partial') THEN body "
+        "ELSE substr(body,1,8) END FROM events WHERE turn IN (SELECT id FROM turns "
+        "WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('thoughts','plan','todo') "
+        "ORDER BY turn,id",
+        s->id, turn_limit);
+}
+static bool event_is_read(const Event *e) {
+    return (!strcmp(e->kind, "out") || !strcmp(e->kind, "err")) &&
+           g_str_has_prefix(e->body, "read ");
+}
+char *activity_summary(GPtrArray *events, guint first, guint end) {
+    enum { COMMANDS, EDITS, READS, TOOLS, ERRORS, COUNT };
+    guint counts[COUNT] = {0};
+    const char *const units[COUNT] = {"command", "edit", "read", "tool", "error"};
+    for (guint i = first; i < end; i++) {
+        Event *e = events->pdata[i];
+        bool out = !strcmp(e->kind, "out"), error = !strcmp(e->kind, "err");
+        if (!out && !error) {
+            continue;
+        }
+        counts[ERRORS] += error;
+        if (event_is_read(e)) {
+            counts[READS]++;
+        } else if (g_str_has_prefix(e->body, "bash ") || g_str_has_prefix(e->body, "bg ")) {
+            counts[COMMANDS]++;
+        } else if (g_str_has_prefix(e->body, "edit ") || g_str_has_prefix(e->body, "write ") ||
+                   g_str_has_prefix(e->body, "patch ") || g_str_has_prefix(e->body, "mv ") ||
+                   g_str_has_prefix(e->body, "rm ")) {
+            counts[EDITS]++;
+        } else if (out) {
+            counts[TOOLS]++;
+        }
+    }
+    GString *s = g_string_new(NULL);
+    for (int i = 0; i < COUNT; i++) {
+        if (counts[i]) {
+            g_string_append_printf(s, "%s%u %s%s", s->len ? ", " : "", counts[i], units[i],
+                                   counts[i] == 1 ? "" : "s");
+        }
+    }
+    if (!s->len) {
+        g_string_free(s, true);
+        return NULL;
+    }
+    return g_string_free(s, false);
+}
+// Pair executed reads with their literal command lines, including ranges and quoting.
+// Existing journals contain both halves; inspecting a turn never runs it again.
+GPtrArray *session_activity(Session *s, int turn) {
+    GPtrArray *details = g_ptr_array_new_with_free_func(free_event);
+    sqlite3_stmt *q = prepare(s, "SELECT raw FROM turns WHERE sid=? AND id=?");
+    if (!q) {
+        return details;
+    }
+    sqlite3_bind_int(q, 1, s->id);
+    sqlite3_bind_int(q, 2, turn);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        g_autoptr(GPtrArray) saved =
+            collect(s,
+                    "SELECT id,turn,kind,body FROM events WHERE turn=? "
+                    "AND kind IN ('out','err','aborted','diff') ORDER BY id LIMIT ?",
+                    turn, -1);
+        const char *raw = (const char *)sqlite3_column_text(q, 0);
+        g_auto(GStrv) lines = g_strsplit(raw ? raw : "", "\n", -1);
+        char **line = lines;
+        for (guint i = 0; i < saved->len; i++) {
+            Event *e = saved->pdata[i];
+            if (event_is_read(e)) {
+                while (*line) {
+                    char *p = *line++;
+                    if (p == lines[0] && g_str_has_prefix(p, "\xef\xbb\xbf")) {
+                        p += 3;
+                    }
+                    if (g_str_has_prefix(p, "&read") && (p[5] == ' ' || p[5] == '\t')) {
+                        Event *cmd = g_new0(Event, 1);
+                        cmd->turn = turn;
+                        cmd->kind = g_strdup("command");
+                        cmd->body = g_strdup(g_strchomp(p));
+                        g_ptr_array_add(details, cmd);
+                        break;
+                    }
+                }
+            }
+            g_ptr_array_add(details, e);
+        }
+        g_ptr_array_set_free_func(saved, NULL);
+    }
+    sqlite3_finalize(q);
+    return details;
 }
 GPtrArray *session_turn_events(Session *s) {
     return collect(s, "SELECT id,turn,kind,body FROM events WHERE turn=? ORDER BY id LIMIT ?",

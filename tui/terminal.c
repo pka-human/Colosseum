@@ -46,6 +46,22 @@ void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *tex
         .max_width = w,
         .attributes = bold ? 1 : 0};
     color16(r.foreground, color);
+    // Paths, replies and patch lines can contain terminal controls; draw them as text.
+    g_autoptr(GString) safe = NULL;
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (g_unichar_iscntrl(ch)) {
+            if (!safe) {
+                safe = g_string_new_len(text, p - text);
+            }
+            g_string_append(safe, ch == '\t' ? "  " : "�");
+        } else if (safe) {
+            g_string_append_unichar(safe, ch);
+        }
+    }
+    if (safe) {
+        text = safe->str;
+    }
     size_t len = strlen(text);
     if (len > OT_BUFFER_TEXT_BYTES_MAX) {
         len = OT_BUFFER_TEXT_BYTES_MAX;
@@ -82,7 +98,7 @@ static ot_status start(Canvas *c) {
                                 .width_method = OT_WIDTH_METHOD_UNICODE};
     ot_session_terminal_options term = {ABI(ot_session_terminal_options),
                                         .flags = OT_TERMINAL_ALTERNATE_SCREEN |
-                                                 OT_TERMINAL_CLEAR_ON_CLOSE};
+                                                 OT_TERMINAL_CLEAR_ON_CLOSE | OT_TERMINAL_MOUSE};
     ot_status err = ot_context_create(&context, &c->ctx);
     if (!err) {
         err = ot_session_create(c->ctx, &queue, &c->session);
@@ -154,7 +170,6 @@ static ot_status feed(UI *u, const uint8_t *bytes, size_t len, uint64_t *deadlin
 static ot_status loop(UI *u) {
     Canvas *c = &u->canvas;
     uint64_t input_deadline = 0;
-    gint64 animation_end = u->start + 1350000, last_flash = 0;
     while (!u->quit && !stopped) {
         gint64 now = g_get_monotonic_time();
         ot_session_pump_result result = {ABI(ot_session_pump_result)};
@@ -178,13 +193,13 @@ static ot_status loop(UI *u) {
             u->dirty = true;
         }
         demo_tick(u, now);
-        if (u->flash != last_flash) {
-            last_flash = u->flash;
-            animation_end = MAX(animation_end, u->flash + 360000);
+        if (diff_tick(&u->diff, now)) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            u->dirty = true;
         }
-        bool moving = u->motion && (u->demo_due || (!u->events->len && now < u->start + 1350000) ||
-                                    (u->palette_opened && now < u->palette_opened + 210000) ||
-                                    now < animation_end);
+        bool reveal = u->palette_opened && now < u->palette_opened + 180000;
+        bool moving =
+            u->motion && (u->orbit_visible || u->work || u->demo_due || u->diff.pid || reveal);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             view(u, now);
             if (c->error) {
@@ -212,10 +227,11 @@ static ot_status loop(UI *u) {
             continue;
         }
         int wait = 1000;
-        if (moving || u->palette_opened == now) {
-            wait = 32;
+        if (moving || (u->motion && (u->palette_opened == now || u->orbit_visible)) ||
+            u->diff.pid || u->work) {
+            wait = reveal ? 24 : 80;
         }
-        if (u->demo_due) {
+        if (u->demo_due && !u->work) {
             wait = MIN(wait, MAX(1, (int)((u->demo_due - now) / 1000)));
         }
         if (input_deadline) {
@@ -272,6 +288,7 @@ int run_tui(Session *session, bool motion) {
             .motion = motion,
             .input = g_string_new(NULL),
             .paste = g_byte_array_new(),
+            .hits = g_array_new(false, false, sizeof(Hit)),
             .start = g_get_monotonic_time(),
             .project = g_filename_display_name(name)};
     refresh(&u);
@@ -281,11 +298,15 @@ int run_tui(Session *session, bool motion) {
     }
     stop(&u.canvas);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+    finish_work(&u);
     g_ptr_array_unref(u.events);
+    diff_close(&u.diff);
+    g_array_unref(u.hits);
+    g_clear_pointer(&u.details, g_ptr_array_unref);
     g_clear_pointer(&u.rows, g_ptr_array_unref);
+    g_clear_pointer(&u.todo_rows, g_ptr_array_unref);
     g_string_free(u.input, true);
     g_byte_array_unref(u.paste);
-    g_free(u.plan);
     g_free(u.todo);
     g_free(u.status);
     g_free(u.project);
