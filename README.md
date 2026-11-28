@@ -2,7 +2,7 @@
 
 A local C23 workbench for the Colosseum v4 text protocol. Journal a conversation, inspect workspace files, or replay a sample coding session. No model, credentials, network service, or JavaScript runtime is needed to use it.
 
-![Colosseum replays a signed webhook receiver: Ask cards, a timed build, Markdown replies, an inline command trace and theme previews](docs/terminal.gif)
+![Colosseum replays a signed webhook receiver: numbered questions in the composer, a timed build, Markdown replies, a command trace and theme previews](docs/terminal.gif)
 
 ## Build and run
 
@@ -29,9 +29,9 @@ The header reads `Colosseum / <workspace>`. **Model: offline** means no model is
 | --- | --- |
 | `/` or Ctrl+P | Open the command palette. Type a prefix, use ↑/↓ to select, and **Tab** to complete without running. For example, `/rea` + Tab inserts `/read `, ready for a path. Enter runs the command. Ctrl+P keeps your unfinished message while you inspect the workspace. |
 | `/read README.md:1-12` | Read numbered lines inside the workspace. Double-quote a path containing spaces. |
-| `&say Hello` | Render a CommonMark reply: headings, emphasis, lists, quotes, links, inline code and syntax-colored code blocks. Paste a block or use Ctrl+J for a new line. |
-| `&ask Framework?` | Put 2–5 options on the following lines, optionally as `label \| explanation`. Click or use ↑/↓ and Enter, type a custom answer, or dismiss with Esc. With ` [multi]` after the question, Space marks choices. Up to four consecutive questions appear in order. Outside the TUI, replay records the recommended first choice as automatic. |
-| Plain text | Append a shaded user message to the journal. ↑/↓ recalls submitted messages and protocol input from this run and restores your unsent draft. |
+| `&say Hello` | Render a CommonMark reply: headings, emphasis, lists, quotes, links, inline code and syntax-colored code blocks. Paste a block or use Shift+Enter for a new line. |
+| `&ask Framework?` | Put 2–5 options on the following lines, optionally as `label \| explanation`. The question takes the place of the composer. Press a number, click a choice, or use ↑/↓ and Enter. The last row lets you type your own answer; Esc leaves the editor, then Esc dismisses the question. With ` [multi]`, Space marks choices and Enter sends them. Up to four questions appear in sequence. The conversation keeps each question and its answer. Noninteractive replay records the recommended first choice. |
+| Plain text | Shift+Enter adds a line; Enter sends the whole message. Ctrl+J also adds a line on terminals that send Enter and Shift+Enter identically. The composer shows up to six draft lines. ↑/↓ recalls previous input and restores your draft. |
 | `/todo` | Open the checklist over chat. Click the completion count for the same dialog. Esc returns to your place in chat. |
 | `/activity` | Expand or fold the latest activity group. Drag the scrollbar beside the sidebar, click its track, use PgUp/PgDn, or turn the mouse wheel. |
 | `/diff` | Inspect the staged Git patch in a scrollable dialog. Git is optional. A `.patch` or `.diff` read also displays in color inside its activity entry. |

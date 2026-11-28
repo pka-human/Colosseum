@@ -6,7 +6,7 @@ typedef struct {
     const char *mark;
     int color, ink, indent, turn;
     bool live;
-    bool panel, user, bold, highlight;
+    bool user, bold;
     int option;
 } Style;
 typedef struct {
@@ -62,6 +62,9 @@ static void wrap_spans(GPtrArray *rows, const char *s, int width, Style style,
         style.mark = NULL;
         style.live = false;
         s = p + (*p == '\n' || *p == ' ');
+        if (style.user && *p == '\n' && !*s) {
+            row(rows, style, "", 0, NULL);
+        }
     }
 }
 static void wrap(GPtrArray *rows, const char *s, int width, Style style) {
@@ -89,18 +92,12 @@ static void hit(UI *u, int x, int y, int w, Page page, int turn) {
 }
 static void paint_row(UI *u, Row *r, int x, int y, int w) {
     Style s = r->style;
-    if (s.panel) {
-        rect(&u->canvas, x, y, w, 1, PANEL);
-    }
-    if (s.highlight) {
-        const int *rgb = themes[u->canvas.theme].rgb;
-        rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[PANEL], rgb[ACCENT], .16));
-    }
     if (s.user) {
         const int *rgb = themes[u->canvas.theme].rgb;
         rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[INK], rgb[TEXT], .09));
+        label(&u->canvas, x, y, 1, ACCENT, true, "▌");
     }
-    if (s.option) {
+    if (s.option && !u->demo_step) {
         hit(u, x, y, w, ASK, s.option - 1);
     }
     if (s.turn) {
@@ -112,6 +109,10 @@ static void paint_row(UI *u, Row *r, int x, int y, int w) {
         s.ink = ACCENT;
     }
     if (s.mark) {
+        if (s.option && s.option == u->option + 1) {
+            rect(&u->canvas, x, y, 2, 1, ACCENT);
+            s.ink = INK;
+        }
         label(&u->canvas, x, y, s.indent, s.ink, true, s.mark);
     }
     if (!r->rich) {
@@ -199,53 +200,12 @@ static void status_row(UI *u, GPtrArray *rows, const ChatEntry *e, int width, bo
         }
     }
 }
-static void ask_rows(UI *u, GPtrArray *rows, int width, const Event *e, gint64 now) {
-    g_auto(GStrv) lines = g_strsplit(e->body, "\n", -1);
-    bool active = u->question == e;
-    wrap(rows, e->answer ? "ASK   /   ANSWERED" : "ASK   /   DECISION", width,
-         (Style){.mark = "◇", .ink = ACCENT, .color = ACCENT, .indent = 3, .panel = true});
-    g_autofree char *q = g_strdup(lines[0]);
-    bool multi = g_str_has_suffix(q, " [multi]");
-    if (multi) {
-        q[strlen(q) - 8] = 0;
+static char *question_title(const Event *e) {
+    char *title = g_strndup(e->body, strcspn(e->body, "\n"));
+    if (g_str_has_suffix(title, " [multi]")) {
+        title[strlen(title) - 8] = 0;
     }
-    wrap(rows, q, width, (Style){.indent = 3, .color = TEXT, .panel = true, .bold = true});
-    if (e->answer) {
-        wrap(rows, e->answer, width,
-             (Style){.mark = "✓", .ink = ADDED, .color = ADDED, .indent = 3, .panel = true});
-        return;
-    }
-    if (!active) {
-        return;
-    }
-    int count = g_strv_length(lines) - 1;
-    for (int i = 0; i <= count; i++) {
-        if (u->motion && now - u->ask_start < i * 55000) {
-            u->animating = true;
-            break;
-        }
-        g_auto(GStrv) parts = i < count ? g_strsplit(lines[i + 1], "|", 3) : NULL;
-        const char *name = parts ? g_strstrip(parts[0]) : "Write your own answer";
-        g_autofree char *line =
-            g_strdup_printf("%s%s%s%s", name, i == 0 ? "  ★" : "", parts && parts[1] ? "  ·  " : "",
-                            parts && parts[1] ? g_strstrip(parts[1]) : "");
-        wrap(rows, line, width,
-             (Style){.mark = (u->checked & (1 << i)) ? "✓"
-                             : u->option == i        ? "›"
-                                                     : NULL,
-                     .ink = ACCENT,
-                     .color = u->option == i ? TEXT : MUTED,
-                     .indent = 3,
-                     .panel = true,
-                     .option = u->demo_step ? 0 : i + 1,
-                     .bold = u->option == i,
-                     .highlight = u->option == i});
-    }
-    wrap(rows,
-         u->demo_step ? "Recorded choice  ·  ★ recommended"
-         : multi      ? "↑↓ choose   Space mark   Enter confirm   Esc dismiss"
-                      : "↑↓ choose   Enter confirm   Esc dismiss   ★ recommended",
-         width, (Style){.color = MUTED, .indent = 3, .panel = true});
+    return title;
 }
 static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
     for (guint i = 0; i < u->entries->len; i++) {
@@ -253,8 +213,7 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
         const Event *e = entry->message;
         if (e) {
             if (!strcmp(e->kind, "user")) {
-                wrap(rows, e->body, width,
-                     (Style){.mark = "▌", .color = TEXT, .ink = ACCENT, .indent = 3, .user = true});
+                wrap(rows, e->body, width, (Style){.color = TEXT, .indent = 3, .user = true});
             } else if (!strcmp(e->kind, "say")) {
                 const char *end = e->body + strlen(e->body);
                 if (u->motion && u->demo_step == e->turn && u->demo_step) {
@@ -281,7 +240,16 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                     wrap(rows, footer, width, (Style){.indent = 3, .color = MUTED});
                 }
             } else if (!strcmp(e->kind, "ask")) {
-                ask_rows(u, rows, width, e, now);
+                if (e->answer) {
+                    g_autofree char *question = question_title(e);
+                    wrap(rows, question, width,
+                         (Style){.mark = "?", .ink = MUTED, .color = MUTED, .indent = 3});
+                    wrap(rows, e->answer, width,
+                         (Style){.mark = "↳", .ink = ACCENT, .color = TEXT, .indent = 3});
+                } else {
+                    wrap(rows, "Asked a question", width,
+                         (Style){.mark = "→", .ink = MUTED, .color = MUTED, .indent = 3});
+                }
             } else if (!strcmp(e->kind, "partial")) {
                 const char *body = strchr(e->body, ' ');
                 g_autofree char *partial =
@@ -409,8 +377,12 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
 }
 static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     Canvas *c = &u->canvas;
-    int artw = MIN(53, w * 5 / 9), arth = MIN(14, h);
+    static const char demo_hint[] = "/demo   Replay a sample session";
     bool stacked = w < 64;
+    int left = x + (stacked ? 0 : w / 12);
+    int art_left = stacked ? x : left + (int)sizeof(demo_hint) - 1;
+    int art_space = x + w - art_left;
+    int artw = MIN(53, art_space), arth = MIN(14, h);
     if (stacked) {
         artw = MIN(40, w);
         arth = MIN(10, h - 5);
@@ -434,19 +406,20 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         u->art_angle = 0;
     }
     if (u->art_amount > 0) {
-        amphitheatre(c, x + (stacked ? (w - artw) / 2 : w - artw),
-                     y + (stacked ? 0 : (h - arth) / 2), artw, arth, u->art_amount, u->art_angle);
+        int art_height = stacked ? h - 5 : h;
+        amphitheatre(c, art_left + (art_space - artw) / 2, y + (art_height - arth) / 2, artw, arth,
+                     u->art_amount, u->art_angle);
     }
     if (!empty) {
         return;
     }
-    int left = x + (w >= 64 ? w / 12 : 0), top = y + MAX(0, (h - 5) / 2);
+    int top = y + MAX(0, (h - 5) / 2);
     if (stacked && arth >= 4) {
-        top = y + arth;
+        top = y + h - 5;
     }
     label(c, left, top, w - 2, ACCENT, true, "Workspace ready.");
     if (top + 2 < y + h) {
-        label(c, left, top + 2, w - 3, TEXT, false, "/demo   Replay a sample session");
+        label(c, left, top + 2, w - 3, TEXT, false, demo_hint);
     }
     if (top + 3 < y + h) {
         label(c, left, top + 3, w - 3, MUTED, false, "/read   Inspect a file");
@@ -505,22 +478,12 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         label(c, x + 2, base - 1, w - 4, MUTED, false, "Esc close");
     }
 }
-static void composer(UI *u, int x, int y, int w) {
-    Canvas *c = &u->canvas;
-    rect(c, x, y, w, 3, PANEL);
-    rect(c, x, y, 1, 3, ACCENT);
-    label(c, x + 2, y + 1, 1, ACCENT, true, "›");
-    if (!u->input->len) {
-        label(c, x + 4, y + 1, w - 6, MUTED, false,
-              u->question && !u->demo_step ? "Choose above or type an answer"
-                                           : "Message or /command");
-        return;
-    }
-    const char *s = u->input->str, *cursor = s + u->cursor, *start = cursor;
+static void editor_line(Canvas *c, int x, int y, int w, const char *s, size_t offset) {
+    const char *cursor = s + offset, *start = cursor;
     int before = 0;
     while (start > s) {
         const char *p = g_utf8_prev_char(start);
-        if (*p == '\n' || before + cells(g_utf8_get_char(p)) > w - 7) {
+        if (*p == '\n' || before + cells(g_utf8_get_char(p)) > w - 2) {
             break;
         }
         before += cells(g_utf8_get_char(p));
@@ -528,15 +491,135 @@ static void composer(UI *u, int x, int y, int w) {
     }
     const char *end = strchr(cursor, '\n');
     g_autofree char *visible = g_strndup(start, end ? (size_t)(end - start) : strlen(start));
-    label(c, x + 4, y + 1, w - 5, TEXT, false, visible);
-    rect(c, x + 4 + before, y + 1, 1, 1, ACCENT);
+    label(c, x, y, w, TEXT, false, visible);
+    rect(c, x + before, y, 1, 1, ACCENT);
     if (*cursor && *cursor != '\n') {
         g_autofree char *ch = g_strndup(cursor, g_utf8_next_char(cursor) - cursor);
-        label(c, x + 4 + before, y + 1, 2, INK, true, ch);
+        label(c, x + before, y, 2, INK, true, ch);
     }
-    if (strchr(s, '\n')) {
-        label(c, x + 4, y, w - 6, ACCENT, false, "Multiline input");
+}
+static int composer(UI *u, int x, int bottom, int w, int max_lines) {
+    Canvas *c = &u->canvas;
+    const char *text = u->input->str, *cursor = text + u->cursor, *first = cursor;
+    for (int i = 0; i < max_lines; i++) {
+        while (first > text && first[-1] != '\n') {
+            first--;
+        }
+        if (first == text || i + 1 == max_lines) {
+            break;
+        }
+        first--;
     }
+    int lines = 1;
+    const char *p = first;
+    while (lines < max_lines && (p = strchr(p, '\n'))) {
+        lines++;
+        p++;
+    }
+    int y = bottom - lines - 2;
+    rect(c, x, y, w, lines + 2, PANEL);
+    rect(c, x, y, 1, lines + 2, ACCENT);
+    for (int i = 0; i < lines; i++) {
+        const char *end = strchr(first, '\n');
+        int line = y + 1 + i;
+        if (!u->input->len) {
+            label(c, x + 2, line, 1, ACCENT, true, "›");
+            label(c, x + 4, line, w - 6, MUTED, false, "Message or /command");
+        } else if (first <= cursor && (!end || cursor <= end)) {
+            label(c, x + 2, line, 1, ACCENT, true, "›");
+            editor_line(c, x + 4, line, w - 5, first, cursor - first);
+        } else {
+            g_autofree char *part = g_strndup(first, end ? (size_t)(end - first) : strlen(first));
+            label(c, x + 4, line, w - 5, TEXT, false, part);
+        }
+        if (end) {
+            first = end + 1;
+        }
+    }
+    return y;
+}
+// Keep the question in the composer region while the transcript scrolls independently.
+static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
+    Canvas *c = &u->canvas;
+    static const char *const numbers[] = {"1.", "2.", "3.", "4.", "5.", "6."};
+    g_auto(GStrv) lines = g_strsplit(u->question->body, "\n", -1);
+    const int count = g_strv_length(lines) - 1, inner = w - 5;
+    bool multi = g_str_has_suffix(lines[0], " [multi]");
+    g_autofree char *title = question_title(u->question);
+    g_autoptr(GPtrArray) heading = g_ptr_array_new_with_free_func(g_free);
+    wrap(heading, title, inner, (Style){.color = TEXT, .bold = true});
+    g_autoptr(GPtrArray) choices = g_ptr_array_new_with_free_func(g_free);
+    int focus = 0, custom_row = 0;
+    for (int i = 0; i <= count; i++) {
+        bool custom = i == count, active = i == u->option;
+        g_auto(GStrv) parts = custom ? NULL : g_strsplit(lines[i + 1], "|", 2);
+        const char *name = custom ? "Type your own answer" : g_strstrip(parts[0]);
+        if (custom) {
+            custom_row = choices->len;
+        }
+        if (active) {
+            focus = choices->len;
+        }
+        const char *check = !multi ? "" : (u->checked & (1 << i)) ? "[x] " : "[ ] ";
+        g_autofree char *label_text =
+            g_strdup_printf("%s%s%s", check, name, i == 0 ? " (recommended)" : "");
+        wrap(choices, label_text, inner,
+             (Style){.mark = numbers[i],
+                     .ink = MUTED,
+                     .color = active ? ACCENT : TEXT,
+                     .indent = 3,
+                     .bold = active,
+                     .option = i + 1});
+        if (parts && parts[1]) {
+            wrap(choices, g_strstrip(parts[1]), inner,
+                 (Style){.color = MUTED, .indent = multi ? 7 : 3, .option = i + 1});
+        }
+    }
+    int room = bottom - top - 1; // Leave at least one transcript row even at 28×12.
+    bool spacious = room >= 9;
+    int head = MIN((int)heading->len, MAX(1, room / 3));
+    int fixed = head + 1 + (spacious ? 3 : 0); // footer, section label and breathing room
+    int shown = MIN((int)choices->len, room - fixed);
+    int height = fixed + shown, y = bottom - height;
+    u->ask_area = (Area){x, y, w, height};
+    rect(c, x, y, w, height, RAISED);
+    double reveal = u->motion ? CLAMP((now - u->ask_start) / 200000., 0., 1.) : 1.;
+    u->animating |= reveal < 1.;
+    const int *rgb = themes[c->theme].rgb;
+    rect_rgb(c, x, y, 1, height, blend(rgb[BORDER], rgb[ACCENT], reveal));
+    int line = y;
+    if (spacious) {
+        g_autofree char *caption =
+            u->ask_total > 1 ? g_strdup_printf("Question %d of %d", u->ask_index, u->ask_total)
+                             : g_strdup("Question");
+        label(c, x + 3, line++, inner, MUTED, false, caption);
+        line++;
+    }
+    for (int i = 0; i < head; i++) {
+        paint_row(u, heading->pdata[i], x + 3, line++, inner);
+    }
+    if (spacious) {
+        line++;
+    }
+    int first = CLAMP(focus - shown + 1, 0, (int)choices->len - shown);
+    for (int i = first; i < first + shown; i++, line++) {
+        Row *r = choices->pdata[i];
+        paint_row(u, r, x + 3, line, inner);
+        if (i == custom_row && u->editing_answer) {
+            int indent = multi ? 7 : 3;
+            rect(c, x + 3 + indent, line, inner - indent, 1, PANEL);
+            editor_line(c, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor);
+        }
+    }
+    const char *hint = u->demo_step        ? "Recorded choice"
+                       : u->editing_answer ? "Enter send   Esc back"
+                       : multi             ? "Space mark   Enter send   Esc dismiss"
+                                           : "↑↓ move   Enter select   Esc dismiss";
+    if (w < 41 && !u->demo_step && !u->editing_answer) {
+        hint = multi ? "Space mark · Enter send" : "↑↓ move · Enter select";
+    }
+    label(c, x + 3, bottom - 1, inner, MUTED, false, hint);
+    return y;
 }
 static void swatch(Canvas *c, int x, int y, int rgb, bool hex) {
     // A dark chip on a dark picker (or white on white) still needs a visible edge.
@@ -718,6 +801,7 @@ void view(UI *u, gint64 now) {
     }
     u->animating = false;
     u->track = (Area){0};
+    u->ask_area = (Area){0};
     u->command_items = (Area){0};
     g_array_set_size(u->hits, 0);
     rect(c, 0, 0, w, h, INK);
@@ -767,7 +851,11 @@ void view(UI *u, gint64 now) {
             width -= side + 2;
         }
     }
-    int available = h - 4 - top, chat_width = width - 3;
+    bool asking =
+        u->question && u->page == CHAT && !u->work && !u->notice && u->input->str[0] != '/';
+    int base = asking ? question_dock(u, dx, top, h - 1, width, now)
+                      : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6));
+    int available = base - top, chat_width = width - 3;
     u->chat_area = (Area){dx + 1, top, chat_width, available};
     if (!empty) {
         if (!u->chat_rows || u->chat_width != chat_width) {
@@ -778,22 +866,21 @@ void view(UI *u, gint64 now) {
         }
         timeline(u, u->chat_rows, dx + 1, top, chat_width, available, true);
     }
-    composer(u, dx, h - 4, width);
     if (u->copied_until > now) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false, u->copy_message);
     } else if (u->demo_step) {
         g_autofree char *progress =
             g_strdup_printf("Sample  %d/%d     Esc return", u->demo_step, demo_step_count);
         label(c, dx + 1, h - 1, width - 2, ACCENT, false, progress);
-    } else {
+    } else if (!asking) {
         label(c, dx + 1, h - 1, width - 2, MUTED, false,
-              width < 56 ? "/ commands   Drag to copy"
-                         : "/ commands     Click ▸ to inspect     Drag to copy");
+              width < 56 ? "/ commands   Shift+Enter newline"
+                         : "/ commands     Shift+Enter newline     Drag to copy");
     }
     if (u->page != CHAT) {
         modal(u);
     } else {
-        overlays(u, dx, h - 4, width, now);
+        overlays(u, dx, asking ? h - 4 : base, width, now);
     }
     selection_paint(u);
 }

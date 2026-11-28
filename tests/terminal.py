@@ -116,7 +116,16 @@ def exercise(exe, root, env):
         os.write(master,b'\x1b[200~&ask Pick a framework\nFastAPI | async\nFlask | sync\x1b[201~\r')
         until('Pick a framework')
         os.write(master,b'\x1b[B\r')
-        until('ANSWERED')
+        until('↳')
+        until('Flask')
+        os.write(master, b'\x1b[200~&ask Pick checks [multi]\nLint | Style\nTests | Coverage\n&ask Destination?\nHere\nElsewhere\x1b[201~\r')
+        until('Question 1 of 2')
+        until('Space mark')
+        os.write(master, b'12\r')
+        until('Lint, Tests')
+        until('Destination?')
+        os.write(master, b'3/exit\r')  # slash in a custom answer is literal
+        until('/exit')
         offset = len(received)
         os.write(master,b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
         until('Markdown fixture')
@@ -126,6 +135,19 @@ def exercise(exe, root, env):
         os.write(master,b'unsent draft\x1b[A\x1b[B')
         until('unsent draft')
         os.write(master,b'\x15')
+        # Two soft-wrapped rows, an intentional empty line and the last text line.
+        os.write(master, b'X' * 80 + b'\x1b[13;2u\nZZZ999')  # CSI-u Shift+Enter, then legacy Ctrl+J
+        until('ZZZ999')
+        dbfile, = pathlib.Path(env['XDG_STATE_HOME'], 'colosseum').glob('*.sqlite3')
+        with sqlite3.connect(dbfile) as db:
+            assert not db.execute("SELECT 1 FROM events WHERE kind='user' AND body LIKE 'XXX%'").fetchone()
+        start = len(received)
+        os.write(master, b'\r')
+        until('Message or /command')
+        until('\x1b[?2026l')
+        assert received[start:].count('▌'.encode()) == 4, 'each wrapped, blank and explicit row needs a rail'
+        with sqlite3.connect(dbfile) as db:
+            assert db.execute("SELECT body FROM events WHERE kind='user' AND body LIKE 'XXX%'").fetchall() == [('X' * 80 + '\n\nZZZ999',)]
         os.write(master, b'/resume 1\r')
         until('Workspace ready.')
         os.write(master, b'/sessions\r')

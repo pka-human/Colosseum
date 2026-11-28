@@ -105,7 +105,8 @@ static ot_status start(Canvas *c) {
     ot_session_terminal_options term = {ABI(ot_session_terminal_options),
                                         .flags = OT_TERMINAL_ALTERNATE_SCREEN |
                                                  OT_TERMINAL_CLEAR_ON_CLOSE | OT_TERMINAL_MOUSE |
-                                                 OT_TERMINAL_MOUSE_MOVEMENT};
+                                                 OT_TERMINAL_MOUSE_MOVEMENT,
+                                        .kitty_keyboard_flags = OT_KITTY_KEYBOARD_DISAMBIGUATE};
     ot_status err = ot_context_create(&context, &c->ctx);
     if (!err) {
         err = ot_session_create(c->ctx, &queue, &c->session);
@@ -328,6 +329,7 @@ int run_tui(Session *session, bool motion, const char *model) {
             .hover_x = -1,
             .hover_y = -1,
             .input = g_string_new(NULL),
+            .custom = g_string_new(NULL),
             .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
             .hits = g_array_new(false, false, sizeof(Hit)),
@@ -354,6 +356,7 @@ int run_tui(Session *session, bool motion, const char *model) {
     g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sessions, g_ptr_array_unref);
     g_string_free(u.input, true);
+    g_string_free(u.custom, true);
     g_byte_array_unref(u.paste);
     g_free(u.todo);
     g_free(u.status);

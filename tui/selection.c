@@ -125,6 +125,7 @@ bool selection_mouse(UI *u, ot_input_event e) {
     TextSelection *s = &u->selected;
     if (e.action == OT_INPUT_MOUSE_DOWN && e.code == 0) {
         Area a = u->page != CHAT                    ? u->modal_area
+                 : contains(u->ask_area, e.x, e.y)  ? u->ask_area
                  : contains(u->side_area, e.x, e.y) ? u->side_area
                                                     : u->chat_area;
         *s = (TextSelection){.area = a,

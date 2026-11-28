@@ -59,9 +59,23 @@ void refresh(UI *u) {
             break;
         }
     }
-    if (!same || (u->question && u->question->id != previous_question)) {
+    u->ask_total = u->ask_index = 0;
+    for (guint i = 0; u->question && i < u->events->len; i++) {
+        Event *e = u->events->pdata[i];
+        if (e->turn == u->question->turn && !strcmp(e->kind, "ask")) {
+            u->ask_total++;
+            if (e == u->question) {
+                u->ask_index = u->ask_total;
+            }
+        }
+    }
+    if (!same || (u->question ? u->question->id : 0) != previous_question) {
         u->ask_start = g_get_monotonic_time();
         u->option = u->checked = 0;
+        u->editing_answer = false;
+        u->custom_cursor = 0;
+        g_string_truncate(u->custom, 0);
+        g_array_set_size(u->hits, 0);
     }
     chat_project(u, same);
     g_free(u->todo);
@@ -244,10 +258,13 @@ static void answer(UI *u, bool dismiss) {
     g_autoptr(GString) result = g_string_new(NULL);
     if (dismiss) {
         g_string_append(result, "dismissed");
-    } else if (u->input->len) {
-        g_string_assign(result, u->input->str);
-    } else if (u->option < options || u->checked) {
-        int choices = u->checked ? u->checked : 1 << u->option;
+    } else {
+        bool custom = u->option == options;
+        if (custom && (!u->editing_answer || !u->custom->len)) {
+            u->editing_answer = true;
+            return;
+        }
+        int choices = u->checked ? u->checked : custom ? 0 : 1 << u->option;
         for (int i = 0; i < options; i++) {
             if (choices & (1 << i)) {
                 char *option = lines[i + 1];
@@ -255,15 +272,26 @@ static void answer(UI *u, bool dismiss) {
                 g_string_append_printf(result, "%s%s", result->len ? ", " : "", g_strstrip(option));
             }
         }
-    } else {
-        return;
+        if (custom) {
+            g_string_append_printf(result, "%s%s", result->len ? ", " : "", u->custom->str);
+        }
     }
     if (!session_answer(u->session, u->question->id, result->str)) {
         notice(u, u->session->error);
-    } else {
-        reset_input(u);
     }
     refresh(u);
+}
+static void choose_option(UI *u, int index) {
+    u->option = index;
+    u->editing_answer = index == option_count(u);
+    if (!u->editing_answer) {
+        if (multi_question(u)) {
+            u->checked ^= 1 << index;
+        } else {
+            answer(u, false);
+        }
+    }
+    u->dirty = true;
 }
 void submit(UI *u) {
     int previous_session = u->session->id;
@@ -278,10 +306,6 @@ void submit(UI *u) {
     const char *s = u->input->str;
     if (!strcmp(s, "/quit") || !strcmp(s, "/exit") || !strcmp(s, "exit")) {
         u->quit = true;
-        return;
-    }
-    if (!u->work && u->question && !u->demo_step && *s != '/') {
-        answer(u, false);
         return;
     }
     if (!*s) {
@@ -384,7 +408,8 @@ void submit(UI *u) {
             u->quit = true;
         } else if (!strcmp(copy, "/help")) {
             notice(u, "Controls\n/ or Ctrl+P   Open commands\nEsc   Close a dialog     "
-                      "PgUp, PgDn   Scroll\nCtrl+J   New line     Enter   Send     Esc   Dismiss "
+                      "PgUp, PgDn   Scroll\nShift+Enter or Ctrl+J   New line     Enter   Send     "
+                      "Esc   Dismiss "
                       "or stop trace\n&say Hello   Submit a protocol message\n/read \"path with "
                       "spaces\"   Read a file\nPlain text stays in the journal as a user message.");
         } else {
@@ -517,14 +542,100 @@ static void modal_key(UI *u, uint32_t code) {
         }
     }
 }
-static void insert(UI *u, const char *s, size_t len) {
-    if (u->input->len + len > MESSAGE_LIMIT) {
+static void insert(UI *u, GString *input, size_t *cursor, const char *s, size_t len) {
+    if (input->len + len > MESSAGE_LIMIT) {
         notice(u, "Input limit: 256 KiB");
         return;
     }
-    g_string_insert_len(u->input, u->cursor, s, len);
-    u->cursor += len;
+    g_string_insert_len(input, *cursor, s, len);
+    *cursor += len;
     u->selection = 0;
+}
+static bool move_line(GString *input, size_t *cursor, bool down) {
+    const char *here = input->str + *cursor, *start = here;
+    while (start > input->str && start[-1] != '\n') {
+        start--;
+    }
+    glong column = g_utf8_pointer_to_offset(start, here);
+    if (down) {
+        const char *nl = strchr(here, '\n');
+        if (!nl) {
+            return false;
+        }
+        start = nl + 1;
+    } else {
+        if (start == input->str) {
+            return false;
+        }
+        start--;
+        while (start > input->str && start[-1] != '\n') {
+            start--;
+        }
+    }
+    while (column > 0 && *start && *start != '\n') {
+        start = g_utf8_next_char(start);
+        column--;
+    }
+    *cursor = start - input->str;
+    return true;
+}
+static void edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e,
+                     const uint8_t *payload) {
+    const char *s = input->str;
+    bool ctrl = e.modifiers & OT_INPUT_MOD_CTRL;
+    if (ctrl && e.code == 'u') {
+        g_string_truncate(input, 0);
+        *cursor = 0;
+        u->selection = 0;
+    } else if (e.code == OT_INPUT_KEY_LEFT && *cursor) {
+        *cursor = g_utf8_prev_char(s + *cursor) - s;
+    } else if (e.code == OT_INPUT_KEY_RIGHT && *cursor < input->len) {
+        *cursor = g_utf8_next_char(s + *cursor) - s;
+    } else if (e.code == OT_INPUT_KEY_HOME) {
+        *cursor = 0;
+    } else if (e.code == OT_INPUT_KEY_END) {
+        *cursor = input->len;
+    } else if (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN) {
+        move_line(input, cursor, e.code == OT_INPUT_KEY_DOWN);
+    } else if (e.code == OT_INPUT_KEY_BACKSPACE && *cursor) {
+        size_t prev = g_utf8_prev_char(s + *cursor) - s;
+        g_string_erase(input, prev, *cursor - prev);
+        *cursor = prev;
+        u->selection = 0;
+    } else if (e.code == OT_INPUT_KEY_DELETE && *cursor < input->len) {
+        g_string_erase(input, *cursor, g_utf8_next_char(s + *cursor) - (s + *cursor));
+    } else if (!ctrl && e.text_len) {
+        insert(u, input, cursor, (const char *)payload + e.text_offset, e.text_len);
+    }
+}
+static bool live_question(UI *u) {
+    return u->page == CHAT && u->question && !u->demo_step && !u->work && !u->notice &&
+           u->input->str[0] != '/';
+}
+static void question_key(UI *u, ot_input_event e, const uint8_t *payload) {
+    int custom = option_count(u);
+    if (e.code == OT_INPUT_KEY_ESCAPE) {
+        if (u->editing_answer) {
+            u->editing_answer = false;
+        } else {
+            answer(u, true);
+        }
+    } else if (e.code == OT_INPUT_KEY_ENTER) {
+        answer(u, false);
+    } else if (u->editing_answer) {
+        edit_key(u, u->custom, &u->custom_cursor, e, payload);
+    } else if (e.code == OT_INPUT_KEY_DOWN || e.code == OT_INPUT_KEY_UP) {
+        int total = custom + 1;
+        u->option = (u->option + (e.code == OT_INPUT_KEY_DOWN ? 1 : total - 1)) % total;
+    } else if (!e.modifiers && e.code >= '1' && e.code <= (uint32_t)('1' + custom)) {
+        choose_option(u, e.code - '1');
+    } else if (e.code == ' ' && multi_question(u)) {
+        choose_option(u, u->option);
+    } else if (e.text_len && !(e.modifiers & OT_INPUT_MOD_CTRL)) {
+        u->option = custom;
+        u->editing_answer = true;
+        edit_key(u, u->custom, &u->custom_cursor, e, payload);
+    }
 }
 void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     if (u->quit) {
@@ -568,7 +679,12 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         }
         if (e.action == OT_INPUT_MOUSE_SCROLL && e.code < 2) {
             int delta = e.code == 0 ? -3 : 3;
-            if (u->page == CHAT) {
+            Area dock = u->ask_area;
+            if (live_question(u) && e.x >= dock.x && e.x < dock.x + dock.w && e.y >= dock.y &&
+                e.y < dock.y + dock.h) {
+                u->editing_answer = false;
+                u->option = CLAMP(u->option + (e.code ? 1 : -1), 0, option_count(u));
+            } else if (u->page == CHAT) {
                 u->chat_scroll = CLAMP(u->chat_scroll - delta, 0, u->max_scroll);
             } else if (u->page == THEMES || u->page == SESSIONS) {
                 pick(u, u->picked + delta);
@@ -586,16 +702,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         if (!u->question || u->work || u->demo_step) {
                             break;
                         }
-                        u->option = hit.turn;
-                        if (multi_question(u)) {
-                            if (hit.turn < option_count(u)) {
-                                u->checked ^= 1 << hit.turn;
-                            }
-                        } else {
-                            answer(u, false);
-                        }
-                        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
-                        u->dirty = true;
+                        choose_option(u, hit.turn);
                     } else if (hit.page == ACTIVITY) {
                         if (!toggle_activity(u, hit.turn, hit.y)) {
                             notice(u, "Activity is available when the current turn finishes.");
@@ -618,7 +725,9 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             g_byte_array_set_size(u->paste, 0);
             u->paste_too_large = false;
         }
-        if (u->paste->len + e.text_len + u->input->len > MESSAGE_LIMIT) {
+        bool custom = live_question(u);
+        GString *input = custom ? u->custom : u->input;
+        if (u->paste->len + e.text_len + input->len > MESSAGE_LIMIT) {
             u->paste_too_large = true;
         }
         if (!u->paste_too_large) {
@@ -641,7 +750,11 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                     }
                 }
                 *to = 0;
-                insert(u, s, to - s);
+                if (custom) {
+                    u->editing_answer = true;
+                    u->option = option_count(u);
+                }
+                insert(u, input, custom ? &u->custom_cursor : &u->cursor, s, to - s);
             }
         }
         u->dirty = true;
@@ -665,22 +778,27 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         if (!ctrl) {
             modal_key(u, e.code);
         }
-    } else if (ctrl && e.code == 'p') {
+    } else if ((ctrl && e.code == 'p') ||
+               (live_question(u) && !u->editing_answer && e.code == '/')) {
         if (u->input->len && !u->draft && *s != '/') {
             u->draft = g_strdup(s);
             u->draft_cursor = u->cursor;
         }
         reset_input(u);
-        insert(u, "/", 1);
-    } else if (ctrl && e.code == 'u') {
-        reset_input(u);
-    } else if (ctrl && e.code == 'j') {
-        insert(u, "\n", 1);
-    } else if (e.code == OT_INPUT_KEY_ESCAPE) {
-        if (!u->notice && u->question && !u->demo_step && *s != '/' && !u->work) {
-            answer(u, true);
-            return;
+        insert(u, u->input, &u->cursor, "/", 1);
+    } else if ((e.code == OT_INPUT_KEY_ENTER && (e.modifiers & OT_INPUT_MOD_SHIFT)) ||
+               (ctrl && e.code == 'j') || (e.raw_len == 1 && payload[e.raw_offset] == '\n')) {
+        if (live_question(u)) {
+            u->option = option_count(u);
+            u->editing_answer = true;
+            insert(u, u->custom, &u->custom_cursor, "\n", 1);
+        } else {
+            insert(u, u->input, &u->cursor, "\n", 1);
         }
+    } else if (live_question(u) && e.code != OT_INPUT_KEY_PAGE_UP &&
+               e.code != OT_INPUT_KEY_PAGE_DOWN) {
+        question_key(u, e, payload);
+    } else if (e.code == OT_INPUT_KEY_ESCAPE) {
         if (!u->notice && (*s == '/' || u->draft)) {
             close_command_input(u);
         } else if (!u->notice && u->demo_step) {
@@ -699,38 +817,16 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         u->selection = (u->selection + count - 1) % count;
     } else if (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN) {
         int delta = e.code == OT_INPUT_KEY_UP ? -1 : 1;
-        if (u->question && !u->demo_step) {
-            u->option = CLAMP(u->option + delta, 0, option_count(u));
-            g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
-        } else {
+        if (!move_line(u->input, &u->cursor, delta > 0)) {
             history_move(u, delta);
         }
-    } else if (e.code == ' ' && u->question && !u->demo_step && !u->input->len &&
-               multi_question(u) && u->option < option_count(u)) {
-        u->checked ^= 1 << u->option;
-        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
     } else if (e.code == OT_INPUT_KEY_PAGE_UP || e.code == OT_INPUT_KEY_PAGE_DOWN) {
         int delta = MAX(1, u->canvas.h - 11);
         if ((e.code == OT_INPUT_KEY_PAGE_DOWN) == (u->page == CHAT)) {
             delta = -delta;
         }
         u->chat_scroll = CLAMP(u->chat_scroll + delta, 0, u->max_scroll);
-    } else if (e.code == OT_INPUT_KEY_LEFT && u->cursor) {
-        u->cursor = g_utf8_prev_char(s + u->cursor) - s;
-    } else if (e.code == OT_INPUT_KEY_RIGHT && u->cursor < u->input->len) {
-        u->cursor = g_utf8_next_char(s + u->cursor) - s;
-    } else if (e.code == OT_INPUT_KEY_HOME) {
-        u->cursor = 0;
-    } else if (e.code == OT_INPUT_KEY_END) {
-        u->cursor = u->input->len;
-    } else if (e.code == OT_INPUT_KEY_BACKSPACE && u->cursor) {
-        size_t prev = g_utf8_prev_char(s + u->cursor) - s;
-        g_string_erase(u->input, prev, u->cursor - prev);
-        u->cursor = prev;
-        u->selection = 0;
-    } else if (e.code == OT_INPUT_KEY_DELETE && u->cursor < u->input->len) {
-        g_string_erase(u->input, u->cursor, g_utf8_next_char(s + u->cursor) - (s + u->cursor));
-    } else if (!ctrl && e.text_len) {
-        insert(u, (const char *)payload + e.text_offset, e.text_len);
+    } else {
+        edit_key(u, u->input, &u->cursor, e, payload);
     }
 }

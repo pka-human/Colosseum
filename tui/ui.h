@@ -81,12 +81,12 @@ typedef struct {
     Session *session;
     const char *model;
     Canvas canvas;
-    GString *input;
+    GString *input, *custom;
     GByteArray *paste;
-    size_t cursor, draft_cursor;
+    size_t cursor, draft_cursor, custom_cursor;
     GPtrArray *events, *rows, *chat_rows, *sessions, *sidebar_rows;
     GArray *hits, *entries;
-    Area chat_area, side_area, modal_area;
+    Area chat_area, side_area, modal_area, ask_area;
     Area track;
     Area command_items;
     int command_first, command_pressed;
@@ -103,9 +103,9 @@ typedef struct {
     DiffJob diff;
     TurnWork *work;
     Event *question;
-    int option, checked, reveal_turn;
+    int option, checked, ask_index, ask_total, reveal_turn;
     gint64 ask_start, reveal_start, closing, demo_start;
-    bool animating;
+    bool animating, editing_answer;
     GPtrArray *history;
     int history_index;
     char *history_draft;
