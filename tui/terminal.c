@@ -101,7 +101,8 @@ static ot_status start(Canvas *c) {
                                 .width_method = OT_WIDTH_METHOD_UNICODE};
     ot_session_terminal_options term = {ABI(ot_session_terminal_options),
                                         .flags = OT_TERMINAL_ALTERNATE_SCREEN |
-                                                 OT_TERMINAL_CLEAR_ON_CLOSE | OT_TERMINAL_MOUSE};
+                                                 OT_TERMINAL_CLEAR_ON_CLOSE | OT_TERMINAL_MOUSE |
+                                                 OT_TERMINAL_MOUSE_MOVEMENT};
     ot_status err = ot_context_create(&context, &c->ctx);
     if (!err) {
         err = ot_session_create(c->ctx, &queue, &c->session);
@@ -207,8 +208,8 @@ static ot_status loop(UI *u) {
             u->dirty = true;
         }
         bool reveal = u->palette_opened && now < u->palette_opened + 180000;
-        bool moving =
-            u->motion && (u->art_moving || u->work || u->demo_due || u->diff.pid || reveal);
+        bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work || u->demo_due ||
+                                    u->diff.pid || reveal);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             view(u, now);
             if (c->error) {
@@ -240,8 +241,14 @@ static ot_status loop(UI *u) {
             u->work) {
             wait = reveal || (u->art_moving && u->art_amount < 1) ? 24 : 80;
         }
+        if (u->sidebar_moving) {
+            wait = MIN(wait, 24);
+        }
+        if (u->clipboard_serving) {
+            wait = MIN(wait, 16);
+        }
         if (u->clipboard_text) {
-            wait = MIN(wait, 20);
+            wait = MIN(wait, 4);
         }
         if (u->demo_due && !u->work) {
             wait = MIN(wait, MAX(1, (int)((u->demo_due - now) / 1000)));
@@ -298,6 +305,8 @@ int run_tui(Session *session, bool motion) {
     g_autofree char *name = g_path_get_basename(session->path);
     UI u = {.session = session,
             .motion = motion,
+            .hover_x = -1,
+            .hover_y = -1,
             .input = g_string_new(NULL),
             .paste = g_byte_array_new(),
             .hits = g_array_new(false, false, sizeof(Hit)),
@@ -306,7 +315,7 @@ int run_tui(Session *session, bool motion) {
     refresh(&u);
     ot_status err = start(&u.canvas);
     if (!err) {
-        if (g_getenv("WAYLAND_DISPLAY") || g_getenv("DISPLAY")) {
+        if (g_getenv("WAYLAND_DISPLAY") || g_getenv("WAYLAND_SOCKET") || g_getenv("DISPLAY")) {
             u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 2, 2, NULL, 0) == 0;
         }
         err = loop(&u);
@@ -318,7 +327,7 @@ int run_tui(Session *session, bool motion) {
     g_ptr_array_unref(u.events);
     diff_close(&u.diff);
     g_array_unref(u.hits);
-    g_clear_pointer(&u.details, g_ptr_array_unref);
+    g_array_unref(u.entries);
     g_clear_pointer(&u.rows, g_ptr_array_unref);
     g_clear_pointer(&u.chat_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);

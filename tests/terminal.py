@@ -53,25 +53,26 @@ def exercise(exe, root, env):
 
     try:
         until('Workspace ready.')
+        assert b'\x1b[?1003h' in received, 'terminal did not enable pointer motion'
+        assert b'Conversation' not in received and b'Todo  0/0' not in received
         os.write(master, b'/')
         until('Commands')
         os.write(master, b'\r')  # first palette command: /demo
-        until('2 reads')
+        until('Locating the configuration... (2 tools)')
         for hidden in ('example.txt', '&plan', '&thoughts', '§out', '&read .'):
             assert hidden.encode() not in received, f'{hidden} leaked into chat'
         until('1 edit, 1 error')
         until('Comparing the matching settings')
         until('Applying the scoped edit')
-        until('Documenting the new default')
-        until('Adding a regression test')
+        until('Documenting and testing the limit... (1 edit)')
+        until('1 tool)')  # same status now owns two edits and the test command
         until('Review complete...')
         for marker in ('Activity  /', 'Esc close', 'Staged changes', 'Fixture project brief', '§out'):
-            assert marker.encode() not in received[received.index(b'2 reads'):], marker
+            assert marker.encode() not in received[received.index(b'2 tools'):], marker
         os.write(master, b'/activity\r')
+        until('&write docs/limits.md')
         until('pytest -q tests/test_config.py')
-        until('2 passed in 0.12s')
-        os.write(master, b'/new\r')  # modal owns the keyboard
-        escape()
+        os.write(master, b'/activity\r')  # folding leaves the composer active
         os.write(master, b'/diff\r')
         until('+    RATE_LIMIT_PER_MIN = 60')
         assert b'PRIVATE_SENTINEL' not in received
@@ -84,24 +85,33 @@ def exercise(exe, root, env):
         escape()  # return to the empty real session
         os.write(master, b'/diff\r')
         until('+first')
-        os.write(master, b'\x1b[6~')
         until('+third')
         escape()
         os.write(master, b'/new\r')
         size(95, 28)
         proc.send_signal(signal.SIGWINCH)
         until('Workspace ready.')
-        os.write(master, b'\x1b[200~&plan Manual plan\n&say Pasted message\x1b[201~\r')
+        os.write(master, b'\x1b[200~&status Checking saved text\n&plan Manual plan\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
+        until('Checking saved text...')
         os.write(master, b'/r\t')  # complete the selected /read, including the space
         os.write(master, b'example.txt:2-2\r')
-        until('1 read')
+        until('(1 tool)')
+        os.write(master, b'\x1b[<35;4;5M')  # hover without pressing a button
+        until('48;2;45;45;45m')
         click(4, 5)
         until('&read example.txt:2-2')
         until('second')
-        escape()
+        click(4, 5)
+        until('▸')
         os.write(master, b'\x1b[<0;11;3M\x1b[<32;6;3M\x1b[<0;6;3m')
         until('\x1b]52;c;UGFzdGVk\x07')  # reverse-drag just "Pasted"
+        os.write(master, b'/read example.txt:3-3\r')
+        until('s)')  # the renderer repaints only the changed digit and plural suffix
+        click(4, 5)
+        until('&read example.txt:2-2')
+        until('&read example.txt:3-3')
+        until('third')
         os.write(master, b'/resume 1\r')
         until('Workspace ready.')
         os.write(master, b'/sessions\r')
@@ -169,7 +179,7 @@ def spinner(exe, root, env, reduced):
             frames = collect(2, b'Inspecting fixture...') + collect(.65)
         glyphs = {ch for ch in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' if ch.encode() in frames}
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
-        collect(4, b'1 read')
+        collect(4, b'1 tool')
         os.write(master, b'\x11')
         assert proc.wait(timeout=3) == 0
     finally:
@@ -193,6 +203,7 @@ def main():
         env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp, 'XDG_CONFIG_HOME': tmp}
         env.pop('COLOSSEUM_REDUCED_MOTION', None)
         env.pop('WAYLAND_DISPLAY', None)
+        env.pop('WAYLAND_SOCKET', None)
         env.pop('DISPLAY', None)  # exercise the terminal clipboard fallback
         exercise(exe, root, env)
         result = subprocess.run([exe, '--root', root, '--replay', '-', '--finish', 'unknown'],

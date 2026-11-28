@@ -303,7 +303,7 @@ static bool event_is_read(const Event *e) {
     return (!strcmp(e->kind, "out") || !strcmp(e->kind, "err")) &&
            g_str_has_prefix(e->body, "read ");
 }
-char *activity_summary(GPtrArray *events, guint first, guint end) {
+char *activity_summary(GPtrArray *events, guint first, guint end, bool group_tools) {
     enum { COMMANDS, EDITS, READS, TOOLS, ERRORS, COUNT };
     guint counts[COUNT] = {0};
     const char *const units[COUNT] = {"command", "edit", "read", "tool", "error"};
@@ -325,6 +325,10 @@ char *activity_summary(GPtrArray *events, guint first, guint end) {
         } else if (out) {
             counts[TOOLS]++;
         }
+    }
+    if (group_tools) {
+        counts[TOOLS] += counts[READS] + counts[COMMANDS];
+        counts[READS] = counts[COMMANDS] = 0;
     }
     GString *s = g_string_new(NULL);
     for (int i = 0; i < COUNT; i++) {

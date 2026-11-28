@@ -2,7 +2,7 @@
 
 A local C23 workbench for the Colosseum v4 text protocol. Journal a conversation, inspect workspace files, or replay a sample coding session. No model, credentials, network service, or JavaScript runtime is needed to use it.
 
-![Colosseum replaying a rate-limit configuration change, with inline status updates, Todo progress, and a manually opened diff](docs/terminal.gif)
+![A rate-limit change in Colosseum: the conversation sidebar slides in, action counts grow beside the status, and a click expands the recorded commands in chat](docs/terminal.gif)
 
 ## Build and run
 
@@ -21,7 +21,7 @@ The first configure fetches the official [OpenTUI v0.9.9 native release](https:/
 
 Type **`/demo`** to replay a nine-step coding session adapted from §10.4 of the v4 specification. A user asks for a default API rate limit of 60. An edit matches two classes; the agent checks both, narrows the change, documents the setting, and verifies it with a regression test. Commands, output, and the patch are sample data. The replay runs in memory, without reading files, executing commands, or writing to your session journal. **Esc** returns to your original conversation.
 
-Chat shows each status between its reply and folded activity. Click **▸ 1 read** to inspect the exact command and recorded output. The sidebar keeps the conversation title, checklist, and progress visible; narrow terminals pin a compact summary above chat. Dialogs open on request and close with Esc. Technical plans and thoughts stay in session storage.
+Chat groups recorded actions under their status: **▸ Documenting and testing the limit... (2 edits, 1 tool)**. Counts grow as more actions arrive. Hover to highlight the row; click to unfold commands and output directly below it, then click again to fold it. Each group opens independently. The welcome screen has no sidebar. In a conversation, the sidebar slides in and its title decodes letter by letter above the checklist; narrow terminals show a compact version above chat. Reduced motion shows the final panel and title immediately.
 
 | Input | Result |
 | --- | --- |
@@ -30,9 +30,9 @@ Chat shows each status between its reply and folded activity. Click **▸ 1 read
 | `&say Hello` | Submit a protocol message. Paste a block or use Ctrl+J for a new line. |
 | Plain text | Append a user message to the journal. |
 | `/todo` | Open the checklist over chat. Click the completion count for the same dialog. Esc returns to your place in chat. |
-| `/activity` | Inspect the latest activity. Click an older summary to inspect that turn. PgUp/PgDn or the mouse wheel scroll the view. |
+| `/activity` | Expand or fold the latest activity group in chat. Scroll the conversation with PgUp/PgDn or the mouse wheel. |
 | `/diff` | Inspect the staged Git patch in a scrollable dialog. Git is optional. A `.patch` or `.diff` read also displays in color inside its activity entry. |
-| Drag to select | Drag across text in chat, the sidebar, or an open dialog. Release to copy the selection to the desktop clipboard, with OSC 52 as a fallback on supporting terminals. A single click on activity opens it. |
+| Drag to select | Drag across text and release to copy. On Wayland and X11 the app serves subsequent paste requests while running. With no desktop clipboard it sends OSC 52; the terminal must allow clipboard writes. The footer shows which path was used. |
 | `/sessions` | Pick a session with ↑/↓ and Enter. Delete asks for confirmation: Y erases the selected transcript, Esc cancels. |
 | `/new`, `/resume 1` | Start an empty session or resume one by number. |
 | `/theme` | Preview colors with ↑/↓. Enter saves the theme across workspaces; Esc restores the previous one. |

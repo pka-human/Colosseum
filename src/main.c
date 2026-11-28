@@ -58,7 +58,7 @@ static int replay(Session *s, const char *path, Finish finish, bool verbose) {
         puts(!verbose && !strcmp(kind, "status") ? "..." : "");
     }
     if (!verbose) {
-        g_autofree char *summary = activity_summary(events, 0, events->len);
+        g_autofree char *summary = activity_summary(events, 0, events->len, false);
         if (summary) {
             printf("- %s\n", summary);
         }

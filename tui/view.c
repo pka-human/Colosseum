@@ -56,11 +56,23 @@ static void gap(GPtrArray *rows) {
     row(rows, (Style){0}, "", 0);
 }
 static void hit(UI *u, int x, int y, int w, Page page, int turn) {
+    // Before a dialog is painted, the chat underneath is still drawn in full.
+    if (u->page != CHAT && !(page == u->page && (page == THEMES || page == SESSIONS))) {
+        return;
+    }
     Hit h = {x, y, w, turn, page};
     g_array_append_val(u->hits, h);
+    int matches[32];
+    if (u->hover_y == y && u->hover_x >= x && u->hover_x < x + w && !u->selected.pressed &&
+        (u->page != CHAT || (!u->notice && !palette(u, matches)))) {
+        rect(&u->canvas, x, y, w, 1, BORDER);
+    }
 }
 static void paint_row(UI *u, Row *r, int x, int y, int w) {
     Style s = r->style;
+    if (s.turn) {
+        hit(u, x, y, w, ACTIVITY, s.turn);
+    }
     if (s.live && (u->work || u->demo_due)) {
         static const char *const spinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         s.mark = spinner[u->motion ? (g_get_monotonic_time() / 80000) % G_N_ELEMENTS(spinner) : 0];
@@ -70,9 +82,6 @@ static void paint_row(UI *u, Row *r, int x, int y, int w) {
         label(&u->canvas, x, y, s.indent, s.ink, true, s.mark);
     }
     label(&u->canvas, x + s.indent, y, w - s.indent, s.color, false, r->text);
-    if (s.turn) {
-        hit(u, x, y, w, ACTIVITY, s.turn);
-    }
 }
 static void todo_rows(UI *u, GPtrArray *rows, int width) {
     if (!*u->todo) {
@@ -98,19 +107,25 @@ static void todo_rows(UI *u, GPtrArray *rows, int width) {
         wrap(rows, *p + 4, width, style);
     }
 }
-static void status_row(GPtrArray *rows, const char *text, int width, bool live) {
-    g_autofree char *line = g_strdup_printf("%s...", text);
-    wrap(rows, line, width, (Style){"·", MUTED, MUTED, 3, 0, live});
+static void activity_rows(GPtrArray *details, GPtrArray *rows, int width);
+static void status_row(GPtrArray *rows, const ChatEntry *e, int width, bool live) {
+    const char *dots =
+        g_str_has_suffix(e->status, "...") || g_str_has_suffix(e->status, "…") ? "" : "...";
+    g_autofree char *line = e->counts ? g_strdup_printf("%s%s (%s)", e->status, dots, e->counts)
+                                      : g_strconcat(e->status, dots, NULL);
+    const char *mark = e->details ? "▾" : e->turn ? "▸" : "·";
+    wrap(rows, line, width, (Style){mark, MUTED, e->turn ? ACCENT : MUTED, 3, e->turn, live});
+    if (e->details) {
+        for (guint i = 0; i < e->details->len; i++) {
+            activity_rows(e->details->pdata[i], rows, width);
+        }
+    }
 }
 static void chat_rows(UI *u, GPtrArray *rows, int width) {
-    for (guint first = 0; first < u->events->len;) {
-        Event *head = u->events->pdata[first];
-        guint end = first;
-        while (end < u->events->len) {
-            Event *e = u->events->pdata[end];
-            if (e->turn != head->turn) {
-                break;
-            }
+    for (guint i = 0; i < u->entries->len; i++) {
+        ChatEntry *entry = &g_array_index(u->entries, ChatEntry, i);
+        const Event *e = entry->message;
+        if (e) {
             if (!strcmp(e->kind, "user")) {
                 wrap(rows, e->body, width, (Style){"›", TEXT, ACCENT, 3, 0, false});
             } else if (!strcmp(e->kind, "say")) {
@@ -121,23 +136,13 @@ static void chat_rows(UI *u, GPtrArray *rows, int width) {
                     g_strdup_printf("%s  (incomplete)", body ? body + 1 : e->body);
                 wrap(rows, partial, width, (Style){"◌", MUTED, ACCENT, 3, 0, false});
             }
-            end++;
-        }
-        for (guint i = first; i < end; i++) {
-            Event *e = u->events->pdata[i];
-            if (!strcmp(e->kind, "status")) {
-                status_row(rows, e->body, width, end == u->events->len && !u->work);
-            }
-        }
-        g_autofree char *summary = activity_summary(u->events, first, end);
-        if (summary) {
-            wrap(rows, summary, width, (Style){"▸", MUTED, ACCENT, 3, head->turn, false});
+        } else {
+            status_row(rows, entry, width, i + 1 == u->entries->len && !u->work);
         }
         gap(rows);
-        first = end;
     }
     if (u->work && u->status) {
-        status_row(rows, u->status, width, true);
+        status_row(rows, &(ChatEntry){.status = u->status}, width, true);
     }
 }
 static int diff_color(const char *line) {
@@ -169,14 +174,16 @@ static void patch_rows(GPtrArray *rows, const char *body, int width, bool number
         }
     }
 }
-static void activity_rows(UI *u, GPtrArray *rows, int width) {
-    for (guint i = 0; i < u->details->len; i++) {
-        Event *e = u->details->pdata[i];
+static void activity_rows(GPtrArray *details, GPtrArray *rows, int width) {
+    guint first = rows->len;
+    width -= 3;
+    for (guint i = 0; i < details->len; i++) {
+        Event *e = details->pdata[i];
         if (!strcmp(e->kind, "command")) {
             if (i) {
                 gap(rows);
             }
-            wrap(rows, e->body, width, (Style){"›", TEXT, ACCENT, 2, 0, false});
+            wrap(rows, e->body, width, (Style){"   ›", TEXT, ACCENT, 2, 0, false});
         } else if (!strcmp(e->kind, "out")) {
             const char *nl = strchr(e->body, '\n');
             g_autofree char *header =
@@ -194,6 +201,10 @@ static void activity_rows(UI *u, GPtrArray *rows, int width) {
             wrap(rows, message, width, (Style){.color = REMOVED, .indent = 2});
         }
     }
+    for (guint i = first; i < rows->len; i++) {
+        Row *r = rows->pdata[i];
+        r->style.indent += 3;
+    }
 }
 static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool chat) {
     int max = MAX(0, (int)rows->len - h);
@@ -201,6 +212,16 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
         u->max_scroll = max;
     }
     int *scroll = chat ? &u->chat_scroll : &u->scroll;
+    if (chat && u->anchor_turn) {
+        for (guint i = 0; i < rows->len; i++) {
+            Row *r = rows->pdata[i];
+            if (r->style.turn == u->anchor_turn) {
+                *scroll = max - (int)i + CLAMP(u->anchor_y - y, 0, MAX(0, h - 3));
+                break;
+            }
+        }
+        u->anchor_turn = 0;
+    }
     *scroll = CLAMP(*scroll, 0, max);
     int first = chat ? max - *scroll : *scroll;
     for (int i = 0; i < h && first + i < (int)rows->len; i++) {
@@ -351,9 +372,6 @@ static void modal(UI *u) {
             if (u->page == TODO) {
                 todo_rows(u, u->rows, body);
             }
-            if (u->page == ACTIVITY) {
-                activity_rows(u, u->rows, body);
-            }
             if (u->page == DIFF && u->diff.text) {
                 patch_rows(u->rows, u->diff.text, body, false);
             }
@@ -365,9 +383,6 @@ static void modal(UI *u) {
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
         }
-        if (u->page == ACTIVITY) {
-            heading = g_strdup_printf("Activity  /  turn %d", u->detail_turn);
-        }
         title = heading ? heading : (u->demo_step ? "Sample patch" : "Staged changes");
     }
     if (u->pending_delete) {
@@ -376,7 +391,7 @@ static void modal(UI *u) {
     int room = c->h - u->chat_area.y;
     int shown = CLAMP(count, 1, room - 5), h = shown + 5;
     int x = u->chat_area.x + (u->chat_area.w - w) / 2, y = u->chat_area.y + (room - h) / 2;
-    u->modal_area = (Area){x + 2, y + 1, w - 4, h - 2};
+    u->modal_area = (Area){x + 1, y + 1, w - 2, h - 2};
     g_array_set_size(u->hits, 0);
     rect(c, x, y, w, h, PANEL);
     int close_width = w < 44 ? 5 : 11;
@@ -396,6 +411,7 @@ static void modal(UI *u) {
             if (selected) {
                 rect(c, x + 1, line, w - 2, 1, RAISED);
             }
+            hit(u, x + 1, line, w - 2, u->page, i);
             label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
             if (u->page == THEMES) {
                 label(c, x + 4, line, body - 6, TEXT, selected, themes[i].name);
@@ -409,28 +425,51 @@ static void modal(UI *u) {
                     s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
                 label(c, x + 4, line, body - 1, TEXT, selected, text);
             }
-            hit(u, x + 1, line, w - 2, u->page, i);
         }
     } else {
         timeline(u, u->rows, x + 3, y + 2, body, shown, false);
     }
     label(c, x + 3, y + h - 2, body, MUTED, false, hint);
 }
-static void sidebar(UI *u, int x, int y, int w, int h, bool compact) {
+static void decode_title(UI *u, int x, int y, int width, gint64 now) {
+    const char *p = u->title;
+    int length = MIN(g_utf8_strlen(p, -1), width);
+    int tick = MAX(0, (now - u->title_start) / 30000);
+    int settled = u->motion ? MIN(length, tick) : length;
+    if (settled == length) {
+        label(&u->canvas, x, y, width, TEXT, true, p);
+        return;
+    }
+    const char *end = g_utf8_offset_to_pointer(p, settled);
+    g_autofree char *prefix = g_strndup(p, end - p);
+    label(&u->canvas, x, y, width, TEXT, true, prefix);
+    int used = 0;
+    for (; p < end; p = g_utf8_next_char(p)) {
+        used += cells(g_utf8_get_char(p));
+    }
+    const char alphabet[] = "AC37E59F";
+    char cipher[] = {alphabet[(tick * 3) % 8], alphabet[(tick + 5) % 8], 0};
+    label(&u->canvas, x + used, y, MIN(width - used, length - settled), ACCENT, false, cipher);
+    u->sidebar_moving = true;
+}
+static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now) {
     Canvas *c = &u->canvas;
     u->side_area = (Area){x, y, w, h};
     rect(c, x, y, w, h, PANEL);
+    if (w < (compact ? 20 : 8)) {
+        return;
+    }
     int inset = compact ? 1 : 2;
     int inner = w - 2 * inset;
     int title_y = y + (compact ? 0 : 2);
     if (!compact) {
         label(c, x + inset, y + 1, inner, MUTED, false, "Conversation");
     }
-    label(c, x + inset, title_y, inner, TEXT, true, u->title);
+    decode_title(u, x + inset, title_y, inner, now);
     int heading = title_y + (compact ? 1 : 3);
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
+    hit(u, x, heading, compact ? 14 : w, TODO, 0);
     label(c, x + inset, heading, inner, ACCENT, true, progress);
-    hit(u, x, heading, w, TODO, 0);
     int first_y = heading + 2, item_x = x + inset, item_w = inner;
     if (compact) {
         first_y = heading;
@@ -460,14 +499,15 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact) {
     int available = MAX(0, y + h - first_y);
     int start = MAX(0, u->active_task - available + 1);
     for (int i = 0; i < available && start + i < (int)u->sidebar_rows->len; i++) {
-        paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w);
         hit(u, item_x, first_y + i, item_w, TODO, 0);
+        paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w);
     }
 }
 void view(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     int w = c->w, h = c->h;
     u->art_moving = false;
+    u->sidebar_moving = false;
     g_array_set_size(u->hits, 0);
     rect(c, 0, 0, w, h, INK);
     if (w < 28 || h < 12) {
@@ -485,17 +525,31 @@ void view(UI *u, gint64 now) {
         u->demo_step ? g_strdup("sample replay") : g_strdup_printf("local · #%03d", u->session->id);
     label(c, dx + width - 13, 0, 13, MUTED, false, id);
     int top = 2;
-    if (width >= 76 && h >= 15) {
-        int side = CLAMP(width / 3, 25, 34);
-        width -= side + 2;
-        sidebar(u, dx + width + 2, top, side, h - top - 1, false);
+    bool empty = !u->events->len && !u->todo_count && !u->work;
+    u->side_area = (Area){0};
+    if (empty) {
+        u->sidebar_amount = 0;
     } else {
-        sidebar(u, dx, top, width, 2, true);
-        top += 3;
+        if (u->sidebar_amount == 0) {
+            u->title_start = now;
+        }
+        double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
+        u->sidebar_amount = u->motion ? MIN(1., u->sidebar_amount + dt / .32) : 1.;
+        u->sidebar_moving = u->sidebar_amount < 1.;
+        bool compact = width < 76 || h < 15;
+        double t = u->sidebar_amount;
+        int side = (compact ? width : CLAMP(width / 3, 25, 34)) * (t * t * (3 - 2 * t)) + .5;
+        if (side) {
+            sidebar(u, dx + width - side, top, side, compact ? 2 : h - top - 1, compact, now);
+        }
+        if (compact) {
+            top += 3;
+        } else {
+            width -= side + 2;
+        }
     }
     int available = h - 4 - top, chat_width = width - 3;
     u->chat_area = (Area){dx + 1, top, chat_width, available};
-    bool empty = !u->events->len && !u->todo_count && !u->work;
     welcome(u, dx, top, width, available, now, empty);
     if (!empty) {
         if (!u->chat_rows || u->chat_width != chat_width) {
@@ -508,8 +562,7 @@ void view(UI *u, gint64 now) {
     }
     composer(u, dx, h - 4, width);
     if (u->copied_until > now) {
-        label(c, dx + 1, h - 1, width - 2, u->copy_ok ? ADDED : REMOVED, false,
-              u->copy_ok ? "Selection sent to clipboard" : "Clipboard unavailable");
+        label(c, dx + 1, h - 1, width - 2, ACCENT, false, u->copy_message);
     } else if (u->demo_step) {
         g_autofree char *progress =
             g_strdup_printf("Sample  %d/%d     Esc return", u->demo_step, demo_step_count);

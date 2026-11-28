@@ -147,7 +147,7 @@ static void activity(void) {
     int turn = s.last_turn;
     g_autoptr(GPtrArray) chat = session_chat(&s, 1);
     g_assert_cmpuint(chat->len, ==, 4);
-    g_autofree char *summary = activity_summary(chat, 0, chat->len);
+    g_autofree char *summary = activity_summary(chat, 0, chat->len, false);
     g_assert_cmpstr(summary, ==, "2 reads, 1 error");
     g_autoptr(GPtrArray) details = session_activity(&s, turn);
     g_assert_cmpuint(details->len, ==, 5);

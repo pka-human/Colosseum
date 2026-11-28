@@ -26,6 +26,14 @@ typedef struct {
 } DiffJob;
 typedef struct TurnWork TurnWork;
 typedef struct {
+    const Event *message;
+    const char *status;
+    int turn, loaded_through;
+    guint first, end;
+    char *counts;
+    GPtrArray *details;
+} ChatEntry;
+typedef struct {
     int x, y, w, h;
 } Area;
 typedef struct {
@@ -46,26 +54,26 @@ typedef struct {
     GString *input;
     GByteArray *paste;
     size_t cursor, draft_cursor;
-    GPtrArray *events, *rows, *details, *chat_rows, *sessions, *sidebar_rows;
-    GArray *hits;
+    GPtrArray *events, *rows, *chat_rows, *sessions, *sidebar_rows;
+    GArray *hits, *entries;
     Area chat_area, side_area, modal_area;
     TextSelection selected;
     gint64 copied_until;
-    bool copy_ok;
-    bool host_clipboard;
+    const char *copy_message;
+    bool host_clipboard, clipboard_serving;
     ot_handle clipboard_op;
     char *clipboard_text, *clipboard_next;
     char *todo, *status, *notice, *project, *draft, *title;
     Page page;
     DiffJob diff;
     TurnWork *work;
-    int detail_turn, chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task,
-        saved_scroll;
+    int conversation, anchor_turn, anchor_y, hover_x, hover_y;
+    int chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task, saved_scroll;
     int picked, saved_theme, pending_delete;
     int selection, scroll, max_scroll, layout_width, demo_step;
-    bool quit, dirty, motion, paste_too_large, art_moving;
-    double art_amount, art_angle;
-    gint64 art_last, demo_due, palette_opened;
+    bool quit, dirty, motion, paste_too_large, art_moving, sidebar_moving;
+    double art_amount, art_angle, sidebar_amount;
+    gint64 art_last, demo_due, palette_opened, title_start;
 } UI;
 typedef struct {
     const char *name, *description;
@@ -74,8 +82,9 @@ typedef struct {
 extern const Command commands[];
 int palette(UI *u, int *matches);
 void refresh(UI *u);
+void chat_project(UI *u, bool same_conversation);
+bool toggle_activity(UI *u, int turn, int screen_y);
 void submit(UI *u);
-void open_page(UI *u, Page page, int turn);
 void diff_start(DiffJob *d, const char *root);
 bool diff_tick(DiffJob *d, gint64 now);
 void diff_close(DiffJob *d);

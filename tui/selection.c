@@ -58,28 +58,36 @@ static char *selected_text(UI *u) {
     ot_buffer_lease_release(c->ctx, &snap.lease);
     return g_string_free(text, false);
 }
-static void copied(UI *u, bool ok) {
-    u->copy_ok = ok;
+static void copied(UI *u, const char *message) {
+    u->copy_message = message;
     u->copied_until = g_get_monotonic_time() + 1800000;
     u->dirty = true;
 }
 static void terminal_copy(UI *u, const char *text) {
     g_autofree char *encoded = g_base64_encode((const guint8 *)text, strlen(text));
     g_autofree char *packet = g_strdup_printf("\033]52;c;%s\a", encoded);
-    copied(u, ot_session_write(u->canvas.ctx, &u->canvas.session, (const uint8_t *)packet,
-                               strlen(packet)) == OT_OK);
+    bool sent = ot_session_write(u->canvas.ctx, &u->canvas.session, (const uint8_t *)packet,
+                                 strlen(packet)) == OT_OK;
+    copied(u, sent ? "Sent via OSC 52 (terminal permission required)" : "Clipboard unavailable");
 }
 void clipboard_tick(UI *u) {
     ot_context *ctx = u->canvas.ctx;
+    // On Linux the app owns the selection. A paste from another app requests
+    // bytes later, after the write operation itself has already completed.
+    if (u->host_clipboard) {
+        for (int i = 0; i < 4; i++) {
+            u->clipboard_serving = ot_clipboard_service_drain(ctx) == 1;
+        }
+    }
     if (u->clipboard_text) {
-        ot_clipboard_service_drain(ctx);
         uint8_t result = ot_clipboard_operation_poll(ctx, &u->clipboard_op);
         if (result == OT_CLIPBOARD_OPERATION_PENDING) {
             return;
         }
         ot_clipboard_operation_destroy(ctx, &u->clipboard_op);
         if (result == OT_CLIPBOARD_OPERATION_WRITTEN) {
-            copied(u, true);
+            copied(u, "Copied to desktop clipboard");
+            u->clipboard_serving = true;
         } else {
             terminal_copy(u, u->clipboard_text);
         }
@@ -90,7 +98,7 @@ void clipboard_tick(UI *u) {
     }
     g_autofree char *text = g_steal_pointer(&u->clipboard_next);
     if (u->host_clipboard &&
-        ot_clipboard_write_operation_start(ctx, (const uint8_t *)text, strlen(text), 0, 800,
+        ot_clipboard_write_operation_start(ctx, (const uint8_t *)text, strlen(text), 0, 2000,
                                            &u->clipboard_op) == OT_CLIPBOARD_START_OK) {
         u->clipboard_text = g_steal_pointer(&text);
     } else {

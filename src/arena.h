@@ -48,7 +48,7 @@ GPtrArray *session_events(Session *s, int limit);
 GPtrArray *session_chat(Session *s, int turn_limit);
 GPtrArray *session_turn_events(Session *s);
 GPtrArray *session_activity(Session *s, int turn);
-char *activity_summary(GPtrArray *events, guint first, guint end);
+char *activity_summary(GPtrArray *events, guint first, guint end, bool group_tools);
 char *session_latest(Session *s, const char *kind);
 char *session_title(Session *s);
 typedef struct {

@@ -32,9 +32,22 @@ void refresh(UI *u) {
     g_clear_pointer(&u->rows, g_ptr_array_unref);
     g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
     g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
-    g_free(u->title);
-    u->title = u->demo_step ? g_strdup("API rate-limit default") : session_title(u->session);
+    int conversation = u->demo_step ? -1 : u->session->id;
+    bool same = u->conversation == conversation;
+    g_autofree char *title =
+        u->demo_step ? g_strdup("API rate-limit default") : session_title(u->session);
+    if (!same || g_strcmp0(title, u->title)) {
+        g_free(u->title);
+        u->title = g_steal_pointer(&title);
+        u->title_start = g_get_monotonic_time();
+    }
+    if (!same) {
+        u->anchor_turn = 0;
+        u->sidebar_amount = 0;
+    }
+    u->conversation = conversation;
     u->events = u->demo_step ? demo_events(u->demo_step, false) : session_chat(u->session, 120);
+    chat_project(u, same);
     g_free(u->todo);
     u->todo = u->demo_step ? g_strdup(demo_latest(u->demo_step, "todo"))
                            : session_latest(u->session, "todo");
@@ -142,27 +155,19 @@ static void close_command_input(UI *u) {
         g_clear_pointer(&u->draft, g_free);
     }
 }
-void open_page(UI *u, Page page, int turn) {
+static void open_page(UI *u, Page page) {
     u->selected = (TextSelection){0};
-    if (page == ACTIVITY && u->work) {
-        notice(u, "Finishing the current turn. Open activity again in a moment.");
-        return;
-    }
     if (u->page == THEMES) {
         u->canvas.theme = u->saved_theme;
     }
     u->pending_delete = 0;
     u->picked = 0;
     g_clear_pointer(&u->sessions, g_ptr_array_unref);
-    g_clear_pointer(&u->details, g_ptr_array_unref);
     if (u->page == DIFF) {
         diff_close(&u->diff);
     }
     u->page = page;
-    if (page == ACTIVITY) {
-        u->details = u->demo_step ? demo_events(turn, true) : session_activity(u->session, turn);
-        u->detail_turn = turn;
-    } else if (page == DIFF) {
+    if (page == DIFF) {
         if (u->demo_step) {
             const char *sample = demo_latest(u->demo_step, "diff");
             u->diff.text = g_strdup(*sample ? sample : "No sample edit yet.");
@@ -224,10 +229,10 @@ void submit(UI *u) {
         return;
     }
     if (*s == '&') {
-        open_page(u, CHAT, 0);
+        open_page(u, CHAT);
         apply(u, s);
     } else if (*s != '/') {
-        open_page(u, CHAT, 0);
+        open_page(u, CHAT);
         if (!session_note(u->session, s)) {
             notice(u, u->session->error);
         }
@@ -250,13 +255,13 @@ void submit(UI *u) {
                 return;
             }
             g_autofree char *msg = g_strdup_printf("&read %s", arg);
-            open_page(u, CHAT, 0);
+            open_page(u, CHAT);
             apply(u, msg);
         } else if (!strcmp(copy, "/resume") && arg && *arg) {
             guint64 id;
             if (g_ascii_string_to_unsigned(arg, 10, 1, G_MAXINT, &id, NULL) &&
                 session_resume(u->session, (int)id)) {
-                open_page(u, CHAT, 0);
+                open_page(u, CHAT);
                 refresh(u);
             } else {
                 notice(u, "Session not found. Use /sessions to see available numbers.");
@@ -264,42 +269,34 @@ void submit(UI *u) {
         } else if (arg && *arg) {
             notice(u, "Unexpected argument. Type / to browse commands.");
         } else if (!strcmp(copy, "/demo")) {
-            open_page(u, CHAT, 0);
+            open_page(u, CHAT);
             if (!u->demo_step) {
                 u->saved_scroll = u->chat_scroll;
             }
             u->demo_step = 1;
+            u->conversation = 0;
             u->demo_due = g_get_monotonic_time() + 1200000;
             refresh(u);
         } else if (!strcmp(copy, "/todo") || !strcmp(copy, "/plan")) {
-            open_page(u, TODO, 0);
+            open_page(u, TODO);
         } else if (!strcmp(copy, "/activity")) {
-            int turn = 0;
-            for (guint i = u->events->len; i && !turn; i--) {
-                Event *e = u->events->pdata[i - 1];
-                if (!strcmp(e->kind, "out") || !strcmp(e->kind, "err")) {
-                    turn = e->turn;
-                }
-            }
-            if (turn) {
-                open_page(u, ACTIVITY, turn);
-            } else {
+            if (!toggle_activity(u, 0, -1)) {
                 notice(u, "No recorded activity yet.");
             }
         } else if (!strcmp(copy, "/diff")) {
-            open_page(u, DIFF, 0);
+            open_page(u, DIFF);
         } else if (!strcmp(copy, "/log")) {
-            open_page(u, CHAT, 0);
+            open_page(u, CHAT);
         } else if (!strcmp(copy, "/theme")) {
-            open_page(u, THEMES, 0);
+            open_page(u, THEMES);
         } else if (!strcmp(copy, "/motion")) {
             u->motion = !u->motion;
             notice(u, u->motion ? "Motion enabled" : "Motion reduced");
         } else if (!strcmp(copy, "/sessions")) {
-            open_page(u, SESSIONS, 0);
+            open_page(u, SESSIONS);
         } else if (!strcmp(copy, "/new")) {
             if (session_new(u->session)) {
-                open_page(u, CHAT, 0);
+                open_page(u, CHAT);
                 refresh(u);
             } else {
                 notice(u, u->session->error);
@@ -335,7 +332,7 @@ static void modal_key(UI *u, uint32_t code) {
         } else if (code == 'y') {
             bool deleting_open = u->pending_delete == u->session->id;
             bool ok = session_delete(u->session, u->pending_delete);
-            open_page(u, ok ? SESSIONS : CHAT, 0);
+            open_page(u, ok ? SESSIONS : CHAT);
             if (ok) {
                 if (deleting_open) {
                     reset_input(u);
@@ -348,7 +345,7 @@ static void modal_key(UI *u, uint32_t code) {
         return;
     }
     if (code == OT_INPUT_KEY_ESCAPE) {
-        open_page(u, CHAT, 0);
+        open_page(u, CHAT);
         return;
     }
     int delta = 0;
@@ -377,7 +374,7 @@ static void modal_key(UI *u, uint32_t code) {
         if (theme_save(u->picked, &err)) {
             u->saved_theme = u->picked;
         }
-        open_page(u, CHAT, 0);
+        open_page(u, CHAT);
         if (err) {
             notice(u, err->message);
         }
@@ -389,7 +386,7 @@ static void modal_key(UI *u, uint32_t code) {
         if (code == OT_INPUT_KEY_ENTER) {
             bool switching = s->id != u->session->id;
             bool ok = session_resume(u->session, s->id);
-            open_page(u, CHAT, 0);
+            open_page(u, CHAT);
             if (ok) {
                 if (switching) {
                     reset_input(u);
@@ -412,6 +409,11 @@ static void insert(UI *u, const char *s, size_t len) {
 }
 void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     if (e.kind == OT_INPUT_MOUSE) {
+        if (e.x != u->hover_x || e.y != u->hover_y) {
+            u->hover_x = e.x;
+            u->hover_y = e.y;
+            u->dirty = true;
+        }
         int matches[32];
         if (u->pending_delete || (u->page == CHAT && (palette(u, matches) || u->notice))) {
             return;
@@ -435,8 +437,12 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 if (e.y == hit.y && e.x >= hit.x && e.x < hit.x + hit.w) {
                     if (u->page == SESSIONS || u->page == THEMES) {
                         pick(u, hit.turn);
+                    } else if (hit.page == ACTIVITY) {
+                        if (!toggle_activity(u, hit.turn, hit.y)) {
+                            notice(u, "Activity is available when the current turn finishes.");
+                        }
                     } else {
-                        open_page(u, hit.page, hit.turn);
+                        open_page(u, hit.page);
                     }
                     break;
                 }
