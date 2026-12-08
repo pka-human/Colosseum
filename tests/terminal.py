@@ -273,6 +273,55 @@ def drag_scrollbar(exe, root, env, cols, rows, rail, top):
         os.close(slave)
 
 
+def animated_modals(exe, root, env):
+    """Exercise all modals with 60fps animations enabled (no --no-motion)."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 26, 96, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--memory'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('Welcome aboard, Captain!')
+        for cmd, marker in (
+            ('/connect\r', 'Connect OpenAI-compatible endpoint'),
+            ('/model\r', 'Select model'),
+            ('/effort\r', 'Reasoning effort'),
+            ('/theme\r', 'Color theme'),
+            ('/sessions\r', 'Workspace sessions'),
+            ('/todo\r', 'Todo'),
+            ('/diff\r', 'Workspace changes'),
+        ):
+            os.write(master, cmd.encode())
+            until(marker)
+            # Drain 60fps frames during the full 210ms open animation
+            end_anim = time.monotonic() + 0.28
+            while time.monotonic() < end_anim:
+                if select.select([master], [], [], 0.02)[0]:
+                    pending.extend(os.read(master, 65536))
+            pending.clear()
+            os.write(master, b'\x1b')
+            until('\x1b[?2026l')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=4) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -305,6 +354,7 @@ def main():
         assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'README.md', 'example.txt']
         for reduced in (False, True):
             spinner(exe, root, env, reduced)
+        animated_modals(exe, root, env)
         drag_scrollbar(exe, root, env, 200, 52, 165, 3)  # flush with the sidebar
         drag_scrollbar(exe, root, env, 58, 24, 57, 6)  # compact sidebar above chat
 

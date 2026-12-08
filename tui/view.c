@@ -79,7 +79,9 @@ static void gap(GPtrArray *rows) {
 }
 static void hit(UI *u, int x, int y, int w, Page page, int turn) {
     // Before a dialog is painted, the chat underneath is still drawn in full.
-    if (u->page != CHAT && !(page == u->page && (page == THEMES || page == SESSIONS))) {
+    if (u->page != CHAT &&
+        !(page == u->page && (page == THEMES || page == SESSIONS || page == CONNECT ||
+                              page == MODELS || page == EFFORT))) {
         return;
     }
     Hit h = {x, y, w, turn, page};
@@ -865,13 +867,17 @@ static void modal(UI *u, gint64 now) {
     label(c, x + w - close_width, y + 1, close_width - 1, MUTED, false,
           w < 44 ? "Esc" : "Esc close");
     int vis_shown = MAX(0, cur_h - 4 - legend);
-    if (u->page == CONNECT && cur_h >= 12) {
+    int content_bottom = y + cur_h - 2;
+    if (u->page == CONNECT) {
         static const char *const labels[3] = {
             "Base URL (e.g. https://api.openai.com/v1)",
             "API Key (saved locally with 0600 permissions; optional for local servers)",
             "Model ID (leave blank to browse /v1/models after saving)"};
         for (int f = 0; f < 3; f++) {
             int fy = y + 3 + f * 3;
+            if (fy + 1 >= content_bottom) {
+                break;
+            }
             bool active = u->connect_focus == f;
             hit(u, x + 2, fy + 1, w - 4, CONNECT, f);
             label(c, x + 3, fy, body, active ? ACCENT : MUTED, active, labels[f]);
@@ -888,33 +894,37 @@ static void modal(UI *u, gint64 now) {
                       *disp ? disp : "(empty)");
             }
         }
-    } else if (u->page == MODELS && cur_h >= 7) {
-        rect(c, x + 3, y + 2, body, 1, RAISED);
-        label(c, x + 4, y + 2, 1, ACCENT, true, "›");
-        if (u->model_filter->len) {
-            editor_line(u, x + 6, y + 2, body - 4, u->model_filter->str, u->model_filter_cursor,
-                        now);
-        } else {
-            label(c, x + 6, y + 2, body - 4, MUTED, false, "Filter models or type custom model ID…");
+    } else if (u->page == MODELS) {
+        if (y + 2 < content_bottom) {
+            rect(c, x + 3, y + 2, body, 1, RAISED);
+            label(c, x + 4, y + 2, 1, ACCENT, true, "›");
+            if (u->model_filter->len) {
+                editor_line(u, x + 6, y + 2, body - 4, u->model_filter->str,
+                            u->model_filter_cursor, now);
+            } else {
+                label(c, x + 6, y + 2, body - 4, MUTED, false,
+                      "Filter models or type custom model ID…");
+            }
         }
         int status_y = y + 3;
-        if (u->model_fetch) {
-            static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-            g_autofree char *loading = g_strdup_printf(
-                "%s Fetching %s/models…",
-                sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0],
-                u->config->base_url);
-            label(c, x + 3, status_y, body, ACCENT, false, loading);
-        } else if (u->model_fetch_error) {
-            label(c, x + 3, status_y, body, REMOVED, false, u->model_fetch_error);
-        } else {
-            int total = u->filtered_models ? (int)u->filtered_models->len : 0;
-            g_autofree char *st = g_strdup_printf("%d model%s available", total,
-                                                  total == 1 ? "" : "s");
-            label(c, x + 3, status_y, body, MUTED, false, st);
+        if (status_y < content_bottom) {
+            if (u->model_fetch) {
+                static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+                g_autofree char *loading = g_strdup_printf(
+                    "%s Fetching %s/models…",
+                    sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0], u->config->base_url);
+                label(c, x + 3, status_y, body, ACCENT, false, loading);
+            } else if (u->model_fetch_error) {
+                label(c, x + 3, status_y, body, REMOVED, false, u->model_fetch_error);
+            } else {
+                int total = u->filtered_models ? (int)u->filtered_models->len : 0;
+                g_autofree char *st =
+                    g_strdup_printf("%d model%s available", total, total == 1 ? "" : "s");
+                label(c, x + 3, status_y, body, MUTED, false, st);
+            }
         }
         int list_y = y + 4;
-        int list_h = MAX(0, cur_h - 6);
+        int list_h = MAX(0, content_bottom - list_y);
         int total = u->filtered_models ? (int)u->filtered_models->len : 0;
         if (total == 0 && list_h > 0) {
             g_autofree char *custom =
@@ -942,48 +952,52 @@ static void modal(UI *u, gint64 now) {
                 }
             }
         }
-    } else if (u->pending_delete && cur_h >= 6) {
-        g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
-        label(c, x + 3, y + 3, body, REMOVED, true, prompt);
-        label(c, x + 3, y + 4, body, TEXT, false, "Its saved turns will be erased.");
+    } else if (u->pending_delete) {
+        if (cur_h >= 6) {
+            g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
+            label(c, x + 3, y + 3, body, REMOVED, true, prompt);
+            label(c, x + 3, y + 4, body, TEXT, false, "Its saved turns will be erased.");
+        }
         hint = "Y delete   Esc cancel";
-    } else if (picker && vis_shown > 0) {
-        bool hex = w >= 46;
-        int slot = hex ? 13 : w >= 36 ? 11 : 5;
-        int bg_x = x + w - 2 - 2 * slot, accent_x = bg_x + slot;
-        if (legend && cur_h >= 5) {
-            label(c, x + 4, y + 2, bg_x - x - 5, MUTED, true, "Theme");
-            label(c, bg_x, y + 2, slot, MUTED, true, slot >= 10 ? "Background" : "BG");
-            label(c, accent_x, y + 2, slot, MUTED, true, slot >= 6 ? "Accent" : "ACC");
-        }
-        int first = MAX(0, u->picked - shown + 1);
-        for (int i = first; i < MIN(count, first + MIN(shown, vis_shown)); i++) {
-            int line = y + 2 + legend + i - first;
-            bool selected = i == u->picked;
-            if (selected) {
-                rect(c, x + 1, line, w - 2, 1, RAISED);
+    } else if (picker) {
+        if (vis_shown > 0) {
+            bool hex = w >= 46;
+            int slot = hex ? 13 : w >= 36 ? 11 : 5;
+            int bg_x = x + w - 2 - 2 * slot, accent_x = bg_x + slot;
+            if (legend && cur_h >= 5) {
+                label(c, x + 4, y + 2, bg_x - x - 5, MUTED, true, "Theme");
+                label(c, bg_x, y + 2, slot, MUTED, true, slot >= 10 ? "Background" : "BG");
+                label(c, accent_x, y + 2, slot, MUTED, true, slot >= 6 ? "Accent" : "ACC");
             }
-            hit(u, x + 1, line, w - 2, u->page, i);
-            label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
-            if (u->page == THEMES) {
-                label(c, x + 4, line, bg_x - x - 5, TEXT, selected, themes[i].name);
-                swatch(c, bg_x, line, themes[i].rgb[INK], hex);
-                swatch(c, accent_x, line, themes[i].rgb[ACCENT], hex);
-            } else if (u->page == EFFORT) {
-                bool active = u->config && u->config->effort &&
-                              g_str_equal(u->config->effort, effort_items[i].id);
-                label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
-                      effort_items[i].id);
-                label(c, x + 13, line, MAX(0, body - 10), MUTED, false, effort_items[i].desc);
-            } else {
-                SessionInfo *s = u->sessions->pdata[i];
-                g_autofree char *text = g_strdup_printf(
-                    "#%03d %s %s", s->id, s->id == u->session->id ? "◆" : "·",
-                    s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
-                label(c, x + 4, line, body - 1, TEXT, selected, text);
+            int first = MAX(0, u->picked - shown + 1);
+            for (int i = first; i < MIN(count, first + MIN(shown, vis_shown)); i++) {
+                int line = y + 2 + legend + i - first;
+                bool selected = i == u->picked;
+                if (selected) {
+                    rect(c, x + 1, line, w - 2, 1, RAISED);
+                }
+                hit(u, x + 1, line, w - 2, u->page, i);
+                label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
+                if (u->page == THEMES) {
+                    label(c, x + 4, line, bg_x - x - 5, TEXT, selected, themes[i].name);
+                    swatch(c, bg_x, line, themes[i].rgb[INK], hex);
+                    swatch(c, accent_x, line, themes[i].rgb[ACCENT], hex);
+                } else if (u->page == EFFORT) {
+                    bool active = u->config && u->config->effort &&
+                                  g_str_equal(u->config->effort, effort_items[i].id);
+                    label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
+                          effort_items[i].id);
+                    label(c, x + 13, line, MAX(0, body - 10), MUTED, false, effort_items[i].desc);
+                } else {
+                    SessionInfo *s = u->sessions->pdata[i];
+                    g_autofree char *text = g_strdup_printf(
+                        "#%03d %s %s", s->id, s->id == u->session->id ? "◆" : "·",
+                        s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
+                    label(c, x + 4, line, body - 1, TEXT, selected, text);
+                }
             }
         }
-    } else if (!picker && vis_shown > 0) {
+    } else if (u->rows && vis_shown > 0) {
         timeline(u, u->rows, x + 3, y + 2, body, MIN(shown, vis_shown), false);
     }
     if (cur_h >= 4) {
