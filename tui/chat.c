@@ -112,12 +112,10 @@ bool toggle_activity(UI *u, int turn, int screen_y) {
         if (e->details) {
             g_clear_pointer(&e->details, g_ptr_array_unref);
             e->loaded_through = 0;
-        } else if (!u->work) {
+        } else {
             load_details(u, e);
             u->reveal_turn = e->turn;
             u->reveal_start = g_get_monotonic_time();
-        } else {
-            return false;
         }
         u->anchor_turn = e->turn;
         u->anchor_y = screen_y;

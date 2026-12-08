@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
     bool motion = getenv("COLOSSEUM_REDUCED_MOTION") == NULL;
     Finish finish = COMPLETE;
     bool verbose = false, print_prompt = false, compact_between = false;
-    int thoughts_opt = -1, status_opt = -1, say_opt = -1;
+    int thoughts_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
     g_autoptr(GPtrArray) prompts = g_ptr_array_new();
 
     enum {
@@ -194,6 +194,8 @@ int main(int argc, char **argv) {
         OPT_WITH_THOUGHTS,
         OPT_NO_STATUS,
         OPT_NO_SAY,
+        OPT_NO_AUTO_TITLE,
+        OPT_AUTO_TITLE,
         OPT_PRINT_PROMPT,
         OPT_BASE_URL,
         OPT_API_KEY,
@@ -225,6 +227,8 @@ int main(int argc, char **argv) {
         {"with-thoughts", 0, NULL, OPT_WITH_THOUGHTS},
         {"no-status", 0, NULL, OPT_NO_STATUS},
         {"no-say", 0, NULL, OPT_NO_SAY},
+        {"no-auto-title", 0, NULL, OPT_NO_AUTO_TITLE},
+        {"auto-title", 0, NULL, OPT_AUTO_TITLE},
         {"print-prompt", 0, NULL, OPT_PRINT_PROMPT},
         {NULL, 0, NULL, 0}};
     int opt;
@@ -299,12 +303,18 @@ int main(int argc, char **argv) {
         case OPT_NO_SAY:
             say_opt = 0;
             break;
+        case OPT_NO_AUTO_TITLE:
+            auto_title_opt = 0;
+            break;
+        case OPT_AUTO_TITLE:
+            auto_title_opt = 1;
+            break;
         case OPT_PRINT_PROMPT:
             print_prompt = true;
             break;
         case 'h':
             puts("Colosseum (colo) 1.0 · composable AI coding agent harness\n"
-                 "colo [--root DIR] [--memory] [--no-motion]\n"
+                 "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title]\n"
                  "     [--base-url URL] [--api-key KEY] [--model ID] [--effort off|low|medium|high]\n"
                  "colo --prompt TEXT [--prompt TEXT ...] [--compact-between] [--verbose]\n"
                  "colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n"
@@ -343,6 +353,11 @@ int main(int argc, char **argv) {
         cfg->thoughts_protocol = true;
     } else if (thoughts_opt == THOUGHTS_OFF) {
         cfg->thoughts_protocol = false;
+    }
+    if (auto_title_opt == 0) {
+        cfg->auto_title = false;
+    } else if (auto_title_opt == 1) {
+        cfg->auto_title = true;
     }
 
     char perr[256] = {0};

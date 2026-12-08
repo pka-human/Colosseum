@@ -41,6 +41,18 @@ typedef struct {
     ColoConfig *config;
     ProtocolProfile *profile;
     ToolContext *tools;
+    GMutex hash_lock;          // guards shared read_hashes across main agent + subagents
+    GMutex swarm_lock;         // guards subagents, timers, async_events
+    GMutex undo_lock;          // guards per-turn copy-on-write undo backups
+    GHashTable *undo_seen;     // abs_path -> already backed up in current_user_turn
+    int current_user_turn;
+    int undo_seq;
+    GCond async_cond;          // signaled when subagent reports or timer wakes
+    GHashTable *subagents;     // name -> SubAgent*
+    GPtrArray *timers;         // AgentTimer*
+    GPtrArray *async_events;   // char* formatted §from / §wake / §bgexit messages
+    int review_rounds;         // role=review launches in current user turn (max 3)
+    int review_plateau_streak; // consecutive review rounds with better=0 (after round 1)
     GPtrArray *history;        // LlmMessage* (append-only inside an epoch)
     GPtrArray *user_requests;  // char* (for §handover section A)
     GPtrArray *recent_actions; // char* (for §handover section E)
@@ -57,6 +69,9 @@ void agent_free(Agent *a);
 
 // Reset conversation context (e.g. after /new or /sessions switch).
 void agent_reset(Agent *a);
+
+// Rebuild conversation context cleanly from SQLite after /undo.
+void agent_rebuild_from_session(Agent *a);
 
 // Request cooperative cancellation from another thread (e.g. Esc in TUI).
 void agent_cancel(Agent *a);
@@ -76,5 +91,13 @@ AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *
 // new epoch). Writes human-readable summary into *summary_out if non-NULL.
 bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char **summary_out);
 
-// Build a clean default runtime profile for colo (only real implemented tools enabled).
+// Ask the configured model for a concise 2-6 word session title (returns NULL on failure/cancel).
+char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,
+                           volatile gint *cancel_flag);
+
+// Execute a swarm/async command (&sub, &submsg, &subfree, &timer, &wait) directly (for tests/runtime).
+char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallbacks *cb,
+                                 const char **kind);
+
+// Build a clean default runtime profile for colo (all implemented spec tools enabled).
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg);

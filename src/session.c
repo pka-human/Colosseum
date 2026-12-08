@@ -1,4 +1,5 @@
 #include "arena.h"
+#include "snapshot.h"
 #include "tools.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -61,6 +62,7 @@ bool session_resume(Session *s, int id) {
 }
 bool session_open(Session *s, const char *root, const char *database) {
     *s = (Session){.root = -1};
+    g_mutex_init(&s->lock);
     s->path = realpath(root, NULL);
     if (!s->path || (s->root = open(s->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
         return fail(s, g_strerror(errno));
@@ -83,6 +85,11 @@ bool session_open(Session *s, const char *root, const char *database) {
             s,
             "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
             "CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);"
+            "CREATE TABLE IF NOT EXISTS session_meta(sid INTEGER PRIMARY KEY REFERENCES sessions "
+            "ON DELETE CASCADE, title TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS undo_files(id INTEGER PRIMARY KEY, sid INTEGER NOT NULL "
+            "REFERENCES sessions ON DELETE CASCADE, user_turn INTEGER NOT NULL, abs_path TEXT NOT "
+            "NULL, existed INTEGER NOT NULL, backup_path TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY,sid INTEGER NOT NULL "
             "REFERENCES sessions,role TEXT NOT NULL,raw BLOB NOT NULL,finish TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,turn INTEGER NOT NULL "
@@ -124,6 +131,7 @@ void session_close(Session *s) {
         close(s->root);
     }
     free(s->path);
+    g_mutex_clear(&s->lock);
 }
 static int start_turn(Session *s, const char *role, const char *raw, size_t len,
                       const char *finish) {
@@ -230,23 +238,245 @@ static bool record_status_time(Session *s, int status, gint64 started, gint64 en
     sqlite3_bind_int64(q, 2, MAX(1, end - started));
     return done(s, q);
 }
+bool session_rename_id(Session *s, int sid, const char *title) {
+    if (!title || !*title || strlen(title) > 200 || !g_utf8_validate(title, -1, NULL)) {
+        return fail(s, "Expected a non-empty UTF-8 title (up to 200 bytes)");
+    }
+    g_autofree char *clean = g_strstrip(g_strdup(title));
+    if (!*clean) {
+        return fail(s, "Expected a non-empty title");
+    }
+    clean[strcspn(clean, "\r\n")] = 0;
+    g_mutex_lock(&s->lock);
+    bool ok = false;
+    if (sql(s, "BEGIN IMMEDIATE")) {
+        sqlite3_stmt *q = prepare(
+            s, "INSERT INTO session_meta(sid,title) VALUES(?1,?2) "
+               "ON CONFLICT(sid) DO UPDATE SET title=excluded.title");
+        if (q) {
+            sqlite3_bind_int(q, 1, sid);
+            sqlite3_bind_text(q, 2, clean, -1, SQLITE_STATIC);
+            ok = done(s, q);
+        }
+        ok = finish_turn(s, ok);
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+bool session_rename(Session *s, const char *title) {
+    return session_rename_id(s, s->id, title);
+}
+bool session_has_custom_title(Session *s, int sid) {
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(s, "SELECT 1 FROM session_meta WHERE sid=? LIMIT 1");
+    bool found = false;
+    if (q) {
+        sqlite3_bind_int(q, 1, sid);
+        found = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return found;
+}
+bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, bool existed,
+                              const char *backup_path) {
+    if (user_turn <= 0 || !abs_path || !*abs_path) {
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    bool ok = false;
+    if (sql(s, "BEGIN IMMEDIATE")) {
+        sqlite3_stmt *q = prepare(
+            s, "INSERT INTO undo_files(sid,user_turn,abs_path,existed,backup_path) "
+               "SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS("
+               "SELECT 1 FROM undo_files WHERE sid=?1 AND user_turn=?2 AND abs_path=?3)");
+        if (q) {
+            sqlite3_bind_int(q, 1, s->id);
+            sqlite3_bind_int(q, 2, user_turn);
+            sqlite3_bind_text(q, 3, abs_path, -1, SQLITE_STATIC);
+            sqlite3_bind_int(q, 4, existed ? 1 : 0);
+            sqlite3_bind_text(q, 5, backup_path ? backup_path : "", -1, SQLITE_STATIC);
+            ok = done(s, q);
+        }
+        ok = finish_turn(s, ok);
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
+                       int *turns_removed_out) {
+    if (prompt_out) {
+        *prompt_out = NULL;
+    }
+    if (undo_entries_out) {
+        *undo_entries_out = NULL;
+    }
+    if (turns_removed_out) {
+        *turns_removed_out = 0;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(
+        s, "SELECT id, raw FROM turns WHERE sid=? AND role='user' ORDER BY id DESC LIMIT 1");
+    int target_turn = 0;
+    g_autofree char *prompt = NULL;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            target_turn = sqlite3_column_int(q, 0);
+            const void *blob = sqlite3_column_blob(q, 1);
+            int blen = sqlite3_column_bytes(q, 1);
+            prompt = blob && blen > 0 ? g_strndup((const char *)blob, (size_t)blen) : g_strdup("");
+        }
+        sqlite3_finalize(q);
+    }
+    if (!target_turn) {
+        q = prepare(s, "SELECT id FROM turns WHERE sid=? ORDER BY id DESC LIMIT 1");
+        if (q) {
+            sqlite3_bind_int(q, 1, s->id);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                target_turn = sqlite3_column_int(q, 0);
+            }
+            sqlite3_finalize(q);
+        }
+    }
+    if (!target_turn) {
+        g_mutex_unlock(&s->lock);
+        return fail(s, "Nothing to undo in this session.");
+    }
+
+    GPtrArray *entries = g_ptr_array_new_with_free_func(undo_entry_free);
+    q = prepare(s, "SELECT abs_path, existed, backup_path FROM undo_files "
+                   "WHERE sid=? AND user_turn>=? ORDER BY id ASC");
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        sqlite3_bind_int(q, 2, target_turn);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *ap = (const char *)sqlite3_column_text(q, 0);
+            bool ex = sqlite3_column_int(q, 1) != 0;
+            const char *bp = (const char *)sqlite3_column_text(q, 2);
+            g_ptr_array_add(entries, undo_entry_new(ap, ex, (bp && *bp) ? bp : NULL));
+        }
+        sqlite3_finalize(q);
+    }
+
+    int removed = 0;
+    q = prepare(s, "SELECT count(*) FROM turns WHERE sid=? AND id>=?");
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        sqlite3_bind_int(q, 2, target_turn);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            removed = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+    }
+
+    bool ok = sql(s, "BEGIN IMMEDIATE");
+    if (ok) {
+        sqlite3_stmt *d1 = prepare(
+            s, "DELETE FROM events WHERE turn IN (SELECT id FROM turns WHERE sid=? AND id>=?)");
+        if (d1) {
+            sqlite3_bind_int(d1, 1, s->id);
+            sqlite3_bind_int(d1, 2, target_turn);
+            ok = done(s, d1);
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        sqlite3_stmt *d2 = prepare(s, "DELETE FROM turns WHERE sid=? AND id>=?");
+        if (d2) {
+            sqlite3_bind_int(d2, 1, s->id);
+            sqlite3_bind_int(d2, 2, target_turn);
+            ok = done(s, d2);
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        sqlite3_stmt *d3 = prepare(s, "DELETE FROM undo_files WHERE sid=? AND user_turn>=?");
+        if (d3) {
+            sqlite3_bind_int(d3, 1, s->id);
+            sqlite3_bind_int(d3, 2, target_turn);
+            ok = done(s, d3);
+        } else {
+            ok = false;
+        }
+    }
+    ok = finish_turn(s, ok);
+    if (ok) {
+        q = prepare(s, "SELECT coalesce(max(id), 0) FROM turns WHERE sid=?");
+        if (q) {
+            sqlite3_bind_int(q, 1, s->id);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                s->last_turn = sqlite3_column_int(q, 0);
+            }
+            sqlite3_finalize(q);
+        }
+        if (prompt_out) {
+            *prompt_out = g_steal_pointer(&prompt);
+        }
+        if (undo_entries_out) {
+            *undo_entries_out = g_steal_pointer(&entries);
+        } else {
+            g_ptr_array_unref(entries);
+        }
+        if (turns_removed_out) {
+            *turns_removed_out = removed;
+        }
+    } else {
+        g_ptr_array_unref(entries);
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+char *session_export_markdown(Session *s) {
+    g_autofree char *title = session_title(s);
+    g_autoptr(GPtrArray) evs = session_events(s, 10000);
+    GString *md = g_string_new(NULL);
+    g_string_append_printf(md, "# %s\n\n_Session #%03d · Workspace `%s`_\n\n", title, s->id,
+                           s->path ? s->path : ".");
+    for (guint i = 0; i < evs->len; i++) {
+        Event *e = evs->pdata[i];
+        if (!strcmp(e->kind, "user")) {
+            g_string_append_printf(md, "## User\n\n%s\n\n", e->body);
+        } else if (!strcmp(e->kind, "say")) {
+            g_string_append_printf(md, "## Assistant\n\n%s\n\n", e->body);
+        } else if (!strcmp(e->kind, "status")) {
+            g_string_append_printf(md, "> _%s_\n\n", e->body);
+        } else if (!strcmp(e->kind, "out") || !strcmp(e->kind, "err")) {
+            g_string_append_printf(md, "```text\n§%s %s\n```\n\n", e->kind, e->body);
+        } else if (!strcmp(e->kind, "compact")) {
+            g_string_append_printf(md, "---\n_%s_\n---\n\n", e->body);
+        }
+    }
+    return g_string_free(md, false);
+}
 bool session_note(Session *s, const char *text) {
     size_t len = strlen(text);
     if (len > MESSAGE_LIMIT || !g_utf8_validate(text, len, NULL)) {
         return fail(s, "Expected UTF-8 text, up to 256 KiB");
     }
+    g_mutex_lock(&s->lock);
     if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
         return false;
     }
     int turn = start_turn(s, "user", text, len, "complete");
-    return finish_turn(s, turn && event(s, turn, "user", text) &&
-                              record_time(s, turn, g_get_real_time(), 0));
+    bool ok = finish_turn(s, turn && event(s, turn, "user", text) &&
+                                 record_time(s, turn, g_get_real_time(), 0));
+    if (ok) {
+        s->last_turn = turn;
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
 }
 bool session_compact_note(Session *s, const char *summary) {
     if (!summary || !*summary) {
         return false;
     }
+    g_mutex_lock(&s->lock);
     if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
         return false;
     }
     int turn = start_turn(s, "system", summary, strlen(summary), "complete");
@@ -255,6 +485,7 @@ bool session_compact_note(Session *s, const char *summary) {
     if (ok) {
         s->last_turn = turn;
     }
+    g_mutex_unlock(&s->lock);
     return ok;
 }
 static bool answer_question(Session *s, int question, const char *answer) {
@@ -377,14 +608,17 @@ void tool_event_free(gpointer data) {
     g_free(te);
 }
 bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Finish finish,
-                               const char *reasoning, GPtrArray *tool_events, bool *accepted) {
-    gint64 started = g_get_real_time(), clock = g_get_monotonic_time();
-    gint64 status_start = clock;
+                               const char *reasoning, GPtrArray *tool_events, gint64 elapsed_us,
+                               bool *accepted) {
+    gint64 real_elapsed = MAX(1, elapsed_us);
+    gint64 started = g_get_real_time() - real_elapsed;
     int status_id = 0;
     if (accepted) {
         *accepted = false;
     }
+    g_mutex_lock(&s->lock);
     if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
         return false;
     }
     int turn = start_turn(s, "assistant", raw, b ? b->kept_bytes : strlen(raw), finish_name(finish));
@@ -410,11 +644,6 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
                     ok = answer_question(s, (int)sqlite3_last_insert_rowid(s->db), answer);
                 }
             } else if (g_str_equal(block->name, "status")) {
-                if (status_id) {
-                    gint64 now = g_get_monotonic_time();
-                    ok = record_status_time(s, status_id, status_start, now);
-                    status_start = now;
-                }
                 ok = ok && event(s, turn, "status", block->argument);
                 status_id = (int)sqlite3_last_insert_rowid(s->db);
             } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "plan") ||
@@ -436,17 +665,17 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
     if (ok && b && b->partial) {
         ok = event(s, turn, "partial", b->partial);
     }
-    gint64 end = g_get_monotonic_time();
     if (ok && status_id) {
-        ok = record_status_time(s, status_id, status_start, end);
+        ok = record_status_time(s, status_id, 0, real_elapsed);
     }
-    ok = finish_turn(s, ok && record_time(s, turn, started, MAX(1, end - clock)));
+    ok = finish_turn(s, ok && record_time(s, turn, started, real_elapsed));
     if (accepted) {
         *accepted = ok && (!b || !b->issue) && !failed;
     }
     if (ok) {
         s->last_turn = turn;
     }
+    g_mutex_unlock(&s->lock);
     return ok;
 }
 static void free_event(gpointer data) {
@@ -481,10 +710,14 @@ static GPtrArray *collect(Session *s, const char *query, int id, int limit) {
     return events;
 }
 GPtrArray *session_events(Session *s, int limit) {
-    return collect(s,
-                   "SELECT * FROM (SELECT e.id,e.turn,e.kind,e.body FROM events e JOIN turns t ON "
-                   "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
-                   s->id, limit);
+    g_mutex_lock(&s->lock);
+    GPtrArray *out = collect(
+        s,
+        "SELECT * FROM (SELECT e.id,e.turn,e.kind,e.body FROM events e JOIN turns t ON "
+        "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
+        s->id, limit);
+    g_mutex_unlock(&s->lock);
+    return out;
 }
 GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
     const char *q =
@@ -504,7 +737,10 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
               "('thoughts','reasoning','plan','todo') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id";
-    return collect(s, q, s->id, turn_limit);
+    g_mutex_lock(&s->lock);
+    GPtrArray *out = collect(s, q, s->id, turn_limit);
+    g_mutex_unlock(&s->lock);
+    return out;
 }
 GPtrArray *session_chat(Session *s, int turn_limit) {
     return session_chat_ex(s, turn_limit, false);
@@ -553,23 +789,59 @@ char *activity_summary(GPtrArray *events, guint first, guint end, bool group_too
     }
     return g_string_free(s, false);
 }
+static bool is_known_header_line(const char *line) {
+    if (!line) {
+        return false;
+    }
+    if (g_str_has_prefix(line, "§")) {
+        return true;
+    }
+    if (*line != '&') {
+        return false;
+    }
+    size_t n = strcspn(line + 1, " \t\r\n");
+    if (!n || n >= 24) {
+        return false;
+    }
+    char name[24];
+    memcpy(name, line + 1, n);
+    name[n] = '\0';
+    static const char *const cmds[] = {
+        "thoughts", "status", "plan",  "todo",   "say",     "ask",    "end",    "read",
+        "write",    "edit",   "patch", "find",   "grep",    "mv",     "rm",     "bash",
+        "bg",       "bglog",  "bgkill","timer",  "wait",    "web",    "fetch",  "look",
+        "digest",   "skill",  "sub",   "submsg", "subfree", "report", "handover"};
+    for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
+        if (!strcmp(name, cmds[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool command_takes_body(const char *cname) {
+    static const char *const body_cmds[] = {"write",  "edit",   "patch", "grep",   "bash",
+                                            "bg",     "fetch",  "digest","sub",    "submsg"};
+    for (size_t i = 0; i < G_N_ELEMENTS(body_cmds); i++) {
+        if (!strcmp(cname, body_cmds[i])) {
+            return true;
+        }
+    }
+    return false;
+}
 static bool is_action_event(const Event *e, char *cmd_name, size_t cmd_len) {
     if (strcmp(e->kind, "out") && strcmp(e->kind, "err")) {
         return false;
     }
-    const char *sp = strchr(e->body, ' ');
-    if (!sp || sp == e->body) {
-        return false;
-    }
-    size_t n = (size_t)(sp - e->body);
-    if (n >= cmd_len) {
+    size_t n = strcspn(e->body, " :\n");
+    if (!n || n >= cmd_len) {
         return false;
     }
     memcpy(cmd_name, e->body, n);
     cmd_name[n] = '\0';
-    static const char *const actions[] = {"read",  "write", "edit", "patch", "find",  "grep",
-                                          "mv",    "rm",    "bash", "bg",    "bglog", "bgkill",
-                                          "look",  "fetch", "skill"};
+    static const char *const actions[] = {
+        "read",  "write",  "edit",   "patch", "find",   "grep",    "mv",    "rm",
+        "bash",  "bg",     "bglog",  "bgkill","timer",  "wait",    "web",   "fetch",
+        "look",  "digest", "skill",  "sub",   "submsg", "subfree"};
     for (size_t i = 0; i < G_N_ELEMENTS(actions); i++) {
         if (!strcmp(cmd_name, actions[i])) {
             return true;
@@ -577,12 +849,14 @@ static bool is_action_event(const Event *e, char *cmd_name, size_t cmd_len) {
     }
     return false;
 }
-// Pair executed actions with their literal command lines, including ranges and quoting.
-// Existing journals contain both halves; inspecting a turn never runs it again.
+// Pair executed actions with their literal command lines AND block bodies (&write, &edit, &bash,
+// &sub, etc.). Existing journals contain both halves; inspecting a turn never runs it again.
 GPtrArray *session_activity(Session *s, int turn) {
+    g_mutex_lock(&s->lock);
     GPtrArray *details = g_ptr_array_new_with_free_func(free_event);
     sqlite3_stmt *q = prepare(s, "SELECT raw FROM turns WHERE sid=? AND id=?");
     if (!q) {
+        g_mutex_unlock(&s->lock);
         return details;
     }
     sqlite3_bind_int(q, 1, s->id);
@@ -610,10 +884,23 @@ GPtrArray *session_activity(Session *s, int turn) {
                     }
                     if (g_str_has_prefix(p, prefix) &&
                         (p[plen] == '\0' || p[plen] == ' ' || p[plen] == '\t' || p[plen] == '\r')) {
+                        GString *full = g_string_new(g_strchomp(p));
+                        if (command_takes_body(cname)) {
+                            while (*line && !is_known_header_line(*line)) {
+                                char *bl = g_strchomp(*line++);
+                                if (full->len < 64 * 1024) {
+                                    g_string_append_c(full, '\n');
+                                    g_string_append(full, bl);
+                                }
+                            }
+                            while (full->len > 0 && full->str[full->len - 1] == '\n') {
+                                g_string_truncate(full, full->len - 1);
+                            }
+                        }
                         Event *cmd = g_new0(Event, 1);
                         cmd->turn = turn;
                         cmd->kind = g_strdup("command");
-                        cmd->body = g_strdup(g_strchomp(p));
+                        cmd->body = g_string_free(full, false);
                         g_ptr_array_add(details, cmd);
                         break;
                     }
@@ -624,13 +911,19 @@ GPtrArray *session_activity(Session *s, int turn) {
         g_ptr_array_set_free_func(saved, NULL);
     }
     sqlite3_finalize(q);
+    g_mutex_unlock(&s->lock);
     return details;
 }
 GPtrArray *session_turn_events(Session *s) {
-    return collect(s, "SELECT id,turn,kind,body FROM events WHERE turn=? ORDER BY id LIMIT ?",
-                   s->last_turn, -1);
+    g_mutex_lock(&s->lock);
+    GPtrArray *out =
+        collect(s, "SELECT id,turn,kind,body FROM events WHERE turn=? ORDER BY id LIMIT ?",
+                s->last_turn, -1);
+    g_mutex_unlock(&s->lock);
+    return out;
 }
 char *session_latest(Session *s, const char *kind) {
+    g_mutex_lock(&s->lock);
     sqlite3_stmt *q = prepare(s, "SELECT body FROM events e JOIN turns t ON t.id=e.turn WHERE "
                                  "sid=? AND kind=? ORDER BY e.id DESC LIMIT 1");
     char *result = NULL;
@@ -642,6 +935,7 @@ char *session_latest(Session *s, const char *kind) {
         }
         sqlite3_finalize(q);
     }
+    g_mutex_unlock(&s->lock);
     return result ? result : g_strdup("");
 }
 static void free_info(gpointer data) {
@@ -650,9 +944,11 @@ static void free_info(gpointer data) {
     g_free(info);
 }
 #define CHAT_TITLE                                                                                 \
+    "coalesce((SELECT m.title FROM session_meta m WHERE m.sid=s.id),"                              \
     "(SELECT substr(e.body,1,100) FROM turns t2 JOIN events e ON e.turn=t2.id "                    \
-    "WHERE t2.sid=s.id AND e.kind IN ('user','say') ORDER BY t2.id,e.id LIMIT 1)"
+    "WHERE t2.sid=s.id AND e.kind IN ('user','say') ORDER BY t2.id,e.id LIMIT 1))"
 char *session_title(Session *s) {
+    g_mutex_lock(&s->lock);
     sqlite3_stmt *q = prepare(s, "SELECT " CHAT_TITLE " FROM sessions s WHERE s.id=?");
     char *title = NULL;
     if (q) {
@@ -662,12 +958,14 @@ char *session_title(Session *s) {
         }
         sqlite3_finalize(q);
     }
+    g_mutex_unlock(&s->lock);
     if (title) {
         title[strcspn(title, "\r\n")] = 0;
     }
     return title ? title : g_strdup("New conversation");
 }
 GPtrArray *session_list(Session *s) {
+    g_mutex_lock(&s->lock);
     GPtrArray *out = g_ptr_array_new_with_free_func(free_info);
     sqlite3_stmt *q =
         prepare(s, "SELECT s.id,count(t.id)," CHAT_TITLE " FROM sessions s LEFT JOIN turns t ON "
@@ -680,5 +978,6 @@ GPtrArray *session_list(Session *s) {
         g_ptr_array_add(out, info);
     }
     sqlite3_finalize(q);
+    g_mutex_unlock(&s->lock);
     return out;
 }

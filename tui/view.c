@@ -4,10 +4,15 @@
 
 typedef struct {
     const char *mark;
+    char mark_buf[24];
     int color, ink, indent, turn;
     bool live;
-    bool user, bold;
+    bool user, bold, selectable;
     int option;
+    int cmd_id;    // non-zero for individually expandable commands or thinking blocks
+    int img_slot;  // 1-based index into u->chat_image_paths for expanded &look thumbnails
+    int img_row;   // 0..img_total-1 row offset inside thumbnail
+    int img_total; // total reserved cell rows for this thumbnail
 } Style;
 typedef struct {
     Style style;
@@ -58,8 +63,9 @@ static void wrap_spans(GPtrArray *rows, const char *s, int width, Style style,
         if (*p && *p != '\n' && space && space > s) {
             p = space;
         }
-        row(rows, style, s, p - s, colors ? colors + (s - start) : NULL);
+        row(rows, style, s, (size_t)(p - s), colors ? colors + (s - start) : NULL);
         style.mark = NULL;
+        style.mark_buf[0] = '\0';
         style.live = false;
         s = p + (*p == '\n' || *p == ' ');
         if (style.user && *p == '\n' && !*s) {
@@ -77,45 +83,67 @@ static void formatted(GPtrArray *rows, const char *s, int width, Style style, bo
 static void gap(GPtrArray *rows) {
     row(rows, (Style){0}, "", 0, NULL);
 }
-static void hit(UI *u, int x, int y, int w, Page page, int turn) {
-    // Before a dialog is painted, the chat underneath is still drawn in full.
-    if (u->page != CHAT &&
-        !(page == u->page && (page == THEMES || page == SESSIONS || page == CONNECT ||
-                              page == MODELS || page == EFFORT))) {
+static bool hovered(const UI *u, int x, int y, int w) {
+    return u->hover_y == y && u->hover_x >= x && u->hover_x < x + w && !u->selected.pressed;
+}
+static void add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const char *cmd,
+                    bool hover_bg, bool modal_hit) {
+    if (w <= 0 || y < 0 || y >= u->canvas.h) {
         return;
     }
-    Hit h = {x, y, w, turn, page};
+    if (!modal_hit && u->page != CHAT) {
+        return;
+    }
+    Hit h = {.x = x, .y = y, .w = w, .arg = arg, .action = action, .cmd = cmd};
     g_array_append_val(u->hits, h);
     int matches[32];
-    if (u->hover_y == y && u->hover_x >= x && u->hover_x < x + w && !u->selected.pressed &&
-        (u->page != CHAT || (!u->notice && !palette(u, matches)))) {
+    bool popup_open = u->page == CHAT && (u->notice || palette(u, matches) > 0 ||
+                                          (u->mention_matches && u->mention_matches->len > 0));
+    if (hover_bg && hovered(u, x, y, w) && (modal_hit || !popup_open)) {
         rect(&u->canvas, x, y, w, 1, BORDER);
     }
 }
-static void paint_row(UI *u, Row *r, int x, int y, int w) {
+static void add_select_line(UI *u, int y, int x_start, int x_end, bool is_modal) {
+    if (!u->select_lines || x_start > x_end) {
+        return;
+    }
+    if (!is_modal && u->page != CHAT) {
+        return;
+    }
+    SelectLine sl = {.y = y, .x_start = x_start, .x_end = x_end};
+    g_array_append_val(u->select_lines, sl);
+}
+static void paint_row(UI *u, Row *r, int x, int y, int w, bool is_modal) {
     Style s = r->style;
     if (s.user) {
         const int *rgb = themes[u->canvas.theme].rgb;
-        rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[INK], rgb[TEXT], .09));
+        rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[INK], rgb[TEXT], .08));
         label(&u->canvas, x, y, 1, ACCENT, true, "▌");
     }
     if (s.option) {
-        hit(u, x, y, w, ASK, s.option - 1);
+        add_hit(u, x, y, w, HIT_ASK, s.option - 1, NULL, true, false);
     }
     if (s.turn) {
-        hit(u, x, y, w, ACTIVITY, s.turn);
+        add_hit(u, x, y, w, HIT_ACTIVITY, s.turn, NULL, true, false);
+    }
+    if (s.cmd_id) {
+        add_hit(u, x, y, w, HIT_CMD_TOGGLE, s.cmd_id, NULL, true, false);
+    }
+    if (s.selectable && r->len > 0 && w > s.indent) {
+        add_select_line(u, y, x + s.indent, x + w - 1, is_modal);
     }
     if (s.live && u->work) {
         static const char *const spinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         s.mark = spinner[u->motion ? (g_get_monotonic_time() / 80000) % G_N_ELEMENTS(spinner) : 0];
         s.ink = ACCENT;
     }
-    if (s.mark) {
+    const char *mark = s.mark_buf[0] ? s.mark_buf : s.mark;
+    if (mark) {
         if (s.option && s.option == u->option + 1) {
             rect(&u->canvas, x, y, 2, 1, ACCENT);
             s.ink = INK;
         }
-        label(&u->canvas, x, y, s.indent, s.ink, true, s.mark);
+        label(&u->canvas, x, y, s.indent, s.ink, !s.mark_buf[0], mark);
     }
     if (!r->rich) {
         label(&u->canvas, x + s.indent, y, w - s.indent, s.color, s.bold, r->text);
@@ -138,7 +166,7 @@ static void paint_row(UI *u, Row *r, int x, int y, int w) {
         i = j;
     }
 }
-static void todo_rows(UI *u, GPtrArray *rows, int width) {
+static void todo_rows(UI *u, GPtrArray *rows, int width, bool selectable) {
     if (!*u->todo) {
         wrap(rows, "No tasks yet.", width, (Style){.color = MUTED});
         return;
@@ -149,7 +177,8 @@ static void todo_rows(UI *u, GPtrArray *rows, int width) {
             continue;
         }
         char state = (*p)[1];
-        Style style = {.indent = 3, .color = TEXT, .ink = MUTED, .mark = "☐"};
+        Style style = {
+            .indent = 3, .color = TEXT, .ink = MUTED, .mark = "☐", .selectable = selectable};
         if (state == '~') {
             style.mark = "▣";
             style.ink = ACCENT;
@@ -162,13 +191,16 @@ static void todo_rows(UI *u, GPtrArray *rows, int width) {
         wrap(rows, *p + 4, width, style);
     }
 }
-static void activity_rows(GPtrArray *details, GPtrArray *rows, int width);
+static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width);
 static char *duration(gint64 us) {
     if (us < 1000) {
         return g_strdup("<1ms");
     }
     if (us < G_USEC_PER_SEC) {
         return g_strdup_printf("%" G_GINT64_FORMAT "ms", us / 1000);
+    }
+    if (us < 10 * G_USEC_PER_SEC) {
+        return g_strdup_printf("%.1fs", us / (double)G_USEC_PER_SEC);
     }
     return g_strdup_printf("%" G_GINT64_FORMAT "s", us / G_USEC_PER_SEC);
 }
@@ -189,15 +221,16 @@ static void status_row(UI *u, GPtrArray *rows, const ChatEntry *e, int width, bo
                  .ink = e->turn ? ACCENT : MUTED,
                  .indent = 3,
                  .turn = e->turn,
-                 .live = live});
+                 .live = live,
+                 .selectable = false});
     if (e->details) {
         guint start = rows->len;
         for (guint i = 0; i < e->details->len; i++) {
-            activity_rows(e->details->pdata[i], rows, width);
+            activity_rows(u, e->details->pdata[i], rows, width);
         }
-        if (u->motion && e->turn == u->reveal_turn && now - u->reveal_start < 260000) {
-            double p = CLAMP((now - u->reveal_start) / 260000., 0., 1.);
-            g_ptr_array_set_size(rows, start + ceil((rows->len - start) * p * (2 - p)));
+        if (u->motion && e->turn == u->reveal_turn && now - u->reveal_start < 220000) {
+            double p = CLAMP((now - u->reveal_start) / 220000., 0., 1.);
+            g_ptr_array_set_size(rows, start + (guint)ceil((rows->len - start) * p * (2 - p)));
             u->animating = true;
         }
     }
@@ -209,59 +242,107 @@ static char *question_title(const Event *e) {
     }
     return title;
 }
+static char *utf8_safe_prefix(const char *s, size_t max_bytes) {
+    if (!s) {
+        return g_strdup("");
+    }
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return g_strdup(s);
+    }
+    const char *p = s;
+    const char *end = s + max_bytes;
+    while (*p && p < end) {
+        const char *next = g_utf8_next_char(p);
+        if (next > end) {
+            break;
+        }
+        p = next;
+    }
+    return g_strndup(s, (size_t)(p - s));
+}
 static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
     for (guint i = 0; i < u->entries->len; i++) {
         ChatEntry *entry = &g_array_index(u->entries, ChatEntry, i);
         const Event *e = entry->message;
         if (e) {
             if (!strcmp(e->kind, "user")) {
-                wrap(rows, e->body, width, (Style){.color = TEXT, .indent = 3, .user = true});
+                wrap(rows, e->body, width,
+                     (Style){.color = TEXT, .indent = 3, .user = true, .selectable = true});
             } else if (!strcmp(e->kind, "compact")) {
                 wrap(rows, e->body, width,
                      (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
             } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "thoughts")) {
                 const char *heading = !strcmp(e->kind, "reasoning") ? "Thinking" : "Thoughts";
-                wrap(rows, heading, width,
-                     (Style){.mark = "◇", .color = MUTED, .ink = MUTED, .indent = 3, .bold = true});
-                g_autofree char *preview = g_strndup(e->body, 1200);
-                wrap(rows, preview, width, (Style){.color = MUTED, .indent = 5});
-            } else if (!strcmp(e->kind, "say")) {
-                const char *end = e->body + strlen(e->body);
-                bool streaming = false;
-                if (u->motion && u->say_turn == e->turn && u->say_start) {
-                    const char *p = e->body;
-                    int tokens = 1 + (int)(MAX(0, now - u->say_start) / 34000);
-                    while (*p && tokens-- > 0) {
-                        while (*p && g_ascii_isspace(*p)) {
-                            p++;
-                        }
-                        while (*p && !g_ascii_isspace(*p)) {
-                            p++;
-                        }
-                    }
-                    end = p;
-                    streaming = *end != 0;
+                size_t blen = strlen(e->body);
+                bool long_body = blen > 420;
+                int th_key = 0x40000000 | (e->id & 0x3fffffff);
+                bool open = !long_body ||
+                            (u->expanded_cmds &&
+                             g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(th_key)));
+                if (long_body) {
+                    glong chars = g_utf8_strlen(e->body, -1);
+                    g_autofree char *hdr = g_strdup_printf(
+                        "%s (%ld chars · click to %s)", heading, chars, open ? "fold" : "expand");
+                    wrap(rows, hdr, width,
+                         (Style){.mark = open ? "▾" : "▸",
+                                 .color = MUTED,
+                                 .ink = ACCENT,
+                                 .indent = 3,
+                                 .bold = true,
+                                 .cmd_id = th_key});
+                } else {
+                    wrap(rows, heading, width,
+                         (Style){.mark = "◇",
+                                 .color = MUTED,
+                                 .ink = MUTED,
+                                 .indent = 3,
+                                 .bold = true});
                 }
-                g_autofree char *visible = streaming
-                                               ? g_strdup_printf("%.*s▍", (int)(end - e->body), e->body)
-                                               : g_strndup(e->body, (size_t)(end - e->body));
-                formatted(rows, visible, width,
-                          (Style){.mark = "●", .color = TEXT, .ink = streaming ? ACCENT : MUTED, .indent = 3},
-                          true);
-                if (streaming) {
+                if (open) {
+                    wrap(rows, e->body, width,
+                         (Style){.color = MUTED, .indent = 5, .selectable = true});
+                } else {
+                    g_autofree char *cut = utf8_safe_prefix(e->body, 360);
+                    g_autofree char *preview = g_strconcat(cut, "…", NULL);
+                    wrap(rows, preview, width,
+                         (Style){.color = MUTED, .indent = 5, .selectable = true});
+                }
+            } else if (!strcmp(e->kind, "say")) {
+                // Clean, crisp Markdown rendering (no choppy typewriter replay!).
+                bool fading = u->motion && u->fade_turn == e->turn && u->fade_start &&
+                              now - u->fade_start < 160000;
+                if (fading) {
                     u->animating = true;
-                } else if (e->cycle_us) {
+                }
+                formatted(rows, e->body, width,
+                          (Style){.mark = "●",
+                                  .color = fading ? MUTED : TEXT,
+                                  .ink = fading ? ACCENT : MUTED,
+                                  .indent = 3,
+                                  .selectable = true},
+                          true);
+                if (e->cycle_us) {
                     g_autofree char *time = duration(e->cycle_us);
                     g_autofree char *footer = g_strconcat("Cycle · ", time, NULL);
-                    wrap(rows, footer, width, (Style){.indent = 3, .color = MUTED});
+                    wrap(rows, footer, width,
+                         (Style){.indent = 3, .color = MUTED, .selectable = false});
                 }
             } else if (!strcmp(e->kind, "ask")) {
                 if (e->answer) {
                     g_autofree char *question = question_title(e);
                     wrap(rows, question, width,
-                         (Style){.mark = "?", .ink = MUTED, .color = MUTED, .indent = 3});
+                         (Style){.mark = "?",
+                                 .ink = MUTED,
+                                 .color = MUTED,
+                                 .indent = 3,
+                                 .selectable = true});
                     wrap(rows, e->answer, width,
-                         (Style){.mark = "↳", .ink = ACCENT, .color = TEXT, .indent = 3});
+                         (Style){.mark = "↳",
+                                 .ink = ACCENT,
+                                 .color = TEXT,
+                                 .indent = 3,
+                                 .selectable = true});
                 } else {
                     wrap(rows, "Asked a question", width,
                          (Style){.mark = "→", .ink = MUTED, .color = MUTED, .indent = 3});
@@ -271,7 +352,11 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                 g_autofree char *partial =
                     g_strdup_printf("%s  (incomplete)", body ? body + 1 : e->body);
                 wrap(rows, partial, width,
-                     (Style){.mark = "◌", .color = MUTED, .ink = ACCENT, .indent = 3});
+                     (Style){.mark = "◌",
+                             .color = MUTED,
+                             .ink = ACCENT,
+                             .indent = 3,
+                             .selectable = true});
             }
         } else {
             status_row(u, rows, entry, width, i + 1 == u->entries->len && !u->work, now);
@@ -283,9 +368,11 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
             wrap(rows, "Thinking", width,
                  (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
             size_t rlen = strlen(u->live_reasoning);
-            const char *tail = rlen > 600 ? g_utf8_find_next_char(u->live_reasoning + rlen - 600, NULL)
-                                          : u->live_reasoning;
-            wrap(rows, tail ? tail : u->live_reasoning, width, (Style){.color = MUTED, .indent = 5});
+            const char *tail =
+                rlen > 600 ? g_utf8_find_next_char(u->live_reasoning + rlen - 600, NULL)
+                           : u->live_reasoning;
+            wrap(rows, tail ? tail : u->live_reasoning, width,
+                 (Style){.color = MUTED, .indent = 5, .selectable = true});
             gap(rows);
         }
         if (u->status && *u->status) {
@@ -293,10 +380,13 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
             gap(rows);
         }
         if (u->live_say && *u->live_say) {
-            g_autofree char *live = g_strdup_printf("%s▍", u->live_say);
-            formatted(rows, live, width,
-                      (Style){.mark = "●", .color = TEXT, .ink = ACCENT, .indent = 3}, true);
-            u->animating = true;
+            formatted(rows, u->live_say, width,
+                      (Style){.mark = "●",
+                              .color = TEXT,
+                              .ink = ACCENT,
+                              .indent = 3,
+                              .selectable = true},
+                      true);
         }
     }
 }
@@ -323,48 +413,209 @@ static void patch_rows(GPtrArray *rows, const char *body, int width, bool number
             }
         }
         if (*line) {
-            wrap(rows, line, width, (Style){.color = diff_color(line), .indent = 2});
+            wrap(rows, line, width,
+                 (Style){.color = diff_color(line), .indent = 2, .selectable = true});
         } else {
             gap(rows);
         }
     }
 }
-static void activity_rows(GPtrArray *details, GPtrArray *rows, int width) {
+static int count_lines_in(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    int n = 1;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n') {
+            n++;
+        }
+    }
+    return n;
+}
+static void formatted_numbered(GPtrArray *rows, const char *s, int width) {
+    g_autoptr(RichText) rich = rich_text(s, false);
+    char *buf = rich->text->str;
+    size_t total_bytes = rich->text->len;
+    size_t eff_bytes =
+        (total_bytes > 0 && buf[total_bytes - 1] == '\n') ? total_bytes - 1 : total_bytes;
+    int total_ln = 1;
+    for (size_t i = 0; i < eff_bytes; i++) {
+        if (buf[i] == '\n') {
+            total_ln++;
+        }
+    }
+    int digits = total_ln >= 1000 ? 4 : (total_ln >= 100 ? 3 : 2);
+    size_t pos = 0;
+    for (int ln = 1; ln <= total_ln; ln++) {
+        size_t end = pos;
+        while (end < eff_bytes && buf[end] != '\n') {
+            end++;
+        }
+        Style st = {.ink = MUTED, .indent = digits + 3, .selectable = true};
+        g_snprintf(st.mark_buf, sizeof st.mark_buf, "   %*d │", digits, ln);
+        if (end == pos) {
+            row(rows, st, "", 0, NULL);
+        } else {
+            char saved = buf[end];
+            buf[end] = '\0';
+            wrap_spans(rows, buf + pos, width, st, rich->styles->data + pos);
+            buf[end] = saved;
+        }
+        pos = (end < eff_bytes) ? end + 1 : eff_bytes;
+    }
+}
+static char *resolve_look_path(const UI *u, const char *raw) {
+    if (!raw || !*raw) {
+        return NULL;
+    }
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = g_get_home_dir();
+        return (home && *home) ? g_strconcat(home, raw + 1, NULL) : g_strdup(raw);
+    }
+    if (raw[0] == '/') {
+        return g_strdup(raw);
+    }
+    return g_build_filename(u->session->path, raw, NULL);
+}
+static GPtrArray *extract_look_targets(const char *args) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    if (!args || !*args) {
+        return out;
+    }
+    g_autoptr(GPtrArray) toks = tools_tokenize(args);
+    for (guint i = 0; i < toks->len; i++) {
+        const char *tok = toks->pdata[i];
+        if (!*tok || g_str_has_prefix(tok, "detail=") || g_str_has_prefix(tok, "http://") ||
+            g_str_has_prefix(tok, "https://")) {
+            continue;
+        }
+        g_ptr_array_add(out, g_strdup(tok));
+    }
+    return out;
+}
+static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width) {
     guint first = rows->len;
     width -= 3;
+    int cmd_idx = 0;
     for (guint i = 0; i < details->len; i++) {
         Event *e = details->pdata[i];
         if (!strcmp(e->kind, "command")) {
+            cmd_idx++;
             if (i) {
                 gap(rows);
             }
             const char *body = strchr(e->body, '\n');
             g_autofree char *head =
                 g_strndup(e->body, body ? (size_t)(body - e->body) : strlen(e->body));
-            wrap(rows, head, width,
-                 (Style){.mark = "   ›", .color = TEXT, .ink = ACCENT, .indent = 2});
-            if (body) {
-                formatted(rows, body + 1, width, (Style){.indent = 2}, false);
+            int cmd_key = (e->turn << 10) | (cmd_idx & 0x3ff);
+            bool toggled = u->expanded_cmds &&
+                           g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(cmd_key));
+            if (g_str_has_prefix(head, "&look ")) {
+                g_autoptr(GPtrArray) imgs = extract_look_targets(head + 6);
+                if (imgs->len > 0) {
+                    bool open = toggled; // &look image previews start folded; click to view/evict
+                    g_autofree char *hdr = g_strdup_printf(
+                        "%s  (%u image%s · click to %s)", head, imgs->len,
+                        imgs->len == 1 ? "" : "s", open ? "hide" : "preview");
+                    wrap(rows, hdr, width,
+                         (Style){.mark = open ? "   ▾" : "   ▸",
+                                 .color = TEXT,
+                                 .ink = ACCENT,
+                                 .indent = 2,
+                                 .cmd_id = cmd_key,
+                                 .selectable = false});
+                    if (open) {
+                        for (guint im = 0; im < imgs->len; im++) {
+                            const char *target = imgs->pdata[im];
+                            g_autofree char *abs = resolve_look_path(u, target);
+                            if (abs && g_file_test(abs, G_FILE_TEST_IS_REGULAR) &&
+                                u->chat_image_paths) {
+                                g_ptr_array_add(u->chat_image_paths, g_strdup(target));
+                                int slot = (int)u->chat_image_paths->len;
+                                const int img_rows = 12;
+                                for (int r = 0; r < img_rows; r++) {
+                                    row(rows,
+                                        (Style){.indent = 2,
+                                                .selectable = false,
+                                                .img_slot = slot,
+                                                .img_row = r,
+                                                .img_total = img_rows},
+                                        "", 0, NULL);
+                                }
+                                g_autofree char *base = g_path_get_basename(target);
+                                g_autofree char *cap =
+                                    g_strdup_printf("%s  (click &look header to hide)", base);
+                                wrap(rows, cap, width,
+                                     (Style){.color = MUTED, .indent = 2, .selectable = false});
+                            } else {
+                                g_autofree char *miss =
+                                    g_strdup_printf("(image file not on disk: %s)", target);
+                                wrap(rows, miss, width,
+                                     (Style){.color = MUTED, .indent = 2, .selectable = false});
+                            }
+                        }
+                        if (body && body[1]) {
+                            wrap(rows, body + 1, width,
+                                 (Style){.color = MUTED, .indent = 2, .selectable = true});
+                        }
+                    }
+                    continue;
+                }
+            }
+            if (body && body[1]) {
+                int blines = count_lines_in(body + 1);
+                bool is_file_write =
+                    g_str_has_prefix(head, "&write") || g_str_has_prefix(head, "&append");
+                // &write and long blocks (>12 lines) start folded with click-to-expand;
+                // short blocks (<=12 lines, e.g. &bash/&edit) start expanded and can fold.
+                bool default_open = !is_file_write && blines <= 12;
+                bool open = toggled ? !default_open : default_open;
+                g_autofree char *hdr = g_strdup_printf(
+                    "%s  (%d line%s%s)", head, blines, blines == 1 ? "" : "s",
+                    open ? "" : " · click to expand");
+                wrap(rows, hdr, width,
+                     (Style){.mark = open ? "   ▾" : "   ▸",
+                             .color = TEXT,
+                             .ink = ACCENT,
+                             .indent = 2,
+                             .cmd_id = cmd_key,
+                             .selectable = false});
+                if (open) {
+                    if (is_file_write) {
+                        formatted_numbered(rows, body + 1, width);
+                    } else {
+                        formatted(rows, body + 1, width, (Style){.indent = 2, .selectable = true},
+                                  false);
+                    }
+                }
+            } else {
+                wrap(rows, head, width,
+                     (Style){.mark = "   ›",
+                             .color = TEXT,
+                             .ink = ACCENT,
+                             .indent = 2,
+                             .selectable = true});
             }
         } else if (!strcmp(e->kind, "out")) {
             const char *nl = strchr(e->body, '\n');
             g_autofree char *header =
                 g_strndup(e->body, nl ? (size_t)(nl - e->body) : strlen(e->body));
-            wrap(rows, header, width, (Style){.color = MUTED, .indent = 2});
+            wrap(rows, header, width, (Style){.color = MUTED, .indent = 2, .selectable = true});
             if (nl && (strstr(header, ".diff lines=") || strstr(header, ".patch lines="))) {
                 patch_rows(rows, nl + 1, width, true);
             } else if (nl) {
                 if (g_str_has_prefix(header, "read ")) {
-                    formatted(rows, nl + 1, width, (Style){.indent = 2}, false);
+                    formatted(rows, nl + 1, width, (Style){.indent = 2, .selectable = true}, false);
                 } else {
-                    wrap(rows, nl + 1, width, (Style){.color = TEXT, .indent = 2});
+                    wrap(rows, nl + 1, width,
+                         (Style){.color = TEXT, .indent = 2, .selectable = true});
                 }
             }
         } else if (!strcmp(e->kind, "diff")) {
             patch_rows(rows, e->body, width, false);
         } else {
             g_autofree char *message = g_strdup_printf("%s: %s", e->kind, e->body);
-            wrap(rows, message, width, (Style){.color = REMOVED, .indent = 2});
+            wrap(rows, message, width, (Style){.color = REMOVED, .indent = 2, .selectable = true});
         }
     }
     for (guint i = first; i < rows->len; i++) {
@@ -393,12 +644,54 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
     *scroll = CLAMP(*scroll, 0, max);
     int first = chat ? max - *scroll : *scroll;
     for (int i = 0; i < h && first + i < (int)rows->len; i++) {
-        paint_row(u, rows->pdata[first + i], x, y + i, w);
+        Row *r = rows->pdata[first + i];
+        if (chat && u->page == CHAT && r->style.img_slot > 0 && u->chat_image_paths &&
+            r->style.img_slot <= (int)u->chat_image_paths->len) {
+            int ix = x + r->style.indent;
+            int iw = MIN(MAX(4, w - r->style.indent - 2), 52);
+            rect(&u->canvas, ix, y + i, iw, 1, PANEL);
+            const char *path = u->chat_image_paths->pdata[r->style.img_slot - 1];
+            ImageCacheEntry *ce =
+                u->image_cache ? g_hash_table_lookup(u->image_cache, path) : NULL;
+            if (ce && ce->failed) {
+                if (r->style.img_row == 0) {
+                    label(&u->canvas, ix + 1, y + i, MAX(1, iw - 2), MUTED, false,
+                          "Could not preview image");
+                }
+                continue;
+            }
+            bool merged = false;
+            if (u->visible_images->len > 0) {
+                VisibleImage *prev =
+                    &g_array_index(u->visible_images, VisibleImage, u->visible_images->len - 1);
+                if (g_str_equal(prev->path, path) && prev->y + prev->h == y + i &&
+                    prev->vis_bot + 1 == r->style.img_row) {
+                    prev->h++;
+                    prev->vis_bot = r->style.img_row;
+                    merged = true;
+                }
+            }
+            if (!merged) {
+                VisibleImage vi = {
+                    .path = g_strdup(path),
+                    .x = ix,
+                    .y = y + i,
+                    .w = iw,
+                    .h = 1,
+                    .vis_top = r->style.img_row,
+                    .vis_bot = r->style.img_row,
+                    .total_rows = r->style.img_total,
+                };
+                g_array_append_val(u->visible_images, vi);
+            }
+        } else {
+            paint_row(u, r, x, y + i, w, !chat);
+        }
     }
     if (max) {
         int thumb = MAX(1, h * h / (int)rows->len);
         int rail = chat ? (u->side_area.h > 2 ? u->side_area.x - 1 : u->canvas.w - 2) : x + w;
-        int thumb_y = y + (gint64)(h - thumb) * first / max;
+        int thumb_y = y + (int)((gint64)(h - thumb) * first / max);
         if (!chat || u->page == CHAT) {
             u->track = (Area){rail, y, 1, h};
             u->thumb_h = thumb;
@@ -415,26 +708,26 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         const char *cmd;
         const char *desc;
     } hints[] = {
-        {"/connect", "Set OpenAI endpoint, API key & model"},
-        {"/model", "Browse models or enter a custom ID"},
+        {"/providers", "Switch, edit or add OpenAI-compatible providers"},
+        {"/connect", "Add a new provider (OpenAI, OpenRouter, Ollama…)"},
+        {"/model", "Browse live /v1/models or enter a custom ID"},
         {"/effort", "Set reasoning effort (off · low · medium · high)"},
-        {"/compact", "Compact conversation context"},
+        {"/compact", "Compact conversation context into a new epoch"},
         {"/sessions", "Resume or manage workspace sessions"},
         {"/theme", "Preview and select a color theme"},
-        {"/help", "Controls, shortcuts & protocol reference"},
+        {"/help", "Controls, @files, paste & shortcuts"},
     };
-    bool stacked = w < 86;
+    bool stacked = w < 88;
     int left = x + (stacked ? 1 : MAX(2, w / 16));
-    int text_col_w = stacked ? w - 2 : MIN(56, w - 34);
+    int text_col_w = stacked ? w - 2 : MIN(58, w - 34);
     int art_left = stacked ? x : left + text_col_w + 2;
     int art_space = MAX(0, x + w - art_left);
     int artw = MIN(50, art_space), arth = MIN(14, h);
     if (stacked) {
         artw = MIN(40, w);
-        arth = MIN(8, h - 10);
+        arth = MIN(7, h - 11);
     }
     double target = empty && u->page == CHAT && arth >= 4 && artw >= 16 ? 1 : 0;
-    // Cap the first frame after idle: a long pause mustn't skip the exit transition.
     double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
     u->art_last = now;
     if (!u->motion || u->page != CHAT) {
@@ -452,7 +745,7 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         u->art_angle = 0;
     }
     if (u->art_amount > 0) {
-        int art_height = stacked ? MAX(4, h - 10) : h;
+        int art_height = stacked ? MAX(4, h - 11) : h;
         amphitheatre(c, art_left + (art_space - artw) / 2, y + (art_height - arth) / 2, artw, arth,
                      u->art_amount, u->art_angle);
     }
@@ -466,14 +759,16 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     }
     label(c, left, top, text_col_w, ACCENT, true, "Welcome aboard, Captain!");
     bool connected = config_is_connected(u->config);
+    ProviderConfig *prov = config_active_provider(u->config);
     if (top + 1 < y + h) {
         if (connected) {
-            g_autofree char *conn = g_strdup_printf("● %s · effort: %s", u->config->model,
-                                                    u->config->effort);
+            g_autofree char *conn = g_strdup_printf("● %s / %s · effort: %s",
+                                                    prov ? prov->name : "Provider",
+                                                    u->config->model, u->config->effort);
             label(c, left, top + 1, text_col_w, ADDED, false, conn);
         } else {
             label(c, left, top + 1, text_col_w, MUTED, false,
-                  "○ Not connected — run /connect to get started");
+                  "○ Not connected — click /connect below to get started");
         }
     }
     for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
@@ -481,34 +776,63 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         if (row_y >= y + h) {
             break;
         }
-        bool hi = (!connected && i == 0);
-        label(c, left, row_y, 10, hi ? ACCENT : TEXT, hi, hints[i].cmd);
-        label(c, left + 11, row_y, MAX(0, text_col_w - 11), hi ? TEXT : MUTED, false,
+        bool hi = (!connected && i == 1);
+        add_hit(u, left - 1, row_y, MIN(text_col_w + 1, w - (left - x)), HIT_RUN_CMD, 0,
+                hints[i].cmd, true, false);
+        label(c, left, row_y, 11, hi ? ACCENT : TEXT, hi, hints[i].cmd);
+        label(c, left + 12, row_y, MAX(0, text_col_w - 12), hi ? TEXT : MUTED, false,
               hints[i].desc);
+    }
+}
+static void clip_images_above(UI *u, int cutoff_y, int box_x, int box_w) {
+    if (!u->visible_images || !u->visible_images->len) {
+        return;
+    }
+    for (guint i = u->visible_images->len; i > 0; i--) {
+        VisibleImage *vi = &g_array_index(u->visible_images, VisibleImage, i - 1);
+        if (vi->x >= box_x + box_w || vi->x + vi->w <= box_x || vi->y + vi->h <= cutoff_y) {
+            continue;
+        }
+        if (vi->y >= cutoff_y) {
+            g_array_remove_index(u->visible_images, i - 1);
+        } else {
+            int cut = (vi->y + vi->h) - cutoff_y;
+            vi->h -= cut;
+            vi->vis_bot -= cut;
+            if (vi->h <= 0 || vi->vis_bot < vi->vis_top) {
+                g_array_remove_index(u->visible_images, i - 1);
+            }
+        }
     }
 }
 static void overlays(UI *u, int x, int base, int width, gint64 now) {
     Canvas *c = &u->canvas;
-    int list[32], n = palette(u, list), w = MIN(width, 64);
-    if (n) {
+    int list[32], n = palette(u, list);
+    int mn = (!n && u->page == CHAT) ? mention_candidates(u) : 0;
+    int w = MIN(width, 68);
+    if (n || mn) {
+        int total = n ? n : mn;
+        int sel = MIN(n ? u->selection : u->mention_sel, total - 1);
         if (!u->palette_opened) {
             u->palette_opened = now;
         }
-        int shown = MIN(n, MIN(7, base - 4)), sel = MIN(u->selection, n - 1);
-        double p = u->motion ? CLAMP((now - u->palette_opened) / 280000., 0., 1.) : 1.;
+        int shown = MIN(total, MIN(8, base - 4));
+        double p = u->motion ? CLAMP((now - u->palette_opened) / 220000., 0., 1.) : 1.;
         double ease = 1. - pow(1. - p, 3);
-        int height = 1 + lround((shown + 1) * ease), y = base - height;
+        int height = 1 + (int)lround((shown + 1) * ease), y = base - height;
+        clip_images_above(u, y, x, w);
         int start = MAX(0, sel - shown + 1);
         u->command_items = (Area){x, y + 1, w, MIN(shown, height - 1)};
         u->command_first = start;
         rect(c, x, y, w, height, RAISED);
         int accent = themes[c->theme].rgb[ACCENT];
         label_rgb(c, x + 2, y, w - 4, blend(themes[c->theme].rgb[MUTED], accent, ease), true,
-                  "Commands");
-        label(c, x + 13, y, MIN(w - 15, (int)(ease * (w - 15))), BORDER, false,
-              "────────────────────────────────────────────────");
+                  n ? "Commands" : "Workspace files");
+        int rule_x = x + (n ? 12 : 19);
+        int rule_max = MAX(0, x + w - rule_x - 2);
+        label(c, rule_x, y, MIN(rule_max, (int)(ease * rule_max)), BORDER, false,
+              "────────────────────────────────────────────────────────");
         for (int i = 0; i < MIN(shown, height - 1); i++) {
-            const Command *cmd = &commands[list[start + i]];
             bool selected = start + i == sel;
             if (selected) {
                 rect(c, x, y + i + 1, w, 1, BORDER);
@@ -517,41 +841,95 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
                 rect_rgb(c, x, y + i + 1, w, 1, blend(rgb[RAISED], rgb[ACCENT], .12));
             }
             label(c, x + 1, y + i + 1, 1, ACCENT, true, selected ? "›" : " ");
-            label(c, x + 3, y + i + 1, 11, TEXT, selected, cmd->name);
-            label(c, x + 15, y + i + 1, w - 16, MUTED, false, cmd->description);
+            if (n) {
+                const Command *cmd = &commands[list[start + i]];
+                label(c, x + 3, y + i + 1, 12, TEXT, selected, cmd->name);
+                label(c, x + 16, y + i + 1, w - 17, MUTED, false, cmd->description);
+            } else {
+                const char *fpath = u->mention_matches->pdata[start + i];
+                label(c, x + 3, y + i + 1, w - 5, selected ? ACCENT : TEXT, selected, fpath);
+            }
         }
         if (height == shown + 2) {
             label(c, x + 2, base - 1, w - 4, MUTED, false,
-                  w < 44 ? "Tab complete   Enter use"
-                         : "↑↓ select   Tab complete   Enter use   Esc close");
+                  w < 46 ? "Tab complete   Enter use"
+                         : "↑↓ select   Click or Enter use   Tab complete   Esc close");
         }
     } else {
         u->palette_opened = 0;
         if (!u->notice) {
+            u->notice_area = (Area){0};
             return;
         }
         g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
         wrap(lines, u->notice, w - 4, (Style){.color = TEXT});
         int full_h = MIN((int)lines->len, base - 3) + 1;
-        double p = u->motion && u->notice_opened ? CLAMP((now - u->notice_opened) / 180000., 0., 1.) : 1.;
+        double p =
+            u->motion && u->notice_opened ? CLAMP((now - u->notice_opened) / 160000., 0., 1.) : 1.;
         double ease = 1. - pow(1. - p, 3);
         if (p < 1.) {
             u->animating = true;
         }
         int cur_h = MAX(1, (int)lround(full_h * ease)), y = base - cur_h;
+        clip_images_above(u, y, x, w);
+        u->notice_area = (Area){x, y, w, cur_h};
         const int *rgb = themes[c->theme].rgb;
         rect(c, x, y, w, cur_h, RAISED);
         rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
         int shown = MIN((int)lines->len, cur_h - (cur_h == full_h ? 1 : 0));
         for (int i = 0; i < shown; i++) {
-            paint_row(u, lines->pdata[i], x + 2, y + i, w - 4);
+            paint_row(u, lines->pdata[i], x + 2, y + i, w - 4, false);
         }
         if (cur_h == full_h) {
-            label(c, x + 2, base - 1, w - 4, MUTED, false, "Esc close");
+            add_hit(u, x + 2, base - 1, 20, HIT_NOTICE_CLOSE, 0, NULL, false, false);
+            label(c, x + 2, base - 1, w - 4, MUTED, false, "Esc or click to close");
         }
     }
 }
-static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset, gint64 now) {
+static void paint_composer_text(UI *u, int x, int y, int w, const char *s) {
+    Canvas *c = &u->canvas;
+    const int *rgb = themes[c->theme].rgb;
+    int bg_luma = (299 * ((rgb[PANEL] >> 16) & 255) + 587 * ((rgb[PANEL] >> 8) & 255) +
+                   114 * (rgb[PANEL] & 255)) /
+                  1000;
+    int yellow_fg = bg_luma < 128 ? 0xF5C542 : 0xB57614;
+    int yellow_bg = blend(rgb[PANEL], yellow_fg, bg_luma < 128 ? 0.24 : 0.18);
+    int col = 0;
+    const char *p = s;
+    while (*p && col < w) {
+        const char *hit = strstr(p, "[Pasted ");
+        const char *close = hit ? strchr(hit, ']') : NULL;
+        if (!hit || !close) {
+            label(c, x + col, y, w - col, TEXT, false, p);
+            break;
+        }
+        if (hit > p) {
+            g_autofree char *pre = g_strndup(p, (size_t)(hit - p));
+            label(c, x + col, y, w - col, TEXT, false, pre);
+            for (const char *q = pre; *q; q = g_utf8_next_char(q)) {
+                col += cells(g_utf8_get_char(q));
+            }
+            if (col >= w) {
+                break;
+            }
+        }
+        g_autofree char *chip = g_strndup(hit, (size_t)(close - hit + 1));
+        int chip_w = 0;
+        for (const char *q = chip; *q; q = g_utf8_next_char(q)) {
+            chip_w += cells(g_utf8_get_char(q));
+        }
+        int draw_w = MIN(chip_w, w - col);
+        if (draw_w > 0) {
+            rect_rgb(c, x + col, y, draw_w, 1, yellow_bg);
+            label_rgb(c, x + col, y, draw_w, yellow_fg, true, chip);
+        }
+        col += chip_w;
+        p = close + 1;
+    }
+}
+// Clean, calm single-line editor with slim beam cursor (no distracting flashing block!).
+static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset,
+                        bool highlight_pasted) {
     Canvas *c = &u->canvas;
     const char *cursor = s + offset, *start = cursor;
     int before = 0;
@@ -565,27 +943,20 @@ static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset
     }
     const char *end = strchr(cursor, '\n');
     g_autofree char *visible = g_strndup(start, end ? (size_t)(end - start) : strlen(start));
-    label(c, x, y, w, TEXT, false, visible);
-    const int *rgb = themes[c->theme].rgb;
-    int caret_rgb = rgb[ACCENT];
-    if (u->motion) {
-        double idle = (now - u->last_type) / 1000000.;
-        if (idle > 0.35) {
-            double breath = 0.55 + 0.45 * (0.5 + 0.5 * cos((idle - 0.35) * 4.2));
-            caret_rgb = blend(rgb[PANEL], rgb[ACCENT], breath);
-        } else {
-            double burst = 1. - CLAMP(idle / 0.18, 0., 1.);
-            caret_rgb = blend(rgb[ACCENT], rgb[TEXT], 0.35 * burst * burst);
-            u->animating = true;
-        }
+    if (highlight_pasted && strstr(visible, "[Pasted ")) {
+        paint_composer_text(u, x, y, w, visible);
+    } else {
+        label(c, x, y, w, TEXT, false, visible);
     }
-    rect_rgb(c, x + before, y, 1, 1, caret_rgb);
     if (*cursor && *cursor != '\n') {
-        g_autofree char *ch = g_strndup(cursor, g_utf8_next_char(cursor) - cursor);
+        g_autofree char *ch = g_strndup(cursor, (size_t)(g_utf8_next_char(cursor) - cursor));
+        rect(c, x + before, y, 1, 1, ACCENT);
         label(c, x + before, y, 2, INK, true, ch);
+    } else {
+        label(c, x + before, y, 1, ACCENT, false, "▏");
     }
 }
-static int composer(UI *u, int x, int bottom, int w, int max_lines, gint64 now, double dt) {
+static int composer(UI *u, int x, int bottom, int w, int max_lines, double dt) {
     Canvas *c = &u->canvas;
     const char *text = u->input->str, *cursor = text + u->cursor, *first = cursor;
     for (int i = 0; i < max_lines; i++) {
@@ -618,26 +989,27 @@ static int composer(UI *u, int x, int bottom, int w, int max_lines, gint64 now, 
     }
     int box_lines = MAX(1, (int)lround(u->composer_lines));
     int y = bottom - box_lines - 2;
-    const int *rgb = themes[c->theme].rgb;
-    double pulse = u->motion && u->last_type ? 1. - CLAMP((now - u->last_type) / 220000., 0., 1.) : 0.;
-    if (pulse > 0.) {
-        u->animating = true;
-    }
-    int rail_rgb = blend(rgb[ACCENT], rgb[TEXT], 0.42 * pulse * pulse);
+    u->composer_area = (Area){x, y, w, box_lines + 2};
     rect(c, x, y, w, box_lines + 2, PANEL);
-    rect_rgb(c, x, y, 1, box_lines + 2, rail_rgb);
+    rect(c, x, y, 1, box_lines + 2, ACCENT);
     for (int i = 0; i < MIN(lines, box_lines); i++) {
         const char *end = strchr(first, '\n');
         int line = y + 1 + i;
+        add_hit(u, x + 4, line, MAX(1, w - 5), HIT_COMPOSER, (int)(first - text), NULL, false,
+                false);
         if (!u->input->len) {
-            label_rgb(c, x + 2, line, 1, rail_rgb, true, "›");
-            label(c, x + 4, line, w - 6, MUTED, false, "Message or /command");
+            label(c, x + 2, line, 1, ACCENT, true, "›");
+            label(c, x + 4, line, w - 6, MUTED, false, "Message, @file, or /command");
         } else if (first <= cursor && (!end || cursor <= end)) {
-            label_rgb(c, x + 2, line, 1, rail_rgb, true, "›");
-            editor_line(u, x + 4, line, w - 5, first, cursor - first, now);
+            label(c, x + 2, line, 1, ACCENT, true, "›");
+            editor_line(u, x + 4, line, w - 5, first, (size_t)(cursor - first), true);
         } else {
             g_autofree char *part = g_strndup(first, end ? (size_t)(end - first) : strlen(first));
-            label(c, x + 4, line, w - 5, TEXT, false, part);
+            if (strstr(part, "[Pasted ")) {
+                paint_composer_text(u, x + 4, line, w - 5, part);
+            } else {
+                label(c, x + 4, line, w - 5, TEXT, false, part);
+            }
         }
         if (end) {
             first = end + 1;
@@ -645,12 +1017,11 @@ static int composer(UI *u, int x, int bottom, int w, int max_lines, gint64 now, 
     }
     return y;
 }
-// Keep the question in the composer region while the transcript scrolls independently.
 static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
     Canvas *c = &u->canvas;
     static const char *const numbers[] = {"1.", "2.", "3.", "4.", "5.", "6."};
     g_auto(GStrv) lines = g_strsplit(u->question->body, "\n", -1);
-    const int count = g_strv_length(lines) - 1, inner = w - 5;
+    const int count = (int)g_strv_length(lines) - 1, inner = w - 5;
     bool multi = g_str_has_suffix(lines[0], " [multi]");
     g_autofree char *title = question_title(u->question);
     g_autoptr(GPtrArray) heading = g_ptr_array_new_with_free_func(g_free);
@@ -662,10 +1033,10 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
         g_auto(GStrv) parts = custom ? NULL : g_strsplit(lines[i + 1], "|", 2);
         const char *name = custom ? "Type your own answer" : g_strstrip(parts[0]);
         if (custom) {
-            custom_row = choices->len;
+            custom_row = (int)choices->len;
         }
         if (active) {
-            focus = choices->len;
+            focus = (int)choices->len;
         }
         const char *check = !multi ? "" : (u->checked & (1 << i)) ? "[x] " : "[ ] ";
         g_autofree char *label_text =
@@ -682,10 +1053,10 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
                  (Style){.color = MUTED, .indent = multi ? 7 : 3, .option = i + 1});
         }
     }
-    int room = bottom - top - 1; // Leave at least one transcript row even at 28×12.
+    int room = bottom - top - 1;
     bool spacious = room >= 9;
     int head = MIN((int)heading->len, MAX(1, room / 3));
-    int fixed = head + 1 + (spacious ? 3 : 0); // footer, section label and breathing room
+    int fixed = head + 1 + (spacious ? 3 : 0);
     int shown = MIN((int)choices->len, room - fixed);
     int full_height = fixed + shown;
     double reveal = u->motion ? CLAMP((now - u->ask_start) / 200000., 0., 1.) : 1.;
@@ -708,7 +1079,7 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
         }
     }
     for (int i = 0; i < head && line < bottom - 1; i++) {
-        paint_row(u, heading->pdata[i], x + 3, line++, inner);
+        paint_row(u, heading->pdata[i], x + 3, line++, inner, false);
     }
     if (spacious && line < bottom - 1) {
         line++;
@@ -716,25 +1087,24 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
     int first = CLAMP(focus - shown + 1, 0, (int)choices->len - shown);
     for (int i = first; i < first + shown && line < bottom - 1; i++, line++) {
         Row *r = choices->pdata[i];
-        paint_row(u, r, x + 3, line, inner);
+        paint_row(u, r, x + 3, line, inner, false);
         if (i == custom_row && u->editing_answer) {
             int indent = multi ? 7 : 3;
             rect(c, x + 3 + indent, line, inner - indent, 1, PANEL);
             editor_line(u, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor,
-                        now);
+                        false);
         }
     }
     const char *hint = u->editing_answer ? "Enter send   Esc back"
                        : multi           ? "Space mark   Enter send   Esc dismiss"
-                                         : "↑↓ move   Enter select   Esc dismiss";
-    if (w < 41 && !u->editing_answer) {
+                                         : "↑↓ move   Click or Enter select   Esc dismiss";
+    if (w < 46 && !u->editing_answer) {
         hint = multi ? "Space mark · Enter send" : "↑↓ move · Enter select";
     }
     label(c, x + 3, bottom - 1, inner, MUTED, false, hint);
     return y;
 }
 static void swatch(Canvas *c, int x, int y, int rgb, bool hex) {
-    // A dark chip on a dark picker (or white on white) still needs a visible edge.
     int luma = (299 * ((rgb >> 16) & 255) + 587 * ((rgb >> 8) & 255) + 114 * (rgb & 255)) / 1000;
     rect_rgb(c, x, y, 3, 1, blend(rgb, luma < 128 ? 0xffffff : 0x000000, .48));
     label_rgb(c, x + 1, y, 1, rgb, false, "●");
@@ -777,40 +1147,46 @@ static void modal(UI *u, gint64 now) {
         {"medium", "Balanced reasoning depth"},
         {"high", "Deep reasoning for complex tasks"},
     };
-    int w = MIN(u->chat_area.w, u->page == DIFF ? 94 : (u->page == CONNECT || u->page == MODELS ? 78 : 72));
+    static const char *const preset_labels[] = {"OpenAI", "OpenRouter", "TokenHarbor", "DeepSeek",
+                                                "Ollama"};
+    int max_w = u->page == DIFF ? 96 : (u->page == CONNECT || u->page == MODELS || u->page == PROVIDERS ? 82 : 74);
+    int w = MIN(u->chat_area.w, max_w);
     int body = w - 6;
-    bool picker = u->page == SESSIONS || u->page == THEMES || u->page == EFFORT;
+    bool picker = u->page == SESSIONS || u->page == THEMES || u->page == EFFORT ||
+                  u->page == PROVIDERS;
     int count = 0;
     const char *hint = "↑↓ scroll", *title = NULL;
     g_autofree char *heading = NULL;
+
     if (u->page == CONNECT) {
-        count = 9;
-        title = "Connect OpenAI-compatible endpoint";
-        hint = "Tab/↑↓ field   Enter save   Ctrl+1 OpenAI  2 OpenRouter  3 TokenHarbor  4 Ollama";
-        if (w < 74) {
-            hint = "Tab field   Enter save   Ctrl+1-4 presets   Esc cancel";
-        }
+        count = 12;
+        title = u->connect_edit_id ? "Edit provider" : "Add provider";
+        hint = "Tab/↑↓ field   Ctrl+V paste   Enter save   Esc cancel";
     } else if (u->page == MODELS) {
         int nmodels = u->filtered_models ? (int)u->filtered_models->len : 0;
-        count = CLAMP(nmodels, 1, 12) + 3;
-        title = "Select model";
-        hint = "Type to filter or enter custom ID   ↑↓ select   Enter use   Esc close";
-        if (w < 68) {
-            hint = "Type filter/ID   ↑↓ select   Enter use";
-        }
+        count = CLAMP(nmodels, 1, 12) + 4;
+        ProviderConfig *prov = config_active_provider(u->config);
+        heading = g_strdup_printf("Models · %s", prov ? prov->name : "no provider");
+        title = heading;
+        hint = "Type filter or custom ID   Click/Enter pick   Tab switch provider";
+    } else if (u->page == PROVIDERS) {
+        int np = u->config->providers ? (int)u->config->providers->len : 0;
+        count = CLAMP(np + 1, 2, 12);
+        title = "Providers";
+        hint = "Click/Enter use   A add   E edit   M models   D delete";
     } else if (picker) {
         if (u->page == SESSIONS) {
-            count = (int)u->sessions->len;
+            count = u->sessions ? (int)u->sessions->len : 0;
             title = "Workspace sessions";
-            hint = "↑↓ select   Enter open   Del delete";
+            hint = "Click/Enter open   D/Del delete   Esc close";
         } else if (u->page == EFFORT) {
             count = (int)G_N_ELEMENTS(effort_items);
             title = "Reasoning effort";
-            hint = "↑↓ select   Enter save   Esc cancel";
+            hint = "↑↓ or click to select   Enter save   Esc cancel";
         } else {
             count = theme_count;
             title = "Color theme";
-            hint = "↑↓ preview   Enter save";
+            hint = "↑↓/hover preview   Click/Enter save   Esc restore";
         }
     } else {
         if (!u->rows || u->layout_width != body) {
@@ -818,7 +1194,7 @@ static void modal(UI *u, gint64 now) {
             u->rows = g_ptr_array_new_with_free_func(g_free);
             u->layout_width = body;
             if (u->page == TODO) {
-                todo_rows(u, u->rows, body);
+                todo_rows(u, u->rows, body, true);
             }
             if (u->page == DIFF && u->diff.text) {
                 patch_rows(u->rows, u->diff.text, body, false);
@@ -833,13 +1209,13 @@ static void modal(UI *u, gint64 now) {
         }
         title = heading ? heading : "Workspace changes";
     }
-    if (u->pending_delete) {
-        count = 2;
+    if (u->pending_delete || u->pending_delete_provider) {
+        count = 4;
     }
     int room = c->h - u->chat_area.y;
     int legend = u->page == THEMES;
     int shown = CLAMP(count, 1, MAX(1, room - 5 - legend)), h = shown + 5 + legend;
-    double mp = u->motion && u->modal_opened ? CLAMP((now - u->modal_opened) / 210000., 0., 1.) : 1.;
+    double mp = u->motion && u->modal_opened ? CLAMP((now - u->modal_opened) / 190000., 0., 1.) : 1.;
     double ease = 1. - pow(1. - mp, 3);
     if (mp < 1.) {
         u->animating = true;
@@ -847,14 +1223,17 @@ static void modal(UI *u, gint64 now) {
     int cur_h = MAX(3, (int)lround(h * ease));
     int x = u->chat_area.x + (u->chat_area.w - w) / 2;
     int y = u->chat_area.y + (room - cur_h) / 2;
+    u->modal_box = (Area){x, y, w, cur_h};
     u->modal_area = (Area){x + 1, y + 1, w - 2, MAX(1, cur_h - 2)};
     g_array_set_size(u->hits, 0);
+    g_array_set_size(u->select_lines, 0);
+    g_array_set_size(u->visible_images, 0);
     const int *rgb = themes[c->theme].rgb;
     rect(c, x, y, w, cur_h, PANEL);
     rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
     int rule_w = (int)lround((w - 2) * ease);
     if (rule_w > 0) {
-        g_autoptr(GString) rule = g_string_sized_new(3 * rule_w);
+        g_autoptr(GString) rule = g_string_sized_new(3 * (size_t)rule_w);
         for (int i = 0; i < rule_w; i++) {
             g_string_append(rule, "─");
         }
@@ -864,46 +1243,97 @@ static void modal(UI *u, gint64 now) {
     int close_width = w < 44 ? 5 : 11;
     label_rgb(c, x + 3, y + 1, w - close_width - 4, blend(rgb[MUTED], rgb[ACCENT], ease), true,
               title);
+    add_hit(u, x + w - close_width, y + 1, close_width - 1, HIT_MODAL_CLOSE, 0, NULL, true, true);
     label(c, x + w - close_width, y + 1, close_width - 1, MUTED, false,
           w < 44 ? "Esc" : "Esc close");
+
     int vis_shown = MAX(0, cur_h - 4 - legend);
     int content_bottom = y + cur_h - 2;
+
     if (u->page == CONNECT) {
+        // Row 1: clickable quick preset pills (no clutter, no double bars!)
+        int py = y + 2;
+        if (py < content_bottom) {
+            int px = x + 3;
+            label(c, px, py, 8, MUTED, false, "Presets:");
+            px += 9;
+            for (int p = 0; p < (int)G_N_ELEMENTS(preset_labels); p++) {
+                int plen = (int)strlen(preset_labels[p]) + 2;
+                if (px + plen >= x + w - 2) {
+                    break;
+                }
+                bool hov = hovered(u, px, py, plen);
+                rect(c, px, py, plen, 1, hov ? BORDER : RAISED);
+                add_hit(u, px, py, plen, HIT_CONNECT_PRESET, p, NULL, false, true);
+                label(c, px + 1, py, plen - 2, hov ? ACCENT : TEXT, hov, preset_labels[p]);
+                px += plen + 1;
+            }
+        }
         static const char *const labels[3] = {
+            "Provider Name (e.g. TokenHarbor, OpenAI, Local)",
             "Base URL (e.g. https://api.openai.com/v1)",
-            "API Key (saved locally with 0600 permissions; optional for local servers)",
-            "Model ID (leave blank to browse /v1/models after saving)"};
+            "API Key (optional for local servers; Ctrl+V to paste)"};
         for (int f = 0; f < 3; f++) {
-            int fy = y + 3 + f * 3;
+            int fy = y + 4 + f * 3;
             if (fy + 1 >= content_bottom) {
                 break;
             }
             bool active = u->connect_focus == f;
-            hit(u, x + 2, fy + 1, w - 4, CONNECT, f);
             label(c, x + 3, fy, body, active ? ACCENT : MUTED, active, labels[f]);
+            // Clean single input field — subtle › marker + slim beam cursor (no double sticks!).
             rect(c, x + 3, fy + 1, body, 1, active ? RAISED : INK);
+            add_hit(u, x + 3, fy + 1, body, HIT_CONNECT_FIELD, f, NULL, false, true);
+            label(c, x + 3, fy + 1, 2, active ? ACCENT : BORDER, active, active ? "›" : " ");
             if (active) {
-                rect(c, x + 2, fy + 1, 1, 1, ACCENT);
-                editor_line(u, x + 4, fy + 1, body - 2, u->connect_fields[f]->str,
-                            u->connect_cursor[f], now);
+                editor_line(u, x + 5, fy + 1, body - 3, u->connect_fields[f]->str,
+                            u->connect_cursor[f], false);
             } else {
                 g_autofree char *disp =
-                    f == 1 ? mask_api_key(u->connect_fields[1]->str)
+                    f == 2 ? mask_api_key(u->connect_fields[2]->str)
                            : g_strdup(u->connect_fields[f]->str);
-                label(c, x + 4, fy + 1, body - 2, *disp ? TEXT : MUTED, false,
+                label(c, x + 5, fy + 1, body - 3, *disp ? TEXT : MUTED, false,
                       *disp ? disp : "(empty)");
             }
         }
+        // Clickable Save / Cancel buttons row
+        int by = y + 13;
+        if (by < content_bottom) {
+            const char *save_lbl = " Save & pick model ";
+            int sw = (int)strlen(save_lbl);
+            bool shov = hovered(u, x + 3, by, sw);
+            rect(c, x + 3, by, sw, 1, shov ? ADDED : ACCENT);
+            add_hit(u, x + 3, by, sw, HIT_CONNECT_SAVE, 0, NULL, false, true);
+            label(c, x + 3, by, sw, INK, true, save_lbl);
+
+            const char *cancel_lbl = " Cancel ";
+            int cw = (int)strlen(cancel_lbl);
+            int cx = x + 3 + sw + 2;
+            bool chov = hovered(u, cx, by, cw);
+            rect(c, cx, by, cw, 1, chov ? BORDER : RAISED);
+            add_hit(u, cx, by, cw, HIT_MODAL_CLOSE, 0, NULL, false, true);
+            label(c, cx, by, cw, TEXT, false, cancel_lbl);
+        }
     } else if (u->page == MODELS) {
+        // Clickable [Switch provider] pill on top bar
         if (y + 2 < content_bottom) {
-            rect(c, x + 3, y + 2, body, 1, RAISED);
+            const char *sw_lbl = "Switch provider [Tab]";
+            int sw_w = (int)strlen(sw_lbl);
+            int filter_w = MAX(10, body - sw_w - 3);
+            rect(c, x + 3, y + 2, filter_w, 1, RAISED);
             label(c, x + 4, y + 2, 1, ACCENT, true, "›");
             if (u->model_filter->len) {
-                editor_line(u, x + 6, y + 2, body - 4, u->model_filter->str,
-                            u->model_filter_cursor, now);
+                editor_line(u, x + 6, y + 2, filter_w - 4, u->model_filter->str,
+                            u->model_filter_cursor, false);
             } else {
-                label(c, x + 6, y + 2, body - 4, MUTED, false,
-                      "Filter models or type custom model ID…");
+                label(c, x + 6, y + 2, filter_w - 4, MUTED, false,
+                      "Filter models or type custom ID…");
+            }
+            int sx = x + 3 + filter_w + 2;
+            if (sx + sw_w < x + w - 1) {
+                bool shov = hovered(u, sx, y + 2, sw_w);
+                rect(c, sx, y + 2, sw_w, 1, shov ? BORDER : RAISED);
+                add_hit(u, sx, y + 2, sw_w, HIT_MODELS_SWITCH_PROVIDER, 0, NULL, false, true);
+                label(c, sx, y + 2, sw_w, shov ? ACCENT : MUTED, false, sw_lbl);
             }
         }
         int status_y = y + 3;
@@ -942,23 +1372,97 @@ static void modal(UI *u, gint64 now) {
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
-                hit(u, x + 1, line, w - 2, MODELS, i);
+                add_hit(u, x + 1, line, w - 2, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (active ? "★" : " "));
                 const LlmModelInfo *info = find_fetched_model(u, id);
-                int id_w = (info && info->owned_by && w >= 54) ? body - 16 : body - 2;
+                int id_w = (info && info->owned_by && w >= 56) ? body - 16 : body - 2;
                 label(c, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active, id);
-                if (info && info->owned_by && w >= 54) {
+                if (info && info->owned_by && w >= 56) {
                     label(c, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by);
                 }
             }
         }
-    } else if (u->pending_delete) {
-        if (cur_h >= 6) {
-            g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
-            label(c, x + 3, y + 3, body, REMOVED, true, prompt);
-            label(c, x + 3, y + 4, body, TEXT, false, "Its saved turns will be erased.");
+    } else if (u->pending_delete_provider) {
+        if (cur_h >= 7) {
+            g_autofree char *prompt =
+                g_strdup_printf("Delete provider '%s'?", u->pending_delete_provider);
+            label(c, x + 3, y + 2, body, REMOVED, true, prompt);
+            label(c, x + 3, y + 3, body, TEXT, false, "Its saved URL and API key will be removed.");
+            const char *del_lbl = " Delete (Y) ";
+            int dw = (int)strlen(del_lbl);
+            bool dhov = hovered(u, x + 3, y + 5, dw);
+            rect(c, x + 3, y + 5, dw, 1, dhov ? ACCENT : REMOVED);
+            add_hit(u, x + 3, y + 5, dw, HIT_DELETE_CONFIRM, 0, NULL, false, true);
+            label(c, x + 3, y + 5, dw, INK, true, del_lbl);
+            const char *can_lbl = " Cancel (Esc) ";
+            int cw = (int)strlen(can_lbl);
+            int cx = x + 3 + dw + 2;
+            bool chov = hovered(u, cx, y + 5, cw);
+            rect(c, cx, y + 5, cw, 1, chov ? BORDER : RAISED);
+            add_hit(u, cx, y + 5, cw, HIT_MODAL_CLOSE, 0, NULL, false, true);
+            label(c, cx, y + 5, cw, TEXT, false, can_lbl);
         }
-        hint = "Y delete   Esc cancel";
+        hint = "Y or click Delete   Esc cancel";
+    } else if (u->pending_delete) {
+        if (cur_h >= 7) {
+            g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
+            label(c, x + 3, y + 2, body, REMOVED, true, prompt);
+            label(c, x + 3, y + 3, body, TEXT, false, "Its saved turns will be erased.");
+            const char *del_lbl = " Delete (Y) ";
+            int dw = (int)strlen(del_lbl);
+            bool dhov = hovered(u, x + 3, y + 5, dw);
+            rect(c, x + 3, y + 5, dw, 1, dhov ? ACCENT : REMOVED);
+            add_hit(u, x + 3, y + 5, dw, HIT_DELETE_CONFIRM, 0, NULL, false, true);
+            label(c, x + 3, y + 5, dw, INK, true, del_lbl);
+            const char *can_lbl = " Cancel (Esc) ";
+            int cw = (int)strlen(can_lbl);
+            int cx = x + 3 + dw + 2;
+            bool chov = hovered(u, cx, y + 5, cw);
+            rect(c, cx, y + 5, cw, 1, chov ? BORDER : RAISED);
+            add_hit(u, cx, y + 5, cw, HIT_MODAL_CLOSE, 0, NULL, false, true);
+            label(c, cx, y + 5, cw, TEXT, false, can_lbl);
+        }
+        hint = "Y or click Delete   Esc cancel";
+    } else if (u->page == PROVIDERS) {
+        int np = u->config->providers ? (int)u->config->providers->len : 0;
+        int total_rows = np + 1;
+        ProviderConfig *act = config_active_provider(u->config);
+        int list_h = MAX(0, content_bottom - (y + 2));
+        int first = MAX(0, u->picked - MAX(1, list_h) + 1);
+        for (int i = first; i < MIN(total_rows, first + list_h); i++) {
+            int line = y + 2 + i - first;
+            bool selected = i == u->picked;
+            if (selected) {
+                rect(c, x + 1, line, w - 2, 1, RAISED);
+            }
+            if (i < np) {
+                ProviderConfig *p = u->config->providers->pdata[i];
+                bool is_act = (p == act);
+                // Main row click selects provider; inline buttons right-aligned!
+                int btn_zone = w >= 62 ? 22 : 0;
+                add_hit(u, x + 1, line, w - 2 - btn_zone, HIT_MODAL_PICK, i, NULL, !selected, true);
+                label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (is_act ? "★" : " "));
+                int name_w = MIN(15, MAX(8, body / 4));
+                label(c, x + 4, line, name_w, is_act ? ACCENT : TEXT, selected || is_act, p->name);
+                int url_w = MAX(0, body - name_w - btn_zone - 2);
+                if (url_w > 4) {
+                    label(c, x + 5 + name_w, line, url_w, MUTED, false, p->base_url);
+                }
+                if (btn_zone) {
+                    int bx = x + w - 2 - btn_zone;
+                    add_hit(u, bx, line, 8, HIT_PROVIDER_MODELS, i, NULL, true, true);
+                    label(c, bx, line, 8, ACCENT, false, "[Models]");
+                    add_hit(u, bx + 9, line, 6, HIT_PROVIDER_EDIT, i, NULL, true, true);
+                    label(c, bx + 9, line, 6, TEXT, false, "[Edit]");
+                    add_hit(u, bx + 16, line, 5, HIT_PROVIDER_DEL, i, NULL, true, true);
+                    label(c, bx + 16, line, 5, REMOVED, false, "[Del]");
+                }
+            } else {
+                add_hit(u, x + 1, line, w - 2, HIT_PROVIDER_ADD, 0, NULL, !selected, true);
+                label(c, x + 2, line, 1, ADDED, true, "+");
+                label(c, x + 4, line, body - 2, ADDED, selected, "Add new provider");
+            }
+        }
     } else if (picker) {
         if (vis_shown > 0) {
             bool hex = w >= 46;
@@ -976,7 +1480,8 @@ static void modal(UI *u, gint64 now) {
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
-                hit(u, x + 1, line, w - 2, u->page, i);
+                int del_w = (u->page == SESSIONS && w >= 48) ? 6 : 0;
+                add_hit(u, x + 1, line, w - 2 - del_w, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 if (u->page == THEMES) {
                     label(c, x + 4, line, bg_x - x - 5, TEXT, selected, themes[i].name);
@@ -993,7 +1498,12 @@ static void modal(UI *u, gint64 now) {
                     g_autofree char *text = g_strdup_printf(
                         "#%03d %s %s", s->id, s->id == u->session->id ? "◆" : "·",
                         s->title ? s->title : (s->turns ? "Recorded session" : "Empty session"));
-                    label(c, x + 4, line, body - 1, TEXT, selected, text);
+                    label(c, x + 4, line, body - 1 - del_w, TEXT, selected, text);
+                    if (del_w) {
+                        int dx = x + w - 2 - del_w;
+                        add_hit(u, dx, line, 5, HIT_SESSION_DEL, i, NULL, true, true);
+                        label(c, dx, line, 5, REMOVED, false, "[Del]");
+                    }
                 }
             }
         }
@@ -1006,15 +1516,15 @@ static void modal(UI *u, gint64 now) {
 }
 static void decode_title(UI *u, int x, int y, int width, gint64 now) {
     const char *p = u->title;
-    int length = MIN(g_utf8_strlen(p, -1), width);
-    int tick = MAX(0, (now - u->title_start) / 30000);
+    int length = (int)MIN(g_utf8_strlen(p, -1), width);
+    int tick = (int)MAX(0, (now - u->title_start) / 30000);
     int settled = u->motion ? MIN(length, tick) : length;
     if (settled == length) {
         label(&u->canvas, x, y, width, TEXT, true, p);
         return;
     }
     const char *end = g_utf8_offset_to_pointer(p, settled);
-    g_autofree char *prefix = g_strndup(p, end - p);
+    g_autofree char *prefix = g_strndup(p, (size_t)(end - p));
     label(&u->canvas, x, y, width, TEXT, true, prefix);
     int used = 0;
     for (; p < end; p = g_utf8_next_char(p)) {
@@ -1043,13 +1553,17 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
     if (!compact && u->agent && u->agent->stats.total_prompt_tokens > 0) {
         const AgentStats *st = &u->agent->stats;
         int pct = (int)((st->total_cached_tokens * 100) / MAX(1, st->total_prompt_tokens));
-        g_autofree char *meta = g_strdup_printf("E%d · %.1fk tok · %d%% cache", st->epoch,
-                                                st->last_prompt_tokens / 1000.0, pct);
+        g_autofree char *meta =
+            st->epoch > 1
+                ? g_strdup_printf("Epoch %d · %.1fk tok · %d%% cache", st->epoch,
+                                  st->last_prompt_tokens / 1000.0, pct)
+                : g_strdup_printf("%.1fk tok · %d%% cache", st->last_prompt_tokens / 1000.0, pct);
+        add_hit(u, x + inset, title_y + 2, inner, HIT_SHOW_STATUS, 0, NULL, true, false);
         label(c, x + inset, title_y + 2, inner, MUTED, false, meta);
         heading = title_y + 4;
     }
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
-    hit(u, x, heading, compact ? 14 : w, TODO, 0);
+    add_hit(u, x, heading, compact ? 14 : w, HIT_OPEN_PAGE, TODO, NULL, true, false);
     label(c, x + inset, heading, inner, ACCENT, true, progress);
     int first_y = heading + 2, item_x = x + inset, item_w = inner;
     if (compact) {
@@ -1079,12 +1593,12 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
         g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
         u->sidebar_rows = g_ptr_array_new_with_free_func(g_free);
         u->sidebar_width = item_w;
-        todo_rows(u, u->sidebar_rows, item_w);
+        todo_rows(u, u->sidebar_rows, item_w, false);
         u->active_task = 0;
         for (guint i = 0; i < u->sidebar_rows->len; i++) {
             Row *r = u->sidebar_rows->pdata[i];
             if (r->style.mark && r->style.ink == ACCENT) {
-                u->active_task = i;
+                u->active_task = (int)i;
                 break;
             }
         }
@@ -1092,8 +1606,8 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
     int available = MAX(0, y + h - first_y);
     int start = MAX(0, u->active_task - available + 1);
     for (int i = 0; i < available && start + i < (int)u->sidebar_rows->len; i++) {
-        hit(u, item_x, first_y + i, item_w, TODO, 0);
-        paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w);
+        add_hit(u, item_x, first_y + i, item_w, HIT_OPEN_PAGE, TODO, NULL, true, false);
+        paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w, false);
     }
 }
 void view(UI *u, gint64 now) {
@@ -1107,8 +1621,11 @@ void view(UI *u, gint64 now) {
     u->animating = false;
     u->track = (Area){0};
     u->ask_area = (Area){0};
+    u->modal_box = (Area){0};
     u->command_items = (Area){0};
     g_array_set_size(u->hits, 0);
+    g_array_set_size(u->select_lines, 0);
+    g_array_set_size(u->visible_images, 0);
     rect(c, 0, 0, w, h, INK);
     if (w < 28 || h < 12) {
         u->chat_area = u->side_area = u->modal_area = (Area){0};
@@ -1117,23 +1634,52 @@ void view(UI *u, gint64 now) {
     }
     int dx = 1, width = w - 2 * dx;
     label(c, dx, 0, 15, TEXT, true, "◒  Colosseum");
-    g_autofree char *model =
+
+    // Clickable header pills: [Provider/Model]  [effort]  [#002 / Epoch N · #002]
+    ProviderConfig *prov = config_active_provider(u->config);
+    int ep = u->agent ? u->agent->stats.epoch : 1;
+    g_autofree char *sess_lbl =
+        ep > 1 ? g_strdup_printf("Epoch %d · #%03d", ep, u->session->id)
+               : g_strdup_printf("#%03d", u->session->id);
+    g_autofree char *eff_lbl = g_strdup_printf("effort:%s", u->config->effort);
+    g_autofree char *mod_lbl =
         config_is_connected(u->config)
-            ? g_strdup_printf("%s · %s", u->config->model, u->config->effort)
+            ? g_strdup_printf("%s/%s", prov ? prov->name : "", u->config->model)
             : g_strdup("Not connected");
-    int session_width = width >= 70 ? 11 : 0;
-    int model_width = MIN(MAX(14, (int)g_utf8_strlen(model, -1)), MAX(12, width / 2));
-    int model_x = dx + width - session_width - model_width;
+    int right_x = dx + width;
+    if (width >= 68) {
+        int sw = (int)g_utf8_strlen(sess_lbl, -1);
+        right_x -= sw;
+        add_hit(u, right_x, 0, sw, HIT_OPEN_PAGE, SESSIONS, NULL, true, false);
+        label(c, right_x, 0, sw, MUTED, false, sess_lbl);
+        right_x -= 2;
+    }
+    if (width >= 86) {
+        const char *th_lbl = u->config->show_thoughts ? "thoughts:on" : "thoughts:off";
+        int tw = (int)strlen(th_lbl);
+        right_x -= tw;
+        add_hit(u, right_x, 0, tw, HIT_TOGGLE_THOUGHTS, 0, NULL, true, false);
+        label(c, right_x, 0, tw, u->config->show_thoughts ? ACCENT : MUTED, false, th_lbl);
+        right_x -= 2;
+    }
+    if (width >= 54 && config_is_connected(u->config)) {
+        int ew = (int)g_utf8_strlen(eff_lbl, -1);
+        right_x -= ew;
+        add_hit(u, right_x, 0, ew, HIT_OPEN_PAGE, EFFORT, NULL, true, false);
+        label(c, right_x, 0, ew, MUTED, false, eff_lbl);
+        right_x -= 2;
+    }
+    int mw = MIN((int)g_utf8_strlen(mod_lbl, -1), MAX(12, width / 2));
+    int model_x = right_x - mw;
+    add_hit(u, model_x, 0, mw, HIT_OPEN_PAGE, config_is_connected(u->config) ? MODELS : CONNECT,
+            NULL, true, false);
+    label(c, model_x, 0, mw, config_is_connected(u->config) ? ACCENT : MUTED, false, mod_lbl);
+
     if (model_x - dx >= 22) {
         label(c, dx + 14, 0, 1, BORDER, false, "/");
-        label(c, dx + 17, 0, model_x - dx - 18, MUTED, false, u->project);
+        label(c, dx + 17, 0, model_x - dx - 19, MUTED, false, u->project);
     }
-    g_autofree char *id = g_strdup_printf("E%d · #%03d", u->agent ? u->agent->stats.epoch : 1,
-                                          u->session->id);
-    label(c, model_x, 0, model_width, config_is_connected(u->config) ? ACCENT : MUTED, false, model);
-    if (session_width) {
-        label(c, dx + width - 10, 0, 10, MUTED, false, id);
-    }
+
     int top = 2;
     bool empty = !u->events->len && !u->todo_count && !u->work;
     double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
@@ -1149,7 +1695,7 @@ void view(UI *u, gint64 now) {
         u->sidebar_moving = u->sidebar_amount < 1.;
         bool compact = width < 76 || h < 15;
         double t = u->sidebar_amount;
-        int side = (compact ? width : CLAMP(width / 3, 25, 34)) * (t * t * (3 - 2 * t)) + .5;
+        int side = (int)((compact ? width : CLAMP(width / 3, 25, 34)) * (t * t * (3 - 2 * t)) + .5);
         if (side) {
             sidebar(u, dx + width - side, top, side, compact ? 2 : h - top - 1, compact, now);
         }
@@ -1163,28 +1709,80 @@ void view(UI *u, gint64 now) {
     bool asking =
         u->question && u->page == CHAT && !u->work && !u->notice && u->input->str[0] != '/';
     int base = asking ? question_dock(u, dx, top, h - 1, width, now)
-                      : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6), now, anim_dt);
+                      : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6), anim_dt);
+    // Queued messages banner right above the composer (clickable to edit or clear!)
+    if (!asking && u->queued_messages && u->queued_messages->len > 0 && base - top >= 2) {
+        int qy = base - 1;
+        base = qy;
+        const char *first_q = u->queued_messages->pdata[0];
+        g_autofree char *flat = g_strdup(first_q);
+        for (char *p = flat; *p; p++) {
+            if (*p == '\n' || *p == '\r') {
+                *p = ' ';
+            }
+        }
+        rect(c, dx, qy, width, 1, RAISED);
+        rect(c, dx, qy, 1, 1, ACCENT);
+        const char *clr_lbl = " × clear ";
+        int cw = (int)strlen(clr_lbl);
+        int cx = dx + width - cw;
+        g_autofree char *qmsg =
+            g_strdup_printf("Queued (%u): %s", u->queued_messages->len, flat);
+        int msg_w = MAX(8, cx - dx - 3);
+        add_hit(u, dx + 2, qy, msg_w, HIT_QUEUE_POP, 0, NULL, true, false);
+        label(c, dx + 2, qy, msg_w, ACCENT, false, qmsg);
+        if (cx > dx + 10) {
+            bool chov = hovered(u, cx, qy, cw);
+            rect(c, cx, qy, cw, 1, chov ? BORDER : PANEL);
+            add_hit(u, cx, qy, cw, HIT_QUEUE_CLEAR, 0, NULL, false, false);
+            label(c, cx, qy, cw, chov ? REMOVED : MUTED, false, clr_lbl);
+        }
+    }
     u->anim_last = now;
     int available = base - top, chat_width = width - 3;
     u->chat_area = (Area){dx + 1, top, chat_width, available};
     if (!empty) {
         if (!u->chat_rows || u->chat_width != chat_width) {
+            int old_len = (u->chat_width == chat_width) ? u->prev_chat_len : 0;
             g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
             u->chat_rows = g_ptr_array_new_with_free_func(g_free);
+            g_ptr_array_set_size(u->chat_image_paths, 0);
             u->chat_width = chat_width;
             chat_rows(u, u->chat_rows, chat_width, now);
+            int new_len = (int)u->chat_rows->len;
+            if (u->chat_scroll > 0 && !u->anchor_turn && old_len > 0 && new_len != old_len) {
+                u->chat_scroll = MAX(0, u->chat_scroll + (new_len - old_len));
+            }
+            u->prev_chat_len = new_len;
         }
         timeline(u, u->chat_rows, dx + 1, top, chat_width, available, true);
+        int pmatch[32];
+        bool popup_up = palette(u, pmatch) > 0 || mention_candidates(u) > 0;
+        if (u->page == CHAT && u->chat_scroll > 0 && !asking && !u->notice && !popup_up &&
+            available >= 2) {
+            const char *btn = u->work ? " ↓ New output " : " ↓ Bottom ";
+            int bw = (int)g_utf8_strlen(btn, -1);
+            int bx = dx + 1 + MAX(0, chat_width - bw - 1);
+            int by = top + available - 1;
+            clip_images_above(u, by, bx, bw);
+            bool bhov = hovered(u, bx, by, bw);
+            rect(c, bx, by, bw, 1, bhov ? ACCENT : RAISED);
+            add_hit(u, bx, by, bw, HIT_SCROLL_BOTTOM, 0, NULL, false, false);
+            label(c, bx, by, bw, bhov ? INK : ACCENT, true, btn);
+        }
     }
     if (u->copied_until > now) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false, u->copy_message);
+    } else if (u->work && u->interrupt_until && now < u->interrupt_until) {
+        label(c, dx + 1, h - 1, width - 2, REMOVED, true,
+              "Press Esc again to stop the current turn");
     } else if (u->work) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false,
-              "Running turn…     Esc cancel     Ctrl+Q quit");
+              "Running…     Esc ×2 stop     Click activity to inspect     Ctrl+Q quit");
     } else if (!asking) {
         label(c, dx + 1, h - 1, width - 2, MUTED, false,
-              width < 56 ? "/ commands   Shift+Enter newline"
-                         : "/ commands     Shift+Enter newline     Drag to copy     Ctrl+Q quit");
+              width < 60 ? "/ commands   @ file   Ctrl+V paste"
+                         : "/ commands     @ files     Ctrl+V paste     Shift+Enter newline     Ctrl+Q quit");
     }
     if (u->page != CHAT) {
         modal(u, now);
@@ -1194,11 +1792,10 @@ void view(UI *u, gint64 now) {
     selection_paint(u);
 }
 
-// Two shutters meet at the horizon; the last sliver of the arena contracts to its seal.
 void exit_frame(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     double t = CLAMP((now - u->closing) / 460000., 0., 1.), p = MIN(1., t / .66);
-    int mid = c->h / 2, cover = ceil(mid * p * p * (3. - 2. * p));
+    int mid = c->h / 2, cover = (int)ceil(mid * p * p * (3. - 2. * p));
     rect(c, 0, 0, c->w, cover, INK);
     rect(c, 0, c->h - cover, c->w, cover, INK);
     if (p >= 1.) {
@@ -1207,7 +1804,7 @@ void exit_frame(UI *u, gint64 now) {
     double k = t < .66 ? 1. : (1. - t) / .34;
     int length = MAX(1, (int)(c->w * k * k)), left = (c->w - length) / 2;
     if (cover || p >= 1.) {
-        g_autoptr(GString) rail = g_string_sized_new(3 * length);
+        g_autoptr(GString) rail = g_string_sized_new(3 * (size_t)length);
         for (int i = 0; i < length; i++) {
             g_string_append(rail, "─");
         }

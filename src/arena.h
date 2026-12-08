@@ -13,9 +13,10 @@ typedef struct {
 } Block;
 typedef struct {
     GPtrArray *blocks;
-    size_t kept_bytes;    // Raw transcript prefix, before a forged section.
-    char *issue, *detail; // Gate diagnostic; parse errors clear the entire batch.
-    char *partial;        // Display only. Never becomes authoritative state.
+    size_t kept_bytes;      // Raw transcript prefix, before a forged section.
+    char *issue, *detail;   // Gate diagnostic; parse errors clear the entire batch.
+    char *partial;          // Display only. Never becomes authoritative state.
+    char *trailing_preview; // First non-empty line ignored after &end in lenient mode.
     bool trailing_after_end;
     bool only_end;
     bool ended;
@@ -40,6 +41,7 @@ typedef struct {
 } Event;
 typedef struct {
     sqlite3 *db;
+    GMutex lock;
     int root, id, last_turn;
     bool interactive;
     char *path;
@@ -50,6 +52,14 @@ void session_close(Session *s);
 bool session_new(Session *s);
 bool session_resume(Session *s, int id);
 bool session_delete(Session *s, int id);
+bool session_rename(Session *s, const char *title);
+bool session_rename_id(Session *s, int sid, const char *title);
+bool session_has_custom_title(Session *s, int sid);
+bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, bool existed,
+                              const char *backup_path);
+bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
+                       int *turns_removed_out);
+char *session_export_markdown(Session *s);
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted);
 // Commit the batch returned by protocol_parse for these raw bytes (caller retains ownership).
 bool session_apply_batch(Session *s, const char *raw, const Batch *batch, Finish finish,

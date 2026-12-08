@@ -1,13 +1,23 @@
 #include "ui.h"
+#include "snapshot.h"
+#include <dirent.h>
 #include <string.h>
+#include <sys/stat.h>
 
 const Command commands[] = {
-    {"/connect", "Configure OpenAI endpoint & API key", false},
+    {"/providers", "Manage & switch OpenAI-compatible providers", false},
+    {"/connect", "Add a new OpenAI-compatible provider", false},
     {"/model", "Browse or switch the active model", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
+    {"/undo", "Undo last turn and restore workspace snapshot", false},
+    {"/redo", "Restore workspace files from last /undo", false},
     {"/compact", "Compact conversation context into a new epoch", false},
-    {"/status", "Show model, tokens, cache hit rate & stats", false},
-    {"/thoughts", "Toggle reasoning display (/thoughts protocol)", false},
+    {"/copy", "Copy the last assistant reply to clipboard", false},
+    {"/export", "Export session transcript to Markdown", false},
+    {"/rename", "Rename the current session", true},
+    {"/status", "Show provider, model, tokens & cache hit rate", false},
+    {"/thoughts", "Show or hide model thinking & thoughts", false},
+    {"/thinking", "Show or hide model thinking & thoughts", false},
     {"/read", "Read a file or directory", true},
     {"/todo", "Open the current checklist", false},
     {"/activity", "Inspect the latest commands and results", false},
@@ -24,6 +34,29 @@ const Command commands[] = {
 
 static const char *const EFFORT_LEVELS[] = {"off", "low", "medium", "high"};
 
+typedef struct {
+    const char *name;
+    const char *url;
+} ProviderPreset;
+
+static const ProviderPreset PROVIDER_PRESETS[] = {
+    {"OpenAI", "https://api.openai.com/v1"},
+    {"OpenRouter", "https://openrouter.ai/api/v1"},
+    {"TokenHarbor", "https://tokenharbor.ai/v1"},
+    {"DeepSeek", "https://api.deepseek.com/v1"},
+    {"Ollama", "http://localhost:11434/v1"},
+};
+
+void pasted_chunk_free(gpointer data) {
+    PastedChunk *c = data;
+    if (!c) {
+        return;
+    }
+    g_free(c->token);
+    g_free(c->text);
+    g_free(c);
+}
+
 int palette(UI *u, int *matches) {
     const char *s = u->input->str;
     if (*s != '/' || strpbrk(s, " \t\n")) {
@@ -36,6 +69,121 @@ int palette(UI *u, int *matches) {
         }
     }
     return n;
+}
+
+static void walk_workspace_files(const char *abs_dir, const char *rel_prefix, int depth,
+                                 gint64 deadline_us, GPtrArray *out) {
+    if (out->len >= 1500 || depth > 5 || g_get_monotonic_time() >= deadline_us) {
+        return;
+    }
+    DIR *d = opendir(abs_dir);
+    if (!d) {
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && out->len < 1500) {
+        if (g_get_monotonic_time() >= deadline_us) {
+            break;
+        }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".git") ||
+            !strcmp(e->d_name, ".colosseum") || !strcmp(e->d_name, "node_modules") ||
+            !strcmp(e->d_name, ".venv") || !strcmp(e->d_name, "__pycache__") ||
+            !strcmp(e->d_name, ".env") || g_str_has_prefix(e->d_name, ".env.") ||
+            g_str_has_prefix(e->d_name, "build")) {
+            continue;
+        }
+        g_autofree char *abs_child = g_build_filename(abs_dir, e->d_name, NULL);
+        g_autofree char *rel_child =
+            rel_prefix && *rel_prefix ? g_strdup_printf("%s/%s", rel_prefix, e->d_name)
+                                      : g_strdup(e->d_name);
+        struct stat st;
+        if (lstat(abs_child, &st) < 0 || S_ISLNK(st.st_mode)) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            walk_workspace_files(abs_child, rel_child, depth + 1, deadline_us, out);
+        } else if (S_ISREG(st.st_mode)) {
+            g_ptr_array_add(out, g_steal_pointer(&rel_child));
+        }
+    }
+    closedir(d);
+}
+
+static int cmp_str_ci(gconstpointer a, gconstpointer b) {
+    return g_ascii_strcasecmp(*(char *const *)a, *(char *const *)b);
+}
+
+static bool contains_ci(const char *hay, const char *needle) {
+    if (!needle || !*needle) {
+        return true;
+    }
+    g_autofree char *lh = g_ascii_strdown(hay ? hay : "", -1);
+    g_autofree char *ln = g_ascii_strdown(needle, -1);
+    return strstr(lh, ln) != NULL;
+}
+
+int mention_candidates(UI *u) {
+    if (u->page != CHAT || u->mention_dismissed || !u->input->len || u->input->str[0] == '/') {
+        if (u->mention_matches) {
+            g_ptr_array_set_size(u->mention_matches, 0);
+        }
+        return 0;
+    }
+    const char *s = u->input->str;
+    size_t cur = MIN(u->cursor, u->input->len);
+    size_t at = cur;
+    while (at > 0 && s[at - 1] != ' ' && s[at - 1] != '\t' && s[at - 1] != '\n') {
+        at--;
+    }
+    if (at >= cur || s[at] != '@') {
+        if (u->mention_matches) {
+            g_ptr_array_set_size(u->mention_matches, 0);
+        }
+        return 0;
+    }
+    u->mention_start = at;
+    g_autofree char *query = g_strndup(s + at + 1, cur - at - 1);
+    gint64 now = g_get_monotonic_time();
+    if (!u->workspace_files || now - u->workspace_files_at > 5000000) {
+        g_clear_pointer(&u->workspace_files, g_ptr_array_unref);
+        u->workspace_files = g_ptr_array_new_with_free_func(g_free);
+        walk_workspace_files(u->session->path, "", 0, now + 80000, u->workspace_files);
+        g_ptr_array_sort(u->workspace_files, cmp_str_ci);
+        u->workspace_files_at = now;
+    }
+    if (!u->mention_matches) {
+        u->mention_matches = g_ptr_array_new_with_free_func(g_free);
+    }
+    g_ptr_array_set_size(u->mention_matches, 0);
+    for (guint i = 0; i < u->workspace_files->len && u->mention_matches->len < 30; i++) {
+        const char *f = u->workspace_files->pdata[i];
+        if (contains_ci(f, query)) {
+            g_ptr_array_add(u->mention_matches, g_strdup(f));
+        }
+    }
+    if (u->mention_matches->len) {
+        u->mention_sel = CLAMP(u->mention_sel, 0, (int)u->mention_matches->len - 1);
+    } else {
+        u->mention_sel = 0;
+    }
+    return (int)u->mention_matches->len;
+}
+
+static void apply_mention(UI *u, int idx) {
+    if (!u->mention_matches || idx < 0 || idx >= (int)u->mention_matches->len) {
+        return;
+    }
+    const char *path = u->mention_matches->pdata[idx];
+    size_t start = u->mention_start;
+    size_t end = MIN(u->cursor, u->input->len);
+    if (start <= end && end <= u->input->len) {
+        g_string_erase(u->input, (gssize)start, (gssize)(end - start));
+        g_autofree char *ins = g_strdup_printf("@%s ", path);
+        g_string_insert(u->input, (gssize)start, ins);
+        u->cursor = start + strlen(ins);
+        u->mention_sel = 0;
+        u->dirty = true;
+    }
 }
 
 void refresh(UI *u) {
@@ -58,6 +206,8 @@ void refresh(UI *u) {
         u->sidebar_amount = 0;
         u->grabbing = false;
         u->reveal_turn = 0;
+        u->prev_chat_len = 0;
+        image_cache_clear(u);
     }
     u->conversation = conversation;
     bool show_th = u->config && u->config->show_thoughts;
@@ -244,6 +394,7 @@ static void start_agent_turn(UI *u, WorkKind kind, const char *text, const char 
     work->ask_title = g_strdup(ask_title);
     g_free(u->status);
     u->status = g_strdup(kind == WORK_COMPACT ? "Compacting context" : "Thinking");
+    u->interrupt_until = 0;
     g_clear_pointer(&u->live_say, g_free);
     g_clear_pointer(&u->live_reasoning, g_free);
     g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
@@ -251,6 +402,16 @@ static void start_agent_turn(UI *u, WorkKind kind, const char *text, const char 
     work->thread = g_thread_new("agent-turn", run_work_thread, work);
     u->dirty = true;
 }
+
+struct TitleWork {
+    GThread *thread;
+    ColoConfig *cfg_copy;
+    int sid;
+    char *prompt;
+    char *title;
+    volatile gint cancel;
+    volatile gint finished;
+};
 
 static ColoConfig *config_clone_minimal(const ColoConfig *src) {
     ColoConfig *c = g_new0(ColoConfig, 1);
@@ -260,6 +421,50 @@ static ColoConfig *config_clone_minimal(const ColoConfig *src) {
     c->effort = g_strdup(src->effort ? src->effort : "off");
     return c;
 }
+
+static gpointer run_title_thread(gpointer data) {
+    TitleWork *tw = data;
+    tw->title = agent_generate_title(tw->cfg_copy, tw->prompt, &tw->cancel);
+    g_atomic_int_set(&tw->finished, 1);
+    return NULL;
+}
+
+void finish_title_work(UI *u) {
+    if (!u->title_work) {
+        return;
+    }
+    TitleWork *tw = u->title_work;
+    g_atomic_int_set(&tw->cancel, 1);
+    g_thread_join(tw->thread);
+    if (!u->quit && tw->title && *tw->title && !session_has_custom_title(u->session, tw->sid)) {
+        if (session_rename_id(u->session, tw->sid, tw->title) && tw->sid == u->session->id) {
+            refresh(u);
+        }
+    }
+    config_free(tw->cfg_copy);
+    g_free(tw->prompt);
+    g_free(tw->title);
+    g_free(tw);
+    u->title_work = NULL;
+}
+
+static void maybe_start_auto_title(UI *u, const char *user_text) {
+    if (!u->config || !u->config->auto_title || !config_is_connected(u->config) ||
+        u->title_work || !user_text || !*user_text) {
+        return;
+    }
+    if (session_has_custom_title(u->session, u->session->id)) {
+        return;
+    }
+    TitleWork *tw = g_new0(TitleWork, 1);
+    tw->cfg_copy = config_clone_minimal(u->config);
+    tw->sid = u->session->id;
+    tw->prompt = g_strdup(user_text);
+    u->title_work = tw;
+    tw->thread = g_thread_new("auto-title", run_title_thread, tw);
+}
+
+static void dispatch_user_message(UI *u, const char *s);
 
 static gpointer run_model_fetch(gpointer data) {
     ModelFetchJob *job = data;
@@ -282,15 +487,6 @@ void model_fetch_close(UI *u) {
     u->model_fetch = NULL;
 }
 
-static bool contains_ci(const char *hay, const char *needle) {
-    if (!needle || !*needle) {
-        return true;
-    }
-    g_autofree char *lh = g_ascii_strdown(hay ? hay : "", -1);
-    g_autofree char *ln = g_ascii_strdown(needle, -1);
-    return strstr(lh, ln) != NULL;
-}
-
 void rebuild_filtered_models(UI *u) {
     if (!u->filtered_models) {
         u->filtered_models = g_ptr_array_new_with_free_func(g_free);
@@ -299,7 +495,6 @@ void rebuild_filtered_models(UI *u) {
     const char *q = u->model_filter ? u->model_filter->str : "";
     g_autoptr(GHashTable) seen = g_hash_table_new(g_str_hash, g_str_equal);
 
-    // Current and recent models first.
     if (u->config && u->config->model && *u->config->model && contains_ci(u->config->model, q)) {
         g_ptr_array_add(u->filtered_models, g_strdup(u->config->model));
         g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
@@ -328,9 +523,11 @@ void rebuild_filtered_models(UI *u) {
 
 static void start_model_fetch(UI *u) {
     model_fetch_close(u);
+    g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
     g_clear_pointer(&u->model_fetch_error, g_free);
     if (!u->config || !u->config->base_url || !*u->config->base_url) {
-        u->model_fetch_error = g_strdup("No endpoint configured. Run /connect first, or type a model ID.");
+        u->model_fetch_error =
+            g_strdup("No provider configured. Run /connect first, or type a model ID.");
         return;
     }
     ModelFetchJob *job = g_new0(ModelFetchJob, 1);
@@ -340,7 +537,14 @@ static void start_model_fetch(UI *u) {
 }
 
 void work_tick(UI *u, gint64 now) {
-    (void)now;
+    if (u->interrupt_until && now >= u->interrupt_until) {
+        u->interrupt_until = 0;
+        u->dirty = true;
+    }
+    if (u->title_work && g_atomic_int_get(&u->title_work->finished)) {
+        finish_title_work(u);
+        u->dirty = true;
+    }
     if (u->model_fetch && g_atomic_int_get(&u->model_fetch->finished)) {
         g_thread_join(u->model_fetch->thread);
         g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
@@ -384,7 +588,6 @@ void work_tick(UI *u, gint64 now) {
 
     if (need_refresh) {
         refresh(u);
-        u->chat_scroll = 0;
     } else if (stream_changed) {
         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
         u->dirty = true;
@@ -421,6 +624,7 @@ void finish_work(UI *u) {
     }
     g_free(work);
     u->work = NULL;
+    u->interrupt_until = 0;
 
     g_clear_pointer(&u->live_say, g_free);
     g_clear_pointer(&u->live_reasoning, g_free);
@@ -430,8 +634,8 @@ void finish_work(UI *u) {
         if (!stored) {
             notice(u, u->session->error);
         }
-        u->say_turn = u->session->last_turn;
-        u->say_start = g_get_monotonic_time();
+        u->fade_turn = u->session->last_turn;
+        u->fade_start = g_get_monotonic_time();
     } else if (kind == WORK_COMPACT) {
         if (err) {
             notice(u, err);
@@ -445,16 +649,28 @@ void finish_work(UI *u) {
         } else if (outcome == AGENT_ERROR && err) {
             notice(u, err);
         }
-        u->say_turn = 0; // Already streamed live
+        u->fade_turn = 0;
     }
     refresh(u);
-    u->chat_scroll = 0;
+
+    // Auto-dispatch next queued user message (FIFO) if turn finished normally without &ask.
+    bool ok_for_queue = (kind == WORK_LOCAL && stored) ||
+                        (kind != WORK_LOCAL && outcome == AGENT_DONE && !u->question);
+    if (!u->quit && ok_for_queue && u->queued_messages && u->queued_messages->len > 0) {
+        g_autofree char *next = g_strdup(u->queued_messages->pdata[0]);
+        g_ptr_array_remove_index(u->queued_messages, 0);
+        dispatch_user_message(u, next);
+    }
 }
 
 static void reset_input(UI *u) {
     g_string_truncate(u->input, 0);
+    if (u->pasted_chunks) {
+        g_ptr_array_set_size(u->pasted_chunks, 0);
+    }
     u->cursor = 0;
     u->selection = 0;
+    u->mention_sel = 0;
     u->command_pressed = 0;
     u->dirty = true;
 }
@@ -468,6 +684,18 @@ static void close_command_input(UI *u) {
     }
 }
 
+static void open_connect_modal(UI *u, const ProviderConfig *edit) {
+    g_free(u->connect_edit_id);
+    u->connect_edit_id = edit ? g_strdup(edit->id) : NULL;
+    g_string_assign(u->connect_fields[0], edit && edit->name ? edit->name : "");
+    g_string_assign(u->connect_fields[1], edit && edit->base_url ? edit->base_url : "");
+    g_string_assign(u->connect_fields[2], edit && edit->api_key ? edit->api_key : "");
+    for (int i = 0; i < 3; i++) {
+        u->connect_cursor[i] = u->connect_fields[i]->len;
+    }
+    u->connect_focus = edit ? 1 : 0;
+}
+
 static void open_page(UI *u, Page page) {
     u->selected = (TextSelection){0};
     if (u->page == THEMES) {
@@ -477,6 +705,7 @@ static void open_page(UI *u, Page page) {
         model_fetch_close(u);
     }
     u->pending_delete = 0;
+    g_clear_pointer(&u->pending_delete_provider, g_free);
     u->picked = 0;
     g_clear_pointer(&u->sessions, g_ptr_array_unref);
     if (u->page == DIFF) {
@@ -497,17 +726,17 @@ static void open_page(UI *u, Page page) {
         }
     } else if (page == THEMES) {
         u->picked = u->saved_theme;
-    } else if (page == CONNECT) {
-        g_string_assign(u->connect_fields[0],
-                        u->config && u->config->base_url ? u->config->base_url : "");
-        g_string_assign(u->connect_fields[1],
-                        u->config && u->config->api_key ? u->config->api_key : "");
-        g_string_assign(u->connect_fields[2],
-                        u->config && u->config->model ? u->config->model : "");
-        for (int i = 0; i < 3; i++) {
-            u->connect_cursor[i] = u->connect_fields[i]->len;
+    } else if (page == PROVIDERS) {
+        ProviderConfig *act = config_active_provider(u->config);
+        for (guint i = 0; u->config->providers && i < u->config->providers->len; i++) {
+            if (u->config->providers->pdata[i] == act) {
+                u->picked = (int)i;
+                break;
+            }
         }
-        u->connect_focus = 0;
+    } else if (page == CONNECT) {
+        // Default /connect opens blank to add a new provider (or edit active if invoked via /providers -> Edit).
+        open_connect_modal(u, NULL);
     } else if (page == MODELS) {
         g_string_truncate(u->model_filter, 0);
         u->model_filter_cursor = 0;
@@ -613,24 +842,74 @@ static void show_status_notice(UI *u) {
     int hit_pct = st->total_prompt_tokens > 0
                       ? (int)((st->total_cached_tokens * 100) / st->total_prompt_tokens)
                       : 0;
+    ProviderConfig *prov = config_active_provider(u->config);
     g_autofree char *msg = g_strdup_printf(
         "Session status\n"
-        "Endpoint:  %s\n"
+        "Provider:  %s (%s)\n"
         "Model:     %s   Effort: %s\n"
-        "Thoughts:  display=%s   &thoughts=%s\n"
+        "Thoughts:  display=%s   &thoughts=%s   Auto-title: %s\n"
         "Epoch:     %d (compactions: %d, steps: %d)\n"
         "Tokens:    in %" G_GINT64_FORMAT " · out %" G_GINT64_FORMAT " · cached %" G_GINT64_FORMAT
         " (%d%%)\n"
         "Workspace: %s",
-        *u->config->base_url ? u->config->base_url : "(not set — run /connect)",
-        *u->config->model ? u->config->model : "(not set — run /model)",
-        u->config->effort,
-        u->config->show_thoughts ? "on" : "off",
-        u->config->thoughts_protocol ? "on" : "off",
-        st->epoch, st->compactions, st->steps,
-        st->total_prompt_tokens, st->total_completion_tokens, st->total_cached_tokens, hit_pct,
-        u->session->path);
+        prov ? prov->name : "(none — run /connect)",
+        *u->config->base_url ? u->config->base_url : "not connected",
+        *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort,
+        u->config->show_thoughts ? "on" : "off", u->config->thoughts_protocol ? "on" : "off",
+        u->config->auto_title ? "on" : "off",
+        st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
+        st->total_cached_tokens, hit_pct, u->session->path);
     notice(u, msg);
+}
+
+static char *expand_pasted_chunks(UI *u, const char *raw) {
+    if (!u->pasted_chunks || !u->pasted_chunks->len) {
+        return g_strdup(raw);
+    }
+    char *cur = g_strdup(raw);
+    for (guint i = 0; i < u->pasted_chunks->len; i++) {
+        PastedChunk *ch = u->pasted_chunks->pdata[i];
+        const char *hit = strstr(cur, ch->token);
+        if (!hit) {
+            continue;
+        }
+        GString *next = g_string_new(NULL);
+        g_string_append_len(next, cur, (gssize)(hit - cur));
+        g_string_append(next, ch->text);
+        g_string_append(next, hit + strlen(ch->token));
+        g_free(cur);
+        cur = g_string_free(next, false);
+    }
+    return cur;
+}
+
+static void run_slash_string(UI *u, const char *cmd_str) {
+    g_string_assign(u->input, cmd_str);
+    u->cursor = u->input->len;
+    u->selection = 0;
+    submit(u);
+}
+
+static void dispatch_user_message(UI *u, const char *s) {
+    open_page(u, CHAT);
+    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+    g_clear_pointer(&u->redo_prompt, g_free);
+    if (*s == '&') {
+        start_local_turn(u, s);
+        return;
+    }
+    if (!session_note(u->session, s)) {
+        notice(u, u->session->error);
+        refresh(u);
+        return;
+    }
+    refresh(u);
+    if (config_is_connected(u->config)) {
+        maybe_start_auto_title(u, s);
+        start_agent_turn(u, WORK_AGENT_USER, s, NULL);
+    } else {
+        notice(u, "Saved to journal. Run /connect to configure an OpenAI provider.");
+    }
 }
 
 void submit(UI *u) {
@@ -642,17 +921,18 @@ void submit(UI *u) {
         if (cmd->arg) {
             return;
         }
+    } else if (mention_candidates(u) > 0) {
+        apply_mention(u, u->mention_sel);
+        return;
     }
-    const char *s = u->input->str;
+
+    g_autofree char *expanded = expand_pasted_chunks(u, u->input->str);
+    const char *s = expanded;
     if (!strcmp(s, "/quit") || !strcmp(s, "/exit") || !strcmp(s, "exit")) {
         u->quit = true;
         return;
     }
     if (!*s) {
-        return;
-    }
-    if (u->work) {
-        notice(u, "A turn is running. Press Esc to cancel, or wait for it to finish.");
         return;
     }
     if (*s != '/' &&
@@ -666,22 +946,18 @@ void submit(UI *u) {
     g_clear_pointer(&u->history_draft, g_free);
     notice(u, NULL);
 
-    if (*s == '&') {
-        open_page(u, CHAT);
-        start_local_turn(u, s);
-    } else if (*s != '/') {
-        open_page(u, CHAT);
-        if (!session_note(u->session, s)) {
-            notice(u, u->session->error);
-            refresh(u);
-        } else {
-            refresh(u);
-            if (config_is_connected(u->config)) {
-                start_agent_turn(u, WORK_AGENT_USER, s, NULL);
-            } else {
-                notice(u, "Saved to journal. Run /connect to configure an OpenAI endpoint & model.");
-            }
-        }
+    // Queue non-slash messages cleanly while a turn is running!
+    if (u->work && *s != '/') {
+        g_ptr_array_add(u->queued_messages, g_strdup(s));
+        reset_input(u);
+        u->dirty = true;
+        return;
+    }
+
+    if (*s != '/') {
+        u->chat_scroll = 0;
+        u->anchor_turn = 0;
+        dispatch_user_message(u, s);
     } else {
         g_autofree char *copy = g_strdup(s);
         char *arg = strchr(copy, ' ');
@@ -689,24 +965,47 @@ void submit(UI *u) {
             *arg++ = 0;
             arg = g_strstrip(arg);
         }
-        if (!strcmp(copy, "/connect")) {
+        if (!strcmp(copy, "/providers") || !strcmp(copy, "/provider")) {
+            if (arg && *arg) {
+                ProviderConfig *found = NULL;
+                for (guint i = 0; u->config->providers && i < u->config->providers->len; i++) {
+                    ProviderConfig *p = u->config->providers->pdata[i];
+                    if (g_ascii_strcasecmp(p->id, arg) == 0 ||
+                        g_ascii_strcasecmp(p->name, arg) == 0) {
+                        found = p;
+                        break;
+                    }
+                }
+                if (found && config_select_provider(u->config, found->id)) {
+                    g_autofree char *ok =
+                        g_strdup_printf("Active provider: %s (%s)", found->name,
+                                        *found->model ? found->model : "pick model with /model");
+                    save_config_with_notice(u, ok);
+                    if (!*found->model) {
+                        open_page(u, MODELS);
+                    }
+                } else {
+                    notice(u, "Provider not found. Run /providers to list or /connect to add one.");
+                }
+            } else {
+                open_page(u, PROVIDERS);
+            }
+        } else if (!strcmp(copy, "/connect")) {
             if (arg && *arg) {
                 g_autoptr(GPtrArray) toks = tools_tokenize(arg);
-                if (toks->len >= 1) {
-                    config_set_base_url(u->config, toks->pdata[0]);
-                }
-                if (toks->len >= 2) {
-                    config_set_api_key(u->config, toks->pdata[1]);
-                }
-                if (toks->len >= 3) {
-                    config_set_model(u->config, toks->pdata[2]);
-                }
-                g_autofree char *ok = g_strdup_printf("Connected to %s%s%s", u->config->base_url,
-                                                      *u->config->model ? " · " : "",
-                                                      u->config->model);
-                save_config_with_notice(u, ok);
-                if (!*u->config->model) {
-                    open_page(u, MODELS);
+                const char *url = toks->len >= 1 ? toks->pdata[0] : "";
+                const char *key = toks->len >= 2 ? toks->pdata[1] : "";
+                const char *mod = toks->len >= 3 ? toks->pdata[2] : "";
+                ProviderConfig *p = config_upsert_provider(u->config, NULL, NULL, url, key, mod);
+                if (p) {
+                    config_select_provider(u->config, p->id);
+                    g_autofree char *ok = g_strdup_printf(
+                        "Connected %s (%s)%s%s", p->name, p->base_url,
+                        *p->model ? " · " : "", p->model);
+                    save_config_with_notice(u, ok);
+                    if (!*p->model) {
+                        open_page(u, MODELS);
+                    }
                 }
             } else {
                 open_page(u, CONNECT);
@@ -730,16 +1029,105 @@ void submit(UI *u) {
             } else {
                 open_page(u, EFFORT);
             }
+        } else if (!strcmp(copy, "/undo")) {
+            if (u->work) {
+                notice(u, "Wait for the current turn to finish (or press Esc twice) before /undo.");
+            } else {
+                g_autofree char *prompt = NULL;
+                g_autoptr(GPtrArray) entries = NULL;
+                int removed = 0;
+                if (!session_undo_turn(u->session, &prompt, &entries, &removed)) {
+                    notice(u, u->session->error);
+                } else {
+                    int files_restored = 0;
+                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                    if (entries && entries->len > 0) {
+                        undo_restore_entries(u->session->path, entries, &u->redo_entries,
+                                             &files_restored);
+                    }
+                    g_free(u->redo_prompt);
+                    u->redo_prompt = prompt && *prompt ? g_strdup(prompt) : NULL;
+                    agent_rebuild_from_session(u->agent);
+                    g_hash_table_remove_all(u->expanded_cmds);
+                    image_cache_clear(u);
+                    refresh(u);
+                    reset_input(u);
+                    if (prompt && *prompt) {
+                        g_string_assign(u->input, prompt);
+                        u->cursor = u->input->len;
+                    }
+                    g_autofree char *msg =
+                        files_restored > 0
+                            ? g_strdup_printf("Undid %d turn%s (restored %d file%s). Edit prompt "
+                                              "below or run /redo.",
+                                              removed, removed == 1 ? "" : "s", files_restored,
+                                              files_restored == 1 ? "" : "s")
+                            : g_strdup_printf("Undid %d turn%s from session.", removed,
+                                              removed == 1 ? "" : "s");
+                    notice(u, msg);
+                    return; // keep restored prompt in composer!
+                }
+            }
+        } else if (!strcmp(copy, "/redo")) {
+            if (u->work) {
+                notice(u, "Wait for the current turn to finish before /redo.");
+            } else if (!u->redo_entries || !u->redo_entries->len) {
+                notice(u, "Nothing to redo.");
+            } else {
+                int files_restored = 0;
+                if (undo_restore_entries(u->session->path, u->redo_entries, NULL,
+                                         &files_restored)) {
+                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                    g_autofree char *msg = g_strdup_printf(
+                        "Restored workspace files from /undo backup (%d file%s).", files_restored,
+                        files_restored == 1 ? "" : "s");
+                    notice(u, msg);
+                } else {
+                    notice(u, "Failed to restore /redo backup.");
+                }
+            }
         } else if (!strcmp(copy, "/compact")) {
-            if (!u->agent->epoch_started) {
+            if (u->work) {
+                notice(u, "Wait for the current turn to finish before compacting.");
+            } else if (!u->agent->epoch_started) {
                 notice(u, "Nothing to compact yet. Send a message first.");
             } else {
                 open_page(u, CHAT);
                 start_agent_turn(u, WORK_COMPACT, NULL, NULL);
             }
+        } else if (!strcmp(copy, "/copy")) {
+            g_autofree char *last = session_latest(u->session, "say");
+            if (last && *last) {
+                clipboard_copy_text(u, last);
+                notice(u, "Copied last assistant reply to clipboard.");
+            } else {
+                notice(u, "No assistant reply to copy yet.");
+            }
+        } else if (!strcmp(copy, "/export")) {
+            g_autofree char *md = session_export_markdown(u->session);
+            g_autofree char *rel = (arg && *arg)
+                                       ? g_strdup(arg)
+                                       : g_strdup_printf(".colosseum/sketchpad/session-%03d.md",
+                                                         u->session->id);
+            const char *kind = NULL;
+            g_autofree char *res = workspace_write(u->session->root, rel, md, &kind);
+            if (g_str_equal(kind, "out")) {
+                g_autofree char *msg = g_strdup_printf("Exported transcript to %s", rel);
+                notice(u, msg);
+            } else {
+                notice(u, res);
+            }
+        } else if (!strcmp(copy, "/rename") && arg && *arg) {
+            if (session_rename(u->session, arg)) {
+                refresh(u);
+                g_autofree char *msg = g_strdup_printf("Renamed session to: %s", arg);
+                notice(u, msg);
+            } else {
+                notice(u, u->session->error);
+            }
         } else if (!strcmp(copy, "/status")) {
             show_status_notice(u);
-        } else if (!strcmp(copy, "/thoughts")) {
+        } else if (!strcmp(copy, "/thoughts") || !strcmp(copy, "/thinking")) {
             if (arg && g_str_equal(arg, "protocol")) {
                 u->config->thoughts_protocol = !u->config->thoughts_protocol;
                 agent_sync_profile(u->agent);
@@ -759,19 +1147,30 @@ void submit(UI *u) {
                 refresh(u);
             }
         } else if (!strcmp(copy, "/read") && arg && *arg) {
-            if (strpbrk(arg, "\r\n")) {
+            if (u->work) {
+                notice(u, "A turn is running.");
+            } else if (strpbrk(arg, "\r\n")) {
                 notice(u, "/read takes a single path on one line");
                 close_command_input(u);
                 return;
+            } else {
+                g_autofree char *msg = g_strdup_printf("&read %s", arg);
+                open_page(u, CHAT);
+                u->chat_scroll = 0;
+                start_local_turn(u, msg);
             }
-            g_autofree char *msg = g_strdup_printf("&read %s", arg);
-            open_page(u, CHAT);
-            start_local_turn(u, msg);
         } else if (!strcmp(copy, "/resume") && arg && *arg) {
             guint64 id;
-            if (g_ascii_string_to_unsigned(arg, 10, 1, G_MAXINT, &id, NULL) &&
-                session_resume(u->session, (int)id)) {
+            if (u->work) {
+                notice(u, "Stop the current turn before switching sessions.");
+            } else if (g_ascii_string_to_unsigned(arg, 10, 1, G_MAXINT, &id, NULL) &&
+                       session_resume(u->session, (int)id)) {
                 agent_reset(u->agent);
+                g_ptr_array_set_size(u->queued_messages, 0);
+                g_hash_table_remove_all(u->expanded_cmds);
+                image_cache_clear(u);
+                g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                g_clear_pointer(&u->redo_prompt, g_free);
                 open_page(u, CHAT);
                 refresh(u);
             } else {
@@ -797,8 +1196,15 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/sessions")) {
             open_page(u, SESSIONS);
         } else if (!strcmp(copy, "/new")) {
-            if (session_new(u->session)) {
+            if (u->work) {
+                notice(u, "Stop the current turn before starting a new session.");
+            } else if (session_new(u->session)) {
                 agent_reset(u->agent);
+                g_ptr_array_set_size(u->queued_messages, 0);
+                g_hash_table_remove_all(u->expanded_cmds);
+                image_cache_clear(u);
+                g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                g_clear_pointer(&u->redo_prompt, g_free);
                 open_page(u, CHAT);
                 refresh(u);
             } else {
@@ -808,14 +1214,15 @@ void submit(UI *u) {
             u->quit = true;
         } else if (!strcmp(copy, "/help")) {
             notice(u,
-                   "Controls\n"
-                   "/ or Ctrl+P     Open command palette        Esc   Cancel turn or close modal\n"
-                   "Enter           Send message                Shift+Enter / Ctrl+J   New line\n"
-                   "PgUp / PgDn     Scroll chat                 Drag text   Copy to clipboard\n"
-                   "/connect        Set OpenAI URL & API key    /model      Browse or pick model\n"
-                   "/effort         Set reasoning effort        /compact    Compact context\n"
-                   "/status         Tokens & cache hit stats    /thoughts   Toggle reasoning view\n"
-                   "Ctrl+Q          Quit Colosseum");
+                   "Controls & Commands\n"
+                   "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
+                   "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
+                   "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input (Ctrl+Q quit)\n"
+                   "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
+                   "↓ / End        Jump to bottom      /thinking      Show or hide model thoughts\n"
+                   "/providers     Switch/add/edit     /model         Browse provider /v1/models\n"
+                   "/undo /redo    Rollback + files    /compact       Compact context\n"
+                   "/copy /export  Copy or save MD     /rename        Rename session   Drag Copy");
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
         }
@@ -873,11 +1280,13 @@ static void pick(UI *u, int index) {
     if (u->page == THEMES) {
         n = theme_count;
     } else if (u->page == SESSIONS) {
-        n = (int)u->sessions->len;
+        n = u->sessions ? (int)u->sessions->len : 0;
     } else if (u->page == MODELS) {
         n = u->filtered_models ? (int)u->filtered_models->len : 0;
     } else if (u->page == EFFORT) {
         n = (int)G_N_ELEMENTS(EFFORT_LEVELS);
+    } else if (u->page == PROVIDERS) {
+        n = (u->config->providers ? (int)u->config->providers->len : 0) + 1; // + Add row
     }
     u->picked = CLAMP(index, 0, MAX(0, n - 1));
     if (u->page == THEMES) {
@@ -895,6 +1304,129 @@ static void insert(UI *u, GString *input, size_t *cursor, const char *s, size_t 
     *cursor += len;
     u->selection = 0;
     u->last_type = g_get_monotonic_time();
+}
+
+static char *strip_ansi_and_normalize(const char *raw, size_t len) {
+    g_autofree char *valid = g_utf8_make_valid(raw, (gssize)len);
+    GString *out = g_string_sized_new(strlen(valid));
+    for (const char *p = valid; *p;) {
+        if (*p == '\x1b') {
+            p++;
+            if (*p == '[') {
+                p++;
+                while (*p && (*p < '@' || *p > '~')) {
+                    p++;
+                }
+                if (*p) {
+                    p++;
+                }
+            } else if (*p == ']') {
+                p++;
+                while (*p && *p != '\a' && !(*p == '\x1b' && p[1] == '\\')) {
+                    p++;
+                }
+                if (*p == '\a') {
+                    p++;
+                } else if (*p == '\x1b') {
+                    p += 2;
+                }
+            }
+            continue;
+        }
+        if (*p == '\r') {
+            g_string_append_c(out, '\n');
+            p++;
+            if (*p == '\n') {
+                p++;
+            }
+            continue;
+        }
+        g_string_append_c(out, *p++);
+    }
+    return g_string_free(out, false);
+}
+
+static bool live_question(UI *u);
+
+void paste_deliver(UI *u, const char *raw, size_t len) {
+    if (!raw || !len) {
+        return;
+    }
+    g_autofree char *clean = strip_ansi_and_normalize(raw, len);
+    bool single_line = u->page == CONNECT || u->page == MODELS;
+    if (single_line) {
+        char *to = clean;
+        for (const char *from = clean; *from; from++) {
+            if (*from != '\n') {
+                *to++ = *from;
+            }
+        }
+        *to = '\0';
+        GString *target =
+            u->page == CONNECT ? u->connect_fields[u->connect_focus] : u->model_filter;
+        size_t *tcur =
+            u->page == CONNECT ? &u->connect_cursor[u->connect_focus] : &u->model_filter_cursor;
+        insert(u, target, tcur, clean, strlen(clean));
+        if (u->page == MODELS) {
+            rebuild_filtered_models(u);
+        }
+        u->dirty = true;
+        return;
+    }
+
+    if (u->page != CHAT) {
+        return;
+    }
+    bool custom = live_question(u);
+    if (custom) {
+        u->editing_answer = true;
+        u->option = option_count(u);
+        insert(u, u->custom, &u->custom_cursor, clean, strlen(clean));
+        u->dirty = true;
+        return;
+    }
+
+    // OpenCode-style large paste summarization into [Pasted ~N lines] (keeps raw &protocol pastes direct).
+    int lines = 1;
+    for (const char *p = clean; *p; p++) {
+        if (*p == '\n') {
+            lines++;
+        }
+    }
+    size_t clen = strlen(clean);
+    if (*clean != '&' && (lines >= 4 || clen > 200)) {
+        if (!u->pasted_chunks) {
+            u->pasted_chunks = g_ptr_array_new_with_free_func(pasted_chunk_free);
+        }
+        // If user pastes the exact same block right after its pill, expand it inline (OpenCode trick!).
+        for (guint i = 0; i < u->pasted_chunks->len; i++) {
+            PastedChunk *ch = u->pasted_chunks->pdata[i];
+            size_t tlen = strlen(ch->token);
+            if (g_str_equal(ch->text, clean) && u->cursor >= tlen &&
+                !memcmp(u->input->str + u->cursor - tlen, ch->token, tlen)) {
+                size_t pos = u->cursor - tlen;
+                g_string_erase(u->input, (gssize)pos, (gssize)tlen);
+                u->cursor = pos;
+                insert(u, u->input, &u->cursor, clean, clen);
+                g_ptr_array_remove_index(u->pasted_chunks, i);
+                u->dirty = true;
+                return;
+            }
+        }
+        PastedChunk *chunk = g_new0(PastedChunk, 1);
+        chunk->token = u->pasted_chunks->len
+                           ? g_strdup_printf("[Pasted #%u ~%d lines]", u->pasted_chunks->len + 1,
+                                             lines)
+                           : g_strdup_printf("[Pasted ~%d lines]", lines);
+        chunk->text = g_strdup(clean);
+        g_ptr_array_add(u->pasted_chunks, chunk);
+        insert(u, u->input, &u->cursor, chunk->token, strlen(chunk->token));
+        u->dirty = true;
+        return;
+    }
+
+    insert(u, u->input, &u->cursor, clean, clen);
+    u->dirty = true;
 }
 
 static bool move_line(GString *input, size_t *cursor, bool down) {
@@ -926,25 +1458,185 @@ static bool move_line(GString *input, size_t *cursor, bool down) {
     return true;
 }
 
+static bool is_word_char(gunichar ch) {
+    return g_unichar_isalnum(ch) || ch == '_';
+}
+
+static size_t word_prev(const char *s, size_t cursor) {
+    const char *p = s + cursor;
+    while (p > s) {
+        const char *prev = g_utf8_prev_char(p);
+        if (is_word_char(g_utf8_get_char(prev))) {
+            break;
+        }
+        p = prev;
+    }
+    while (p > s) {
+        const char *prev = g_utf8_prev_char(p);
+        if (!is_word_char(g_utf8_get_char(prev))) {
+            break;
+        }
+        p = prev;
+    }
+    return (size_t)(p - s);
+}
+
+static size_t word_next(const char *s, size_t len, size_t cursor) {
+    const char *p = s + cursor;
+    const char *end = s + len;
+    while (p < end && is_word_char(g_utf8_get_char(p))) {
+        p = g_utf8_next_char(p);
+    }
+    while (p < end && !is_word_char(g_utf8_get_char(p))) {
+        p = g_utf8_next_char(p);
+    }
+    return (size_t)(p - s);
+}
+
+static uint32_t ctrl_latin_key(uint32_t code) {
+    if (code >= 'A' && code <= 'Z') {
+        return code + ('a' - 'A');
+    }
+    // Map Cyrillic ЙЦУКЕН keys so Ctrl/Alt shortcuts work even in Russian layout.
+    switch (code) {
+    case 0x0439: case 0x0419: return 'q'; // й
+    case 0x0446: case 0x0426: return 'w'; // ц
+    case 0x0443: case 0x0423: return 'e'; // у
+    case 0x043A: case 0x041A: return 'r'; // к
+    case 0x0435: case 0x0415: return 't'; // е
+    case 0x043D: case 0x041D: return 'y'; // н
+    case 0x0433: case 0x0413: return 'u'; // г
+    case 0x0448: case 0x0428: return 'i'; // ш
+    case 0x0449: case 0x0429: return 'o'; // щ
+    case 0x0437: case 0x0417: return 'p'; // з
+    case 0x0444: case 0x0424: return 'a'; // ф
+    case 0x044B: case 0x042B: return 's'; // ы
+    case 0x0432: case 0x0412: return 'd'; // в
+    case 0x0430: case 0x0410: return 'f'; // а
+    case 0x043F: case 0x041F: return 'g'; // п
+    case 0x0440: case 0x0420: return 'h'; // р
+    case 0x043E: case 0x041E: return 'j'; // о
+    case 0x043B: case 0x041B: return 'k'; // л
+    case 0x0434: case 0x0414: return 'l'; // д
+    case 0x044F: case 0x042F: return 'z'; // я
+    case 0x0447: case 0x0427: return 'x'; // ч
+    case 0x0441: case 0x0421: return 'c'; // с
+    case 0x043C: case 0x041C: return 'v'; // м
+    case 0x0438: case 0x0418: return 'b'; // и
+    case 0x0442: case 0x0422: return 'n'; // т
+    case 0x044C: case 0x042C: return 'm'; // ь
+    default: return code;
+    }
+}
+
+static bool delete_pasted_chip_before(UI *u, GString *input, size_t *cursor) {
+    if (input != u->input || !u->pasted_chunks) {
+        return false;
+    }
+    const char *s = input->str;
+    for (guint i = 0; i < u->pasted_chunks->len; i++) {
+        PastedChunk *ch = u->pasted_chunks->pdata[i];
+        size_t tlen = strlen(ch->token);
+        if (*cursor >= tlen && !memcmp(s + *cursor - tlen, ch->token, tlen)) {
+            g_string_erase(input, (gssize)(*cursor - tlen), (gssize)tlen);
+            *cursor -= tlen;
+            g_ptr_array_remove_index(u->pasted_chunks, i);
+            u->selection = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void prune_orphaned_pasted(UI *u, GString *input) {
+    if (input != u->input || !u->pasted_chunks) {
+        return;
+    }
+    for (guint i = u->pasted_chunks->len; i > 0; i--) {
+        PastedChunk *ch = u->pasted_chunks->pdata[i - 1];
+        if (!strstr(input->str, ch->token)) {
+            g_ptr_array_remove_index(u->pasted_chunks, i - 1);
+        }
+    }
+}
+
 static void edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e,
                      const uint8_t *payload) {
     const char *s = input->str;
-    bool ctrl = e.modifiers & OT_INPUT_MOD_CTRL;
-    if (ctrl && e.code == 'u') {
-        g_string_truncate(input, 0);
-        *cursor = 0;
+    bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
+    bool alt = (e.modifiers & OT_INPUT_MOD_ALT) != 0;
+    uint32_t key = (ctrl || alt) ? ctrl_latin_key(e.code) : e.code;
+
+    bool legacy_ctrl_bs = (e.code == OT_INPUT_KEY_BACKSPACE && !ctrl && !alt && e.raw_len == 1 &&
+                           payload[e.raw_offset] == 0x08);
+    if (ctrl && key == 'v') {
+        clipboard_paste_start(u);
+    } else if (ctrl && key == 'u') {
+        const char *p = s + *cursor;
+        while (p > s && p[-1] != '\n') {
+            p--;
+        }
+        size_t start = (size_t)(p - s);
+        if (*cursor > start) {
+            g_string_erase(input, (gssize)start, (gssize)(*cursor - start));
+            *cursor = start;
+        } else {
+            g_string_truncate(input, 0);
+            *cursor = 0;
+        }
+        prune_orphaned_pasted(u, input);
         u->selection = 0;
+    } else if (ctrl && key == 'k') {
+        const char *nl = strchr(s + *cursor, '\n');
+        size_t end = nl ? (size_t)(nl - s) : input->len;
+        if (end > *cursor) {
+            g_string_erase(input, (gssize)*cursor, (gssize)(end - *cursor));
+            prune_orphaned_pasted(u, input);
+        }
+    } else if ((ctrl && (key == 'w' || key == 'h' || e.code == OT_INPUT_KEY_BACKSPACE ||
+                         e.code == 8)) ||
+               (alt && e.code == OT_INPUT_KEY_BACKSPACE) || legacy_ctrl_bs) {
+        if (*cursor > 0 && !delete_pasted_chip_before(u, input, cursor)) {
+            size_t prev = word_prev(s, *cursor);
+            g_string_erase(input, (gssize)prev, (gssize)(*cursor - prev));
+            *cursor = prev;
+            prune_orphaned_pasted(u, input);
+            u->selection = 0;
+        }
+    } else if ((ctrl && e.code == OT_INPUT_KEY_DELETE) || (alt && key == 'd')) {
+        if (*cursor < input->len) {
+            size_t next = word_next(s, input->len, *cursor);
+            g_string_erase(input, (gssize)*cursor, (gssize)(next - *cursor));
+            prune_orphaned_pasted(u, input);
+            u->selection = 0;
+        }
+    } else if ((ctrl && e.code == OT_INPUT_KEY_LEFT) || (alt && key == 'b')) {
+        *cursor = word_prev(s, *cursor);
+    } else if ((ctrl && e.code == OT_INPUT_KEY_RIGHT) || (alt && key == 'f')) {
+        *cursor = word_next(s, input->len, *cursor);
+    } else if (ctrl && e.code == OT_INPUT_KEY_HOME) {
+        *cursor = 0;
+    } else if (ctrl && e.code == OT_INPUT_KEY_END) {
+        *cursor = input->len;
+    } else if ((ctrl && key == 'a') || e.code == OT_INPUT_KEY_HOME) {
+        const char *p = s + *cursor;
+        while (p > s && p[-1] != '\n') {
+            p--;
+        }
+        *cursor = (size_t)(p - s);
+    } else if ((ctrl && key == 'e') || e.code == OT_INPUT_KEY_END) {
+        const char *nl = strchr(s + *cursor, '\n');
+        *cursor = nl ? (size_t)(nl - s) : input->len;
     } else if (e.code == OT_INPUT_KEY_LEFT && *cursor) {
         *cursor = (size_t)(g_utf8_prev_char(s + *cursor) - s);
     } else if (e.code == OT_INPUT_KEY_RIGHT && *cursor < input->len) {
         *cursor = (size_t)(g_utf8_next_char(s + *cursor) - s);
-    } else if (e.code == OT_INPUT_KEY_HOME) {
-        *cursor = 0;
-    } else if (e.code == OT_INPUT_KEY_END) {
-        *cursor = input->len;
     } else if (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN) {
         move_line(input, cursor, e.code == OT_INPUT_KEY_DOWN);
     } else if (e.code == OT_INPUT_KEY_BACKSPACE && *cursor) {
+        if (delete_pasted_chip_before(u, input, cursor)) {
+            return;
+        }
         size_t prev = (size_t)(g_utf8_prev_char(s + *cursor) - s);
         g_string_erase(input, (gssize)prev, (gssize)(*cursor - prev));
         *cursor = prev;
@@ -952,26 +1644,59 @@ static void edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e,
     } else if (e.code == OT_INPUT_KEY_DELETE && *cursor < input->len) {
         g_string_erase(input, (gssize)*cursor,
                        (gssize)(g_utf8_next_char(s + *cursor) - (s + *cursor)));
-    } else if (!ctrl && e.text_len) {
+        prune_orphaned_pasted(u, input);
+    } else if (!ctrl && !alt && e.text_len) {
         insert(u, input, cursor, (const char *)payload + e.text_offset, e.text_len);
     }
 }
 
+static void connect_apply_preset(UI *u, int idx) {
+    if (idx < 0 || idx >= (int)G_N_ELEMENTS(PROVIDER_PRESETS)) {
+        return;
+    }
+    g_string_assign(u->connect_fields[0], PROVIDER_PRESETS[idx].name);
+    u->connect_cursor[0] = u->connect_fields[0]->len;
+    g_string_assign(u->connect_fields[1], PROVIDER_PRESETS[idx].url);
+    u->connect_cursor[1] = u->connect_fields[1]->len;
+    u->connect_focus = 2; // Jump straight to API Key
+    u->dirty = true;
+}
+
+static void connect_save_form(UI *u) {
+    g_autofree char *name = g_strstrip(g_strdup(u->connect_fields[0]->str));
+    g_autofree char *url = g_strstrip(g_strdup(u->connect_fields[1]->str));
+    g_autofree char *key = g_strstrip(g_strdup(u->connect_fields[2]->str));
+    if (!*url) {
+        u->connect_focus = 1;
+        return;
+    }
+    ProviderConfig *existing =
+        u->connect_edit_id ? config_find_provider(u->config, u->connect_edit_id) : NULL;
+    const char *keep_model = existing ? existing->model : "";
+    ProviderConfig *p =
+        config_upsert_provider(u->config, u->connect_edit_id, name, url, key, keep_model);
+    if (p) {
+        config_select_provider(u->config, p->id);
+        g_autofree char *ok = g_strdup_printf("Saved provider: %s (%s)", p->name, p->base_url);
+        save_config_with_notice(u, ok);
+        if (!*p->model) {
+            open_page(u, MODELS);
+        } else {
+            open_page(u, CHAT);
+        }
+    } else {
+        open_page(u, CHAT);
+    }
+}
+
 static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
-    bool ctrl = e.modifiers & OT_INPUT_MOD_CTRL;
+    bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
     if (e.code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
         return;
     }
-    if (ctrl && e.code >= '1' && e.code <= '4') {
-        static const char *const presets[] = {
-            "https://api.openai.com/v1",
-            "https://openrouter.ai/api/v1",
-            "https://tokenharbor.ai/v1",
-            "http://localhost:11434/v1"};
-        g_string_assign(u->connect_fields[0], presets[e.code - '1']);
-        u->connect_cursor[0] = u->connect_fields[0]->len;
-        u->connect_focus = 1;
+    if (ctrl && e.code >= '1' && e.code <= '5') {
+        connect_apply_preset(u, (int)(e.code - '1'));
         return;
     }
     if (e.code == OT_INPUT_KEY_TAB || e.code == OT_INPUT_KEY_DOWN) {
@@ -983,35 +1708,38 @@ static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (e.code == OT_INPUT_KEY_ENTER) {
-        g_autofree char *url = g_strstrip(g_strdup(u->connect_fields[0]->str));
-        g_autofree char *key = g_strstrip(g_strdup(u->connect_fields[1]->str));
-        g_autofree char *mod = g_strstrip(g_strdup(u->connect_fields[2]->str));
-        if (!*url) {
-            u->connect_focus = 0;
-            return;
-        }
-        config_set_base_url(u->config, url);
-        config_set_api_key(u->config, key);
-        if (*mod) {
-            config_set_model(u->config, mod);
-        }
-        g_autofree char *ok = g_strdup_printf("Saved endpoint: %s%s%s", u->config->base_url,
-                                              *u->config->model ? " · " : "", u->config->model);
-        save_config_with_notice(u, ok);
-        if (!*u->config->model) {
-            open_page(u, MODELS);
-        } else {
-            open_page(u, CHAT);
-        }
+        connect_save_form(u);
         return;
     }
     edit_key(u, u->connect_fields[u->connect_focus], &u->connect_cursor[u->connect_focus], e,
              payload);
 }
 
+static void activate_model_pick(UI *u) {
+    const char *chosen = NULL;
+    if (u->filtered_models && u->filtered_models->len > 0 &&
+        u->picked < (int)u->filtered_models->len) {
+        chosen = u->filtered_models->pdata[u->picked];
+    } else if (u->model_filter->len > 0) {
+        chosen = u->model_filter->str;
+    }
+    if (chosen && *chosen) {
+        config_set_model(u->config, chosen);
+        g_autofree char *ok = g_strdup_printf("Model set to %s", u->config->model);
+        open_page(u, CHAT);
+        save_config_with_notice(u, ok);
+    } else {
+        open_page(u, CHAT);
+    }
+}
+
 static void models_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     if (e.code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
+        return;
+    }
+    if (e.code == OT_INPUT_KEY_TAB) {
+        open_page(u, PROVIDERS);
         return;
     }
     if (e.code == OT_INPUT_KEY_UP) {
@@ -1023,25 +1751,66 @@ static void models_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (e.code == OT_INPUT_KEY_ENTER) {
-        const char *chosen = NULL;
-        if (u->filtered_models && u->filtered_models->len > 0 &&
-            u->picked < (int)u->filtered_models->len) {
-            chosen = u->filtered_models->pdata[u->picked];
-        } else if (u->model_filter->len > 0) {
-            chosen = u->model_filter->str;
-        }
-        if (chosen && *chosen) {
-            config_set_model(u->config, chosen);
-            g_autofree char *ok = g_strdup_printf("Model set to %s", u->config->model);
-            open_page(u, CHAT);
-            save_config_with_notice(u, ok);
-        } else {
-            open_page(u, CHAT);
-        }
+        activate_model_pick(u);
         return;
     }
     edit_key(u, u->model_filter, &u->model_filter_cursor, e, payload);
     rebuild_filtered_models(u);
+}
+
+static void activate_provider_pick(UI *u, bool open_models_after) {
+    int n = u->config->providers ? (int)u->config->providers->len : 0;
+    if (u->picked >= n) {
+        open_page(u, CONNECT);
+        return;
+    }
+    ProviderConfig *p = u->config->providers->pdata[u->picked];
+    config_select_provider(u->config, p->id);
+    g_autofree char *ok = g_strdup_printf("Switched provider to %s%s%s", p->name,
+                                          *p->model ? " · " : "", p->model);
+    save_config_with_notice(u, ok);
+    if (open_models_after || !*p->model) {
+        open_page(u, MODELS);
+    } else {
+        open_page(u, CHAT);
+    }
+}
+
+static void activate_picker_item(UI *u) {
+    if (u->page == EFFORT) {
+        int idx = CLAMP(u->picked, 0, (int)G_N_ELEMENTS(EFFORT_LEVELS) - 1);
+        config_set_effort(u->config, EFFORT_LEVELS[idx]);
+        g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
+        open_page(u, CHAT);
+        save_config_with_notice(u, ok);
+    } else if (u->page == THEMES) {
+        g_autoptr(GError) err = NULL;
+        if (theme_save(u->picked, &err)) {
+            u->saved_theme = u->picked;
+        }
+        open_page(u, CHAT);
+        if (err) {
+            notice(u, err->message);
+        }
+    } else if (u->page == PROVIDERS) {
+        activate_provider_pick(u, false);
+    } else if (u->page == MODELS) {
+        activate_model_pick(u);
+    } else if (u->page == SESSIONS && u->sessions && u->sessions->len) {
+        SessionInfo *s = u->sessions->pdata[u->picked];
+        bool switching = s->id != u->session->id;
+        bool ok = session_resume(u->session, s->id);
+        open_page(u, CHAT);
+        if (ok) {
+            if (switching) {
+                agent_reset(u->agent);
+                reset_input(u);
+            }
+            refresh(u);
+        } else {
+            notice(u, u->session->error);
+        }
+    }
 }
 
 static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
@@ -1055,6 +1824,17 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (e.modifiers & OT_INPUT_MOD_CTRL) {
+        return;
+    }
+    if (u->pending_delete_provider) {
+        if (code == OT_INPUT_KEY_ESCAPE || code == 'n') {
+            g_clear_pointer(&u->pending_delete_provider, g_free);
+        } else if (code == 'y') {
+            g_autofree char *id = g_steal_pointer(&u->pending_delete_provider);
+            config_delete_provider(u->config, id);
+            save_config_with_notice(u, "Deleted provider.");
+            open_page(u, PROVIDERS);
+        }
         return;
     }
     if (u->pending_delete) {
@@ -1093,7 +1873,7 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     if (code == OT_INPUT_KEY_PAGE_DOWN) {
         delta = MAX(1, u->canvas.h - 8);
     }
-    if (u->page != THEMES && u->page != SESSIONS && u->page != EFFORT) {
+    if (u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS) {
         u->scroll = CLAMP(u->scroll + delta, 0, u->max_scroll);
         return;
     }
@@ -1101,40 +1881,36 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         pick(u, u->picked + delta);
         return;
     }
-    if (u->page == EFFORT && code == OT_INPUT_KEY_ENTER) {
-        int idx = CLAMP(u->picked, 0, (int)G_N_ELEMENTS(EFFORT_LEVELS) - 1);
-        config_set_effort(u->config, EFFORT_LEVELS[idx]);
-        g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
-        open_page(u, CHAT);
-        save_config_with_notice(u, ok);
-    } else if (u->page == THEMES && code == OT_INPUT_KEY_ENTER) {
-        g_autoptr(GError) err = NULL;
-        if (theme_save(u->picked, &err)) {
-            u->saved_theme = u->picked;
+    if (u->page == PROVIDERS) {
+        int n = u->config->providers ? (int)u->config->providers->len : 0;
+        if (code == 'a' || code == '+') {
+            open_page(u, CONNECT);
+            return;
         }
-        open_page(u, CHAT);
-        if (err) {
-            notice(u, err->message);
+        if (code == 'e' && u->picked < n) {
+            ProviderConfig *p = u->config->providers->pdata[u->picked];
+            open_page(u, CONNECT);
+            open_connect_modal(u, p);
+            return;
         }
-    } else if (u->page == SESSIONS && u->sessions->len) {
+        if (code == 'm' && u->picked < n) {
+            activate_provider_pick(u, true);
+            return;
+        }
+        if ((code == OT_INPUT_KEY_DELETE || code == 'd') && u->picked < n) {
+            ProviderConfig *p = u->config->providers->pdata[u->picked];
+            u->pending_delete_provider = g_strdup(p->id);
+            return;
+        }
+    }
+    if (u->page == SESSIONS && u->sessions && u->sessions->len &&
+        (code == OT_INPUT_KEY_DELETE || code == 'd')) {
         SessionInfo *s = u->sessions->pdata[u->picked];
-        if (code == OT_INPUT_KEY_DELETE) {
-            u->pending_delete = s->id;
-        }
-        if (code == OT_INPUT_KEY_ENTER) {
-            bool switching = s->id != u->session->id;
-            bool ok = session_resume(u->session, s->id);
-            open_page(u, CHAT);
-            if (ok) {
-                if (switching) {
-                    agent_reset(u->agent);
-                    reset_input(u);
-                }
-                refresh(u);
-            } else {
-                notice(u, u->session->error);
-            }
-        }
+        u->pending_delete = s->id;
+        return;
+    }
+    if (code == OT_INPUT_KEY_ENTER) {
+        activate_picker_item(u);
     }
 }
 
@@ -1144,6 +1920,8 @@ static bool live_question(UI *u) {
 
 static void question_key(UI *u, ot_input_event e, const uint8_t *payload) {
     int custom = option_count(u);
+    bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
+    uint32_t ckey = ctrl ? ctrl_latin_key(e.code) : e.code;
     if (e.code == OT_INPUT_KEY_ESCAPE) {
         if (u->editing_answer) {
             u->editing_answer = false;
@@ -1152,6 +1930,8 @@ static void question_key(UI *u, ot_input_event e, const uint8_t *payload) {
         }
     } else if (e.code == OT_INPUT_KEY_ENTER) {
         answer(u, false);
+    } else if (ctrl && ckey == 'v') {
+        clipboard_paste_start(u);
     } else if (u->editing_answer) {
         edit_key(u, u->custom, &u->custom_cursor, e, payload);
     } else if (e.code == OT_INPUT_KEY_DOWN || e.code == OT_INPUT_KEY_UP) {
@@ -1168,6 +1948,49 @@ static void question_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
 }
 
+static void position_cursor_in_line_at(const GString *gs, size_t *cursor, size_t line_off,
+                                       int rel_col) {
+    line_off = MIN(line_off, gs->len);
+    const char *p = gs->str + line_off;
+    int col = 0;
+    while (*p && *p != '\n' && col < rel_col) {
+        gunichar ch = g_utf8_get_char(p);
+        col += g_unichar_iswide(ch) ? 2 : 1;
+        p = g_utf8_next_char(p);
+    }
+    *cursor = (size_t)(p - gs->str);
+}
+
+static void confirm_pending_delete(UI *u) {
+    if (u->pending_delete_provider) {
+        g_autofree char *del_id = g_steal_pointer(&u->pending_delete_provider);
+        if (config_delete_provider(u->config, del_id)) {
+            save_config_with_notice(u, "Provider removed.");
+            notice(u, NULL);
+        }
+        open_page(u, PROVIDERS);
+    } else if (u->pending_delete) {
+        int del_sid = u->pending_delete;
+        u->pending_delete = 0;
+        bool deleting_open = del_sid == u->session->id;
+        bool ok = session_delete(u->session, del_sid);
+        open_page(u, ok ? SESSIONS : CHAT);
+        if (ok) {
+            if (deleting_open) {
+                agent_reset(u->agent);
+                reset_input(u);
+            }
+            refresh(u);
+        } else {
+            notice(u, u->session->error);
+        }
+    }
+}
+
+static bool in_area(Area a, int x, int y) {
+    return x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
+}
+
 void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     if (u->quit) {
         return;
@@ -1176,13 +1999,26 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         if (e.x != u->hover_x || e.y != u->hover_y) {
             u->hover_x = e.x;
             u->hover_y = e.y;
+            // Live-preview themes on mouse hover too!
+            if (u->page == THEMES) {
+                for (guint i = 0; i < u->hits->len; i++) {
+                    Hit hit = g_array_index(u->hits, Hit, i);
+                    if (hit.action == HIT_MODAL_PICK && e.y == hit.y && e.x >= hit.x &&
+                        e.x < hit.x + hit.w) {
+                        pick(u, hit.arg);
+                        break;
+                    }
+                }
+            }
             u->dirty = true;
         }
         int matches[32];
         int count = u->page == CHAT ? palette(u, matches) : 0;
-        if (count) {
+        int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
+        if (count || mcount) {
             Area a = u->command_items;
             int row = e.y - a.y;
+            int total = count ? count : mcount;
             int item = (row >= 0 && row < a.h && e.x >= a.x && e.x < a.x + a.w)
                            ? u->command_first + row
                            : -1;
@@ -1190,19 +2026,27 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 u->command_pressed = item + 1;
             }
             if (e.action == OT_INPUT_MOUSE_UP && e.code == 0) {
-                if (item >= 0 && item < count && u->command_pressed == item + 1) {
-                    u->selection = item;
-                    submit(u);
+                if (item >= 0 && item < total && u->command_pressed == item + 1) {
+                    if (count) {
+                        u->selection = item;
+                        submit(u);
+                    } else {
+                        apply_mention(u, item);
+                    }
                 }
                 u->command_pressed = 0;
             }
             if (e.action == OT_INPUT_MOUSE_SCROLL && e.code < 2) {
-                u->selection = CLAMP(u->selection + (e.code ? 1 : -1), 0, count - 1);
+                int *sel = count ? &u->selection : &u->mention_sel;
+                *sel = CLAMP(*sel + (e.code ? 1 : -1), 0, total - 1);
             }
             u->dirty = true;
             return;
         }
-        if (u->pending_delete || (u->page == CHAT && u->notice)) {
+        if (u->page == CHAT && u->notice) {
+            if (e.action == OT_INPUT_MOUSE_UP && e.code == 0) {
+                notice(u, NULL);
+            }
             return;
         }
         if (scroll_mouse(u, e) || selection_mouse(u, e)) {
@@ -1211,43 +2055,156 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         if (e.action == OT_INPUT_MOUSE_SCROLL && e.code < 2) {
             int delta = e.code == 0 ? -3 : 3;
             Area dock = u->ask_area;
-            if (live_question(u) && e.x >= dock.x && e.x < dock.x + dock.w && e.y >= dock.y &&
-                e.y < dock.y + dock.h) {
+            if (live_question(u) && in_area(dock, e.x, e.y)) {
                 u->editing_answer = false;
                 u->option = CLAMP(u->option + (e.code ? 1 : -1), 0, option_count(u));
             } else if (u->page == CHAT) {
                 u->chat_scroll = CLAMP(u->chat_scroll - delta, 0, u->max_scroll);
             } else if (u->page == THEMES || u->page == SESSIONS || u->page == MODELS ||
-                       u->page == EFFORT) {
+                       u->page == EFFORT || u->page == PROVIDERS) {
                 pick(u, u->picked + delta);
             } else {
                 u->scroll = CLAMP(u->scroll + delta, 0, u->max_scroll);
             }
             u->dirty = true;
         } else if (e.action == OT_INPUT_MOUSE_UP && e.code == 0) {
-            for (guint i = 0; i < u->hits->len; i++) {
-                Hit hit = g_array_index(u->hits, Hit, i);
+            // Check exact hit targets (reverse order so inline buttons inside rows win over full row!).
+            bool handled = false;
+            for (guint idx = u->hits->len; idx > 0; idx--) {
+                Hit hit = g_array_index(u->hits, Hit, idx - 1);
                 if (e.y == hit.y && e.x >= hit.x && e.x < hit.x + hit.w) {
-                    if (u->page == SESSIONS || u->page == THEMES || u->page == MODELS ||
-                        u->page == EFFORT) {
-                        pick(u, hit.turn);
-                    } else if (u->page == CONNECT) {
-                        u->connect_focus = CLAMP(hit.turn, 0, 2);
-                    } else if (hit.page == ASK) {
-                        if (!u->question || u->work) {
-                            break;
+                    handled = true;
+                    switch (hit.action) {
+                    case HIT_OPEN_PAGE:
+                        open_page(u, (Page)hit.arg);
+                        break;
+                    case HIT_RUN_CMD:
+                        if (hit.cmd) {
+                            run_slash_string(u, hit.cmd);
                         }
-                        choose_option(u, hit.turn);
-                    } else if (hit.page == ACTIVITY) {
-                        if (!toggle_activity(u, hit.turn, hit.y)) {
-                            notice(u, "Activity is available when the current turn finishes.");
+                        break;
+                    case HIT_ACTIVITY:
+                        toggle_activity(u, hit.arg, hit.y);
+                        break;
+                    case HIT_ASK:
+                        if (u->question && !u->work) {
+                            choose_option(u, hit.arg);
                         }
-                    } else {
-                        open_page(u, hit.page);
+                        break;
+                    case HIT_MODAL_PICK:
+                        pick(u, hit.arg);
+                        activate_picker_item(u);
+                        break;
+                    case HIT_MODAL_CLOSE:
+                        if (u->pending_delete) {
+                            u->pending_delete = 0;
+                        } else if (u->pending_delete_provider) {
+                            g_clear_pointer(&u->pending_delete_provider, g_free);
+                        } else {
+                            open_page(u, CHAT);
+                        }
+                        break;
+                    case HIT_CONNECT_FIELD:
+                        u->connect_focus = CLAMP(hit.arg, 0, 2);
+                        position_cursor_in_line_at(u->connect_fields[u->connect_focus],
+                                                   &u->connect_cursor[u->connect_focus], 0,
+                                                   MAX(0, e.x - hit.x - 2));
+                        break;
+                    case HIT_CONNECT_PRESET:
+                        connect_apply_preset(u, hit.arg);
+                        break;
+                    case HIT_CONNECT_SAVE:
+                        connect_save_form(u);
+                        break;
+                    case HIT_PROVIDER_ADD:
+                        open_page(u, CONNECT);
+                        break;
+                    case HIT_PROVIDER_EDIT:
+                        if (u->config->providers && hit.arg >= 0 &&
+                            hit.arg < (int)u->config->providers->len) {
+                            ProviderConfig *p = u->config->providers->pdata[hit.arg];
+                            open_page(u, CONNECT);
+                            open_connect_modal(u, p);
+                        }
+                        break;
+                    case HIT_PROVIDER_MODELS:
+                        pick(u, hit.arg);
+                        activate_provider_pick(u, true);
+                        break;
+                    case HIT_PROVIDER_DEL:
+                        if (u->config->providers && hit.arg >= 0 &&
+                            hit.arg < (int)u->config->providers->len) {
+                            ProviderConfig *p = u->config->providers->pdata[hit.arg];
+                            u->pending_delete_provider = g_strdup(p->id);
+                        }
+                        break;
+                    case HIT_SESSION_DEL:
+                        if (u->sessions && hit.arg >= 0 && hit.arg < (int)u->sessions->len) {
+                            SessionInfo *s = u->sessions->pdata[hit.arg];
+                            u->pending_delete = s->id;
+                        }
+                        break;
+                    case HIT_NOTICE_CLOSE:
+                        notice(u, NULL);
+                        break;
+                    case HIT_COMPOSER:
+                        u->mention_dismissed = false;
+                        position_cursor_in_line_at(u->input, &u->cursor,
+                                                   (size_t)MAX(0, hit.arg),
+                                                   MAX(0, e.x - hit.x));
+                        break;
+                    case HIT_SHOW_STATUS:
+                        show_status_notice(u);
+                        break;
+                    case HIT_MODELS_SWITCH_PROVIDER:
+                        open_page(u, PROVIDERS);
+                        break;
+                    case HIT_DELETE_CONFIRM:
+                        confirm_pending_delete(u);
+                        break;
+                    case HIT_CMD_TOGGLE: {
+                        gpointer key = GINT_TO_POINTER(hit.arg);
+                        if (g_hash_table_contains(u->expanded_cmds, key)) {
+                            g_hash_table_remove(u->expanded_cmds, key);
+                        } else {
+                            g_hash_table_add(u->expanded_cmds, key);
+                        }
+                        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+                        break;
+                    }
+                    case HIT_QUEUE_POP:
+                        if (u->queued_messages && u->queued_messages->len > 0) {
+                            g_autofree char *q = g_strdup(u->queued_messages->pdata[0]);
+                            g_ptr_array_remove_index(u->queued_messages, 0);
+                            reset_input(u);
+                            g_string_assign(u->input, q);
+                            u->cursor = u->input->len;
+                        }
+                        break;
+                    case HIT_QUEUE_CLEAR:
+                        if (u->queued_messages) {
+                            g_ptr_array_set_size(u->queued_messages, 0);
+                        }
+                        break;
+                    case HIT_SCROLL_BOTTOM:
+                        u->chat_scroll = 0;
+                        u->anchor_turn = 0;
+                        break;
+                    case HIT_TOGGLE_THOUGHTS:
+                        u->config->show_thoughts = !u->config->show_thoughts;
+                        config_save(u->config, NULL);
+                        refresh(u);
+                        break;
                     }
                     break;
                 }
             }
+            // Clicking outside an open modal closes it cleanly (like desktop/web dialogs!).
+            if (!handled && u->page != CHAT && u->modal_box.w > 0 &&
+                !in_area(u->modal_box, e.x, e.y)) {
+                open_page(u, CHAT);
+            }
+            u->dirty = true;
         }
         return;
     }
@@ -1260,16 +2217,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             g_byte_array_set_size(u->paste, 0);
             u->paste_too_large = false;
         }
-        bool custom = u->page == CHAT && live_question(u);
-        GString *target = u->page == CONNECT ? u->connect_fields[u->connect_focus]
-                          : u->page == MODELS ? u->model_filter
-                          : custom            ? u->custom
-                                              : u->input;
-        size_t *tcur = u->page == CONNECT ? &u->connect_cursor[u->connect_focus]
-                       : u->page == MODELS ? &u->model_filter_cursor
-                       : custom            ? &u->custom_cursor
-                                           : &u->cursor;
-        if (u->paste->len + e.text_len + target->len > MESSAGE_LIMIT) {
+        if (u->paste->len + e.text_len > MESSAGE_LIMIT) {
             u->paste_too_large = true;
         }
         if (!u->paste_too_large) {
@@ -1279,30 +2227,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             if (u->paste_too_large) {
                 notice(u, "Paste exceeds 256 KiB; input left unchanged");
             } else if (u->paste->len) {
-                g_autofree char *s = g_utf8_make_valid((const char *)u->paste->data, u->paste->len);
-                char *to = s;
-                for (const char *from = s; *from; from++) {
-                    if (*from == '\r' || *from == '\n') {
-                        if (u->page == CONNECT || u->page == MODELS) {
-                            continue; // single-line fields
-                        }
-                        *to++ = '\n';
-                        if (*from == '\r' && from[1] == '\n') {
-                            from++;
-                        }
-                    } else {
-                        *to++ = *from;
-                    }
-                }
-                *to = 0;
-                if (custom) {
-                    u->editing_answer = true;
-                    u->option = option_count(u);
-                }
-                insert(u, target, tcur, s, (size_t)(to - s));
-                if (u->page == MODELS) {
-                    rebuild_filtered_models(u);
-                }
+                paste_deliver(u, (const char *)u->paste->data, u->paste->len);
             }
         }
         u->dirty = true;
@@ -1312,31 +2237,62 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     int matches[32], count = palette(u, matches);
-    bool ctrl = e.modifiers & OT_INPUT_MOD_CTRL;
+    int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
+    bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
+    uint32_t ckey = ctrl ? ctrl_latin_key(e.code) : e.code;
     const char *s = u->input->str;
     u->dirty = true;
     bool selected = u->selected.dragged;
     u->selected = (TextSelection){0};
-    if (selected && (e.code == OT_INPUT_KEY_ESCAPE || (ctrl && e.code == 'c'))) {
+    if (selected && (e.code == OT_INPUT_KEY_ESCAPE || (ctrl && ckey == 'c'))) {
         return;
     }
-    if (ctrl && e.code == 'q') {
+    if (ctrl && ckey == 'q') {
         u->quit = true;
-    } else if (ctrl && e.code == 'c') {
-        if (u->work && u->work->kind != WORK_LOCAL) {
+    } else if (ctrl && ckey == 'c') {
+        // Ctrl+C clears the active input (never exits — use Ctrl+Q or /quit to exit!).
+        if (u->page == CONNECT) {
+            GString *f = u->connect_fields[u->connect_focus];
+            if (f->len > 0) {
+                g_string_truncate(f, 0);
+                u->connect_cursor[u->connect_focus] = 0;
+            } else {
+                open_page(u, CHAT);
+            }
+        } else if (u->page == MODELS) {
+            if (u->model_filter->len > 0) {
+                g_string_truncate(u->model_filter, 0);
+                u->model_filter_cursor = 0;
+                rebuild_filtered_models(u);
+            } else {
+                open_page(u, CHAT);
+            }
+        } else if (u->page != CHAT) {
+            open_page(u, CHAT);
+        } else if (live_question(u) && u->editing_answer && u->custom->len > 0) {
+            g_string_truncate(u->custom, 0);
+            u->custom_cursor = 0;
+        } else if (u->input->len > 0) {
+            reset_input(u);
+            g_clear_pointer(&u->draft, g_free);
+            g_clear_pointer(&u->history_draft, g_free);
+            u->history_index = (int)u->history->len;
+            u->mention_dismissed = false;
+            if (u->mention_matches) {
+                g_ptr_array_set_size(u->mention_matches, 0);
+            }
+        } else if (u->work && u->work->kind != WORK_LOCAL) {
             agent_cancel(u->agent);
+            u->interrupt_until = 0;
             g_free(u->status);
             u->status = g_strdup("Cancelling");
         } else {
-            u->quit = true;
+            u->copy_message = "Use Ctrl+Q or /quit to exit";
+            u->copied_until = g_get_monotonic_time() + 1800000;
         }
     } else if (u->page != CHAT) {
         modal_key(u, e, payload);
-    } else if (e.code == OT_INPUT_KEY_ESCAPE && u->work && u->work->kind != WORK_LOCAL) {
-        agent_cancel(u->agent);
-        g_free(u->status);
-        u->status = g_strdup("Cancelling");
-    } else if ((ctrl && e.code == 'p') ||
+    } else if ((ctrl && ckey == 'p') ||
                (live_question(u) && !u->editing_answer && e.code == '/')) {
         if (u->input->len && !u->draft && *s != '/') {
             u->draft = g_strdup(s);
@@ -1345,7 +2301,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         reset_input(u);
         insert(u, u->input, &u->cursor, "/", 1);
     } else if ((e.code == OT_INPUT_KEY_ENTER && (e.modifiers & OT_INPUT_MOD_SHIFT)) ||
-               (ctrl && e.code == 'j') || (e.raw_len == 1 && payload[e.raw_offset] == '\n')) {
+               (ctrl && ckey == 'j') || (e.raw_len == 1 && payload[e.raw_offset] == '\n')) {
         if (live_question(u)) {
             u->option = option_count(u);
             u->editing_answer = true;
@@ -1356,28 +2312,66 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     } else if (live_question(u)) {
         question_key(u, e, payload);
     } else if (e.code == OT_INPUT_KEY_ESCAPE) {
+        // Priority order: Notice -> Command Palette -> @Mention -> Double-Esc turn interrupt!
         if (u->notice) {
             notice(u, NULL);
         } else if (*s == '/') {
             close_command_input(u);
+        } else if (mcount > 0) {
+            u->mention_dismissed = true;
+            g_ptr_array_set_size(u->mention_matches, 0);
+        } else if (u->work && u->work->kind != WORK_LOCAL) {
+            gint64 now = g_get_monotonic_time();
+            if (u->interrupt_until && now < u->interrupt_until) {
+                agent_cancel(u->agent);
+                u->interrupt_until = 0;
+                g_free(u->status);
+                u->status = g_strdup("Cancelling");
+            } else {
+                u->interrupt_until = now + 5000000; // 5s window (OpenCode double-Esc)
+            }
         }
     } else if (e.code == OT_INPUT_KEY_ENTER) {
         submit(u);
     } else if (e.code == OT_INPUT_KEY_TAB && count) {
         complete_command(u, &commands[matches[MIN(u->selection, count - 1)]]);
+    } else if (e.code == OT_INPUT_KEY_TAB && mcount) {
+        apply_mention(u, u->mention_sel);
     } else if (e.code == OT_INPUT_KEY_UP && count) {
         u->selection = (u->selection + count - 1) % count;
     } else if (e.code == OT_INPUT_KEY_DOWN && count) {
         u->selection = (u->selection + 1) % count;
+    } else if (e.code == OT_INPUT_KEY_UP && mcount) {
+        u->mention_sel = (u->mention_sel + mcount - 1) % mcount;
+    } else if (e.code == OT_INPUT_KEY_DOWN && mcount) {
+        u->mention_sel = (u->mention_sel + 1) % mcount;
     } else if (e.code == OT_INPUT_KEY_PAGE_UP) {
         u->chat_scroll = CLAMP(u->chat_scroll + MAX(1, u->canvas.h - 8), 0, u->max_scroll);
+        u->anchor_turn = 0;
     } else if (e.code == OT_INPUT_KEY_PAGE_DOWN) {
         u->chat_scroll = CLAMP(u->chat_scroll - MAX(1, u->canvas.h - 8), 0, u->max_scroll);
-    } else if (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN) {
-        if (!move_line(u->input, &u->cursor, e.code == OT_INPUT_KEY_DOWN)) {
+        u->anchor_turn = 0;
+    } else if ((e.code == OT_INPUT_KEY_END && !u->input->len && u->chat_scroll > 0) ||
+               (ctrl && e.code == OT_INPUT_KEY_DOWN && u->chat_scroll > 0)) {
+        u->chat_scroll = 0;
+        u->anchor_turn = 0;
+    } else if (!ctrl && (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN)) {
+        if (e.code == OT_INPUT_KEY_DOWN && u->chat_scroll > 0 && !u->input->len &&
+            u->history_index >= (int)u->history->len) {
+            u->chat_scroll = 0;
+            u->anchor_turn = 0;
+        } else if (e.code == OT_INPUT_KEY_UP && !u->input->len && u->queued_messages &&
+                   u->queued_messages->len > 0) {
+            guint last = u->queued_messages->len - 1;
+            g_autofree char *q = g_strdup(u->queued_messages->pdata[last]);
+            g_ptr_array_remove_index(u->queued_messages, last);
+            g_string_assign(u->input, q);
+            u->cursor = u->input->len;
+        } else if (!move_line(u->input, &u->cursor, e.code == OT_INPUT_KEY_DOWN)) {
             history_move(u, e.code == OT_INPUT_KEY_UP ? -1 : 1);
         }
     } else {
+        u->mention_dismissed = false;
         edit_key(u, u->input, &u->cursor, e, payload);
     }
 }

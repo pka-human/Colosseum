@@ -25,6 +25,7 @@ void batch_free(Batch *b) {
     g_free(b->issue);
     g_free(b->detail);
     g_free(b->partial);
+    g_free(b->trailing_preview);
     g_free(b);
 }
 static size_t word_length(const char *p) {
@@ -157,8 +158,9 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
     int grp = (int)spec->group;
     bool lenient = profile->parse_mode == PARSE_LENIENT;
     // Multiple action commands (and multiple statuses/asks) may repeat within their group.
-    // In lenient mode, &status may appear before any action group and &say is hoisted earlier.
-    if (grp < *order && !(lenient && g_str_equal(spec->name, "status"))) {
+    // In lenient mode, &status and &todo may appear flexibly before &end.
+    if (grp < *order && !(lenient && (g_str_equal(spec->name, "status") ||
+                                      g_str_equal(spec->name, "todo")))) {
         return "blocks out of order";
     }
     if (grp > *order) {
@@ -269,6 +271,9 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             if (lenient) {
                 // Ignore trailing text after &end in lenient mode (commands before &end execute).
                 b->trailing_after_end = true;
+                if (!b->trailing_preview) {
+                    b->trailing_preview = g_strndup(text, 80);
+                }
                 break;
             }
             diagnostic(b, "parse", line, "unexpected content after &end");
@@ -297,10 +302,15 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
             g_ptr_array_add(b->blocks, current);
         } else {
+            bool in_code_body =
+                lenient && current &&
+                (g_str_equal(current->name, "write") || g_str_equal(current->name, "edit") ||
+                 g_str_equal(current->name, "patch") || g_str_equal(current->name, "bash") ||
+                 g_str_equal(current->name, "bg"));
             bool in_edit_marker =
                 current && g_str_equal(current->name, "edit") &&
                 (g_str_equal(text, "&search") || g_str_equal(text, "&replace"));
-            if (!in_edit_marker && close_spelling(profile, text) && !partial_line) {
+            if (!in_edit_marker && !in_code_body && close_spelling(profile, text) && !partial_line) {
                 diagnostic(b, "parse", line, "possible misspelled command");
                 return b;
             }

@@ -18,6 +18,7 @@ add_library(arena_core
   src/prompt.c
   src/protocol.c
   src/workspace.c
+  src/snapshot.c
   src/tools.c
   src/llm.c
   src/session.c
@@ -41,7 +42,8 @@ add_executable(colo
   tui/commands.c
   tui/diff.c
   tui/selection.c
-  tui/rich.c)
+  tui/rich.c
+  tui/image.c)
 target_include_directories(colo PRIVATE tui)
 target_link_libraries(colo PRIVATE arena_core OpenTUI PkgConfig::CMARK m)
 

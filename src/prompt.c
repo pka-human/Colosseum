@@ -65,8 +65,9 @@ char *prompt_build(const ProtocolProfile *p) {
     }
     g_string_append(
         out,
-        "- **Hard stop (`&end`):** The last line of **every** message is `&end` on its own line. "
-        "Stop generating immediately after `&end`, with zero characters after it.\n"
+        "- **Hard stop (`&end`):** Put `&end` **only once**, on the very last line of the entire "
+        "message — never between commands in a batch. Stop generating immediately after `&end`, "
+        "with zero characters after it.\n"
         "- **Batching:** One message is one batch. Combine independent commands in a single turn "
         "to minimize round-trips.\n");
     if (has_fs) {
@@ -174,7 +175,9 @@ char *prompt_build(const ProtocolProfile *p) {
             "# Final report\n"
             "A message without action commands ends your turn. At depth 0, your final message "
             "**MUST** contain `&say` followed by `&end`, stating concisely: the outcome and "
-            "changed files, checks actually run and their results, and any caveats or questions.\n\n");
+            "changed files, checks actually run and their results, and any caveats or questions. "
+            "If you created a `&todo`, include the updated `&todo` with completed items marked "
+            "`[x]` right before `&say`.\n\n");
     } else if (!p->enable_say) {
         g_string_append(
             out,
@@ -190,7 +193,10 @@ char *prompt_build(const ProtocolProfile *p) {
             "# Planning\n"
             "No modes: act directly on trivial 1-2 step tasks. For larger tasks, inspect first "
             "with read-only commands if needed, then batch `&plan`/`&todo` with the first actions "
-            "in one kickoff message. Keep at most one `[~]` item in `&todo`.\n\n");
+            "in one kickoff message. Keep `&plan` in English and `&todo` in the user's language. "
+            "Keep at most one `[~]` item in `&todo`, include an updated `&todo` whenever a step "
+            "finishes and the next begins so live progress stays accurate, and mark all completed "
+            "items `[x]` before finishing.\n\n");
     }
 
     // # Commands
@@ -212,7 +218,7 @@ char *prompt_build(const ProtocolProfile *p) {
             "Two paths inside `.colosseum/` are writable for your own use without cluttering the "
             "project repository:\n"
             "- `.colosseum/tmp/`: temporary scratch scripts, smoke tests, screenshots, and "
-            "throwaway artifacts.\n"
+            "throwaway artifacts (prefer this over `/tmp` so temp artifacts stay tidy).\n"
             "- `.colosseum/sketchpad/`: persistent working notes, design sketches, and findings "
             "across turns and compactions (e.g. `.colosseum/sketchpad/notes.md`).\n"
             "All other `.colosseum/` paths are reserved for the harness.\n\n");
@@ -228,7 +234,7 @@ char *prompt_build(const ProtocolProfile *p) {
                 "overwriting. Do not re-read unchanged files unless unsure of exact lines, "
                 "modified by shell, or on `§err stale`. Narrow large files (>300 lines) with "
                 "`&grep mode=files` and line ranges.\n"
-                "- **Paths:** Relative to `cwd` (`.`). Absolute paths are denied.\n"
+                "- **Paths:** Relative to `cwd` (preferred for project files) or absolute paths (`~/` expanded).\n"
                 "- **Code style & comments:** Match surrounding conventions and comment density; "
                 "add comments sparingly, only for non-obvious behavior.\n");
         }
@@ -252,8 +258,16 @@ char *prompt_build(const ProtocolProfile *p) {
             g_string_append(out, "- Load a matching skill from `§env` with `&skill <name>` first.\n");
         }
         if (has_sub) {
-            g_string_append(out, "- Delegate only large/parallel work with `&sub`; free subagents "
-                                 "when done. Depths 1-2 end with `&report` + `&end`.\n");
+            g_string_append(
+                out,
+                "- **Subagents (`&sub`):** Delegate independent exploration (`role=explore`), "
+                "parallel edits (`role=work owns=<globs>`), or independent critique "
+                "(`role=review`, no `fork`) with a self-contained English brief. Use `&wait` to "
+                "collect `§from` reports, `&submsg` to follow up, and `&subfree` when done. "
+                "Subagents (depth >= 1) MUST finish with `&report [status=done|partial|blocked|failed]` "
+                "(and `verdict=pass|revise better=N same=N worse=N` for `role=review`) + `&end`.\n"
+                "- **Critique (`role=review`):** For UI/design or requested reviews, spawn a fresh "
+                "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per turn.\n");
         }
         if (has_look) {
             if (p->vision == VISION_PROXY) {

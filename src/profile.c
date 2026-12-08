@@ -29,7 +29,7 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_FS, true, false},
     {"grep", "&grep <path> [n=100] [ctx=0] [mode=lines|files|count] [glob=<g>] [ci] [lit]",
      "Body: pattern. Start with mode=files.", CMD_GROUP_ACTION, PACK_FS, true, true},
-    {"write", "&write <path>", "Body: full file. For new files, or existing files already read/written in this session.",
+    {"write", "&write <path>", "Body: full file (auto-creates parent dirs). For new files, or existing files already read/written in this session.",
      CMD_GROUP_ACTION, PACK_FS, true, true},
     {"edit", "&edit <path> [all]", "Body: one or more &search / &replace pairs (exact match; unique unless all).",
      CMD_GROUP_ACTION, PACK_FS, true, true},

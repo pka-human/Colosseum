@@ -3,6 +3,15 @@
 #include <stdbool.h>
 
 typedef struct {
+    char *id;
+    char *name;
+    char *base_url;
+    char *api_key;
+    char *model;
+    GPtrArray *recent_models; // char*
+} ProviderConfig;
+
+typedef struct ColoConfig {
     char *base_url;
     char *api_key;
     char *model;
@@ -12,12 +21,23 @@ typedef struct {
     bool show_thoughts;
     bool thoughts_protocol;
     bool use_primer;
-    GPtrArray *recent_models; // char*
+    bool auto_title;
+    GPtrArray *recent_models; // char* (synced with active provider)
+    GPtrArray *providers;     // ProviderConfig*
+    char *active_provider;    // ProviderConfig.id
 } ColoConfig;
 
 ColoConfig *config_load(void);
 bool config_save(const ColoConfig *cfg, GError **err);
 void config_free(ColoConfig *cfg);
+
+ProviderConfig *config_active_provider(ColoConfig *cfg);
+ProviderConfig *config_find_provider(ColoConfig *cfg, const char *id);
+ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const char *name,
+                                       const char *base_url, const char *api_key,
+                                       const char *model);
+bool config_select_provider(ColoConfig *cfg, const char *id);
+bool config_delete_provider(ColoConfig *cfg, const char *id);
 
 void config_set_base_url(ColoConfig *cfg, const char *url);
 void config_set_api_key(ColoConfig *cfg, const char *key);

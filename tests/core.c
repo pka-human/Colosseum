@@ -1,5 +1,7 @@
+#include "agent.h"
 #include "arena.h"
 #include "config.h"
+#include "snapshot.h"
 #include "tools.h"
 #include <fcntl.h>
 #include <string.h>
@@ -79,8 +81,19 @@ static void reader(void) {
     g_autofree char *out = workspace_read(root, "alpha:2-3", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_cmpstr(out, ==, "read alpha lines=2-3/4\n2\t&read\n3\t§out");
-    const char *forbidden[] = {"../alpha", "/etc/passwd", "link/etc/passwd",
-                               "link",     ".git/config", ".env"};
+    // Absolute paths and ../ paths are allowed (agent is not trapped in cwd).
+    g_autofree char *abs_out = workspace_read(root, file, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(abs_out, "2\t&read"));
+
+    g_autofree char *abs_w = g_build_filename(dir, "abs_written.txt", NULL);
+    g_autofree char *w_res = workspace_write(root, abs_w, "written via abs path", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w_res, "created"));
+    unlink(abs_w);
+
+    // Secrets (.env*) and internal .git remain protected.
+    const char *forbidden[] = {".git/config", ".env", ".env.local"};
     for (size_t i = 0; i < G_N_ELEMENTS(forbidden); i++) {
         g_autofree char *msg = workspace_read(root, forbidden[i], &kind);
         g_assert_cmpstr(kind, ==, "err");
@@ -136,6 +149,11 @@ static void journal(void) {
     g_assert_true(session_resume(&s, 1));
     g_assert_false(session_resume(&s, 99));
     g_assert_cmpint(s.id, ==, 1);
+    g_assert_true(session_rename(&s, "Custom Session Name"));
+    g_autofree char *renamed = session_title(&s);
+    g_assert_cmpstr(renamed, ==, "Custom Session Name");
+    g_autofree char *md = session_export_markdown(&s);
+    g_assert_nonnull(strstr(md, "# Custom Session Name"));
     session_close(&s);
 }
 static void activity(void) {
@@ -159,6 +177,23 @@ static void activity(void) {
     g_assert_true(session_new(&s));
     g_autoptr(GPtrArray) other = session_activity(&s, turn);
     g_assert_cmpuint(other->len, ==, 0);
+
+    // Verify &write command body is preserved by session_activity() so UI can expand it!
+    ProtocolProfile *def = profile_new_default();
+    const char *wraw = "&status Creating demo\n&write demo.c\nint main(void) {\n    return 0;\n}\n&end\n";
+    Batch *wb = protocol_parse_with_profile(wraw, strlen(wraw), COMPLETE, def);
+    g_autoptr(GPtrArray) tevs = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *te = g_new0(ToolEvent, 1);
+    te->kind = g_strdup("out");
+    te->body = g_strdup("write demo.c: created, 3 lines");
+    g_ptr_array_add(tevs, te);
+    g_assert_true(session_commit_agent_turn(&s, wraw, wb, COMPLETE, NULL, tevs, 50000, &accepted));
+    batch_free(wb);
+    profile_free(def);
+    g_autoptr(GPtrArray) wdet = session_activity(&s, s.last_turn);
+    g_assert_cmpuint(wdet->len, ==, 2);
+    g_assert_cmpstr(((Event *)wdet->pdata[0])->kind, ==, "command");
+    g_assert_nonnull(strstr(((Event *)wdet->pdata[0])->body, "&write demo.c\nint main(void)"));
     session_close(&s);
 }
 static void deletion(void) {
@@ -365,7 +400,27 @@ static void config_persistence(void) {
     g_assert_true(reloaded->show_thoughts);
     g_assert_true(reloaded->thoughts_protocol);
     g_assert_cmpuint(reloaded->recent_models->len, ==, 1);
+    g_assert_cmpuint(reloaded->providers->len, ==, 1);
+
+    // Multi-provider add, switch, delete & persistence
+    ProviderConfig *p2 = config_upsert_provider(reloaded, NULL, "LocalOllama",
+                                                "http://localhost:11434/v1", "", "qwen2.5-coder");
+    g_assert_nonnull(p2);
+    g_assert_cmpuint(reloaded->providers->len, ==, 2);
+    g_assert_true(config_select_provider(reloaded, p2->id));
+    g_assert_cmpstr(reloaded->base_url, ==, "http://localhost:11434/v1");
+    g_assert_cmpstr(reloaded->model, ==, "qwen2.5-coder");
+    g_assert_true(config_save(reloaded, &err));
     config_free(reloaded);
+
+    ColoConfig *reloaded2 = config_load();
+    g_assert_cmpuint(reloaded2->providers->len, ==, 2);
+    g_assert_cmpstr(reloaded2->base_url, ==, "http://localhost:11434/v1");
+    g_assert_cmpstr(reloaded2->model, ==, "qwen2.5-coder");
+    g_assert_true(config_delete_provider(reloaded2, "localollama"));
+    g_assert_cmpuint(reloaded2->providers->len, ==, 1);
+    g_assert_cmpstr(reloaded2->base_url, ==, "https://example.test/v1");
+    config_free(reloaded2);
 
     g_autofree char *cpath = g_build_filename(dir, "colosseum", "config.ini", NULL);
     unlink(cpath);
@@ -459,6 +514,210 @@ static void tools_suite(void) {
     tool_context_free(tc);
     close(root);
 }
+static void snapshot_and_undo(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-undo-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *f1 = g_build_filename(dir, "keep.txt", NULL);
+    g_autofree char *f2 = g_build_filename(dir, "sub", "created.txt", NULL);
+    g_assert_true(g_file_set_contents(f1, "original\n", -1, NULL));
+
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, NULL);
+
+    g_assert_true(session_note(&s, "Modify workspace"));
+    a->current_user_turn = s.last_turn;
+
+    // Simulate agent reading, editing keep.txt, and creating sub/created.txt via real tools!
+    const char *kind = NULL;
+    Block rb = {.name = "read", .argument = "keep.txt", .body = g_string_new("")};
+    g_autofree char *rr = tool_execute(a->tools, &rb, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+
+    Block eb = {.name = "edit",
+                .argument = "keep.txt",
+                .body = g_string_new("&search\noriginal\n&replace\nmutated")};
+    g_autofree char *er = tool_execute(a->tools, &eb, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+
+    Block wb = {.name = "write", .argument = "sub/created.txt", .body = g_string_new("brand new")};
+    g_autofree char *wr = tool_execute(a->tools, &wb, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_true(g_file_test(f2, G_FILE_TEST_EXISTS));
+
+    // /undo rolls back both keep.txt and sub/created.txt (pruning empty sub/) in <1ms!
+    g_autofree char *prompt = NULL;
+    g_autoptr(GPtrArray) entries = NULL;
+    int removed = 0;
+    g_assert_true(session_undo_turn(&s, &prompt, &entries, &removed));
+    g_assert_cmpstr(prompt, ==, "Modify workspace");
+    g_assert_cmpint(removed, ==, 1);
+    g_assert_nonnull(entries);
+    g_assert_cmpuint(entries->len, ==, 2);
+
+    g_autoptr(GPtrArray) redo = NULL;
+    int files_restored = 0;
+    g_assert_true(undo_restore_entries(dir, entries, &redo, &files_restored));
+    g_assert_cmpint(files_restored, ==, 2);
+    g_assert_false(g_file_test(f2, G_FILE_TEST_EXISTS));
+    g_autofree char *after_keep = NULL;
+    g_assert_true(g_file_get_contents(f1, &after_keep, NULL, NULL));
+    g_assert_cmpstr(after_keep, ==, "original\n");
+
+    // /redo restores post-turn file state!
+    int redo_changed = 0;
+    g_assert_true(undo_restore_entries(dir, redo, NULL, &redo_changed));
+    g_assert_cmpint(redo_changed, ==, 2);
+    g_assert_true(g_file_test(f2, G_FILE_TEST_EXISTS));
+    g_autofree char *redo_keep = NULL;
+    g_assert_true(g_file_get_contents(f1, &redo_keep, NULL, NULL));
+    g_assert_cmpstr(redo_keep, ==, "mutated\n");
+
+    g_string_free(rb.body, true);
+    g_string_free(eb.body, true);
+    g_string_free(wb.body, true);
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
+static void swarm_and_spec(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-swarm-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *logf = g_build_filename(dir, "app.log", NULL);
+    g_assert_true(g_file_set_contents(logf, "line1\nERR boom\nline3\n", -1, NULL));
+
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    g_free(cfg->base_url);
+    cfg->base_url = g_strdup(""); // offline deterministic check
+    g_free(cfg->model);
+    cfg->model = g_strdup("");
+    Agent *a = agent_new(&s, cfg, NULL);
+    const char *kind = NULL;
+
+    // 1. Default profile enables all spec commands (sub, timer, wait, web, digest, patch).
+    g_assert_true(profile_has_command(a->profile, "sub"));
+    g_assert_true(profile_has_command(a->profile, "submsg"));
+    g_assert_true(profile_has_command(a->profile, "subfree"));
+    g_assert_true(profile_has_command(a->profile, "timer"));
+    g_assert_true(profile_has_command(a->profile, "wait"));
+    g_assert_true(profile_has_command(a->profile, "web"));
+    g_assert_true(profile_has_command(a->profile, "digest"));
+    g_assert_false(profile_has_command(a->profile, "report")); // depth 0 has no &report
+
+    // 2. Built-in design-review skill & SSRF guard & digest fallback & bash ANSI/env scrub
+    Block sk_blk = {.name = "skill", .argument = "design-review", .body = g_string_new("")};
+    g_autofree char *sk = tool_execute(a->tools, &sk_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sk, "Three Layers"));
+
+    Block ssrf_blk = {.name = "fetch", .argument = "http://127.0.0.1:8080/secret", .body = g_string_new("")};
+    g_autofree char *sf = tool_execute(a->tools, &ssrf_blk, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(sf, "denied"));
+
+    Block dig_blk = {.name = "digest", .argument = "app.log", .body = g_string_new("Any errors?")};
+    g_autofree char *dg = tool_execute(a->tools, &dig_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(dg, "ERR boom"));
+
+    g_setenv("OPENAI_API_KEY", "sk-secret-do-not-leak", TRUE);
+    Block env_blk = {.name = "bash",
+                     .argument = "10",
+                     .body = g_string_new("printf '\\033[31mred\\033[0m'; echo \"|$OPENAI_API_KEY|\"")};
+    g_autofree char *eb = tool_execute(a->tools, &env_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(eb, "red||"));
+    g_assert_null(strstr(eb, "\x1b["));
+    g_unsetenv("OPENAI_API_KEY");
+
+    // 3. Subagent spawn rules: owns overlap, review fork denied, review round cap = 3!
+    Block sub1 = {.name = "sub",
+                  .argument = "worker-a role=work owns=src/**",
+                  .body = g_string_new("Implement src module")};
+    g_autofree char *r1 = agent_exec_runtime_command(a, &sub1, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r1, "started"));
+
+    Block sub_ov = {.name = "sub",
+                    .argument = "worker-b role=work owns=src/sub/**",
+                    .body = g_string_new("Overlapping writer")};
+    g_autofree char *r_ov = agent_exec_runtime_command(a, &sub_ov, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r_ov, "overlap"));
+
+    Block sub_rf = {.name = "sub",
+                    .argument = "critic role=review fork",
+                    .body = g_string_new("Review with illegal fork")};
+    g_autofree char *r_rf = agent_exec_runtime_command(a, &sub_rf, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r_rf, "fork is forbidden"));
+
+    for (int round = 1; round <= 3; round++) {
+        Block crit = {.name = "sub",
+                      .argument = "critic role=review",
+                      .body = g_string_new("Check UI layout")};
+        g_autofree char *rc = agent_exec_runtime_command(a, &crit, NULL, &kind);
+        g_assert_cmpstr(kind, ==, "out");
+        g_assert_nonnull(strstr(rc, "round="));
+    }
+    Block crit4 = {.name = "sub", .argument = "critic role=review", .body = g_string_new("Round 4")};
+    g_autofree char *rc4 = agent_exec_runtime_command(a, &crit4, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(rc4, "limit review"));
+
+    Block sf_blk = {.name = "subfree", .argument = "worker-a,critic", .body = g_string_new("")};
+    g_autofree char *sfr = agent_exec_runtime_command(a, &sf_blk, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sfr, "freed"));
+
+    // 4. owns= enforcement & review_mode enforcement in ToolContext
+    ToolContext *wtc = tool_context_new(s.root, s.path);
+    tool_context_set_owns(wtc, "src/**");
+    Block w_bad = {.name = "write", .argument = "README.md", .body = g_string_new("nope")};
+    g_autofree char *wb1 = tool_execute(wtc, &w_bad, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(wb1, "denied owns"));
+    Block w_ok = {.name = "write", .argument = "src/ok.c", .body = g_string_new("int x = 1;")};
+    g_autofree char *wo1 = tool_execute(wtc, &w_ok, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_cmpuint(wtc->changed_files->len, ==, 1);
+    tool_context_free(wtc);
+
+    // 5. &timer + &wait fires §wake cleanly, and timezone-less ISO8601 is rejected!
+    Block bad_t = {.name = "timer", .argument = "2026-12-09T12:00:00 bad", .body = g_string_new("")};
+    g_autofree char *bt = agent_exec_runtime_command(a, &bad_t, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(bt, "timezone"));
+
+    Block t_blk = {.name = "timer", .argument = "0.05 ping", .body = g_string_new("")};
+    g_autofree char *tr = agent_exec_runtime_command(a, &t_blk, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    Block w_blk = {.name = "wait", .argument = "t=2", .body = g_string_new("")};
+    g_autofree char *wr = agent_exec_runtime_command(a, &w_blk, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wr, "§wake ping"));
+
+    g_string_free(sk_blk.body, true);
+    g_string_free(ssrf_blk.body, true);
+    g_string_free(dig_blk.body, true);
+    g_string_free(env_blk.body, true);
+    g_string_free(sub1.body, true);
+    g_string_free(sub_ov.body, true);
+    g_string_free(sub_rf.body, true);
+    g_string_free(crit4.body, true);
+    g_string_free(sf_blk.body, true);
+    g_string_free(w_bad.body, true);
+    g_string_free(w_ok.body, true);
+    g_string_free(bad_t.body, true);
+    g_string_free(t_blk.body, true);
+    g_string_free(w_blk.body, true);
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
@@ -468,6 +727,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
     g_test_add_func("/config/persistence", config_persistence);
     g_test_add_func("/tools/execution", tools_suite);
+    g_test_add_func("/snapshot/undo", snapshot_and_undo);
+    g_test_add_func("/swarm/spec", swarm_and_spec);
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
     g_test_add_func("/session/delete", deletion);

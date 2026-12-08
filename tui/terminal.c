@@ -78,11 +78,13 @@ void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char 
     c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, (const uint8_t *)text,
                               (uint32_t)len, NULL, 0);
 }
-static void dimensions(int *w, int *h) {
+static void dimensions(Canvas *c) {
     struct winsize size = {0};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
-    *w = size.ws_col ? MIN(size.ws_col, 600) : 80;
-    *h = size.ws_row ? MIN(size.ws_row, 300) : 24;
+    c->w = size.ws_col ? MIN(size.ws_col, 600) : 80;
+    c->h = size.ws_row ? MIN(size.ws_row, 300) : 24;
+    c->px_w = size.ws_xpixel;
+    c->px_h = size.ws_ypixel;
 }
 static ot_status drain(Canvas *c) {
     uint32_t sent;
@@ -93,8 +95,8 @@ static ot_status drain(Canvas *c) {
     return status;
 }
 static ot_status start(Canvas *c) {
-    dimensions(&c->w, &c->h);
-    ot_context_options context = {ABI(ot_context_options), .object_capacity = 16,
+    dimensions(c);
+    ot_context_options context = {ABI(ot_context_options), .object_capacity = 64,
                                   .render_cells_max = 180000};
     ot_session_options queue = {ABI(ot_session_options), .chunk_size = 4096, .span_capacity = 2048,
                                 .max_bytes = 8 * 1024 * 1024, .control_capacity = 16384};
@@ -123,6 +125,17 @@ static ot_status start(Canvas *c) {
     if (!err) {
         err = ot_session_input_expect(c->ctx, &c->session,
                                       OT_INPUT_EXPECT_REPLIES | OT_INPUT_EXPECT_CURSOR_POSITION);
+    }
+    if (!err) {
+        // Attach a lightweight empty scene root so expanded &look images can draw natively via
+        // OpenTUI's OT_IMAGE_PROTOCOL_AUTO (Kitty / Sixel / Unicode half-blocks).
+        if (ot_scene_create_node(c->ctx, &c->session, OT_SCENE_ROOT, 1, &c->scene_root) != OT_OK) {
+            c->scene_root = (ot_handle){0};
+        }
+        if (c->px_w > 0 && c->px_h > 0) {
+            ot_session_set_image_resolution(c->ctx, &c->session, (uint32_t)c->w, (uint32_t)c->h,
+                                            (uint32_t)c->px_w, (uint32_t)c->px_h);
+        }
     }
     return err;
 }
@@ -201,12 +214,16 @@ static ot_status loop(UI *u) {
             resized = 0;
             u->selected = (TextSelection){0};
             u->grabbing = false;
-            dimensions(&c->w, &c->h);
+            dimensions(c);
             if ((err = ot_session_resize_renderer(c->ctx, &c->session, c->w, c->h))) {
                 return err;
             }
             if ((err = ot_buffer_resize(c->ctx, &c->buffer, c->w, c->h))) {
                 return err;
+            }
+            if (c->px_w > 0 && c->px_h > 0) {
+                ot_session_set_image_resolution(c->ctx, &c->session, (uint32_t)c->w, (uint32_t)c->h,
+                                                (uint32_t)c->px_w, (uint32_t)c->px_h);
             }
             u->dirty = true;
         }
@@ -222,36 +239,67 @@ static ot_status loop(UI *u) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
             u->dirty = true;
         }
-        bool reveal = u->palette_opened && now < u->palette_opened + 310000;
-        bool modal_anim = u->modal_opened && now < u->modal_opened + 240000;
-        bool notice_anim = u->notice_opened && now < u->notice_opened + 210000;
-        bool type_pulse = u->last_type && now < u->last_type + 260000;
-        bool idle_caret =
-            u->motion && (u->page == CHAT || u->page == CONNECT || u->page == MODELS);
+        bool reveal = u->palette_opened && now < u->palette_opened + 250000;
+        bool modal_anim = u->modal_opened && now < u->modal_opened + 220000;
+        bool notice_anim = u->notice_opened && now < u->notice_opened + 190000;
         bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work ||
                                     u->model_fetch || u->diff.pid || reveal || modal_anim ||
-                                    notice_anim || type_pulse || idle_caret || u->animating ||
-                                    u->closing);
+                                    notice_anim || u->animating || u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
+            u->frame_seq++;
             if (u->closing) {
+                g_array_set_size(u->visible_images, 0);
                 exit_frame(u, now);
             } else {
                 view(u, now);
             }
+            // Immediately free any cached image that scrolled offscreen or was collapsed!
+            image_cache_prune(u);
             if (c->error) {
                 return c->error;
             }
-            if ((err = ot_session_draw_buffer(c->ctx, &c->session, &c->buffer, 0, 0))) {
-                return err;
-            }
-            uint32_t frame;
-            if ((err = ot_session_render(c->ctx, &c->session, 0, &frame))) {
-                return err;
+            uint32_t frame = OT_RENDER_SKIPPED;
+            if (c->scene_root.context_id) {
+                uint16_t bg[4];
+                color16(bg, themes[c->theme].rgb[INK]);
+                ot_scene_frame_request fr = {ABI(ot_scene_frame_request)};
+                err = ot_scene_paint(c->ctx, &c->session, bg, 0, 0, &fr);
+                if (err == OT_OUTPUT_BUSY) {
+                    u->dirty = true;
+                    err = OT_OK;
+                    goto frame_done;
+                }
+                if (err) {
+                    return err;
+                }
+                if ((err = ot_scene_frame_draw_buffer(c->ctx, &c->session, &fr, &c->buffer, 0, 0))) {
+                    ot_scene_frame_cancel(c->ctx, &c->session, fr.frame_id);
+                    return err;
+                }
+                if (!u->closing && u->visible_images->len > 0) {
+                    image_draw_visible(u, &fr);
+                }
+                if ((err = ot_scene_frame_commit(c->ctx, &c->session, &fr, 0, &frame))) {
+                    return err;
+                }
+            } else {
+                if ((err = ot_session_draw_buffer(c->ctx, &c->session, &c->buffer, 0, 0))) {
+                    return err;
+                }
+                if ((err = ot_session_render(c->ctx, &c->session, 0, &frame))) {
+                    return err;
+                }
             }
             if (frame == OT_RENDER_FAILED) {
                 return OT_OUTPUT_FAILED;
             }
             u->dirty = frame == OT_RENDER_SKIPPED;
+        frame_done:
+            ot_session_renderer_state rst = {ABI(ot_session_renderer_state)};
+            if (ot_session_get_renderer_state(c->ctx, &c->session, &rst) == OT_OK &&
+                rst.image_uploads_pending > 0) {
+                u->dirty = true;
+            }
             if ((err = drain(c))) {
                 return err;
             }
@@ -264,8 +312,8 @@ static ot_status loop(UI *u) {
         }
         int wait = 1000;
         if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
-            u->work || u->model_fetch) {
-            wait = reveal || modal_anim || notice_anim || type_pulse || u->work ||
+            u->work || u->model_fetch || u->title_work) {
+            wait = reveal || modal_anim || notice_anim || u->work ||
                            (u->art_moving && u->art_amount < 1)
                        ? 16
                        : 60;
@@ -276,8 +324,11 @@ static ot_status loop(UI *u) {
         if (u->clipboard_serving) {
             wait = MIN(wait, 16);
         }
-        if (u->clipboard_text) {
+        if (u->clipboard_text || u->clipboard_reading) {
             wait = MIN(wait, 4);
+        }
+        if (u->interrupt_until && u->interrupt_until > now) {
+            wait = MIN(wait, MAX(10, (int)((u->interrupt_until - now) / 1000)));
         }
         if (input_deadline) {
             wait = MIN(wait, 20);
@@ -305,6 +356,10 @@ static ot_status loop(UI *u) {
         }
     }
     return OT_OK;
+}
+static void clear_visible_image(gpointer data) {
+    VisibleImage *vi = data;
+    g_free(vi->path);
 }
 int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool motion) {
     session->interactive = true;
@@ -342,26 +397,40 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .connect_fields = {g_string_new(NULL), g_string_new(NULL), g_string_new(NULL)},
             .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
+            .pasted_chunks = g_ptr_array_new_with_free_func(pasted_chunk_free),
+            .queued_messages = g_ptr_array_new_with_free_func(g_free),
+            .expanded_cmds = g_hash_table_new(g_direct_hash, g_direct_equal),
+            .image_cache = g_hash_table_new(g_str_hash, g_str_equal),
+            .visible_images = g_array_new(false, false, sizeof(VisibleImage)),
+            .chat_image_paths = g_ptr_array_new_with_free_func(g_free),
             .hits = g_array_new(false, false, sizeof(Hit)),
+            .select_lines = g_array_new(false, false, sizeof(SelectLine)),
             .project = g_filename_display_name(name)};
+    g_array_set_clear_func(u.visible_images, clear_visible_image);
     u.canvas.theme = u.saved_theme = theme_load();
     refresh(&u);
     ot_status err = start(&u.canvas);
     if (!err) {
         if (g_getenv("WAYLAND_DISPLAY") || g_getenv("WAYLAND_SOCKET") || g_getenv("DISPLAY")) {
-            u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 2, 2, NULL, 0) == 0;
+            u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 4, 4, NULL, 0) == 0;
         }
         err = loop(&u);
     }
     clipboard_close(&u);
+    image_cache_clear(&u);
     stop(&u.canvas);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
     finish_work(&u);
+    finish_title_work(&u);
     model_fetch_close(&u);
     agent_free(u.agent);
     g_ptr_array_unref(u.events);
     diff_close(&u.diff);
     g_array_unref(u.hits);
+    g_array_unref(u.select_lines);
+    g_array_unref(u.visible_images);
+    g_hash_table_unref(u.image_cache);
+    g_ptr_array_unref(u.chat_image_paths);
     g_array_unref(u.entries);
     g_clear_pointer(&u.rows, g_ptr_array_unref);
     g_clear_pointer(&u.chat_rows, g_ptr_array_unref);
@@ -369,12 +438,21 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_clear_pointer(&u.sessions, g_ptr_array_unref);
     g_clear_pointer(&u.fetched_models, g_ptr_array_unref);
     g_clear_pointer(&u.filtered_models, g_ptr_array_unref);
+    g_clear_pointer(&u.workspace_files, g_ptr_array_unref);
+    g_clear_pointer(&u.mention_matches, g_ptr_array_unref);
+    g_ptr_array_unref(u.pasted_chunks);
+    g_ptr_array_unref(u.queued_messages);
+    g_hash_table_unref(u.expanded_cmds);
+    g_clear_pointer(&u.redo_entries, g_ptr_array_unref);
+    g_free(u.redo_prompt);
     g_string_free(u.input, true);
     g_string_free(u.custom, true);
     g_string_free(u.model_filter, true);
     for (int i = 0; i < 3; i++) {
         g_string_free(u.connect_fields[i], true);
     }
+    g_free(u.connect_edit_id);
+    g_free(u.pending_delete_provider);
     g_byte_array_unref(u.paste);
     g_free(u.todo);
     g_free(u.status);

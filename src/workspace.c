@@ -11,62 +11,75 @@ static char *failure(const char **kind, const char *code, const char *detail) {
     *kind = "err";
     return g_strdup_printf("read %s: %s", code, detail);
 }
-static bool hidden(const char *part) {
-    return !strcmp(part, ".git") || !strcmp(part, ".colosseum") || !strcmp(part, ".env") ||
-           g_str_has_prefix(part, ".env.");
+static bool is_secret_name(const char *part) {
+    return !strcmp(part, ".env") || g_str_has_prefix(part, ".env.");
 }
-static bool allowed_colosseum_subdir(const char *part) {
+static bool is_dir_hidden(const char *part) {
+    return !strcmp(part, ".git") || !strcmp(part, ".colosseum") || is_secret_name(part);
+}
+static bool allowed_colosseum_read(const char *part) {
+    return !strcmp(part, "tmp") || !strcmp(part, "sketchpad") || !strcmp(part, "out") ||
+           !strcmp(part, "run") || !strcmp(part, "skills") || !strcmp(part, "reports");
+}
+static bool allowed_colosseum_write(const char *part) {
     return !strcmp(part, "tmp") || !strcmp(part, "sketchpad");
 }
-// Pin each directory while descending. A symlink substitution cannot redirect the next open.
-static int open_relative(int root, const char *path) {
-    if (*path == '/' || !*path) {
-        errno = EACCES;
-        return -1;
+
+static char *expand_tilde(const char *path) {
+    if (!path) {
+        return g_strdup("");
+    }
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        const char *home = g_get_home_dir();
+        if (home && *home) {
+            return g_strconcat(home, path + 1, NULL);
+        }
+    }
+    return g_strdup(path);
+}
+
+// Validate path components against internal harness/secret rules while allowing absolute and ../ paths.
+static bool check_path_policy(const char *path, bool for_write) {
+    if (!path || !*path) {
+        return false;
     }
     g_auto(GStrv) parts = g_strsplit(path, "/", -1);
-    int fd = openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    bool in_colosseum = false;
-    for (int i = 0; fd >= 0 && parts[i]; i++) {
+    for (int i = 0; parts[i]; i++) {
         const char *part = parts[i];
         if (!*part || !strcmp(part, ".")) {
             continue;
         }
-        if (!strcmp(part, "..")) {
-            close(fd);
-            errno = EACCES;
-            return -1;
+        if (is_secret_name(part)) {
+            return false;
         }
-        if (in_colosseum) {
-            // Only .colosseum/tmp and .colosseum/sketchpad are accessible to the agent.
-            if (!allowed_colosseum_subdir(part)) {
-                close(fd);
-                errno = EACCES;
-                return -1;
-            }
-            in_colosseum = false;
-        } else if (!strcmp(part, ".colosseum")) {
-            if (!parts[i + 1]) {
-                close(fd);
-                errno = EACCES;
-                return -1;
-            }
-            in_colosseum = true;
-        } else if (hidden(part)) {
-            close(fd);
-            errno = EACCES;
-            return -1;
+        if (!strcmp(part, ".git")) {
+            return false;
         }
-        int next = openat(fd, part,
-                          O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC |
-                              (parts[i + 1] ? O_DIRECTORY : 0));
-        int saved = errno;
-        close(fd);
-        fd = next;
-        errno = saved;
+        if (!strcmp(part, ".colosseum")) {
+            const char *sub = parts[i + 1];
+            if (!sub || !*sub) {
+                return false;
+            }
+            if (for_write ? !allowed_colosseum_write(sub) : !allowed_colosseum_read(sub)) {
+                return false;
+            }
+        }
     }
-    return fd;
+    return true;
 }
+
+static int open_path(int root, const char *raw_path) {
+    g_autofree char *expanded = expand_tilde(raw_path);
+    if (!check_path_policy(expanded, false)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (expanded[0] == '/') {
+        return open(expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    return openat(root, expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+
 static int by_name(gconstpointer a, gconstpointer b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -80,7 +93,7 @@ static char *directory(int fd, const char *path, const char **kind) {
     struct dirent *e;
     errno = 0;
     while ((e = readdir(dir))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || hidden(e->d_name)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || is_dir_hidden(e->d_name)) {
             continue;
         }
         if (entries->len == 10000) {
@@ -134,7 +147,7 @@ char *workspace_read(int root, const char *argument, const char **kind) {
             }
         }
     }
-    int fd = open_relative(root, path);
+    int fd = open_path(root, path);
     if (fd < 0) {
         return failure(kind, errno == ENOENT ? "notfound" : "denied", path);
     }
@@ -223,73 +236,57 @@ static char *write_failure(const char **kind, const char *code, const char *deta
     return g_strdup_printf("write %s: %s", code, detail);
 }
 
-char *workspace_write(int root, const char *argument, const char *body, const char **kind) {
-    *kind = "out";
-    if (!argument || !*argument || *argument == '/') {
-        return write_failure(kind, "denied", argument ? argument : "");
+static bool mkdir_parents_at(int root, const char *rel_dir) {
+    if (!rel_dir || !*rel_dir || !strcmp(rel_dir, ".")) {
+        return true;
     }
-    g_auto(GStrv) parts = g_strsplit(argument, "/", -1);
-    int last = -1;
+    g_auto(GStrv) parts = g_strsplit(rel_dir, "/", -1);
+    GString *acc = g_string_new(NULL);
     for (int i = 0; parts[i]; i++) {
-        if (*parts[i] && strcmp(parts[i], ".")) {
-            last = i;
-        }
-    }
-    if (last < 0) {
-        return write_failure(kind, "denied", argument);
-    }
-    int dirfd = openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirfd < 0) {
-        return write_failure(kind, "io", argument);
-    }
-    bool in_colosseum = false;
-    for (int i = 0; i < last; i++) {
-        const char *part = parts[i];
-        if (!*part || !strcmp(part, ".")) {
+        if (!*parts[i] || !strcmp(parts[i], ".")) {
             continue;
         }
-        if (!strcmp(part, "..")) {
-            close(dirfd);
-            return write_failure(kind, "denied", argument);
+        if (acc->len) {
+            g_string_append_c(acc, '/');
         }
-        if (in_colosseum) {
-            if (!allowed_colosseum_subdir(part)) {
-                close(dirfd);
-                return write_failure(kind, "denied", argument);
+        g_string_append(acc, parts[i]);
+        if (strcmp(parts[i], "..") != 0) {
+            if (mkdirat(root, acc->str, 0755) < 0 && errno != EEXIST) {
+                g_string_free(acc, true);
+                return false;
             }
-            in_colosseum = false;
-        } else if (!strcmp(part, ".colosseum")) {
-            in_colosseum = true;
-        } else if (hidden(part)) {
-            close(dirfd);
-            return write_failure(kind, "denied", argument);
         }
-        if (mkdirat(dirfd, part, 0700) < 0 && errno != EEXIST) {
-            close(dirfd);
+    }
+    g_string_free(acc, true);
+    return true;
+}
+
+char *workspace_write(int root, const char *argument, const char *body, const char **kind) {
+    *kind = "out";
+    g_autofree char *expanded = expand_tilde(argument);
+    if (!check_path_policy(expanded, true)) {
+        return write_failure(kind, "denied", argument ? argument : "");
+    }
+    bool is_abs = expanded[0] == '/';
+    g_autofree char *parent = g_path_get_dirname(expanded);
+    if (is_abs) {
+        if (g_mkdir_with_parents(parent, 0755) < 0) {
             return write_failure(kind, "io", argument);
         }
-        int next = openat(dirfd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        close(dirfd);
-        if (next < 0) {
-            return write_failure(kind, "denied", argument);
+    } else {
+        if (!mkdir_parents_at(root, parent)) {
+            return write_failure(kind, "io", argument);
         }
-        dirfd = next;
-    }
-    const char *leaf = parts[last];
-    if (!strcmp(leaf, "..") || in_colosseum || hidden(leaf)) {
-        close(dirfd);
-        return write_failure(kind, "denied", argument);
     }
     struct stat st;
-    bool existed = fstatat(dirfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    bool existed = (is_abs ? stat(expanded, &st) : fstatat(root, expanded, &st, 0)) == 0;
     if (existed && !S_ISREG(st.st_mode)) {
-        close(dirfd);
         return write_failure(kind, "denied", argument);
     }
-    int fd = openat(dirfd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    close(dirfd);
+    int fd = is_abs ? open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+                    : openat(root, expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
-        return write_failure(kind, errno == ELOOP || errno == EACCES ? "denied" : "io", argument);
+        return write_failure(kind, errno == EACCES ? "denied" : "io", argument);
     }
     const char *text = body ? body : "";
     size_t len = strlen(text);

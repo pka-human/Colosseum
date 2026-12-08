@@ -12,6 +12,7 @@ import sys
 import tempfile
 import termios
 import time
+import zlib
 
 
 def exercise(exe, root, env):
@@ -52,77 +53,130 @@ def exercise(exe, root, env):
     try:
         until('Welcome aboard, Captain!')
         until('/help')
+        assert b'/providers' in received
         assert b'/connect' in received
         assert b'/model' in received
         assert b'/effort' in received
         assert b'/demo' not in received, '/demo should be removed'
         assert b'\x1b[?1003h' in received, 'terminal did not enable pointer motion'
         assert b'Conversation' not in received and b'Todo  0/0' not in received
+        # Dragging across non-selectable welcome screen / header chrome must NOT copy anything.
+        off_chrome = len(received)
+        os.write(master, b'\x1b[<0;2;1M\x1b[<32;20;1M\x1b[<0;20;1m')
+        os.write(master, b'\x1b[<0;10;12M\x1b[<32;30;12M\x1b[<0;30;12m')
+        time.sleep(0.08)
+        while select.select([master], [], [], 0.02)[0]:
+            received.extend(os.read(master, 65536))
+        assert b'\x1b]52;' not in received[off_chrome:], 'non-selectable UI chrome was copied'
 
-        # Test /connect modal (configure endpoint, key & model without manual config edits)
+        # 1. Test /connect modal (Name -> Base URL -> API Key -> Save opens /model)
         os.write(master, b'/connect\r')
-        until('Connect OpenAI-compatible endpoint')
+        until('Add provider')
+        os.write(master, b'TestProv\t')
         os.write(master, b'https://example.invalid/v1\t')
-        os.write(master, b'sk-local-test\t')
+        os.write(master, b'sk-local-test\r')
+        until('Models')
         os.write(master, b'test-model:v1\r')
-        until('Saved endpoint:')
+        until('Model set to test-model:v1')
         escape()  # dismiss notice
         cfg_text = pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').read_text()
         assert 'https://example.invalid/v1' in cfg_text
         assert 'test-model:v1' in cfg_text
 
-        # Test /effort modal and persistence
+        # 2. Test /providers modal: add a second provider and switch between them
+        os.write(master, b'/providers\r')
+        until('Providers')
+        until('TestProv')
+        os.write(master, b'a')  # add new provider
+        until('Add provider')
+        os.write(master, b'SecondProv\thttp://localhost:11434/v1\r')
+        until('Models')
+        os.write(master, b'llama3\r')
+        until('Model set to llama3')
+        escape()
+        os.write(master, b'/providers\r')
+        until('SecondProv')
+        # Clicking outside the modal box (top-left corner) closes it cleanly
+        click(2, 2)
+        until('\x1b[?2026l')
+
+        # 3. Test /effort modal and persistence
         os.write(master, b'/effort\r')
         until('Reasoning effort')
-        os.write(master, b'\x1b[B\x1b[B\r')  # move from low -> high
+        os.write(master, b'\x1b[B\x1b[B\r')  # low -> high
         until('Reasoning effort: high')
         escape()
         assert 'effort=high' in pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').read_text()
 
-        # Test /model direct switch
+        # 4. Test /model direct switch & /status notice
         os.write(master, b'/model custom-flash\r')
         until('Model set to custom-flash')
         escape()
-
-        # Test /status notice
         os.write(master, b'/status\r')
         until('Session status')
         until('custom-flash')
         escape()
 
-        # Test /diff on workspace
+        # 5. Test /diff on workspace
         os.write(master, b'/diff\r')
         until('+first')
         until('+third')
         assert b'PRIVATE_SENTINEL' not in received
         escape()
 
-        # Clear base_url so plain-text journal test below does not try to contact example.invalid
-        os.write(master, b'/connect\r')
-        until('Connect OpenAI-compatible endpoint')
-        os.write(master, b'\x15')  # Ctrl+U clears base_url
-        escape()
+        # Remove saved config so subsequent offline tests stay local
         pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').unlink()
+        os.write(master, b'/providers\r')
+        until('SecondProv')
+        os.write(master, b'dy')  # delete SecondProv
+        until('TestProv')
+        os.write(master, b'dy')  # delete TestProv
+        escape()
 
+        # 6. Test @file mention autocomplete & large paste collapsing
         os.write(master, b'/new\r')
         size(95, 28)
         proc.send_signal(signal.SIGWINCH)
         until('Welcome aboard, Captain!')
+        os.write(master, b'@exam')
+        until('Workspace files')
+        until('example.txt')
+        os.write(master, b'\t')
+        until('ple.txt ')
+        os.write(master, b'\x15')  # Ctrl+U clear
+        os.write(master, b'\x1b[200~line1\nline2\nline3\nline4\nline5\x1b[201~')
+        until('[Pasted ~5 lines]')
+        os.write(master, b'\x15')
+
+        # 7. Protocol turn, activity expand/collapse, smart content-only drag-to-copy
         os.write(master, b'\x1b[200~&status Checking saved text\n&plan Manual plan\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
         until('Checking saved text...')
-        os.write(master, b'/r\t')  # complete /read
+        os.write(master, b'/rea\t')
         os.write(master, b'example.txt:2-2\r')
         until('1 tool,')
-        os.write(master, b'\x1b[<35;4;6M')  # hover without pressing a button
+        os.write(master, b'\x1b[<35;4;6M')
         until('48;2;45;45;45m')
         click(4, 6)
         until('&read example.txt:2-2')
         until('second')
         click(4, 6)
         until('▸')
+        # Drag on selectable &say content copies "Pasted" cleanly
         os.write(master, b'\x1b[<0;11;3M\x1b[<32;6;3M\x1b[<0;6;3m')
-        until('\x1b]52;c;UGFzdGVk\x07')  # reverse-drag just "Pasted"
+        until('\x1b]52;c;UGFzdGVk\x07')
+        # Test /copy and /rename and /export
+        os.write(master, b'/copy\r')
+        until('Copied last assistant reply')
+        escape()
+        os.write(master, b'/rename My Arena\r')
+        until('Renamed session to: My Arena')
+        escape()
+        os.write(master, b'/export\r')
+        until('Exported transcript')
+        assert (root / '.colosseum/sketchpad/session-002.md').exists()
+        escape()
+
         os.write(master, b'/read example.txt:3-3\r')
         until('s,')
         click(4, 6)
@@ -140,7 +194,7 @@ def exercise(exe, root, env):
         os.write(master, b'12\r')
         until('Lint, Tests')
         until('Destination?')
-        os.write(master, b'3/exit\r')  # slash in a custom answer is literal
+        os.write(master, b'3/exit\r')
         until('/exit')
         offset = len(received)
         os.write(master, b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
@@ -163,7 +217,6 @@ def exercise(exe, root, env):
         os.write(master, b'y')
         until('#001')
         escape()
-        # /th matches /thoughts and /theme. Select /theme and save Catppuccin.
         os.write(master, b'/theme\r')
         until('Color theme')
         until('Background')
@@ -219,9 +272,19 @@ def spinner(exe, root, env, reduced):
             db.execute('BEGIN IMMEDIATE')
             os.write(master, b'\x1b[200~&status Inspecting fixture\n&read example.txt\x1b[201~\r')
             frames = collect(2, b'Inspecting fixture...') + collect(.65)
+            # Queue a follow-up message while the active turn is still running!
+            os.write(master, b'Queued follow-up\r')
+            collect(2, b'Queued (1): Queued follow-up')
         glyphs = {ch for ch in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' if ch.encode() in frames}
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
-        collect(4, b'1 tool')
+        # Once the turn finishes, the queued message auto-dispatches in the same tick!
+        dispatched = collect(4, b'Saved to journal')
+        assert b'1 tool' in dispatched and b'Queued follow-up' in dispatched
+        # Test /undo restores the undone user prompt back into the composer!
+        os.write(master, b'\x1b')  # dismiss "Saved to journal" notice
+        collect(0.15)
+        os.write(master, b'/undo\r')
+        collect(4, b'Undid 1 turn')
         os.write(master, b'\x11')
         closing = collect(3, b'\x1b[?1049l')
         assert ('◒'.encode() in closing) == (not reduced)
@@ -294,8 +357,9 @@ def animated_modals(exe, root, env):
     try:
         until('Welcome aboard, Captain!')
         for cmd, marker in (
-            ('/connect\r', 'Connect OpenAI-compatible endpoint'),
-            ('/model\r', 'Select model'),
+            ('/providers\r', 'Providers'),
+            ('/connect\r', 'Add provider'),
+            ('/model\r', 'Models'),
             ('/effort\r', 'Reasoning effort'),
             ('/theme\r', 'Color theme'),
             ('/sessions\r', 'Workspace sessions'),
@@ -304,7 +368,6 @@ def animated_modals(exe, root, env):
         ):
             os.write(master, cmd.encode())
             until(marker)
-            # Drain 60fps frames during the full 210ms open animation
             end_anim = time.monotonic() + 0.28
             while time.monotonic() < end_anim:
                 if select.select([master], [], [], 0.02)[0]:
@@ -314,6 +377,411 @@ def animated_modals(exe, root, env):
             until('\x1b[?2026l')
         os.write(master, b'\x11')
         assert proc.wait(timeout=4) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def _make_png(width, height):
+    """Build a tiny valid RGB PNG (gradient checkerboard) with stdlib only."""
+    def chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xffffffff
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', crc)
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            raw.extend((40 + (x * 6) % 200, 120 + (y * 5) % 120, 220))
+    return (b'\x89PNG\r\n\x1a\n' +
+            chunk(b'IHDR', ihdr) +
+            chunk(b'IDAT', zlib.compress(bytes(raw))) +
+            chunk(b'IEND', b''))
+
+
+def expand_write(exe, root, env):
+    """Verify &write inside an expanded status shows line numbers when clicked."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'expand-write')
+    env = {**env, 'XDG_STATE_HOME': str(state)}
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Start', env=env,
+                   capture_output=True, check=True)
+    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    raw_turn = (
+        '&status Writing demo\n&write demo.c\n'
+        'int MAGIC_WRITE_BODY = 777;\n\nreturn 0;\n&end\n'
+    )
+    with sqlite3.connect(dbfile) as db:
+        cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                         (raw_turn.encode(),))
+        tid = cur.lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'status','Writing demo')", (tid,))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out','write demo.c: created, 3 lines')",
+                   (tid,))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,1000,250000,250000)",
+                   (tid,))
+        db.commit()
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 96, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('Writing demo...')
+        os.write(master, b'/activity\r')
+        until('&write demo.c')
+        until('click to expand')
+        assert b'MAGIC_WRITE_BODY' not in pending
+        # Click the &write demo.c header row (row 6=status, row 7=&write)
+        os.write(master, b'\x1b[<0;12;7M\x1b[<0;12;7m')
+        until('1 │')
+        until('MAGIC_WRITE_BODY')
+        until('2 │')
+        until('3 │')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def expand_look_image(exe, root, env):
+    """Verify &look expands to a native OpenTUI terminal image preview and evicts on collapse/modal."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'expand-look')
+    env = {**env, 'XDG_STATE_HOME': str(state)}
+    img_path = pathlib.Path(root) / 'demo_shot.png'
+    img_path.write_bytes(_make_png(32, 24))
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Start', env=env,
+                   capture_output=True, check=True)
+    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    raw_turn = '&status Reviewing shot\n&look demo_shot.png\n&end\n'
+    with sqlite3.connect(dbfile) as db:
+        cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                         (raw_turn.encode(),))
+        tid = cur.lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'status','Reviewing shot')", (tid,))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out','look demo_shot.png: attached')",
+                   (tid,))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,1000,150000,150000)",
+                   (tid,))
+        db.commit()
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('Reviewing shot...')
+        os.write(master, b'/activity\r')
+        until('&look demo_shot.png')
+        until('1 image · click to preview')
+        # Click &look header (row 7) to decode & render thumbnail
+        pending.clear()
+        os.write(master, b'\x1b[<0;12;7M\x1b[<0;12;7m')
+        until('click to hide')
+        # Confirm OpenTUI actually rendered image cells (half-blocks or Kitty/Sixel graphics)
+        rendered = bytes(pending)
+        until('demo_shot.png  (click &look header to hide)')
+        rendered += bytes(pending)
+        assert (b'\xe2\x96\x80' in rendered or b'\xe2\x96\x84' in rendered or
+                b'\x1b_G' in rendered or b'\x1bPq' in rendered), (
+            f'expected rendered image graphics/half-blocks in PTY stream, got tail={rendered[-300:]!r}'
+        )
+        # Open a modal while image is expanded (must evict image cleanly without error), then close
+        os.write(master, b'/theme\r')
+        until('Color theme')
+        os.write(master, b'\x1b')
+        until('click to hide')
+        # Click &look header again to collapse and evict image from cache
+        # (OpenTUI diffs cells, so only the changed suffix 'preview)' is redrawn!)
+        os.write(master, b'\x1b[<0;12;7M\x1b[<0;12;7m')
+        until('preview)')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+        img_path.unlink(missing_ok=True)
+
+
+def scroll_lock_and_bottom(exe, root, env):
+    """Verify reading earlier messages preserves scroll during turn completion + ↓ Bottom & ↓/End."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'scroll-lock')
+    env = {**env, 'XDG_STATE_HOME': str(state)}
+    lines = ['QWERTYU_TOP_01'] + [f'Middle row {i:02d}' for i in range(2, 25)] + ['ZXCVBNM_BOTTOM_25']
+    script = '&say\n' + '\n\n'.join(lines) + '\n&end\n'
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=script.encode(), env=env,
+                   capture_output=True, check=True)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 96, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text, timeout=4.0):
+        marker = text.encode()
+        stop = time.monotonic() + timeout
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    def drain_for(sec):
+        buf = bytearray()
+        stop = time.monotonic() + sec
+        while time.monotonic() < stop:
+            if select.select([master], [], [], 0.03)[0]:
+                chunk = os.read(master, 65536)
+                buf.extend(chunk)
+                pending.extend(chunk)
+        return bytes(buf)
+
+    try:
+        until('ZXCVBNM_BOTTOM_25')
+        # PageUp twice -> scrolled up, ↓ Bottom pill appears
+        os.write(master, b'\x1b[5~\x1b[5~')
+        until('↓ Bottom')
+        # Press Down arrow -> jumps cleanly back to bottom
+        os.write(master, b'\x1b[B')
+        until('ZXCVBNM_BOTTOM_25')
+        # PageUp again -> click the floating ↓ Bottom button (bottom-right of chat area: col ~54, row 20)
+        os.write(master, b'\x1b[5~\x1b[5~')
+        until('↓ Bottom')
+        os.write(master, b'\x1b[<0;55;20M\x1b[<0;55;20m')
+        until('ZXCVBNM_BOTTOM_25')
+        # Start a local turn paused behind SQLite lock, scroll UP while it runs, then let it finish!
+        dbfile, = (state / 'colosseum').glob('*.sqlite3')
+        with sqlite3.connect(dbfile) as db:
+            db.execute('BEGIN IMMEDIATE')
+            os.write(master, b'\x1b[200~&status Sleeping\n&say AFTER_SCROLL_DONE\n&end\x1b[201~\r')
+            until('Running…')
+            os.write(master, b'\x1b[5~\x1b[5~\x1b[5~')
+            until('QWERTYU_TOP_01')
+            until('↓ New output')
+        # Turn now finishes while user is scrolled up — must NOT yank scroll to bottom!
+        pending.clear()
+        stop = time.monotonic() + 3.0
+        while b'/ commands' not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'expected idle footer after turn finished, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        assert b'AFTER_SCROLL_DONE' not in pending, 'scroll was yanked back to bottom when turn finished!'
+        assert b'Bo' in pending and b'tom' in pending, 'expected ↓ Bottom pill after turn finished'
+        # Press End -> jumps straight to bottom and reveals AFTER_SCROLL_DONE!
+        pending.clear()
+        os.write(master, b'\x1b[F')
+        until('AFTER_SCROLL_DONE')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def thoughts_and_pasted_yellow(exe, root, env):
+    """Verify /thinking toggle, UTF-8 safe expandable Thinking, and yellow [Pasted ~N lines] chip."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'thoughts-paste')
+    cfg = pathlib.Path(env['XDG_CONFIG_HOME'], 'thoughts-paste-cfg')
+    env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Hello', env=env,
+                   capture_output=True, check=True)
+    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    long_ru = ('Проверяю архитектуру игры и вёрстку кнопок. ' * 16).strip()
+    with sqlite3.connect(dbfile) as db:
+        cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                         (b'&say Done\n&end\n',))
+        tid = cur.lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'reasoning',?)", (tid, long_ru))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'say','Final answer')", (tid,))
+        db.commit()
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 26, 108, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('thoughts:off')
+        until('Final answer')
+        assert 'Проверяю архитектуру'.encode() not in pending
+        # Toggle via /thinking
+        os.write(master, b'/thinking\r')
+        until('thoughts:on')
+        until('click to expand')
+        until('Проверяю архитектуру')
+        assert b'\xef\xbf\xbd' not in pending  # no broken UTF-8 replacement char
+        # Close notice cleanly (clear pending so we wait for the post-Esc frame!)
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+        os.write(master, b'/thinking\r')
+        until('Thoughts display hidden')
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+        # Bracketed paste of 5 lines -> yellow [Pasted ~5 lines] chip
+        pending.clear()
+        os.write(master, b'\x1b[200~one\ntwo\nthree\nfour\nfive\x1b[201~')
+        stop = time.monotonic() + 4
+        while b'[Pasted ~5 lines]' not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing [Pasted ~5 lines], tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        # Confirm yellow RGB ANSI foreground (0xF5C542 -> 245;197;66) was emitted for the chip!
+        assert b'38;2;245;197;66' in pending, f'missing yellow ANSI color in {pending[-300:]!r}'
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def editing_and_ctrl_keys(exe, root, env):
+    """Verify Ctrl+Backspace (Kitty + 0x08), Ctrl+Delete, Ctrl+C clear (no exit), and plain Ctrl+V."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'ctrl-keys')
+    bin_dir = pathlib.Path(env['XDG_STATE_HOME'], 'mock-bin')
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mock_paste = bin_dir / 'wl-paste'
+    mock_paste.write_text('#!/bin/sh\nprintf "%s" "PASTED_VIA_CTRL_V"\n')
+    mock_paste.chmod(0o755)
+    env = {
+        **env,
+        'XDG_STATE_HOME': str(state),
+        'PATH': f'{bin_dir}:{env.get("PATH", "")}',
+    }
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 96, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion', '--memory'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('Welcome aboard, Captain!')
+        # 1. Type words and delete backward with Kitty Ctrl+Backspace (\x1b[127;5u)
+        os.write(master, b'alpha beta gamma')
+        until('alpha beta gamma')
+        os.write(master, b'\x1b[127;5u')
+        # Submit to journal via Enter? Even better: verify composer & test 0x08 next!
+        os.write(master, b'\x08')  # legacy Ctrl+Backspace (0x08) -> deletes 'beta '
+        os.write(master, b'END')
+        until('END')
+        # Send message so exact resulting text appears cleanly in chat!
+        os.write(master, b'\r')
+        until('alpha END')
+        until('Esc or click to close')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        # 2. Ctrl+Delete (\x1b[3;5~) deletes word forward
+        os.write(master, b'first second')
+        until('first second')
+        os.write(master, b'\x01')  # Ctrl+A -> start of line
+        os.write(master, b'\x1b[3;5~')  # Ctrl+Delete -> deletes 'first '
+        os.write(master, b'\r')
+        until('second')
+        until('Esc or click to close')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        # 3. Ctrl+C clears typed message and NEVER exits!
+        os.write(master, b'DO_NOT_SEND_THIS')
+        until('DO_NOT_SEND_THIS')
+        pending.clear()
+        os.write(master, b'\x03')
+        until('Message, @file, or /command')
+        assert proc.poll() is None, 'Ctrl+C must NOT quit Colosseum!'
+        # Pressing Ctrl+C again on empty input still must NOT quit!
+        pending.clear()
+        os.write(master, b'\x03')
+        until('Use Ctrl+Q or /quit to exit')
+        assert proc.poll() is None, 'Ctrl+C on empty input must NOT quit Colosseum!'
+
+        # 4. Russian layout Ctrl+C (\x1b[1089;5u) also clears input!
+        os.write(master, b'rus_draft')
+        until('rus_draft')
+        pending.clear()
+        os.write(master, b'\x1b[1089;5u')
+        until('Message, @file, or /command')
+
+        # 5. Plain Ctrl+V (\x16, no Shift!) pastes from clipboard!
+        pending.clear()
+        os.write(master, b'\x16')
+        until('PASTED_VIA_CTRL_V')
+        # Clear and verify Russian layout Ctrl+V (\x1b[1084;5u) pastes too!
+        pending.clear()
+        os.write(master, b'\x03')
+        until('Message, @file, or /command')
+        pending.clear()
+        os.write(master, b'\x1b[1084;5u')
+        until('PASTED_VIA_CTRL_V')
+
+        # Clean exit via Ctrl+Q
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -351,9 +819,14 @@ def main():
             assert db.execute('select count(*) from turns').fetchone() == (1,)
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
             assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (0,)
-        assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'README.md', 'example.txt']
+        assert sorted(p.name for p in root.iterdir()) == ['.colosseum', '.env', '.git', 'README.md', 'example.txt']
         for reduced in (False, True):
             spinner(exe, root, env, reduced)
+        expand_write(exe, root, env)
+        expand_look_image(exe, root, env)
+        scroll_lock_and_bottom(exe, root, env)
+        thoughts_and_pasted_yellow(exe, root, env)
+        editing_and_ctrl_keys(exe, root, env)
         animated_modals(exe, root, env)
         drag_scrollbar(exe, root, env, 200, 52, 165, 3)  # flush with the sidebar
         drag_scrollbar(exe, root, env, 58, 24, 57, 6)  # compact sidebar above chat
