@@ -15,8 +15,7 @@ static void load_details(UI *u, ChatEntry *entry) {
         Event *e = u->events->pdata[i];
         if (e->turn > entry->loaded_through &&
             (!strcmp(e->kind, "out") || !strcmp(e->kind, "err"))) {
-            GPtrArray *turn =
-                u->demo_step ? demo_events(e->turn, true) : session_activity(u->session, e->turn);
+            GPtrArray *turn = session_activity(u->session, e->turn);
             g_ptr_array_add(entry->details, turn);
             entry->loaded_through = e->turn;
         }
@@ -39,7 +38,8 @@ void chat_project(UI *u, bool same_conversation) {
                 break;
             }
             if (!strcmp(e->kind, "say") || !strcmp(e->kind, "user") ||
-                !strcmp(e->kind, "partial")) {
+                !strcmp(e->kind, "partial") || !strcmp(e->kind, "compact") ||
+                !strcmp(e->kind, "thoughts") || !strcmp(e->kind, "reasoning")) {
                 ChatEntry message = {.message = e};
                 g_array_append_val(u->entries, message);
                 group = NULL;

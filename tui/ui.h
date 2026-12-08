@@ -1,5 +1,8 @@
 #pragma once
+#include "agent.h"
 #include "arena.h"
+#include "config.h"
+#include "llm.h"
 #include <opentui.h>
 
 typedef enum {
@@ -40,7 +43,20 @@ extern const int theme_count;
 int theme_load(void);
 bool theme_save(int index, GError **error);
 int blend(int a, int b, double amount);
-typedef enum { CHAT, TODO, ACTIVITY, DIFF, SESSIONS, THEMES, ASK } Page;
+
+typedef enum {
+    CHAT,
+    TODO,
+    ACTIVITY,
+    DIFF,
+    SESSIONS,
+    THEMES,
+    ASK,
+    CONNECT,
+    MODELS,
+    EFFORT
+} Page;
+
 typedef struct {
     int x, y, w, turn;
     Page page;
@@ -53,6 +69,7 @@ typedef struct {
     char *text;
 } DiffJob;
 typedef struct TurnWork TurnWork;
+typedef struct ModelFetchJob ModelFetchJob;
 typedef struct {
     const Event *message;
     const char *status;
@@ -79,7 +96,8 @@ typedef struct {
 } Canvas;
 typedef struct {
     Session *session;
-    const char *model;
+    ColoConfig *config;
+    Agent *agent;
     Canvas canvas;
     GString *input, *custom;
     GByteArray *paste;
@@ -99,23 +117,40 @@ typedef struct {
     ot_handle clipboard_op;
     char *clipboard_text, *clipboard_next;
     char *todo, *status, *notice, *project, *draft, *title;
+    char *live_say, *live_reasoning;
     Page page;
     DiffJob diff;
     TurnWork *work;
+    bool waiting_ask;
+    // /connect modal state
+    GString *connect_fields[3]; // 0: base_url, 1: api_key, 2: model
+    size_t connect_cursor[3];
+    int connect_focus;
+    // /model modal state
+    GString *model_filter;
+    size_t model_filter_cursor;
+    GPtrArray *fetched_models;  // LlmModelInfo*
+    GPtrArray *filtered_models; // char* (ids shown in modal)
+    ModelFetchJob *model_fetch;
+    char *model_fetch_error;
+    // Question dock
     Event *question;
     int option, checked, ask_index, ask_total, reveal_turn;
-    gint64 ask_start, reveal_start, closing, demo_start;
+    gint64 ask_start, reveal_start, closing;
+    gint64 last_type, modal_opened, notice_opened, say_start, anim_last;
+    int say_turn;
+    double composer_lines, todo_progress;
     bool animating, editing_answer;
     GPtrArray *history;
     int history_index;
     char *history_draft;
     int conversation, anchor_turn, anchor_y, hover_x, hover_y;
-    int chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task, saved_scroll;
+    int chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task;
     int picked, saved_theme, pending_delete;
-    int selection, scroll, max_scroll, layout_width, demo_step;
+    int selection, scroll, max_scroll, layout_width;
     bool quit, dirty, motion, paste_too_large, art_moving, sidebar_moving;
     double art_amount, art_angle, sidebar_amount;
-    gint64 art_last, demo_due, palette_opened, title_start;
+    gint64 art_last, palette_opened, title_start;
 } UI;
 typedef struct {
     const char *name, *description;
@@ -131,12 +166,10 @@ void diff_start(DiffJob *d, const char *root);
 bool diff_tick(DiffJob *d, gint64 now);
 void diff_close(DiffJob *d);
 void key_event(UI *u, ot_input_event e, const uint8_t *payload);
-void demo_tick(UI *u, gint64 now);
-extern const int demo_step_count;
-char *demo_diff(int step);
-const char *demo_latest(int step, const char *kind);
-GPtrArray *demo_events(int step, bool details);
+void work_tick(UI *u, gint64 now);
 void finish_work(UI *u);
+void model_fetch_close(UI *u);
+void rebuild_filtered_models(UI *u);
 bool selection_mouse(UI *u, ot_input_event e);
 void selection_paint(UI *u);
 void clipboard_tick(UI *u);
@@ -148,4 +181,4 @@ void rect(Canvas *c, int x, int y, int w, int h, int color);
 void rect_rgb(Canvas *c, int x, int y, int w, int h, int rgb);
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text);
 void label_rgb(Canvas *c, int x, int y, int w, int rgb, bool bold, const char *text);
-int run_tui(Session *session, bool motion, const char *model);
+int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool motion);

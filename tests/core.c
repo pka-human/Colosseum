@@ -1,4 +1,6 @@
 #include "arena.h"
+#include "config.h"
+#include "tools.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -225,11 +227,247 @@ static void ask_and_timing(void) {
     g_assert_cmpstr(answer, ==, "ask: SQLite (auto)");
     session_close(&s);
 }
+static void composable_profiles(void) {
+    // 1. Default profile: thoughts off, native &look without body, detailed truncated target.
+    ProtocolProfile *def = profile_new_default();
+    g_assert_cmpint(def->thoughts, ==, THOUGHTS_OFF);
+    g_assert_cmpint(def->vision, ==, VISION_NATIVE);
+    g_autofree char *prompt = prompt_build(def);
+    g_assert_nonnull(strstr(prompt, "running in Colosseum"));
+    g_assert_null(strstr(prompt, "not a chat assistant"));
+    g_assert_null(strstr(prompt, "&thoughts"));
+    g_assert_nonnull(strstr(prompt, "&look <path|url>"));
+    g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
+    g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
+
+    const char *look_msg = "&status Inspecting UI\n&look .colosseum/tmp/shot.png detail=high\n&end\n";
+    Batch *b = protocol_parse_with_profile(look_msg, strlen(look_msg), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 2);
+    g_assert_cmpstr(((Block *)b->blocks->pdata[1])->name, ==, "look");
+    g_assert_cmpstr(((Block *)b->blocks->pdata[1])->body->str, ==, "");
+    batch_free(b);
+
+    const char *thoughts_msg = "&thoughts hidden\n&read README.md\n&end\n";
+    b = protocol_parse_with_profile(thoughts_msg, strlen(thoughts_msg), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    batch_free(b);
+
+    const char *trunc_msg = "&write js/util.js\nconst a = 1;\n&write js/audio.js\nconst b =";
+    b = protocol_parse_with_profile(trunc_msg, strlen(trunc_msg), LENGTH, def);
+    g_assert_cmpstr(b->issue, ==, "truncated");
+    g_assert_nonnull(strstr(b->detail, "dropped &write js/audio.js"));
+    g_assert_cmpuint(b->blocks->len, ==, 1);
+    batch_free(b);
+    profile_free(def);
+
+    // 2. Minimal custom agent (no thoughts, no status, no say, custom &order command).
+    ProtocolProfile *bot = profile_new_minimal("TradeBot", "an automated execution bot");
+    profile_add_custom_command(bot, "order", "&order <BUY|SELL> <SYMBOL> <QTY>",
+                               "Submit a market order.", true, false);
+    g_autofree char *bot_prompt = prompt_build(bot);
+    g_assert_nonnull(strstr(bot_prompt, "running in TradeBot, an automated execution bot"));
+    g_assert_nonnull(strstr(bot_prompt, "&order <BUY|SELL> <SYMBOL> <QTY>"));
+    g_assert_null(strstr(bot_prompt, "# Final report"));
+    g_assert_null(strstr(bot_prompt, "&read"));
+    g_assert_null(strstr(bot_prompt, "&status"));
+
+    const char *order_msg = "&order BUY BTC 0.1\n&end\n";
+    b = protocol_parse_with_profile(order_msg, strlen(order_msg), COMPLETE, bot);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 1);
+    g_assert_cmpstr(((Block *)b->blocks->pdata[0])->name, ==, "order");
+    g_assert_cmpstr(((Block *)b->blocks->pdata[0])->argument, ==, "BUY BTC 0.1");
+    batch_free(b);
+
+    const char *say_denied = "&say hello\n&end\n";
+    b = protocol_parse_with_profile(say_denied, strlen(say_denied), COMPLETE, bot);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    batch_free(b);
+    profile_free(bot);
+}
+static void scratch_and_sketchpad(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-scratch-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    const char *kind;
+
+    g_autofree char *w1 =
+        workspace_write(root, ".colosseum/tmp/smoke.js", "console.log('ok');", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w1, "created, 1 lines"));
+
+    g_autofree char *r1 = workspace_read(root, ".colosseum/tmp/smoke.js", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r1, "console.log('ok');"));
+
+    g_autofree char *w2 =
+        workspace_write(root, ".colosseum/sketchpad/notes.md", "# Notes\n- item 1", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_autofree char *r2 = workspace_read(root, ".colosseum/sketchpad/notes.md", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r2, "# Notes"));
+
+    // Protected .colosseum subpaths remain denied.
+    g_autofree char *w3 = workspace_write(root, ".colosseum/snap/evil", "x", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(w3, "denied"));
+    g_autofree char *r3 = workspace_read(root, ".colosseum", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r3, "denied"));
+
+    unlinkat(root, ".colosseum/tmp/smoke.js", 0);
+    unlinkat(root, ".colosseum/sketchpad/notes.md", 0);
+    unlinkat(root, ".colosseum/tmp", AT_REMOVEDIR);
+    unlinkat(root, ".colosseum/sketchpad", AT_REMOVEDIR);
+    unlinkat(root, ".colosseum", AT_REMOVEDIR);
+    close(root);
+    rmdir(dir);
+}
+static void config_persistence(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-cfg-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+    g_unsetenv("COLOSSEUM_BASE_URL");
+    g_unsetenv("OPENAI_BASE_URL");
+    g_unsetenv("COLOSSEUM_API_KEY");
+    g_unsetenv("OPENAI_API_KEY");
+    g_unsetenv("TOKENHARBOR_API_KEY");
+    g_unsetenv("COLOSSEUM_MODEL");
+    g_unsetenv("COLOSSEUM_EFFORT");
+
+    ColoConfig *cfg = config_load();
+    g_assert_false(config_is_connected(cfg));
+    config_set_base_url(cfg, "https://example.test/v1/chat/completions/");
+    g_assert_cmpstr(cfg->base_url, ==, "https://example.test/v1");
+    g_autofree char *chat_url = config_chat_url(cfg);
+    g_autofree char *models_url = config_models_url(cfg);
+    g_assert_cmpstr(chat_url, ==, "https://example.test/v1/chat/completions");
+    g_assert_cmpstr(models_url, ==, "https://example.test/v1/models");
+
+    config_set_api_key(cfg, "sk-test-123456");
+    config_set_model(cfg, "demo-model:free");
+    g_assert_true(config_is_connected(cfg));
+    g_assert_true(config_set_effort(cfg, "high"));
+    g_assert_false(config_set_effort(cfg, "invalid"));
+    cfg->show_thoughts = true;
+    cfg->thoughts_protocol = true;
+    g_autoptr(GError) err = NULL;
+    g_assert_true(config_save(cfg, &err));
+    g_assert_null(err);
+    config_free(cfg);
+
+    ColoConfig *reloaded = config_load();
+    g_assert_cmpstr(reloaded->base_url, ==, "https://example.test/v1");
+    g_assert_cmpstr(reloaded->api_key, ==, "sk-test-123456");
+    g_assert_cmpstr(reloaded->model, ==, "demo-model:free");
+    g_assert_cmpstr(reloaded->effort, ==, "high");
+    g_assert_true(reloaded->show_thoughts);
+    g_assert_true(reloaded->thoughts_protocol);
+    g_assert_cmpuint(reloaded->recent_models->len, ==, 1);
+    config_free(reloaded);
+
+    g_autofree char *cpath = g_build_filename(dir, "colosseum", "config.ini", NULL);
+    unlink(cpath);
+    g_autofree char *cdir = g_build_filename(dir, "colosseum", NULL);
+    rmdir(cdir);
+    rmdir(dir);
+}
+static void tools_suite(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-tools-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *fpath = g_build_filename(dir, "sample.txt", NULL);
+    g_assert_true(g_file_set_contents(fpath, "alpha\nbeta\ngamma\n", -1, NULL));
+    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    ToolContext *tc = tool_context_new(root, dir);
+    const char *kind = NULL;
+
+    // 1. Stale edit fails before &read.
+    Block edit_blk = {.name = "edit",
+                      .argument = "sample.txt",
+                      .body = g_string_new("&search\nbeta\n&replace\nBETA")};
+    g_autofree char *e1 = tool_execute(tc, &edit_blk, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(e1, "stale"));
+
+    // 2. &read populates hash & unchanged range cache.
+    Block read_blk = {.name = "read", .argument = "sample.txt", .body = g_string_new("")};
+    g_autofree char *r1 = tool_execute(tc, &read_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r1, "2\tbeta"));
+    g_autofree char *r2 = tool_execute(tc, &read_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r2, "unchanged since step"));
+    g_assert_cmpint(tc->unchanged_hits, ==, 1);
+
+    // 3. &edit succeeds after &read and invalidates unchanged cache so explicit &read returns fresh lines.
+    g_autofree char *e2 = tool_execute(tc, &edit_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(e2, "1 pair applied"));
+    g_autofree char *r3 = tool_execute(tc, &read_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r3, "2\tBETA"));
+
+    // 4. &find and &grep work.
+    Block find_blk = {.name = "find", .argument = "*.txt", .body = g_string_new("")};
+    g_autofree char *f1 = tool_execute(tc, &find_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(f1, "sample.txt"));
+
+    Block grep_blk = {.name = "grep", .argument = ". mode=lines", .body = g_string_new("BETA")};
+    g_autofree char *g1 = tool_execute(tc, &grep_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(g1, "BETA"));
+
+    // 5. &bash executes and captures output.
+    Block bash_blk = {.name = "bash", .argument = "10", .body = g_string_new("echo hello-colo")};
+    g_autofree char *b1 = tool_execute(tc, &bash_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(b1, "hello-colo"));
+
+    // 6. &mv and &rm (trash).
+    Block mv_blk = {.name = "mv", .argument = "sample.txt moved.txt", .body = g_string_new("")};
+    g_autofree char *m1 = tool_execute(tc, &mv_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    Block rm_blk = {.name = "rm", .argument = "moved.txt", .body = g_string_new("")};
+    g_autofree char *d1 = tool_execute(tc, &rm_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(d1, "moved to trash"));
+
+    // 7. &look encodes a PNG image as base64 data URI.
+    static const unsigned char png_hdr[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0};
+    g_autofree char *img_path = g_build_filename(dir, "shot.png", NULL);
+    g_assert_true(g_file_set_contents(img_path, (const char *)png_hdr, sizeof png_hdr, NULL));
+    Block look_blk = {.name = "look", .argument = "shot.png detail=high", .body = g_string_new("")};
+    g_autofree char *l1 = tool_execute(tc, &look_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_autoptr(GPtrArray) imgs = tool_context_take_images(tc);
+    g_assert_nonnull(imgs);
+    g_assert_cmpuint(imgs->len, ==, 1);
+    ToolImage *ti = imgs->pdata[0];
+    g_assert_true(g_str_has_prefix(ti->url, "data:image/png;base64,"));
+    g_assert_cmpstr(ti->detail, ==, "high");
+
+    g_string_free(edit_blk.body, true);
+    g_string_free(read_blk.body, true);
+    g_string_free(find_blk.body, true);
+    g_string_free(grep_blk.body, true);
+    g_string_free(bash_blk.body, true);
+    g_string_free(mv_blk.body, true);
+    g_string_free(rm_blk.body, true);
+    g_string_free(look_blk.body, true);
+    tool_context_free(tc);
+    close(root);
+}
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
+    g_test_add_func("/protocol/composable-profiles", composable_profiles);
     g_test_add_func("/workspace/read", reader);
+    g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
+    g_test_add_func("/config/persistence", config_persistence);
+    g_test_add_func("/tools/execution", tools_suite);
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
     g_test_add_func("/session/delete", deletion);

@@ -28,13 +28,22 @@ void diff_close(DiffJob *d) {
 }
 void diff_start(DiffJob *d, const char *root) {
     diff_close(d);
+    // Check if HEAD exists so we can show both staged + unstaged edits; fall back to --cached
+    // on an unborn branch.
+    int head_status = 0;
+    char *head_argv[] = {"git", "rev-parse", "--verify", "HEAD", NULL};
+    bool has_head =
+        g_spawn_sync(root, head_argv, NULL,
+                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, NULL, NULL, &head_status, NULL) &&
+        WIFEXITED(head_status) && WEXITSTATUS(head_status) == 0;
     char *args[] = {"git",
                     "--no-pager",
                     "--no-optional-locks",
                     "-c",
                     "core.fsmonitor=false",
                     "diff",
-                    "--cached",
+                    has_head ? "HEAD" : "--cached",
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",

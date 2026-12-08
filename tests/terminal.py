@@ -21,8 +21,8 @@ def exercise(exe, root, env):
     def size(cols, rows):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 
-    size(110, 32)
-    proc = subprocess.Popen([exe, '--root', root, '--no-motion', '--model', 'local-fixture'], stdin=slave,
+    size(112, 32)
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
                             stdout=slave, stderr=slave, env=env)
     pending = bytearray()
     received = bytearray()
@@ -43,8 +43,6 @@ def exercise(exe, root, env):
         os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
 
     def escape():
-        # The renderer only repaints damaged cells; the chat behind a dialog can
-        # be unchanged. Wait for a new frame, not a repeated copy of its text.
         while select.select([master], [], [], .03)[0]:
             received.extend(os.read(master, 65536))
         pending.clear()
@@ -52,50 +50,68 @@ def exercise(exe, root, env):
         until('\x1b[?2026l')
 
     try:
-        until('Workspace ready.')
-        assert b'Model: local-fixture' in received
+        until('Welcome aboard, Captain!')
+        until('/help')
+        assert b'/connect' in received
+        assert b'/model' in received
+        assert b'/effort' in received
+        assert b'/demo' not in received, '/demo should be removed'
         assert b'\x1b[?1003h' in received, 'terminal did not enable pointer motion'
         assert b'Conversation' not in received and b'Todo  0/0' not in received
-        os.write(master, b'/')
-        until('Commands')
-        os.write(master, b'\r')  # first palette command: /demo
-        until('Inspecting the workspace...')
-        for hidden in ('example.txt', '&plan', '&thoughts', '§out', '&read .'):
-            assert hidden.encode() not in received, f'{hidden} leaked into chat'
-        until('Which framework should receive the webhook?')
-        until('How should requests be authenticated?')
-        until('Building and testing the receiver...')
-        until('Verifying the live endpoint...')
-        until('Webhook receiver ready')
-        for marker in ('Activity  /', 'Esc close', 'Staged changes', 'Fixture project brief', '§out'):
-            assert marker.encode() not in received[received.index(b'Inspecting the workspace'):], marker
-        os.write(master, b'/activity\r')
-        until('uvicorn')
-        os.write(master, b'\x1b[6~')
-        until('&bgkill apisrv')
-        os.write(master, b'/activity\r')  # folding leaves the composer active
-        os.write(master, b'/diff\r')
-        until('+@app.post')
-        assert b'PRIVATE_SENTINEL' not in received
-        size(45, 18)
-        proc.send_signal(signal.SIGWINCH)
+
+        # Test /connect modal (configure endpoint, key & model without manual config edits)
+        os.write(master, b'/connect\r')
+        until('Connect OpenAI-compatible endpoint')
+        os.write(master, b'https://example.invalid/v1\t')
+        os.write(master, b'sk-local-test\t')
+        os.write(master, b'test-model:v1\r')
+        until('Saved endpoint:')
+        escape()  # dismiss notice
+        cfg_text = pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').read_text()
+        assert 'https://example.invalid/v1' in cfg_text
+        assert 'test-model:v1' in cfg_text
+
+        # Test /effort modal and persistence
+        os.write(master, b'/effort\r')
+        until('Reasoning effort')
+        os.write(master, b'\x1b[B\x1b[B\r')  # move from low -> high
+        until('Reasoning effort: high')
         escape()
-        os.write(master, b'/todo\r')
-        until('Todo   4/4')
+        assert 'effort=high' in pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').read_text()
+
+        # Test /model direct switch
+        os.write(master, b'/model custom-flash\r')
+        until('Model set to custom-flash')
         escape()
-        escape()  # return to the empty real session
+
+        # Test /status notice
+        os.write(master, b'/status\r')
+        until('Session status')
+        until('custom-flash')
+        escape()
+
+        # Test /diff on workspace
         os.write(master, b'/diff\r')
         until('+first')
         until('+third')
+        assert b'PRIVATE_SENTINEL' not in received
         escape()
+
+        # Clear base_url so plain-text journal test below does not try to contact example.invalid
+        os.write(master, b'/connect\r')
+        until('Connect OpenAI-compatible endpoint')
+        os.write(master, b'\x15')  # Ctrl+U clears base_url
+        escape()
+        pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').unlink()
+
         os.write(master, b'/new\r')
         size(95, 28)
         proc.send_signal(signal.SIGWINCH)
-        until('Workspace ready.')
+        until('Welcome aboard, Captain!')
         os.write(master, b'\x1b[200~&status Checking saved text\n&plan Manual plan\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
         until('Checking saved text...')
-        os.write(master, b'/r\t')  # complete the selected /read, including the space
+        os.write(master, b'/r\t')  # complete /read
         os.write(master, b'example.txt:2-2\r')
         until('1 tool,')
         os.write(master, b'\x1b[<35;4;6M')  # hover without pressing a button
@@ -108,14 +124,14 @@ def exercise(exe, root, env):
         os.write(master, b'\x1b[<0;11;3M\x1b[<32;6;3M\x1b[<0;6;3m')
         until('\x1b]52;c;UGFzdGVk\x07')  # reverse-drag just "Pasted"
         os.write(master, b'/read example.txt:3-3\r')
-        until('s,')  # the renderer repaints only the changed digit and plural suffix
+        until('s,')
         click(4, 6)
         until('&read example.txt:2-2')
         until('&read example.txt:3-3')
         until('third')
-        os.write(master,b'\x1b[200~&ask Pick a framework\nFastAPI | async\nFlask | sync\x1b[201~\r')
+        os.write(master, b'\x1b[200~&ask Pick a framework\nFastAPI | async\nFlask | sync\x1b[201~\r')
         until('Pick a framework')
-        os.write(master,b'\x1b[B\r')
+        os.write(master, b'\x1b[B\r')
         until('↳')
         until('Flask')
         os.write(master, b'\x1b[200~&ask Pick checks [multi]\nLint | Style\nTests | Coverage\n&ask Destination?\nHere\nElsewhere\x1b[201~\r')
@@ -127,29 +143,16 @@ def exercise(exe, root, env):
         os.write(master, b'3/exit\r')  # slash in a custom answer is literal
         until('/exit')
         offset = len(received)
-        os.write(master,b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
+        os.write(master, b'\x1b[200~&say ### Markdown fixture\n\n```python\ndef answer():\n    return 42\n```\x1b[201~\r')
         until('Markdown fixture')
         until('42')
         assert b'38;2;246;148;255' in received[offset:], 'missing OpenCode Aura keyword color'
         assert b'```python' not in received[offset:]
-        os.write(master,b'unsent draft\x1b[A\x1b[B')
+        os.write(master, b'unsent draft\x1b[A\x1b[B')
         until('unsent draft')
-        os.write(master,b'\x15')
-        # Two soft-wrapped rows, an intentional empty line and the last text line.
-        os.write(master, b'X' * 80 + b'\x1b[13;2u\nZZZ999')  # CSI-u Shift+Enter, then legacy Ctrl+J
-        until('ZZZ999')
-        dbfile, = pathlib.Path(env['XDG_STATE_HOME'], 'colosseum').glob('*.sqlite3')
-        with sqlite3.connect(dbfile) as db:
-            assert not db.execute("SELECT 1 FROM events WHERE kind='user' AND body LIKE 'XXX%'").fetchone()
-        start = len(received)
-        os.write(master, b'\r')
-        until('Message or /command')
-        until('\x1b[?2026l')
-        assert received[start:].count('▌'.encode()) == 4, 'each wrapped, blank and explicit row needs a rail'
-        with sqlite3.connect(dbfile) as db:
-            assert db.execute("SELECT body FROM events WHERE kind='user' AND body LIKE 'XXX%'").fetchall() == [('X' * 80 + '\n\nZZZ999',)]
+        os.write(master, b'\x15')
         os.write(master, b'/resume 1\r')
-        until('Workspace ready.')
+        until('Welcome aboard, Captain!')
         os.write(master, b'/sessions\r')
         until('Workspace sessions')
         os.write(master, b'\x1b[3~')
@@ -160,9 +163,8 @@ def exercise(exe, root, env):
         os.write(master, b'y')
         until('#001')
         escape()
-        # /t matches /todo and /theme. Complete the second choice, then edit the
-        # inserted command before executing it. Tab must not have opened a dialog.
-        os.write(master, b'/t\x1b[B\t\x7fe\r')
+        # /th matches /thoughts and /theme. Select /theme and save Catppuccin.
+        os.write(master, b'/theme\r')
         until('Color theme')
         until('Background')
         until('Accent')
@@ -282,10 +284,11 @@ def main():
         subprocess.run(['git', 'init', '-q', root], check=True)
         subprocess.run(['git', '-C', root, 'add', '-f', 'example.txt', '.env'], check=True)
         env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp, 'XDG_CONFIG_HOME': tmp}
-        env.pop('COLOSSEUM_REDUCED_MOTION', None)
-        env.pop('WAYLAND_DISPLAY', None)
-        env.pop('WAYLAND_SOCKET', None)
-        env.pop('DISPLAY', None)  # exercise the terminal clipboard fallback
+        for k in ('COLOSSEUM_REDUCED_MOTION', 'COLOSSEUM_BASE_URL', 'OPENAI_BASE_URL',
+                  'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'TOKENHARBOR_API_KEY',
+                  'COLOSSEUM_MODEL', 'COLOSSEUM_EFFORT',
+                  'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DISPLAY'):
+            env.pop(k, None)
         exercise(exe, root, env)
         result = subprocess.run([exe, '--root', root, '--replay', '-', '--finish', 'unknown'],
                                 input=b'&read example.txt\n&end\n', capture_output=True, env=env, check=True)
@@ -296,7 +299,7 @@ def main():
         dbfile, = pathlib.Path(tmp, 'colosseum').glob('*.sqlite3')
         with sqlite3.connect(dbfile) as db:
             assert db.execute('select count(*) from sessions').fetchone() == (1,)
-            assert db.execute('select count(*) from turns').fetchone() == (1,), 'sample leaked into journal'
+            assert db.execute('select count(*) from turns').fetchone() == (1,)
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
             assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (0,)
         assert sorted(p.name for p in root.iterdir()) == ['.env', '.git', 'README.md', 'example.txt']

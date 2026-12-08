@@ -97,13 +97,13 @@ static void paint_row(UI *u, Row *r, int x, int y, int w) {
         rect_rgb(&u->canvas, x, y, w, 1, blend(rgb[INK], rgb[TEXT], .09));
         label(&u->canvas, x, y, 1, ACCENT, true, "▌");
     }
-    if (s.option && !u->demo_step) {
+    if (s.option) {
         hit(u, x, y, w, ASK, s.option - 1);
     }
     if (s.turn) {
         hit(u, x, y, w, ACTIVITY, s.turn);
     }
-    if (s.live && (u->work || u->demo_due)) {
+    if (s.live && u->work) {
         static const char *const spinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         s.mark = spinner[u->motion ? (g_get_monotonic_time() / 80000) % G_N_ELEMENTS(spinner) : 0];
         s.ink = ACCENT;
@@ -214,11 +214,21 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
         if (e) {
             if (!strcmp(e->kind, "user")) {
                 wrap(rows, e->body, width, (Style){.color = TEXT, .indent = 3, .user = true});
+            } else if (!strcmp(e->kind, "compact")) {
+                wrap(rows, e->body, width,
+                     (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
+            } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "thoughts")) {
+                const char *heading = !strcmp(e->kind, "reasoning") ? "Thinking" : "Thoughts";
+                wrap(rows, heading, width,
+                     (Style){.mark = "◇", .color = MUTED, .ink = MUTED, .indent = 3, .bold = true});
+                g_autofree char *preview = g_strndup(e->body, 1200);
+                wrap(rows, preview, width, (Style){.color = MUTED, .indent = 5});
             } else if (!strcmp(e->kind, "say")) {
                 const char *end = e->body + strlen(e->body);
-                if (u->motion && u->demo_step == e->turn && u->demo_step) {
+                bool streaming = false;
+                if (u->motion && u->say_turn == e->turn && u->say_start) {
                     const char *p = e->body;
-                    int tokens = 1 + MAX(0, now - u->demo_start) / 56000;
+                    int tokens = 1 + (int)(MAX(0, now - u->say_start) / 34000);
                     while (*p && tokens-- > 0) {
                         while (*p && g_ascii_isspace(*p)) {
                             p++;
@@ -228,11 +238,15 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                         }
                     }
                     end = p;
+                    streaming = *end != 0;
                 }
-                g_autofree char *visible = g_strndup(e->body, end - e->body);
+                g_autofree char *visible = streaming
+                                               ? g_strdup_printf("%.*s▍", (int)(end - e->body), e->body)
+                                               : g_strndup(e->body, (size_t)(end - e->body));
                 formatted(rows, visible, width,
-                          (Style){.mark = "●", .color = TEXT, .ink = MUTED, .indent = 3}, true);
-                if (*end) {
+                          (Style){.mark = "●", .color = TEXT, .ink = streaming ? ACCENT : MUTED, .indent = 3},
+                          true);
+                if (streaming) {
                     u->animating = true;
                 } else if (e->cycle_us) {
                     g_autofree char *time = duration(e->cycle_us);
@@ -262,8 +276,26 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
         }
         gap(rows);
     }
-    if (u->work && u->status) {
-        status_row(u, rows, &(ChatEntry){.status = u->status}, width, true, now);
+    if (u->work) {
+        if (u->config && u->config->show_thoughts && u->live_reasoning && *u->live_reasoning) {
+            wrap(rows, "Thinking", width,
+                 (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
+            size_t rlen = strlen(u->live_reasoning);
+            const char *tail = rlen > 600 ? g_utf8_find_next_char(u->live_reasoning + rlen - 600, NULL)
+                                          : u->live_reasoning;
+            wrap(rows, tail ? tail : u->live_reasoning, width, (Style){.color = MUTED, .indent = 5});
+            gap(rows);
+        }
+        if (u->status && *u->status) {
+            status_row(u, rows, &(ChatEntry){.status = u->status}, width, true, now);
+            gap(rows);
+        }
+        if (u->live_say && *u->live_say) {
+            g_autofree char *live = g_strdup_printf("%s▍", u->live_say);
+            formatted(rows, live, width,
+                      (Style){.mark = "●", .color = TEXT, .ink = ACCENT, .indent = 3}, true);
+            u->animating = true;
+        }
     }
 }
 static int diff_color(const char *line) {
@@ -377,17 +409,29 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
 }
 static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     Canvas *c = &u->canvas;
-    static const char demo_hint[] = "/demo   Replay a sample session";
-    bool stacked = w < 64;
-    int left = x + (stacked ? 0 : w / 12);
-    int art_left = stacked ? x : left + (int)sizeof(demo_hint) - 1;
-    int art_space = x + w - art_left;
-    int artw = MIN(53, art_space), arth = MIN(14, h);
+    static const struct {
+        const char *cmd;
+        const char *desc;
+    } hints[] = {
+        {"/connect", "Set OpenAI endpoint, API key & model"},
+        {"/model", "Browse models or enter a custom ID"},
+        {"/effort", "Set reasoning effort (off · low · medium · high)"},
+        {"/compact", "Compact conversation context"},
+        {"/sessions", "Resume or manage workspace sessions"},
+        {"/theme", "Preview and select a color theme"},
+        {"/help", "Controls, shortcuts & protocol reference"},
+    };
+    bool stacked = w < 86;
+    int left = x + (stacked ? 1 : MAX(2, w / 16));
+    int text_col_w = stacked ? w - 2 : MIN(56, w - 34);
+    int art_left = stacked ? x : left + text_col_w + 2;
+    int art_space = MAX(0, x + w - art_left);
+    int artw = MIN(50, art_space), arth = MIN(14, h);
     if (stacked) {
         artw = MIN(40, w);
-        arth = MIN(10, h - 5);
+        arth = MIN(8, h - 10);
     }
-    double target = empty && u->page == CHAT && arth >= 4 ? 1 : 0;
+    double target = empty && u->page == CHAT && arth >= 4 && artw >= 16 ? 1 : 0;
     // Cap the first frame after idle: a long pause mustn't skip the exit transition.
     double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
     u->art_last = now;
@@ -406,23 +450,39 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         u->art_angle = 0;
     }
     if (u->art_amount > 0) {
-        int art_height = stacked ? h - 5 : h;
+        int art_height = stacked ? MAX(4, h - 10) : h;
         amphitheatre(c, art_left + (art_space - artw) / 2, y + (art_height - arth) / 2, artw, arth,
                      u->art_amount, u->art_angle);
     }
     if (!empty) {
         return;
     }
-    int top = y + MAX(0, (h - 5) / 2);
+    int block_h = 3 + (int)G_N_ELEMENTS(hints);
+    int top = y + MAX(0, (h - block_h) / 2);
     if (stacked && arth >= 4) {
-        top = y + h - 5;
+        top = y + MAX(0, h - block_h);
     }
-    label(c, left, top, w - 2, ACCENT, true, "Workspace ready.");
-    if (top + 2 < y + h) {
-        label(c, left, top + 2, w - 3, TEXT, false, demo_hint);
+    label(c, left, top, text_col_w, ACCENT, true, "Welcome aboard, Captain!");
+    bool connected = config_is_connected(u->config);
+    if (top + 1 < y + h) {
+        if (connected) {
+            g_autofree char *conn = g_strdup_printf("● %s · effort: %s", u->config->model,
+                                                    u->config->effort);
+            label(c, left, top + 1, text_col_w, ADDED, false, conn);
+        } else {
+            label(c, left, top + 1, text_col_w, MUTED, false,
+                  "○ Not connected — run /connect to get started");
+        }
     }
-    if (top + 3 < y + h) {
-        label(c, left, top + 3, w - 3, MUTED, false, "/read   Inspect a file");
+    for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
+        int row_y = top + 3 + (int)i;
+        if (row_y >= y + h) {
+            break;
+        }
+        bool hi = (!connected && i == 0);
+        label(c, left, row_y, 10, hi ? ACCENT : TEXT, hi, hints[i].cmd);
+        label(c, left + 11, row_y, MAX(0, text_col_w - 11), hi ? TEXT : MUTED, false,
+              hints[i].desc);
     }
 }
 static void overlays(UI *u, int x, int base, int width, gint64 now) {
@@ -470,15 +530,27 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         }
         g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
         wrap(lines, u->notice, w - 4, (Style){.color = TEXT});
-        int h = MIN((int)lines->len, base - 3), y = base - h - 1;
-        rect(c, x, y, w, h + 1, RAISED);
-        for (int i = 0; i < h; i++) {
+        int full_h = MIN((int)lines->len, base - 3) + 1;
+        double p = u->motion && u->notice_opened ? CLAMP((now - u->notice_opened) / 180000., 0., 1.) : 1.;
+        double ease = 1. - pow(1. - p, 3);
+        if (p < 1.) {
+            u->animating = true;
+        }
+        int cur_h = MAX(1, (int)lround(full_h * ease)), y = base - cur_h;
+        const int *rgb = themes[c->theme].rgb;
+        rect(c, x, y, w, cur_h, RAISED);
+        rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
+        int shown = MIN((int)lines->len, cur_h - (cur_h == full_h ? 1 : 0));
+        for (int i = 0; i < shown; i++) {
             paint_row(u, lines->pdata[i], x + 2, y + i, w - 4);
         }
-        label(c, x + 2, base - 1, w - 4, MUTED, false, "Esc close");
+        if (cur_h == full_h) {
+            label(c, x + 2, base - 1, w - 4, MUTED, false, "Esc close");
+        }
     }
 }
-static void editor_line(Canvas *c, int x, int y, int w, const char *s, size_t offset) {
+static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset, gint64 now) {
+    Canvas *c = &u->canvas;
     const char *cursor = s + offset, *start = cursor;
     int before = 0;
     while (start > s) {
@@ -492,13 +564,26 @@ static void editor_line(Canvas *c, int x, int y, int w, const char *s, size_t of
     const char *end = strchr(cursor, '\n');
     g_autofree char *visible = g_strndup(start, end ? (size_t)(end - start) : strlen(start));
     label(c, x, y, w, TEXT, false, visible);
-    rect(c, x + before, y, 1, 1, ACCENT);
+    const int *rgb = themes[c->theme].rgb;
+    int caret_rgb = rgb[ACCENT];
+    if (u->motion) {
+        double idle = (now - u->last_type) / 1000000.;
+        if (idle > 0.35) {
+            double breath = 0.55 + 0.45 * (0.5 + 0.5 * cos((idle - 0.35) * 4.2));
+            caret_rgb = blend(rgb[PANEL], rgb[ACCENT], breath);
+        } else {
+            double burst = 1. - CLAMP(idle / 0.18, 0., 1.);
+            caret_rgb = blend(rgb[ACCENT], rgb[TEXT], 0.35 * burst * burst);
+            u->animating = true;
+        }
+    }
+    rect_rgb(c, x + before, y, 1, 1, caret_rgb);
     if (*cursor && *cursor != '\n') {
         g_autofree char *ch = g_strndup(cursor, g_utf8_next_char(cursor) - cursor);
         label(c, x + before, y, 2, INK, true, ch);
     }
 }
-static int composer(UI *u, int x, int bottom, int w, int max_lines) {
+static int composer(UI *u, int x, int bottom, int w, int max_lines, gint64 now, double dt) {
     Canvas *c = &u->canvas;
     const char *text = u->input->str, *cursor = text + u->cursor, *first = cursor;
     for (int i = 0; i < max_lines; i++) {
@@ -516,18 +601,38 @@ static int composer(UI *u, int x, int bottom, int w, int max_lines) {
         lines++;
         p++;
     }
-    int y = bottom - lines - 2;
-    rect(c, x, y, w, lines + 2, PANEL);
-    rect(c, x, y, 1, lines + 2, ACCENT);
-    for (int i = 0; i < lines; i++) {
+    if (!u->motion || u->composer_lines <= 0) {
+        u->composer_lines = lines;
+    } else if (fabs(u->composer_lines - lines) > 0.02) {
+        double step = MIN(1., dt * 16.);
+        u->composer_lines += (lines - u->composer_lines) * step;
+        if (fabs(u->composer_lines - lines) <= 0.05) {
+            u->composer_lines = lines;
+        } else {
+            u->animating = true;
+        }
+    } else {
+        u->composer_lines = lines;
+    }
+    int box_lines = MAX(1, (int)lround(u->composer_lines));
+    int y = bottom - box_lines - 2;
+    const int *rgb = themes[c->theme].rgb;
+    double pulse = u->motion && u->last_type ? 1. - CLAMP((now - u->last_type) / 220000., 0., 1.) : 0.;
+    if (pulse > 0.) {
+        u->animating = true;
+    }
+    int rail_rgb = blend(rgb[ACCENT], rgb[TEXT], 0.42 * pulse * pulse);
+    rect(c, x, y, w, box_lines + 2, PANEL);
+    rect_rgb(c, x, y, 1, box_lines + 2, rail_rgb);
+    for (int i = 0; i < MIN(lines, box_lines); i++) {
         const char *end = strchr(first, '\n');
         int line = y + 1 + i;
         if (!u->input->len) {
-            label(c, x + 2, line, 1, ACCENT, true, "›");
+            label_rgb(c, x + 2, line, 1, rail_rgb, true, "›");
             label(c, x + 4, line, w - 6, MUTED, false, "Message or /command");
         } else if (first <= cursor && (!end || cursor <= end)) {
-            label(c, x + 2, line, 1, ACCENT, true, "›");
-            editor_line(c, x + 4, line, w - 5, first, cursor - first);
+            label_rgb(c, x + 2, line, 1, rail_rgb, true, "›");
+            editor_line(u, x + 4, line, w - 5, first, cursor - first, now);
         } else {
             g_autofree char *part = g_strndup(first, end ? (size_t)(end - first) : strlen(first));
             label(c, x + 4, line, w - 5, TEXT, false, part);
@@ -580,42 +685,47 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
     int head = MIN((int)heading->len, MAX(1, room / 3));
     int fixed = head + 1 + (spacious ? 3 : 0); // footer, section label and breathing room
     int shown = MIN((int)choices->len, room - fixed);
-    int height = fixed + shown, y = bottom - height;
+    int full_height = fixed + shown;
+    double reveal = u->motion ? CLAMP((now - u->ask_start) / 200000., 0., 1.) : 1.;
+    double ease = 1. - pow(1. - reveal, 3);
+    u->animating |= reveal < 1.;
+    int height = MAX(MIN(2, full_height), (int)lround(full_height * ease));
+    int y = bottom - height;
     u->ask_area = (Area){x, y, w, height};
     rect(c, x, y, w, height, RAISED);
-    double reveal = u->motion ? CLAMP((now - u->ask_start) / 200000., 0., 1.) : 1.;
-    u->animating |= reveal < 1.;
     const int *rgb = themes[c->theme].rgb;
-    rect_rgb(c, x, y, 1, height, blend(rgb[BORDER], rgb[ACCENT], reveal));
+    rect_rgb(c, x, y, 1, height, blend(rgb[BORDER], rgb[ACCENT], ease));
     int line = y;
-    if (spacious) {
+    if (spacious && line < bottom - 1) {
         g_autofree char *caption =
             u->ask_total > 1 ? g_strdup_printf("Question %d of %d", u->ask_index, u->ask_total)
                              : g_strdup("Question");
         label(c, x + 3, line++, inner, MUTED, false, caption);
-        line++;
+        if (line < bottom - 1) {
+            line++;
+        }
     }
-    for (int i = 0; i < head; i++) {
+    for (int i = 0; i < head && line < bottom - 1; i++) {
         paint_row(u, heading->pdata[i], x + 3, line++, inner);
     }
-    if (spacious) {
+    if (spacious && line < bottom - 1) {
         line++;
     }
     int first = CLAMP(focus - shown + 1, 0, (int)choices->len - shown);
-    for (int i = first; i < first + shown; i++, line++) {
+    for (int i = first; i < first + shown && line < bottom - 1; i++, line++) {
         Row *r = choices->pdata[i];
         paint_row(u, r, x + 3, line, inner);
         if (i == custom_row && u->editing_answer) {
             int indent = multi ? 7 : 3;
             rect(c, x + 3 + indent, line, inner - indent, 1, PANEL);
-            editor_line(c, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor);
+            editor_line(u, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor,
+                        now);
         }
     }
-    const char *hint = u->demo_step        ? "Recorded choice"
-                       : u->editing_answer ? "Enter send   Esc back"
-                       : multi             ? "Space mark   Enter send   Esc dismiss"
-                                           : "↑↓ move   Enter select   Esc dismiss";
-    if (w < 41 && !u->demo_step && !u->editing_answer) {
+    const char *hint = u->editing_answer ? "Enter send   Esc back"
+                       : multi           ? "Space mark   Enter send   Esc dismiss"
+                                         : "↑↓ move   Enter select   Esc dismiss";
+    if (w < 41 && !u->editing_answer) {
         hint = multi ? "Space mark · Enter send" : "↑↓ move · Enter select";
     }
     label(c, x + 3, bottom - 1, inner, MUTED, false, hint);
@@ -632,18 +742,74 @@ static void swatch(Canvas *c, int x, int y, int rgb, bool hex) {
         label(c, x + 4, y, 7, TEXT, false, value);
     }
 }
-static void modal(UI *u) {
+static char *mask_api_key(const char *key) {
+    size_t len = key ? strlen(key) : 0;
+    if (!len) {
+        return g_strdup("");
+    }
+    if (len <= 6) {
+        return g_strdup("••••••");
+    }
+    return g_strdup_printf("••••••••%s", key + len - 4);
+}
+static const LlmModelInfo *find_fetched_model(const UI *u, const char *id) {
+    if (!u->fetched_models || !id) {
+        return NULL;
+    }
+    for (guint i = 0; i < u->fetched_models->len; i++) {
+        const LlmModelInfo *m = u->fetched_models->pdata[i];
+        if (g_str_equal(m->id, id)) {
+            return m;
+        }
+    }
+    return NULL;
+}
+static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
-    int w = MIN(u->chat_area.w, u->page == DIFF ? 94 : 72), body = w - 6;
-    bool picker = u->page == SESSIONS || u->page == THEMES;
+    static const struct {
+        const char *id;
+        const char *desc;
+    } effort_items[] = {
+        {"off", "Disable reasoning_effort parameter"},
+        {"low", "Fast, concise reasoning (recommended)"},
+        {"medium", "Balanced reasoning depth"},
+        {"high", "Deep reasoning for complex tasks"},
+    };
+    int w = MIN(u->chat_area.w, u->page == DIFF ? 94 : (u->page == CONNECT || u->page == MODELS ? 78 : 72));
+    int body = w - 6;
+    bool picker = u->page == SESSIONS || u->page == THEMES || u->page == EFFORT;
     int count = 0;
     const char *hint = "↑↓ scroll", *title = NULL;
     g_autofree char *heading = NULL;
-    if (picker) {
-        bool sessions = u->page == SESSIONS;
-        count = sessions ? (int)u->sessions->len : theme_count;
-        title = sessions ? "Workspace sessions" : "Color theme";
-        hint = sessions ? "↑↓ select   Enter open   Del delete" : "↑↓ preview   Enter save";
+    if (u->page == CONNECT) {
+        count = 9;
+        title = "Connect OpenAI-compatible endpoint";
+        hint = "Tab/↑↓ field   Enter save   Ctrl+1 OpenAI  2 OpenRouter  3 TokenHarbor  4 Ollama";
+        if (w < 74) {
+            hint = "Tab field   Enter save   Ctrl+1-4 presets   Esc cancel";
+        }
+    } else if (u->page == MODELS) {
+        int nmodels = u->filtered_models ? (int)u->filtered_models->len : 0;
+        count = CLAMP(nmodels, 1, 12) + 3;
+        title = "Select model";
+        hint = "Type to filter or enter custom ID   ↑↓ select   Enter use   Esc close";
+        if (w < 68) {
+            hint = "Type filter/ID   ↑↓ select   Enter use";
+        }
+    } else if (picker) {
+        if (u->page == SESSIONS) {
+            count = (int)u->sessions->len;
+            title = "Workspace sessions";
+            hint = "↑↓ select   Enter open   Del delete";
+        } else if (u->page == EFFORT) {
+            count = (int)G_N_ELEMENTS(effort_items);
+            title = "Reasoning effort";
+            hint = "↑↓ select   Enter save   Esc cancel";
+        } else {
+            count = theme_count;
+            title = "Color theme";
+            hint = "↑↓ preview   Enter save";
+        }
     } else {
         if (!u->rows || u->layout_width != body) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
@@ -656,14 +822,14 @@ static void modal(UI *u) {
                 patch_rows(u->rows, u->diff.text, body, false);
             }
             if (u->page == DIFF && !u->diff.text) {
-                wrap(u->rows, "Loading staged changes…", body, (Style){.color = MUTED});
+                wrap(u->rows, "Loading workspace diff…", body, (Style){.color = MUTED});
             }
         }
-        count = u->rows->len;
+        count = (int)u->rows->len;
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
         }
-        title = heading ? heading : (u->demo_step ? "Sample patch" : "Staged changes");
+        title = heading ? heading : "Workspace changes";
     }
     if (u->pending_delete) {
         count = 2;
@@ -671,30 +837,127 @@ static void modal(UI *u) {
     int room = c->h - u->chat_area.y;
     int legend = u->page == THEMES;
     int shown = CLAMP(count, 1, MAX(1, room - 5 - legend)), h = shown + 5 + legend;
-    int x = u->chat_area.x + (u->chat_area.w - w) / 2, y = u->chat_area.y + (room - h) / 2;
-    u->modal_area = (Area){x + 1, y + 1, w - 2, h - 2};
+    double mp = u->motion && u->modal_opened ? CLAMP((now - u->modal_opened) / 210000., 0., 1.) : 1.;
+    double ease = 1. - pow(1. - mp, 3);
+    if (mp < 1.) {
+        u->animating = true;
+    }
+    int cur_h = MAX(3, (int)lround(h * ease));
+    int x = u->chat_area.x + (u->chat_area.w - w) / 2;
+    int y = u->chat_area.y + (room - cur_h) / 2;
+    u->modal_area = (Area){x + 1, y + 1, w - 2, MAX(1, cur_h - 2)};
     g_array_set_size(u->hits, 0);
-    rect(c, x, y, w, h, PANEL);
+    const int *rgb = themes[c->theme].rgb;
+    rect(c, x, y, w, cur_h, PANEL);
+    rect_rgb(c, x, y, 1, cur_h, blend(rgb[BORDER], rgb[ACCENT], ease));
+    int rule_w = (int)lround((w - 2) * ease);
+    if (rule_w > 0) {
+        g_autoptr(GString) rule = g_string_sized_new(3 * rule_w);
+        for (int i = 0; i < rule_w; i++) {
+            g_string_append(rule, "─");
+        }
+        label_rgb(c, x + 1 + (w - 2 - rule_w) / 2, y, rule_w,
+                  blend(rgb[ACCENT], rgb[BORDER], ease), false, rule->str);
+    }
     int close_width = w < 44 ? 5 : 11;
-    label(c, x + 3, y + 1, w - close_width - 4, ACCENT, true, title);
+    label_rgb(c, x + 3, y + 1, w - close_width - 4, blend(rgb[MUTED], rgb[ACCENT], ease), true,
+              title);
     label(c, x + w - close_width, y + 1, close_width - 1, MUTED, false,
           w < 44 ? "Esc" : "Esc close");
-    if (u->pending_delete) {
+    int vis_shown = MAX(0, cur_h - 4 - legend);
+    if (u->page == CONNECT && cur_h >= 12) {
+        static const char *const labels[3] = {
+            "Base URL (e.g. https://api.openai.com/v1)",
+            "API Key (saved locally with 0600 permissions; optional for local servers)",
+            "Model ID (leave blank to browse /v1/models after saving)"};
+        for (int f = 0; f < 3; f++) {
+            int fy = y + 3 + f * 3;
+            bool active = u->connect_focus == f;
+            hit(u, x + 2, fy + 1, w - 4, CONNECT, f);
+            label(c, x + 3, fy, body, active ? ACCENT : MUTED, active, labels[f]);
+            rect(c, x + 3, fy + 1, body, 1, active ? RAISED : INK);
+            if (active) {
+                rect(c, x + 2, fy + 1, 1, 1, ACCENT);
+                editor_line(u, x + 4, fy + 1, body - 2, u->connect_fields[f]->str,
+                            u->connect_cursor[f], now);
+            } else {
+                g_autofree char *disp =
+                    f == 1 ? mask_api_key(u->connect_fields[1]->str)
+                           : g_strdup(u->connect_fields[f]->str);
+                label(c, x + 4, fy + 1, body - 2, *disp ? TEXT : MUTED, false,
+                      *disp ? disp : "(empty)");
+            }
+        }
+    } else if (u->page == MODELS && cur_h >= 7) {
+        rect(c, x + 3, y + 2, body, 1, RAISED);
+        label(c, x + 4, y + 2, 1, ACCENT, true, "›");
+        if (u->model_filter->len) {
+            editor_line(u, x + 6, y + 2, body - 4, u->model_filter->str, u->model_filter_cursor,
+                        now);
+        } else {
+            label(c, x + 6, y + 2, body - 4, MUTED, false, "Filter models or type custom model ID…");
+        }
+        int status_y = y + 3;
+        if (u->model_fetch) {
+            static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+            g_autofree char *loading = g_strdup_printf(
+                "%s Fetching %s/models…",
+                sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0],
+                u->config->base_url);
+            label(c, x + 3, status_y, body, ACCENT, false, loading);
+        } else if (u->model_fetch_error) {
+            label(c, x + 3, status_y, body, REMOVED, false, u->model_fetch_error);
+        } else {
+            int total = u->filtered_models ? (int)u->filtered_models->len : 0;
+            g_autofree char *st = g_strdup_printf("%d model%s available", total,
+                                                  total == 1 ? "" : "s");
+            label(c, x + 3, status_y, body, MUTED, false, st);
+        }
+        int list_y = y + 4;
+        int list_h = MAX(0, cur_h - 6);
+        int total = u->filtered_models ? (int)u->filtered_models->len : 0;
+        if (total == 0 && list_h > 0) {
+            g_autofree char *custom =
+                u->model_filter->len
+                    ? g_strdup_printf("Press Enter to use custom model: %s", u->model_filter->str)
+                    : g_strdup("No models listed yet. Type a model ID and press Enter.");
+            label(c, x + 4, list_y, body - 2, TEXT, false, custom);
+        } else if (list_h > 0) {
+            int first = MAX(0, u->picked - list_h + 1);
+            for (int i = first; i < MIN(total, first + list_h); i++) {
+                int line = list_y + i - first;
+                bool selected = i == u->picked;
+                const char *id = u->filtered_models->pdata[i];
+                bool active = u->config->model && g_str_equal(u->config->model, id);
+                if (selected) {
+                    rect(c, x + 1, line, w - 2, 1, RAISED);
+                }
+                hit(u, x + 1, line, w - 2, MODELS, i);
+                label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (active ? "★" : " "));
+                const LlmModelInfo *info = find_fetched_model(u, id);
+                int id_w = (info && info->owned_by && w >= 54) ? body - 16 : body - 2;
+                label(c, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active, id);
+                if (info && info->owned_by && w >= 54) {
+                    label(c, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by);
+                }
+            }
+        }
+    } else if (u->pending_delete && cur_h >= 6) {
         g_autofree char *prompt = g_strdup_printf("Delete session #%03d?", u->pending_delete);
         label(c, x + 3, y + 3, body, REMOVED, true, prompt);
         label(c, x + 3, y + 4, body, TEXT, false, "Its saved turns will be erased.");
         hint = "Y delete   Esc cancel";
-    } else if (picker) {
+    } else if (picker && vis_shown > 0) {
         bool hex = w >= 46;
         int slot = hex ? 13 : w >= 36 ? 11 : 5;
         int bg_x = x + w - 2 - 2 * slot, accent_x = bg_x + slot;
-        if (legend) {
+        if (legend && cur_h >= 5) {
             label(c, x + 4, y + 2, bg_x - x - 5, MUTED, true, "Theme");
             label(c, bg_x, y + 2, slot, MUTED, true, slot >= 10 ? "Background" : "BG");
             label(c, accent_x, y + 2, slot, MUTED, true, slot >= 6 ? "Accent" : "ACC");
         }
         int first = MAX(0, u->picked - shown + 1);
-        for (int i = first; i < MIN(count, first + shown); i++) {
+        for (int i = first; i < MIN(count, first + MIN(shown, vis_shown)); i++) {
             int line = y + 2 + legend + i - first;
             bool selected = i == u->picked;
             if (selected) {
@@ -706,6 +969,12 @@ static void modal(UI *u) {
                 label(c, x + 4, line, bg_x - x - 5, TEXT, selected, themes[i].name);
                 swatch(c, bg_x, line, themes[i].rgb[INK], hex);
                 swatch(c, accent_x, line, themes[i].rgb[ACCENT], hex);
+            } else if (u->page == EFFORT) {
+                bool active = u->config && u->config->effort &&
+                              g_str_equal(u->config->effort, effort_items[i].id);
+                label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
+                      effort_items[i].id);
+                label(c, x + 13, line, MAX(0, body - 10), MUTED, false, effort_items[i].desc);
             } else {
                 SessionInfo *s = u->sessions->pdata[i];
                 g_autofree char *text = g_strdup_printf(
@@ -714,10 +983,12 @@ static void modal(UI *u) {
                 label(c, x + 4, line, body - 1, TEXT, selected, text);
             }
         }
-    } else {
-        timeline(u, u->rows, x + 3, y + 2, body, shown, false);
+    } else if (!picker && vis_shown > 0) {
+        timeline(u, u->rows, x + 3, y + 2, body, MIN(shown, vis_shown), false);
     }
-    label(c, x + 3, y + h - 2, body, MUTED, false, hint);
+    if (cur_h >= 4) {
+        label(c, x + 3, y + cur_h - 2, body, MUTED, false, hint);
+    }
 }
 static void decode_title(UI *u, int x, int y, int width, gint64 now) {
     const char *p = u->title;
@@ -755,6 +1026,14 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
     }
     decode_title(u, x + inset, title_y, inner, now);
     int heading = title_y + (compact ? 1 : 3);
+    if (!compact && u->agent && u->agent->stats.total_prompt_tokens > 0) {
+        const AgentStats *st = &u->agent->stats;
+        int pct = (int)((st->total_cached_tokens * 100) / MAX(1, st->total_prompt_tokens));
+        g_autofree char *meta = g_strdup_printf("E%d · %.1fk tok · %d%% cache", st->epoch,
+                                                st->last_prompt_tokens / 1000.0, pct);
+        label(c, x + inset, title_y + 2, inner, MUTED, false, meta);
+        heading = title_y + 4;
+    }
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
     hit(u, x, heading, compact ? 14 : w, TODO, 0);
     label(c, x + inset, heading, inner, ACCENT, true, progress);
@@ -765,9 +1044,21 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
         item_w -= 13;
     } else {
         const char *track = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
+        double target = (double)u->done_count / MAX(1, u->todo_count);
+        if (!u->motion) {
+            u->todo_progress = target;
+        } else if (fabs(u->todo_progress - target) > 0.005) {
+            double dt = CLAMP(now - u->anim_last, 1000, 50000) / 1000000.;
+            u->todo_progress += (target - u->todo_progress) * MIN(1., dt * 10.);
+            if (fabs(u->todo_progress - target) <= 0.01) {
+                u->todo_progress = target;
+            } else {
+                u->sidebar_moving = true;
+            }
+        }
         label(c, x + inset, heading + 1, inner, BORDER, false, track);
-        label(c, x + inset, heading + 1, inner * u->done_count / MAX(1, u->todo_count), ADDED,
-              false, track);
+        label(c, x + inset, heading + 1, (int)lround(inner * u->todo_progress), ADDED, false,
+              track);
         first_y++;
     }
     if (!u->sidebar_rows || u->sidebar_width != item_w) {
@@ -812,19 +1103,22 @@ void view(UI *u, gint64 now) {
     }
     int dx = 1, width = w - 2 * dx;
     label(c, dx, 0, 15, TEXT, true, "◒  Colosseum");
-    g_autofree char *model = g_strconcat("Model: ", u->demo_step ? "replay" : u->model, NULL);
-    int session_width = width >= 70 ? 15 : 0;
-    int model_width = MIN(MAX(14, (int)g_utf8_strlen(model, -1)), MAX(10, width / 3));
+    g_autofree char *model =
+        config_is_connected(u->config)
+            ? g_strdup_printf("%s · %s", u->config->model, u->config->effort)
+            : g_strdup("Not connected");
+    int session_width = width >= 70 ? 11 : 0;
+    int model_width = MIN(MAX(14, (int)g_utf8_strlen(model, -1)), MAX(12, width / 2));
     int model_x = dx + width - session_width - model_width;
     if (model_x - dx >= 22) {
         label(c, dx + 14, 0, 1, BORDER, false, "/");
         label(c, dx + 17, 0, model_x - dx - 18, MUTED, false, u->project);
     }
-    g_autofree char *id =
-        u->demo_step ? g_strdup("sample replay") : g_strdup_printf("local · #%03d", u->session->id);
-    label(c, model_x, 0, model_width, ACCENT, false, model);
+    g_autofree char *id = g_strdup_printf("E%d · #%03d", u->agent ? u->agent->stats.epoch : 1,
+                                          u->session->id);
+    label(c, model_x, 0, model_width, config_is_connected(u->config) ? ACCENT : MUTED, false, model);
     if (session_width) {
-        label(c, dx + width - 13, 0, 13, MUTED, false, id);
+        label(c, dx + width - 10, 0, 10, MUTED, false, id);
     }
     int top = 2;
     bool empty = !u->events->len && !u->todo_count && !u->work;
@@ -851,10 +1145,12 @@ void view(UI *u, gint64 now) {
             width -= side + 2;
         }
     }
+    double anim_dt = u->anim_last ? CLAMP(now - u->anim_last, 0, 50000) / 1000000. : 0.016;
     bool asking =
         u->question && u->page == CHAT && !u->work && !u->notice && u->input->str[0] != '/';
     int base = asking ? question_dock(u, dx, top, h - 1, width, now)
-                      : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6));
+                      : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6), now, anim_dt);
+    u->anim_last = now;
     int available = base - top, chat_width = width - 3;
     u->chat_area = (Area){dx + 1, top, chat_width, available};
     if (!empty) {
@@ -868,17 +1164,16 @@ void view(UI *u, gint64 now) {
     }
     if (u->copied_until > now) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false, u->copy_message);
-    } else if (u->demo_step) {
-        g_autofree char *progress =
-            g_strdup_printf("Sample  %d/%d     Esc return", u->demo_step, demo_step_count);
-        label(c, dx + 1, h - 1, width - 2, ACCENT, false, progress);
+    } else if (u->work) {
+        label(c, dx + 1, h - 1, width - 2, ACCENT, false,
+              "Running turn…     Esc cancel     Ctrl+Q quit");
     } else if (!asking) {
         label(c, dx + 1, h - 1, width - 2, MUTED, false,
               width < 56 ? "/ commands   Shift+Enter newline"
-                         : "/ commands     Shift+Enter newline     Drag to copy");
+                         : "/ commands     Shift+Enter newline     Drag to copy     Ctrl+Q quit");
     }
     if (u->page != CHAT) {
-        modal(u);
+        modal(u, now);
     } else {
         overlays(u, dx, asking ? h - 4 : base, width, now);
     }

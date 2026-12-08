@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include <glib.h>
 #include <sqlite3.h>
 
@@ -15,14 +16,20 @@ typedef struct {
     size_t kept_bytes;    // Raw transcript prefix, before a forged section.
     char *issue, *detail; // Gate diagnostic; parse errors clear the entire batch.
     char *partial;        // Display only. Never becomes authoritative state.
+    bool trailing_after_end;
+    bool only_end;
+    bool ended;
 } Batch;
 Batch *protocol_parse(const char *data, size_t size, Finish finish);
+Batch *protocol_parse_with_profile(const char *data, size_t size, Finish finish,
+                                   const ProtocolProfile *profile);
 void batch_free(Batch *batch);
 const char *finish_name(Finish finish);
 bool finish_parse(const char *s, Finish *finish);
 
-// A single confined, read-only action. Result body already escapes protocol sigils.
+// Confined workspace actions. Result body already escapes protocol sigils.
 char *workspace_read(int root, const char *argument, const char **kind);
+char *workspace_write(int root, const char *argument, const char *body, const char **kind);
 
 typedef struct {
     char *kind, *body;
@@ -48,9 +55,11 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
 bool session_apply_batch(Session *s, const char *raw, const Batch *batch, Finish finish,
                          bool *accepted);
 bool session_note(Session *s, const char *text);
+bool session_compact_note(Session *s, const char *summary);
 bool session_answer(Session *s, int question, const char *answer);
 GPtrArray *session_events(Session *s, int limit);
 GPtrArray *session_chat(Session *s, int turn_limit);
+GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts);
 GPtrArray *session_turn_events(Session *s);
 GPtrArray *session_activity(Session *s, int turn);
 char *activity_summary(GPtrArray *events, guint first, guint end, bool group_tools);

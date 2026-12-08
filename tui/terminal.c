@@ -211,7 +211,7 @@ static ot_status loop(UI *u) {
             u->dirty = true;
         }
         if (!u->closing) {
-            demo_tick(u, now);
+            work_tick(u, now);
         }
         clipboard_tick(u);
         if (u->copied_until && now >= u->copied_until) {
@@ -223,8 +223,15 @@ static ot_status loop(UI *u) {
             u->dirty = true;
         }
         bool reveal = u->palette_opened && now < u->palette_opened + 310000;
-        bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work || u->demo_due ||
-                                    u->diff.pid || reveal || u->animating || u->closing);
+        bool modal_anim = u->modal_opened && now < u->modal_opened + 240000;
+        bool notice_anim = u->notice_opened && now < u->notice_opened + 210000;
+        bool type_pulse = u->last_type && now < u->last_type + 260000;
+        bool idle_caret =
+            u->motion && (u->page == CHAT || u->page == CONNECT || u->page == MODELS);
+        bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work ||
+                                    u->model_fetch || u->diff.pid || reveal || modal_anim ||
+                                    notice_anim || type_pulse || idle_caret || u->animating ||
+                                    u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             if (u->closing) {
                 exit_frame(u, now);
@@ -257,20 +264,20 @@ static ot_status loop(UI *u) {
         }
         int wait = 1000;
         if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
-            u->work) {
-            wait = reveal || (u->art_moving && u->art_amount < 1) ? 24 : 80;
+            u->work || u->model_fetch) {
+            wait = reveal || modal_anim || notice_anim || type_pulse || u->work ||
+                           (u->art_moving && u->art_amount < 1)
+                       ? 16
+                       : 60;
         }
         if (u->sidebar_moving || u->animating || u->closing) {
-            wait = MIN(wait, 24);
+            wait = MIN(wait, 16);
         }
         if (u->clipboard_serving) {
             wait = MIN(wait, 16);
         }
         if (u->clipboard_text) {
             wait = MIN(wait, 4);
-        }
-        if (u->demo_due && !u->work) {
-            wait = MIN(wait, MAX(1, (int)((u->demo_due - now) / 1000)));
         }
         if (input_deadline) {
             wait = MIN(wait, 20);
@@ -299,11 +306,11 @@ static ot_status loop(UI *u) {
     }
     return OT_OK;
 }
-int run_tui(Session *session, bool motion, const char *model) {
+int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool motion) {
     session->interactive = true;
     struct termios original, raw;
     if (!isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &original) < 0) {
-        fputs("The TUI needs a terminal. Use --replay FILE or --help.\n", stderr);
+        fputs("The TUI needs a terminal. Use --prompt, --replay FILE, or --help.\n", stderr);
         return 2;
     }
     struct sigaction trap = {.sa_handler = on_signal};
@@ -324,12 +331,15 @@ int run_tui(Session *session, bool motion, const char *model) {
     }
     g_autofree char *name = g_path_get_basename(session->path);
     UI u = {.session = session,
-            .model = model,
+            .config = config,
+            .agent = agent_new(session, config, profile),
             .motion = motion,
             .hover_x = -1,
             .hover_y = -1,
             .input = g_string_new(NULL),
             .custom = g_string_new(NULL),
+            .model_filter = g_string_new(NULL),
+            .connect_fields = {g_string_new(NULL), g_string_new(NULL), g_string_new(NULL)},
             .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
             .hits = g_array_new(false, false, sizeof(Hit)),
@@ -347,6 +357,8 @@ int run_tui(Session *session, bool motion, const char *model) {
     stop(&u.canvas);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
     finish_work(&u);
+    model_fetch_close(&u);
+    agent_free(u.agent);
     g_ptr_array_unref(u.events);
     diff_close(&u.diff);
     g_array_unref(u.hits);
@@ -355,11 +367,20 @@ int run_tui(Session *session, bool motion, const char *model) {
     g_clear_pointer(&u.chat_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sessions, g_ptr_array_unref);
+    g_clear_pointer(&u.fetched_models, g_ptr_array_unref);
+    g_clear_pointer(&u.filtered_models, g_ptr_array_unref);
     g_string_free(u.input, true);
     g_string_free(u.custom, true);
+    g_string_free(u.model_filter, true);
+    for (int i = 0; i < 3; i++) {
+        g_string_free(u.connect_fields[i], true);
+    }
     g_byte_array_unref(u.paste);
     g_free(u.todo);
     g_free(u.status);
+    g_free(u.live_say);
+    g_free(u.live_reasoning);
+    g_free(u.model_fetch_error);
     g_free(u.project);
     g_free(u.title);
     g_free(u.notice);

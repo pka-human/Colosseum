@@ -1,4 +1,5 @@
 #include "arena.h"
+#include "tools.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -241,6 +242,21 @@ bool session_note(Session *s, const char *text) {
     return finish_turn(s, turn && event(s, turn, "user", text) &&
                               record_time(s, turn, g_get_real_time(), 0));
 }
+bool session_compact_note(Session *s, const char *summary) {
+    if (!summary || !*summary) {
+        return false;
+    }
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    int turn = start_turn(s, "system", summary, strlen(summary), "complete");
+    bool ok = finish_turn(s, turn && event(s, turn, "compact", summary) &&
+                                 record_time(s, turn, g_get_real_time(), 0));
+    if (ok) {
+        s->last_turn = turn;
+    }
+    return ok;
+}
 static bool answer_question(Session *s, int question, const char *answer) {
     sqlite3_stmt *q = prepare(
         s, "INSERT INTO ask_answers SELECT e.id,?2 FROM events e JOIN turns t ON t.id=e.turn WHERE "
@@ -351,6 +367,88 @@ bool session_apply_batch(Session *s, const char *raw, const Batch *b, Finish fin
     }
     return ok;
 }
+void tool_event_free(gpointer data) {
+    ToolEvent *te = data;
+    if (!te) {
+        return;
+    }
+    g_free(te->kind);
+    g_free(te->body);
+    g_free(te);
+}
+bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Finish finish,
+                               const char *reasoning, GPtrArray *tool_events, bool *accepted) {
+    gint64 started = g_get_real_time(), clock = g_get_monotonic_time();
+    gint64 status_start = clock;
+    int status_id = 0;
+    if (accepted) {
+        *accepted = false;
+    }
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        return false;
+    }
+    int turn = start_turn(s, "assistant", raw, b ? b->kept_bytes : strlen(raw), finish_name(finish));
+    bool ok = turn != 0, failed = false;
+    if (ok && reasoning && *reasoning) {
+        ok = event(s, turn, "reasoning", reasoning);
+    }
+    if (ok && b && b->issue) {
+        g_autofree char *message = g_strdup_printf("%s: %s", b->issue, b->detail);
+        ok = event(s, turn, "err", message);
+    }
+    if (b) {
+        for (guint i = 0; ok && i < b->blocks->len; i++) {
+            Block *block = b->blocks->pdata[i];
+            if (g_str_equal(block->name, "ask")) {
+                g_autofree char *question =
+                    g_strconcat(block->argument, "\n", block->body->str, NULL);
+                ok = event(s, turn, "ask", question);
+                if (ok && !s->interactive) {
+                    g_autofree char *first =
+                        g_strndup(block->body->str, strcspn(block->body->str, "|\n"));
+                    g_autofree char *answer = g_strconcat(g_strstrip(first), " (auto)", NULL);
+                    ok = answer_question(s, (int)sqlite3_last_insert_rowid(s->db), answer);
+                }
+            } else if (g_str_equal(block->name, "status")) {
+                if (status_id) {
+                    gint64 now = g_get_monotonic_time();
+                    ok = record_status_time(s, status_id, status_start, now);
+                    status_start = now;
+                }
+                ok = ok && event(s, turn, "status", block->argument);
+                status_id = (int)sqlite3_last_insert_rowid(s->db);
+            } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "plan") ||
+                       g_str_equal(block->name, "todo") || g_str_equal(block->name, "say") ||
+                       g_str_equal(block->name, "handover")) {
+                ok = event(s, turn, block->name, block->body->str);
+            }
+        }
+    }
+    if (tool_events) {
+        for (guint i = 0; ok && i < tool_events->len; i++) {
+            ToolEvent *te = tool_events->pdata[i];
+            ok = event(s, turn, te->kind, te->body);
+            if (g_str_equal(te->kind, "err")) {
+                failed = true;
+            }
+        }
+    }
+    if (ok && b && b->partial) {
+        ok = event(s, turn, "partial", b->partial);
+    }
+    gint64 end = g_get_monotonic_time();
+    if (ok && status_id) {
+        ok = record_status_time(s, status_id, status_start, end);
+    }
+    ok = finish_turn(s, ok && record_time(s, turn, started, MAX(1, end - clock)));
+    if (accepted) {
+        *accepted = ok && (!b || !b->issue) && !failed;
+    }
+    if (ok) {
+        s->last_turn = turn;
+    }
+    return ok;
+}
 static void free_event(gpointer data) {
     Event *e = data;
     g_free(e->kind);
@@ -388,17 +486,28 @@ GPtrArray *session_events(Session *s, int limit) {
                    "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
                    s->id, limit);
 }
+GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
+    const char *q =
+        include_thoughts
+            ? "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
+              "('say','user','partial','status','ask','compact','thoughts','reasoning') THEN body "
+              "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
+              "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
+              "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
+              "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('plan','todo') "
+              "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id"
+            : "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
+              "('say','user','partial','status','ask','compact') THEN body "
+              "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
+              "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
+              "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
+              "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
+              "('thoughts','reasoning','plan','todo') "
+              "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id";
+    return collect(s, q, s->id, turn_limit);
+}
 GPtrArray *session_chat(Session *s, int turn_limit) {
-    return collect(
-        s,
-        "SELECT e.id,e.turn,kind,CASE WHEN kind IN ('say','user','partial','status','ask') THEN "
-        "body "
-        "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM events e "
-        "LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON st.status=e.id LEFT "
-        "JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT id FROM turns "
-        "WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('thoughts','plan','todo') "
-        "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id",
-        s->id, turn_limit);
+    return session_chat_ex(s, turn_limit, false);
 }
 static bool event_is_read(const Event *e) {
     return (!strcmp(e->kind, "out") || !strcmp(e->kind, "err")) &&
@@ -444,7 +553,31 @@ char *activity_summary(GPtrArray *events, guint first, guint end, bool group_too
     }
     return g_string_free(s, false);
 }
-// Pair executed reads with their literal command lines, including ranges and quoting.
+static bool is_action_event(const Event *e, char *cmd_name, size_t cmd_len) {
+    if (strcmp(e->kind, "out") && strcmp(e->kind, "err")) {
+        return false;
+    }
+    const char *sp = strchr(e->body, ' ');
+    if (!sp || sp == e->body) {
+        return false;
+    }
+    size_t n = (size_t)(sp - e->body);
+    if (n >= cmd_len) {
+        return false;
+    }
+    memcpy(cmd_name, e->body, n);
+    cmd_name[n] = '\0';
+    static const char *const actions[] = {"read",  "write", "edit", "patch", "find",  "grep",
+                                          "mv",    "rm",    "bash", "bg",    "bglog", "bgkill",
+                                          "look",  "fetch", "skill"};
+    for (size_t i = 0; i < G_N_ELEMENTS(actions); i++) {
+        if (!strcmp(cmd_name, actions[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+// Pair executed actions with their literal command lines, including ranges and quoting.
 // Existing journals contain both halves; inspecting a turn never runs it again.
 GPtrArray *session_activity(Session *s, int turn) {
     GPtrArray *details = g_ptr_array_new_with_free_func(free_event);
@@ -466,13 +599,17 @@ GPtrArray *session_activity(Session *s, int turn) {
         char **line = lines;
         for (guint i = 0; i < saved->len; i++) {
             Event *e = saved->pdata[i];
-            if (event_is_read(e)) {
+            char cname[32];
+            if (is_action_event(e, cname, sizeof cname)) {
+                g_autofree char *prefix = g_strconcat("&", cname, NULL);
+                size_t plen = strlen(prefix);
                 while (*line) {
                     char *p = *line++;
                     if (p == lines[0] && g_str_has_prefix(p, "\xef\xbb\xbf")) {
                         p += 3;
                     }
-                    if (g_str_has_prefix(p, "&read") && (p[5] == ' ' || p[5] == '\t')) {
+                    if (g_str_has_prefix(p, prefix) &&
+                        (p[plen] == '\0' || p[plen] == ' ' || p[plen] == '\t' || p[plen] == '\r')) {
                         Event *cmd = g_new0(Event, 1);
                         cmd->turn = turn;
                         cmd->kind = g_strdup("command");
