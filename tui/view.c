@@ -724,8 +724,8 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     int art_space = MAX(0, x + w - art_left);
     int artw = MIN(50, art_space), arth = MIN(14, h);
     if (stacked) {
-        artw = MIN(40, w);
-        arth = MIN(7, h - 11);
+        artw = MIN(44, w);
+        arth = MIN(10, h - 11);
     }
     double target = empty && u->page == CHAT && arth >= 4 && artw >= 16 ? 1 : 0;
     double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;

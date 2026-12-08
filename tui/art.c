@@ -72,12 +72,27 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double amount,
     }
     double ease = amount * amount * (3 - 2 * amount);
     double yaw = .18 + angle - .28 * (1 - ease);
+    // Account for real terminal cell aspect ratio (standard 1:2 cell => square Braille subcells).
+    double sub_y_scale = 1.0;
+    if (c->px_w > 0 && c->px_h > 0 && c->w > 0 && c->h > 0) {
+        double cw = (double)c->px_w / (double)c->w;
+        double ch = (double)c->px_h / (double)c->h;
+        if (cw > 0.1 && ch > 0.1) {
+            sub_y_scale = CLAMP(ch / (2.0 * cw), 0.75, 1.35);
+        }
+    }
     Plate p = {.w = width * 2, .h = height * 4, .cosine = cos(yaw), .sine = sin(yaw)};
+    // Uniform aspect-preserving fit: lock rx : ry : tier identically across all window sizes.
+    double k_ry = 0.16919 / sub_y_scale;
+    double k_tier = 0.24426 / sub_y_scale;
+    double max_r_x = (p.w - 2.0) * 0.5;
+    double max_r_y = (p.h - 2.0) / (2.0 * k_ry + 3.0 * k_tier);
+    double r = 0.96 * MIN(max_r_x, max_r_y);
     p.cx = (p.w - 1) * .5;
-    p.rx = p.w * .47;
-    p.ry = p.h * .142;
-    p.cy = p.h * .81;
-    p.tier = p.h * .205;
+    p.rx = r;
+    p.ry = r * k_ry;
+    p.tier = r * k_tier;
+    p.cy = (p.h - 1) * .5 + 1.5 * p.tier;
     p.pixels = g_malloc0_n(p.w, p.h);
     Bay bays[32];
     for (int i = 0; i < 32; i++) {
