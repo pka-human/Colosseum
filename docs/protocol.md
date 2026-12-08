@@ -1,0 +1,98 @@
+# Colosseum v4.1 Protocol (rev. v8.0)
+
+Colosseum replaces JSON tool-calling schemas with a plain-text, line-oriented `&` protocol designed for minimal token overhead, single-pass batch execution, and high KV-cache reuse.
+
+---
+
+## Wire Structure
+
+Every assistant turn is a sequence of `&` blocks terminated by `&end`:
+
+```text
+&status Inspecting auth middleware
+&read src/auth.c:1-120
+&grep src/ mode=files
+verify_token
+&end
+```
+
+The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
+
+- **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
+- **No silent thinking bloat:** Provider `reasoning_content` streams natively into the UI (hidden by default; toggleable via `/thinking`), while protocol `&thoughts` is off by default (`--with-thoughts` enables it).
+
+---
+
+## Built-in Command Packs
+
+### Core (`core`)
+
+| Command | Summary |
+| --- | --- |
+| `&status <≤8 words>` | Live progress label shown in the chat timeline. |
+| `&plan` | Concise working plan (English), sent at kickoff of non-trivial work and when scope changes. |
+| `&todo` | Checklist rendered in the sidebar (`[ ]`, `[~]`, `[x]` — updated as each milestone completes). |
+| `&say` | User-facing message (Markdown). |
+| `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. |
+| `&thoughts` | Optional protocol-level reasoning block (disabled by default). |
+| `&end` | Mandatory closing delimiter for every turn. |
+
+### Filesystem (`fs`)
+
+| Command | Summary |
+| --- | --- |
+| `&read <path>[:from-to]` | Read a file with line numbers (unchanged-read caching + stale-read tracking) or list a directory. |
+| `&find <glob> [in=<dir>] [n=100] [ignored]` | Sorted glob search respecting `.gitignore` unless `ignored` is passed. |
+| `&grep <path> [n=100] [ctx=0] [mode=lines\|files\|count] [glob=<g>] [ci] [lit]` | Ripgrep-style search over workspace files. |
+| `&write <path>` | Write full file contents (auto-creates parent dirs; enforces read-before-overwrite on existing files). |
+| `&edit <path> [all]` | Atomic multi-pair `&search` / `&replace` edits with stale-read protection. |
+| `&patch <path>` | Apply unified diff patches. |
+| `&mv <src> <dst>`, `&rm <path>` | Move/rename files or move a file to `.colosseum/trash/`. |
+
+### Execution & Async (`exec`)
+
+| Command | Summary |
+| --- | --- |
+| `&bash <timeout-sec> [cwd=<dir>] [n=<lines>]` | Non-interactive shell execution with ANSI stripping, secret env scrubbing, spill-file truncation (`.colosseum/out/`), and automatic timeout-to-background promotion. |
+| `&bg <name> [t=<sec>] [ready="<substr>"] [wait=<sec>]` | Start long-running servers/watchers with optional readiness wait and log capture (`.colosseum/run/<name>.log`). |
+| `&bglog <name> [n=50] [new]`, `&bgkill <name>` | Inspect incremental logs or stop a background job. |
+| `&timer <sec\|ISO8601> [label]`, `&wait [t=<sec>]` | Set timers and wait for subagents, background processes, or timers. |
+
+### Web, Vision & Reducers (`web`, `vision`, `skills`)
+
+| Command | Summary |
+| --- | --- |
+| `&web [n=5] [site=<domain>] [recent=<days>] <query>` | Web search returning titles and URLs. |
+| `&fetch <url>` | SSRF-guarded URL fetch and targeted content extraction. |
+| `&look <path\|url> [...] [detail=low\|high]` | Native multimodal vision (single-line, up to 4 images attached directly to the model turn; no separate caption prompt required). |
+| `&digest <path> [n=<lines>]` | Ask a focused question over a long log or spill file. |
+| `&skill <name>` | Load a project skill from `.colosseum/skills/<name>.md` or built-in `design-review`. |
+| `&handover` | Emit a structured handover during compaction (`§compact`). |
+
+### Subagents & Critique (`subagents`)
+
+| Command | Summary |
+| --- | --- |
+| `&sub <name> [role=explore\|work\|review] [model=<alias>] [owns=<globs>] [fork]` | Spawn concurrent read-only explorers, disjoint-ownership workers (`owns=`), or independent critics (`role=review`, max 3 rounds/turn, no `fork`, persistent `.colosseum/reports/<name>-<round>.md`, plateau detection via `§remind review-plateau`). |
+| `&submsg <name>`, `&subfree <name>[,<name>]` | Send follow-ups to live subagents or cancel/free them. |
+| `&report [status=...] [verdict=pass\|revise] [better=N same=N worse=N]` | Structured final report block returned by subagents. |
+
+---
+
+## KV-Cache Epochs & Compaction
+
+Colosseum keeps the prefix strictly append-only across each epoch:
+
+1. A static 3-turn calibration primer and stable `prompt_cache_key` warm the provider's prompt cache (typically 80–95%+ cache hit rate across multi-step sessions).
+2. When context grows large (or when you run `/compact`), the harness runs warm-cache compaction (`§compact` → `&handover`) with a mechanical fallback, starting a fresh epoch with the handover summary while keeping the system prefix identical.
+
+---
+
+## Workspace Scratch & Sketchpad
+
+Two dedicated directories inside `.colosseum/` are writable by the agent (and by `role=work` subagents regardless of `owns=`) without cluttering the project repository, `/diff`, or `/undo` backups:
+
+- **`.colosseum/tmp/`** — temporary scratch scripts, smoke tests, screenshots, and throwaway artifacts.
+- **`.colosseum/sketchpad/`** — persistent working notes, architecture sketches, and findings kept across turns and compactions (also the default output folder for `/export`).
+
+All other `.colosseum/` internals (`undo/`, `trash/`, `out/`, `run/`, `reports/`) plus `.git`, `.env`, and `.env.*` remain protected from agent writes.

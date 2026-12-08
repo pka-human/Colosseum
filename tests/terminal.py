@@ -790,6 +790,91 @@ def editing_and_ctrl_keys(exe, root, env):
         os.close(slave)
 
 
+def keyboard_only_workflow(exe, root, env):
+    """Verify full keyboard-only navigation (0 mouse events): /connect, /providers, /model, scroll, /help."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'kbd-only')
+    cfg = pathlib.Path(env['XDG_CONFIG_HOME'], 'kbd-only-cfg')
+    env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
+    lines = ['KBD_TOP_01'] + [f'Row {i:02d}' for i in range(2, 24)] + ['KBD_BOT_24']
+    script = '&say\n' + '\n\n'.join(lines) + '\n&end\n'
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=script.encode(), env=env,
+                   capture_output=True, check=True)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 96, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('KBD_BOT_24')
+        # 1. Scroll to top via Home, down via Alt+Down, back to bottom via End
+        os.write(master, b'\x1b[H')
+        until('KBD_TOP_01')
+        os.write(master, b'\x1b[1;3B')  # Alt+Down
+        until('Row 05')
+        os.write(master, b'\x1b[F')  # End -> back to bottom
+        until('KBD_BOT_24')
+
+        # 2. Open /help and dismiss with Enter (no mouse, no Esc needed!)
+        os.write(master, b'/help\r')
+        until('Controls & Commands')
+        until('Esc or click to close')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'\r')
+        until('\x1b[?2026l')
+
+        # 3. Full keyboard /connect -> Alt+5 (Ollama) -> Shift+Tab -> Enter -> /model -> llama3 -> Enter
+        os.write(master, b'/connect\r')
+        until('Add provider')
+        os.write(master, b'\x1b5')  # Alt+5 preset -> Ollama
+        until('11434')
+        os.write(master, b'\x1b[Z')  # Shift+Tab -> previous field (URL)
+        os.write(master, b'\r')  # Save -> opens /model automatically
+        until('Models · Ollama')
+        os.write(master, b'llama3\r')
+        until('Model set to llama3')
+        until('Esc or click to close')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'\r')  # dismiss notice via Enter
+        until('\x1b[?2026l')
+
+        # 4. /providers -> 'd' delete -> 'n' cancel -> 'd' delete -> Enter confirm -> Esc close
+        os.write(master, b'/providers\r')
+        until('Ollama')
+        os.write(master, b'd')
+        until('Delete provider')
+        os.write(master, b'n')
+        until('Add new provider')
+        os.write(master, b'd')
+        until('Delete provider')
+        os.write(master, b'\r')  # confirm delete via Enter!
+        until('Add new provider')
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -827,6 +912,7 @@ def main():
         scroll_lock_and_bottom(exe, root, env)
         thoughts_and_pasted_yellow(exe, root, env)
         editing_and_ctrl_keys(exe, root, env)
+        keyboard_only_workflow(exe, root, env)
         animated_modals(exe, root, env)
         drag_scrollbar(exe, root, env, 200, 52, 165, 3)  # flush with the sidebar
         drag_scrollbar(exe, root, env, 58, 24, 57, 6)  # compact sidebar above chat

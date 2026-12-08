@@ -1161,7 +1161,7 @@ static void modal(UI *u, gint64 now) {
     if (u->page == CONNECT) {
         count = 12;
         title = u->connect_edit_id ? "Edit provider" : "Add provider";
-        hint = "Tab/↑↓ field   Ctrl+V paste   Enter save   Esc cancel";
+        hint = "Tab/↑↓ field   Alt+1..5 preset   Ctrl+V paste   Enter save   Esc cancel";
     } else if (u->page == MODELS) {
         int nmodels = u->filtered_models ? (int)u->filtered_models->len : 0;
         count = CLAMP(nmodels, 1, 12) + 4;
@@ -1258,14 +1258,15 @@ static void modal(UI *u, gint64 now) {
             label(c, px, py, 8, MUTED, false, "Presets:");
             px += 9;
             for (int p = 0; p < (int)G_N_ELEMENTS(preset_labels); p++) {
-                int plen = (int)strlen(preset_labels[p]) + 2;
+                g_autofree char *plbl = g_strdup_printf("%d:%s", p + 1, preset_labels[p]);
+                int plen = (int)strlen(plbl) + 2;
                 if (px + plen >= x + w - 2) {
                     break;
                 }
                 bool hov = hovered(u, px, py, plen);
                 rect(c, px, py, plen, 1, hov ? BORDER : RAISED);
                 add_hit(u, px, py, plen, HIT_CONNECT_PRESET, p, NULL, false, true);
-                label(c, px + 1, py, plen - 2, hov ? ACCENT : TEXT, hov, preset_labels[p]);
+                label(c, px + 1, py, plen - 2, hov ? ACCENT : TEXT, hov, plbl);
                 px += plen + 1;
             }
         }

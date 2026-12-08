@@ -1214,15 +1214,16 @@ void submit(UI *u) {
             u->quit = true;
         } else if (!strcmp(copy, "/help")) {
             notice(u,
-                   "Controls & Commands\n"
+                   "Controls & Commands (full keyboard + mouse)\n"
                    "/ or Ctrl+P    Command palette     @file          Autocomplete workspace file\n"
                    "Ctrl+V         Paste clipboard     Shift+Enter    New line\n"
-                   "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input (Ctrl+Q quit)\n"
+                   "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
                    "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
-                   "↓ / End        Jump to bottom      /thinking      Show or hide model thoughts\n"
+                   "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
                    "/providers     Switch/add/edit     /model         Browse provider /v1/models\n"
+                   "/thinking      Show/hide thoughts  /activity      Toggle latest status trace\n"
                    "/undo /redo    Rollback + files    /compact       Compact context\n"
-                   "/copy /export  Copy or save MD     /rename        Rename session   Drag Copy");
+                   "/copy /export  Copy or save MD     /rename        Rename session   Ctrl+Q Quit");
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
         }
@@ -1691,20 +1692,22 @@ static void connect_save_form(UI *u) {
 
 static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
+    bool alt = (e.modifiers & OT_INPUT_MOD_ALT) != 0;
+    bool shift = (e.modifiers & OT_INPUT_MOD_SHIFT) != 0;
     if (e.code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
         return;
     }
-    if (ctrl && e.code >= '1' && e.code <= '5') {
+    if ((ctrl || alt) && e.code >= '1' && e.code <= '5') {
         connect_apply_preset(u, (int)(e.code - '1'));
+        return;
+    }
+    if ((e.code == OT_INPUT_KEY_TAB && shift) || e.code == OT_INPUT_KEY_UP) {
+        u->connect_focus = (u->connect_focus + 2) % 3;
         return;
     }
     if (e.code == OT_INPUT_KEY_TAB || e.code == OT_INPUT_KEY_DOWN) {
         u->connect_focus = (u->connect_focus + 1) % 3;
-        return;
-    }
-    if (e.code == OT_INPUT_KEY_UP) {
-        u->connect_focus = (u->connect_focus + 2) % 3;
         return;
     }
     if (e.code == OT_INPUT_KEY_ENTER) {
@@ -1748,6 +1751,14 @@ static void models_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (e.code == OT_INPUT_KEY_DOWN) {
         pick(u, u->picked + 1);
+        return;
+    }
+    if (e.code == OT_INPUT_KEY_PAGE_UP) {
+        pick(u, u->picked - 8);
+        return;
+    }
+    if (e.code == OT_INPUT_KEY_PAGE_DOWN) {
+        pick(u, u->picked + 8);
         return;
     }
     if (e.code == OT_INPUT_KEY_ENTER) {
@@ -1826,10 +1837,11 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     if (e.modifiers & OT_INPUT_MOD_CTRL) {
         return;
     }
+    uint32_t lkey = ctrl_latin_key(code);
     if (u->pending_delete_provider) {
-        if (code == OT_INPUT_KEY_ESCAPE || code == 'n') {
+        if (code == OT_INPUT_KEY_ESCAPE || lkey == 'n') {
             g_clear_pointer(&u->pending_delete_provider, g_free);
-        } else if (code == 'y') {
+        } else if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
             g_autofree char *id = g_steal_pointer(&u->pending_delete_provider);
             config_delete_provider(u->config, id);
             save_config_with_notice(u, "Deleted provider.");
@@ -1838,9 +1850,9 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (u->pending_delete) {
-        if (code == OT_INPUT_KEY_ESCAPE || code == 'n') {
+        if (code == OT_INPUT_KEY_ESCAPE || lkey == 'n') {
             u->pending_delete = 0;
-        } else if (code == 'y') {
+        } else if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
             bool deleting_open = u->pending_delete == u->session->id;
             bool ok = session_delete(u->session, u->pending_delete);
             open_page(u, ok ? SESSIONS : CHAT);
@@ -1861,10 +1873,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     int delta = 0;
-    if (code == OT_INPUT_KEY_UP) {
+    if (code == OT_INPUT_KEY_UP || lkey == 'k') {
         delta = -1;
     }
-    if (code == OT_INPUT_KEY_DOWN) {
+    if (code == OT_INPUT_KEY_DOWN || lkey == 'j') {
         delta = 1;
     }
     if (code == OT_INPUT_KEY_PAGE_UP) {
@@ -1874,7 +1886,21 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         delta = MAX(1, u->canvas.h - 8);
     }
     if (u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS) {
-        u->scroll = CLAMP(u->scroll + delta, 0, u->max_scroll);
+        if (code == OT_INPUT_KEY_HOME) {
+            u->scroll = 0;
+        } else if (code == OT_INPUT_KEY_END) {
+            u->scroll = u->max_scroll;
+        } else {
+            u->scroll = CLAMP(u->scroll + delta, 0, u->max_scroll);
+        }
+        return;
+    }
+    if (code == OT_INPUT_KEY_HOME) {
+        pick(u, 0);
+        return;
+    }
+    if (code == OT_INPUT_KEY_END) {
+        pick(u, 10000);
         return;
     }
     if (delta) {
@@ -1883,28 +1909,28 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (u->page == PROVIDERS) {
         int n = u->config->providers ? (int)u->config->providers->len : 0;
-        if (code == 'a' || code == '+') {
+        if (lkey == 'a' || code == '+') {
             open_page(u, CONNECT);
             return;
         }
-        if (code == 'e' && u->picked < n) {
+        if (lkey == 'e' && u->picked < n) {
             ProviderConfig *p = u->config->providers->pdata[u->picked];
             open_page(u, CONNECT);
             open_connect_modal(u, p);
             return;
         }
-        if (code == 'm' && u->picked < n) {
+        if (lkey == 'm' && u->picked < n) {
             activate_provider_pick(u, true);
             return;
         }
-        if ((code == OT_INPUT_KEY_DELETE || code == 'd') && u->picked < n) {
+        if ((code == OT_INPUT_KEY_DELETE || lkey == 'd') && u->picked < n) {
             ProviderConfig *p = u->config->providers->pdata[u->picked];
             u->pending_delete_provider = g_strdup(p->id);
             return;
         }
     }
     if (u->page == SESSIONS && u->sessions && u->sessions->len &&
-        (code == OT_INPUT_KEY_DELETE || code == 'd')) {
+        (code == OT_INPUT_KEY_DELETE || lkey == 'd')) {
         SessionInfo *s = u->sessions->pdata[u->picked];
         u->pending_delete = s->id;
         return;
@@ -2281,6 +2307,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             if (u->mention_matches) {
                 g_ptr_array_set_size(u->mention_matches, 0);
             }
+        } else if (u->queued_messages && u->queued_messages->len > 0) {
+            g_ptr_array_set_size(u->queued_messages, 0);
+            u->copy_message = "Cleared queued messages";
+            u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
             agent_cancel(u->agent);
             u->interrupt_until = 0;
@@ -2320,6 +2350,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         } else if (mcount > 0) {
             u->mention_dismissed = true;
             g_ptr_array_set_size(u->mention_matches, 0);
+        } else if (u->queued_messages && u->queued_messages->len > 0) {
+            g_ptr_array_set_size(u->queued_messages, 0);
+            u->copy_message = "Cleared queued messages";
+            u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
             gint64 now = g_get_monotonic_time();
             if (u->interrupt_until && now < u->interrupt_until) {
@@ -2332,7 +2366,11 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             }
         }
     } else if (e.code == OT_INPUT_KEY_ENTER) {
-        submit(u);
+        if (u->notice && !u->input->len) {
+            notice(u, NULL);
+        } else {
+            submit(u);
+        }
     } else if (e.code == OT_INPUT_KEY_TAB && count) {
         complete_command(u, &commands[matches[MIN(u->selection, count - 1)]]);
     } else if (e.code == OT_INPUT_KEY_TAB && mcount) {
@@ -2350,6 +2388,18 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         u->anchor_turn = 0;
     } else if (e.code == OT_INPUT_KEY_PAGE_DOWN) {
         u->chat_scroll = CLAMP(u->chat_scroll - MAX(1, u->canvas.h - 8), 0, u->max_scroll);
+        u->anchor_turn = 0;
+    } else if ((e.modifiers & OT_INPUT_MOD_ALT) && e.code == OT_INPUT_KEY_UP) {
+        u->chat_scroll = CLAMP(u->chat_scroll + 3, 0, u->max_scroll);
+        u->anchor_turn = 0;
+    } else if ((e.modifiers & OT_INPUT_MOD_ALT) && e.code == OT_INPUT_KEY_DOWN) {
+        u->chat_scroll = CLAMP(u->chat_scroll - 3, 0, u->max_scroll);
+        u->anchor_turn = 0;
+    } else if (ctrl && e.code == OT_INPUT_KEY_UP) {
+        u->chat_scroll = CLAMP(u->chat_scroll + 3, 0, u->max_scroll);
+        u->anchor_turn = 0;
+    } else if (e.code == OT_INPUT_KEY_HOME && !u->input->len && u->max_scroll > 0) {
+        u->chat_scroll = u->max_scroll;
         u->anchor_turn = 0;
     } else if ((e.code == OT_INPUT_KEY_END && !u->input->len && u->chat_scroll > 0) ||
                (ctrl && e.code == OT_INPUT_KEY_DOWN && u->chat_scroll > 0)) {
