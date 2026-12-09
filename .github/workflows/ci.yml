@@ -14,6 +14,7 @@ jobs:
   build:
     name: Build & Test (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -47,8 +48,16 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install cmake ninja pkg-config glib sqlite curl json-glib cmark
+          missing=()
+          for pkg in cmake ninja pkg-config glib sqlite curl json-glib cmark; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Installing missing Homebrew packages: ${missing[*]}"
+            brew install --quiet "${missing[@]}"
+          fi
 
       - name: Setup MSYS2 UCRT64 (Windows)
         if: runner.os == 'Windows'
