@@ -65,8 +65,12 @@ int blend(int a, int b, double amount) {
     }
     return result;
 }
+static const char *theme_config_base(void) {
+    const char *xdg = g_getenv("XDG_CONFIG_HOME");
+    return (xdg && *xdg) ? xdg : g_get_user_config_dir();
+}
 int theme_load(void) {
-    g_autofree char *file = g_build_filename(g_get_user_config_dir(), "colosseum", "theme", NULL);
+    g_autofree char *file = g_build_filename(theme_config_base(), "colosseum", "theme", NULL);
     g_autofree char *name = NULL;
     if (g_file_get_contents(file, &name, NULL, NULL)) {
         g_strstrip(name);
@@ -79,7 +83,7 @@ int theme_load(void) {
     return 0;
 }
 bool theme_save(int index, GError **error) {
-    g_autofree char *dir = g_build_filename(g_get_user_config_dir(), "colosseum", NULL);
+    g_autofree char *dir = g_build_filename(theme_config_base(), "colosseum", NULL);
     if (g_mkdir_with_parents(dir, 0700) < 0) {
         g_set_error_literal(error, G_FILE_ERROR, g_file_error_from_errno(errno), g_strerror(errno));
         return false;

@@ -15,7 +15,9 @@
 static const char *const EFFORTS[] = {"off", "low", "medium", "high"};
 
 char *config_path(void) {
-    return g_build_filename(g_get_user_config_dir(), "colosseum", "config.ini", NULL);
+    const char *xdg = g_getenv("XDG_CONFIG_HOME");
+    const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
+    return g_build_filename(base, "colosseum", "config.ini", NULL);
 }
 
 static char *normalize_base_url(const char *url) {

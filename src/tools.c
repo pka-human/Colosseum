@@ -1455,6 +1455,28 @@ static char **build_scrubbed_win_env(void) {
     return envp;
 }
 
+static char *find_win_bash(void) {
+    g_autofree char *found = g_find_program_in_path("bash");
+    if (found) {
+        g_autofree char *low = g_ascii_strdown(found, -1);
+        // Never pick the WSL stub at C:\Windows\System32\bash.exe.
+        if (!strstr(low, "\\system32\\") && !strstr(low, "/system32/")) {
+            return g_steal_pointer(&found);
+        }
+    }
+    const char *cands[] = {
+        "C:/msys64/usr/bin/bash.exe",
+        "C:/Program Files/Git/bin/bash.exe",
+        "C:/Program Files/Git/usr/bin/bash.exe",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(cands); i++) {
+        if (g_file_test(cands[i], G_FILE_TEST_IS_REGULAR)) {
+            return g_strdup(cands[i]);
+        }
+    }
+    return NULL;
+}
+
 static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char *log_path,
                                    GPid *pid_out, char **err_out) {
     int logfd = _sopen(log_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _SH_DENYNO,
@@ -1465,11 +1487,9 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
         }
         return false;
     }
+    int errfd = dup(logfd);
     int devnull = open("NUL", O_RDONLY);
-    g_autofree char *bash = g_find_program_in_path("bash");
-    if (!bash && g_file_test("C:/Program Files/Git/bin/bash.exe", G_FILE_TEST_IS_REGULAR)) {
-        bash = g_strdup("C:/Program Files/Git/bin/bash.exe");
-    }
+    g_autofree char *bash = find_win_bash();
     g_auto(GStrv) envp = build_scrubbed_win_env();
     char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", (char *)(body ? body : ""), NULL};
     char *cmd_argv[] = {"cmd.exe", "/C", (char *)(body ? body : ""), NULL};
@@ -1477,9 +1497,12 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | (bash ? 0 : G_SPAWN_SEARCH_PATH);
     g_autoptr(GError) gerr = NULL;
     bool ok = g_spawn_async_with_fds(cwd, argv, envp, flags, NULL, NULL, pid_out, devnull, logfd,
-                                     logfd, &gerr);
+                                     errfd >= 0 ? errfd : logfd, &gerr);
     if (devnull >= 0) {
         close(devnull);
+    }
+    if (errfd >= 0) {
+        close(errfd);
     }
     close(logfd);
     if (!ok && err_out) {

@@ -59,8 +59,10 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew update
           brew install cmake ninja pkg-config glib sqlite curl json-glib cmark
 
       - name: Setup MSYS2 UCRT64 (Windows)
@@ -239,13 +241,18 @@ jobs:
           mkdir -p "${STAGE}"
           cmake --install build --prefix "${STAGE}"
 
-          # Copy all MSYS2 UCRT64 runtime DLLs required by colo.exe and opentui.dll.
+          # Copy all MSYS2 UCRT64 runtime DLLs and GLib spawn helpers required by colo.exe.
           ldd "${STAGE}/colo.exe" "${STAGE}/opentui.dll" \
             | awk '$3 ~ /^\/ucrt64\// {print $3}' \
             | sort -u \
             | while read -r dll; do
                 cp -L "$dll" "${STAGE}/"
               done
+          for helper in /ucrt64/bin/gspawn-win64-helper.exe /ucrt64/bin/gspawn-win64-helper-console.exe; do
+            if [ -f "$helper" ]; then
+              cp -L "$helper" "${STAGE}/"
+            fi
+          done
 
           cp README.md LICENSE "${STAGE}/"
           # Verify standalone execution without /ucrt64/bin on PATH.

@@ -115,18 +115,32 @@ UndoEntry *undo_capture_file(const char *root_path, int user_turn, const char *a
     return undo_entry_new(abs_path, true, bak);
 }
 
+static void normalize_slashes(char *s) {
+    for (char *p = s; p && *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+}
+
 static void prune_empty_parents_under(const char *root_path, const char *abs_file) {
     if (!root_path || !abs_file) {
         return;
     }
-    size_t rlen = strlen(root_path);
+    g_autofree char *root_norm = g_strdup(root_path);
+    normalize_slashes(root_norm);
+    size_t rlen = strlen(root_norm);
+    while (rlen > 1 && root_norm[rlen - 1] == '/') {
+        root_norm[--rlen] = '\0';
+    }
     g_autofree char *dir = g_path_get_dirname(abs_file);
+    normalize_slashes(dir);
     while (dir && *dir && strcmp(dir, "/") != 0 && strcmp(dir, ".") != 0) {
-        if (g_str_equal(dir, root_path)) {
+        if (g_str_equal(dir, root_norm)) {
             break;
         }
         // Only prune empty directories strictly inside workspace root (not unrelated system dirs).
-        if (strncmp(dir, root_path, rlen) != 0 || (dir[rlen] != '/' && dir[rlen] != '\\')) {
+        if (strncmp(dir, root_norm, rlen) != 0 || dir[rlen] != '/') {
             break;
         }
         if (strstr(dir, "/.git") || strstr(dir, "/.colosseum")) {

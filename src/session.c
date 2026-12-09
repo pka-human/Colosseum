@@ -90,7 +90,10 @@ bool session_open(Session *s, const char *root, const char *database) {
     }
     g_autofree char *file = NULL;
     if (!database) {
-        g_autofree char *dir = g_build_filename(g_get_user_state_dir(), "colosseum", NULL);
+        const char *xdg_state = g_getenv("XDG_STATE_HOME");
+        const char *state_base =
+            (xdg_state && *xdg_state) ? xdg_state : g_get_user_state_dir();
+        g_autofree char *dir = g_build_filename(state_base, "colosseum", NULL);
         if (g_mkdir_with_parents(dir, 0700) < 0) {
             return fail(s, g_strerror(errno));
         }
