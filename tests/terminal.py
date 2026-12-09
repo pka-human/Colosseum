@@ -1345,7 +1345,26 @@ def main():
                   'COLOSSEUM_MODEL', 'COLOSSEUM_EFFORT',
                   'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DISPLAY'):
             env.pop(k, None)
-        exercise(exe, root, env)
+        steps = [
+            ('exercise', lambda: exercise(exe, root, env)),
+            ('spinner(False)', lambda: spinner(exe, root, env, False)),
+            ('spinner(True)', lambda: spinner(exe, root, env, True)),
+            ('expand_write', lambda: expand_write(exe, root, env)),
+            ('expand_read', lambda: expand_read(exe, root, env)),
+            ('expand_look_image', lambda: expand_look_image(exe, root, env)),
+            ('subagent_ui_and_compact_expand', lambda: subagent_ui_and_compact_expand(exe, root, env)),
+            ('gladius_ui_workflow', lambda: gladius_ui_workflow(exe, root, env)),
+            ('scroll_lock_and_bottom', lambda: scroll_lock_and_bottom(exe, root, env)),
+            ('thoughts_and_pasted_yellow', lambda: thoughts_and_pasted_yellow(exe, root, env)),
+            ('editing_and_ctrl_keys', lambda: editing_and_ctrl_keys(exe, root, env)),
+            ('keyboard_only_workflow', lambda: keyboard_only_workflow(exe, root, env)),
+            ('animated_modals', lambda: animated_modals(exe, root, env)),
+            ('drag_scrollbar(200x52)', lambda: drag_scrollbar(exe, root, env, 200, 52, 165, 3)),
+            ('drag_scrollbar(58x24)', lambda: drag_scrollbar(exe, root, env, 58, 24, 57, 6)),
+        ]
+        for name, fn in steps[:1]:
+            print(f'[terminal] {name}', flush=True)
+            fn()
         result = subprocess.run([exe, '--root', root, '--replay', '-', '--finish', 'unknown'],
                                 input=b'&read example.txt\n&end\n', capture_output=True, env=env, check=True)
         assert result.stdout == b'- 1 read\n'
@@ -1359,20 +1378,9 @@ def main():
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
             assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (0,)
         assert sorted(p.name for p in root.iterdir()) == ['.colosseum', '.env', '.git', 'README.md', 'example.txt']
-        for reduced in (False, True):
-            spinner(exe, root, env, reduced)
-        expand_write(exe, root, env)
-        expand_read(exe, root, env)
-        expand_look_image(exe, root, env)
-        subagent_ui_and_compact_expand(exe, root, env)
-        gladius_ui_workflow(exe, root, env)
-        scroll_lock_and_bottom(exe, root, env)
-        thoughts_and_pasted_yellow(exe, root, env)
-        editing_and_ctrl_keys(exe, root, env)
-        keyboard_only_workflow(exe, root, env)
-        animated_modals(exe, root, env)
-        drag_scrollbar(exe, root, env, 200, 52, 165, 3)  # flush with the sidebar
-        drag_scrollbar(exe, root, env, 58, 24, 57, 6)  # compact sidebar above chat
+        for name, fn in steps[1:]:
+            print(f'[terminal] {name}', flush=True)
+            fn()
 
 
 if __name__ == '__main__':
