@@ -360,6 +360,7 @@ def animated_modals(exe, root, env):
             ('/providers\r', 'Providers'),
             ('/connect\r', 'Add provider'),
             ('/model\r', 'Models'),
+            ('/models\r', 'Models'),
             ('/effort\r', 'Reasoning effort'),
             ('/theme\r', 'Color theme'),
             ('/sessions\r', 'Workspace sessions'),
@@ -375,6 +376,9 @@ def animated_modals(exe, root, env):
             pending.clear()
             os.write(master, b'\x1b')
             until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'/clear\r')
+        until('2')  # /clear alias for /new increments session number
         os.write(master, b'\x11')
         assert proc.wait(timeout=4) == 0
     finally:

@@ -4,6 +4,10 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `/clear` (alias for `/new`) and `/models` (alias for `/model`) slash commands.
+
 ### Changed
 
 - Raised the `&write` single-message output budget hint in the system prompt to ~1000 lines.

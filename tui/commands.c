@@ -12,6 +12,7 @@ const Command commands[] = {
     {"/prepared", "List, prune, or remove prepared frontier chats", false},
     {"/recycle", "Recycle a Gladius account to refresh frontier battles", false},
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
+    {"/models", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
     {"/undo", "Undo last turn & files (/undo force on frontier)", false},
     {"/redo", "Restore workspace files from last /undo", false},
@@ -32,6 +33,7 @@ const Command commands[] = {
     {"/sessions", "Resume or delete a workspace session", false},
     {"/resume", "Open a session by number", true},
     {"/new", "Start an empty session", false},
+    {"/clear", "Start an empty session (alias for /new)", false},
     {"/motion", "Toggle UI animations", false},
     {"/help", "Show keys and shortcuts", false},
     {"/quit", "Close Colosseum", false},
@@ -2312,7 +2314,7 @@ void submit(UI *u) {
             } else {
                 open_page(u, CONNECT);
             }
-        } else if (!strcmp(copy, "/model")) {
+        } else if (!strcmp(copy, "/model") || !strcmp(copy, "/models")) {
             if (arg && *arg) {
                 g_autoptr(GPtrArray) toks = tools_tokenize(arg);
                 ModelSlot slot = MODEL_SLOT_MAIN;
@@ -2548,7 +2550,7 @@ void submit(UI *u) {
             notice(u, u->motion ? "Motion enabled" : "Motion reduced");
         } else if (!strcmp(copy, "/sessions")) {
             open_page(u, SESSIONS);
-        } else if (!strcmp(copy, "/new")) {
+        } else if (!strcmp(copy, "/new") || !strcmp(copy, "/clear")) {
             if (u->work) {
                 notice(u, "Stop the current turn before starting a new session.");
             } else if (session_new(u->session)) {

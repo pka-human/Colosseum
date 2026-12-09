@@ -18,7 +18,7 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/prepare [N] [--parallel P] [--no-undo] [--account ID]` | Launch a background `gladius prepare` job with live progress in the footer and `/gladius` dashboard (`/prepare cancel` to stop). |
 | `/prepared [all\|list\|prune\|remove <id> [keep]]` | Browse unused prepared frontier chats (sorted by ZeBench score), prune consumed entries, or remove a session. |
 | `/recycle [account_id] [--yes] [--timeout N]` | Refresh an account's anonymous frontier battle pool via `gladius account recycle` (deletes Arena account & remote chats, prunes local prepared labels, and re-signs in; runs headless with `google-password.txt` or opens a browser window). Without `--yes` prints a safe dry-run preview; `/recycle cancel` stops a running job. |
-| `/model [role] [id\|inherit]` | Open the model picker with clickable/`Alt+1..5` **role tabs** (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`) for **all** providers. On Gladius, shows curated prepared frontier chats (with ZeBench scores & siblings), `frontier`, `battle:a`/`b`, and direct models (`Ctrl+R` refresh, `Ctrl+P` prepare). One-shot `prepared:<uuid>:<ch>` chats are single-session (`Main` only) and auto-roll to `frontier` once claimed. |
+| `/model [role] [id\|inherit]` | Open the model picker with clickable/`Alt+1..5` **role tabs** (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`) for **all** providers. On Gladius, shows curated prepared frontier chats (with ZeBench scores & siblings), `frontier`, `battle:a`/`b`, and direct models (`Ctrl+R` refresh, `Ctrl+P` prepare). One-shot `prepared:<uuid>:<ch>` chats are single-session (`Main` only) and auto-roll to `frontier` once claimed. Alias: `/models`. |
 | `/effort [off\|low\|medium\|high]` | Set reasoning effort depth (OpenAI-compatible providers). |
 
 ### Conversation & Workspace
@@ -44,7 +44,7 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | --- | --- |
 | `/sessions` | Browse, resume (`Enter`), or delete (`D`/`Del`) persistent SQLite sessions for the current workspace. |
 | `/resume <n>` | Open session `#n` directly. |
-| `/new` | Start an empty session. |
+| `/new`, `/clear` | Start an empty session. |
 | `/theme` | Live-preview (keyboard `↑`/`↓` or mouse hover) and save one of 8 bundled themes: Aura, Catppuccin, Dracula, Nord, Gruvbox, Tokyo Night, GitHub Light, Solarized. |
 | `/motion` | Toggle UI animations (also controllable via `--no-motion` or `COLOSSEUM_REDUCED_MOTION=1`). |
 | `/help` | Show keybindings and shortcuts overlay. |
