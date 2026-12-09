@@ -75,7 +75,7 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(
             out,
             "- **Output budget:** Keep total code written via `&write` in a single message under "
-            "~300-400 lines so output does not hit `max_tokens`. Split larger writes across turns.\n"
+            "~1000 lines so output does not hit `max_tokens`. Split larger writes across turns.\n"
             "- **Dependencies:** Never put `&read` and `&write`/`&edit` of the same file in one "
             "message; put dependent commands in the next turn.\n");
     }

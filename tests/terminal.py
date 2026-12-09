@@ -647,7 +647,7 @@ def thoughts_and_pasted_yellow(exe, root, env):
         del pending[:pending.index(marker) + len(marker)]
 
     try:
-        until('thoughts:off')
+        until('thoughts:hidden')
         until('Final answer')
         assert 'Проверяю архитектуру'.encode() not in pending
         # Toggle via /thinking -> full thought text renders WITHOUT truncation!

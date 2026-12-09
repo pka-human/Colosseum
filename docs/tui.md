@@ -28,7 +28,7 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. On Gladius, syncs Arena.ai's 1-message undo natively; on pinned frontier/battle sessions beyond 1 message, protects the session and requires `/undo force` (keeps the frontier model and sends a `§undo` notice on next turn). |
 | `/redo` | Re-apply workspace files backed up by the latest `/undo`. |
 | `/compact` | Compact the conversation into a fresh KV-cache epoch via warm `§compact` → `&handover`. |
-| `/thinking`, `/thoughts [on\|off\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/off` in the top bar), or toggle protocol `&thoughts`. |
+| `/thinking`, `/thoughts [on\|hidden\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/hidden` in the top bar), or toggle protocol `&thoughts`. |
 | `/copy` | Copy the latest assistant reply to the desktop clipboard (Wayland/X11 native service with OSC 52 fallback). |
 | `/export [path]` | Export the current session transcript to Markdown (default: `.colosseum/sketchpad/session-NNN.md`). |
 | `/rename <title>` | Set a custom title for the current session (overrides auto-titling). |

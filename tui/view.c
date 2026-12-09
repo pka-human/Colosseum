@@ -1081,32 +1081,20 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     if (!empty) {
         return;
     }
-    int block_h = 3 + (int)G_N_ELEMENTS(hints);
+    bool connected = config_is_connected(u->config);
+    int block_h = (connected ? 2 : 3) + (int)G_N_ELEMENTS(hints);
     int top = y + MAX(0, (h - block_h) / 2);
     if (stacked && arth >= 4) {
         top = y + MAX(0, h - block_h);
     }
     label(c, left, top, text_col_w, ACCENT, true, "Welcome aboard, Captain!");
-    bool connected = config_is_connected(u->config);
-    ProviderConfig *prov = config_active_provider(u->config);
-    if (top + 1 < y + h) {
-        if (connected) {
-            g_autofree char *conn =
-                config_is_gladius(u->config)
-                    ? g_strdup_printf("● %s / %s · &thoughts:on",
-                                      prov ? prov->name : "Gladius",
-                                      *u->config->model ? u->config->model : "frontier")
-                    : g_strdup_printf("● %s / %s · effort: %s",
-                                      prov ? prov->name : "Provider", u->config->model,
-                                      u->config->effort);
-            label(c, left, top + 1, text_col_w, ADDED, false, conn);
-        } else {
-            label(c, left, top + 1, text_col_w, MUTED, false,
-                  "○ Not connected — click /connect below to get started");
-        }
+    if (!connected && top + 1 < y + h) {
+        label(c, left, top + 1, text_col_w, MUTED, false,
+              "○ Not connected — click /connect below to get started");
     }
+    int list_top = top + (connected ? 2 : 3);
     for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
-        int row_y = top + 3 + (int)i;
+        int row_y = list_top + (int)i;
         if (row_y >= y + h) {
             break;
         }
@@ -2734,7 +2722,7 @@ void view(UI *u, gint64 now) {
         right_x -= 2;
     }
     if (width >= 86) {
-        const char *th_lbl = u->config->show_thoughts ? "thoughts:on" : "thoughts:off";
+        const char *th_lbl = u->config->show_thoughts ? "thoughts:on" : "thoughts:hidden";
         int tw = (int)strlen(th_lbl);
         right_x -= tw;
         add_hit(u, right_x, 0, tw, HIT_TOGGLE_THOUGHTS, 0, NULL, true, false);

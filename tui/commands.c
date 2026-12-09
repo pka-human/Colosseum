@@ -2486,8 +2486,10 @@ void submit(UI *u) {
                                ? "Protocol &thoughts enabled (applies to new epochs)"
                                : "Protocol &thoughts disabled (default)");
                 }
-            } else if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "off"))) {
-                u->config->show_thoughts = g_str_equal(arg, "on");
+            } else if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "show") ||
+                               g_str_equal(arg, "off") || g_str_equal(arg, "hide") ||
+                               g_str_equal(arg, "hidden"))) {
+                u->config->show_thoughts = g_str_equal(arg, "on") || g_str_equal(arg, "show");
                 save_config_with_notice(u, u->config->show_thoughts ? "Thoughts display enabled"
                                                                     : "Thoughts display hidden");
                 refresh(u);
