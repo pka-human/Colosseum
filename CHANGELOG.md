@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Colosseum (`colo`) are documented in this file.
+
+## [Unreleased]
+
+## [1.1.0] - 2026-12-09
+
+### Added
+
+- **Native Gladius Arena.ai integration (`kind=gladius`)**:
+  - Auto-discovery and pipe-free managed lifecycle for `gladius serve` (`--gladius`, `--gladius-bin`, `--gladius-account`, and `6:Gladius` preset in `/connect`).
+  - Stateful SSE streaming with keepalive-aware silence timeouts, forced `&thoughts` continuity across turns, BID auto-skip resets, and structured error classification.
+  - Frontier access via single-channel anonymous battle (`battle:a` / `battle:b`), automatic best-ZeBench `frontier` mode, and strictly single-session `prepared:<uuid>:<ch>` chats (with automatic rollover to `frontier` once claimed).
+  - Dedicated TUI commands and overlays: `/gladius` dashboard (server/session/accounts/quotas/prepared pool + live background job log), `/prepare`, `/prepared`, and `/recycle [account_id] [--yes]` (dry-run preview + confirmed exclusive account recycle to refresh exhausted frontier battle pools).
+  - Enriched `/model` picker on Gladius with ZeBench scores, channel/sibling details, capabilities, `(free)` tags, and quick `[Refresh ^R]` / `[Prepare ^P]` / `[Gladius]` actions.
+  - Native 1-step Arena `/undo` sync with frontier-session protection and `/undo force` (`§undo` continuation notice).
+  - Deferred post-Turn-1 warm auto-titling (`model_title` or `max` with `autoDelete: true`).
+  - Full subagent support (`&sub`, `&submsg`, `&wait`, `&subfree`) over Gladius with per-role routing, multi-account round-robin, live status telemetry, context-overflow recovery, and automatic remote session cleanup.
+- **Per-role model selection for all providers (OpenAI-compatible & Gladius)**:
+  - Independent `Main`, `Explore`, `Work`, `Review`, and `Title` model slots via `config.ini` (`model`, `model_explore`, `model_work`, `model_review`, `model_title`), `COLOSSEUM_MODEL_*` env vars, CLI flags (`--model-explore`, `--model-work`, `--model-review`, `--model-title`), `/model <role> <id|inherit>`, and clickable/`Alt+1..5` role tabs in the `/model` modal.
+- **TUI & Agent enhancements since 1.0.0**:
+  - Complete keyboard-only TUI navigation (including Russian `ЙЦУКЕН` layout shortcuts), native OpenTUI `&look` image thumbnails, copy-on-write `/undo` & `/redo`, Protocol v4.1 steering queue, spec LLM handover compaction, and subagent inspector UI.
+
+## [1.0.0] - 2026-12-05
+
+- Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
+
+[Unreleased]: https://github.com/pka-human/Colosseum/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/pka-human/Colosseum/compare/66116d1...v1.1.0
