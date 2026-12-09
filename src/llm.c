@@ -1,4 +1,5 @@
 #include "llm.h"
+#include "gladius.h"
 #include <curl/curl.h>
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
@@ -43,6 +44,14 @@ void llm_response_free(LlmResponse *resp) {
     g_free(resp->reasoning);
     g_free(resp->error);
     g_free(resp->raw_error);
+    g_free(resp->gladius_session_id);
+    g_free(resp->gladius_account_id);
+    g_free(resp->gladius_mode);
+    g_free(resp->gladius_model_label);
+    g_free(resp->gladius_channel);
+    g_free(resp->gladius_routed_org);
+    g_free(resp->gladius_fallback);
+    g_free(resp->gladius_error_code);
     g_free(resp);
 }
 
@@ -54,6 +63,13 @@ void llm_model_info_free(gpointer data) {
     g_free(info->id);
     g_free(info->label);
     g_free(info->owned_by);
+    g_free(info->provider_name);
+    g_free(info->model_name);
+    g_free(info->session_id);
+    g_free(info->account_id);
+    g_free(info->channel);
+    g_free(info->capabilities);
+    g_free(info->sibling_summary);
     g_free(info);
 }
 
@@ -1240,6 +1256,13 @@ static bool sleep_cancellable_with_retry_cb(const LlmCallbacks *cb, int attempt,
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb) {
     ensure_curl_init();
+    if (config_is_gladius(cfg)) {
+        GladiusTurnOpts opts = {
+            .is_auxiliary = true,
+            .auto_delete = true,
+        };
+        return gladius_turn_stream(cfg, messages, &opts, cb);
+    }
     g_autofree char *url = config_chat_url(cfg);
     if (!url || !cfg->model || !*cfg->model) {
         LlmResponse *r = g_new0(LlmResponse, 1);
@@ -1366,6 +1389,9 @@ static int cmp_model_info(gconstpointer a, gconstpointer b) {
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out) {
     ensure_curl_init();
     *models_out = NULL;
+    if (config_is_gladius(cfg)) {
+        return gladius_fetch_models(cfg, false, false, models_out, NULL, err_out);
+    }
     g_autofree char *url = config_models_url(cfg);
     if (!url) {
         if (err_out) {

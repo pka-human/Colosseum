@@ -96,6 +96,20 @@ typedef struct {
     AgentStats stats;
     volatile gint cancel;
     char *last_error;
+    // Active Gladius / Arena.ai stateful session metadata (NULL for OpenAI providers).
+    char *gladius_session_id;
+    char *gladius_account_id;
+    char *gladius_mode;
+    char *gladius_model_label;
+    char *gladius_channel;
+    char *gladius_routed_org;
+    bool gladius_prepared;
+    double gladius_zebench_score; // <0 when not applicable
+    double gladius_quota_pct;     // <0 when unknown
+    int gladius_last_turn_steps;  // Arena turns used in the latest user prompt
+    bool gladius_undone_once;     // Arena allows at most 1 undo on the latest turn
+    bool gladius_config_dirty;    // true when a one-shot prepared:* rolled over to frontier
+    char *gladius_pending_notice; // optional §undo notice prepended on next prompt
 } Agent;
 
 Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile);
@@ -103,6 +117,13 @@ void agent_free(Agent *a);
 
 // Reset conversation context (e.g. after /new or /sessions switch).
 void agent_reset(Agent *a);
+
+// Clear active Gladius/Arena session binding (e.g. when switching models or provider).
+void agent_clear_gladius_session(Agent *a);
+
+// Coordinate /undo with Arena.ai's 1-message undo limit.
+// Returns true if local SQLite/workspace undo may proceed; writes an explanation to *msg_out.
+bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out);
 
 // Rebuild conversation context cleanly from SQLite after /undo.
 void agent_rebuild_from_session(Agent *a);

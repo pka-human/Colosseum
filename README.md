@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  A native C23 coding agent harness for any OpenAI-compatible endpoint.<br>
-  Plain-text <code>&amp;</code> protocol · warm KV-cache epochs · zero JS runtime.
+  A native C23 coding agent harness for OpenAI-compatible endpoints &amp; Gladius (Arena.ai).<br>
+  Plain-text <code>&amp;</code> protocol · warm KV-cache epochs · per-role model routing · zero JS runtime.
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 - **Plain-text `&` protocol (v4.1 rev. v8.0):** Full file, shell, background-job, web, native vision (`&look`), reducer (`&digest`), timer, and subagent/critique (`&sub`, `role=review`) toolset without JSON schema bloat.
 - **Warm KV-cache epochs:** Append-only history with a static primer and warm-cache `/compact` (`§compact` → `&handover`) keeps cache hit rates around 80–95%+.
-- **Native keyboard-first TUI:** 60 fps OpenTUI interface with 100% keyboard navigation + full mouse support, multi-provider switching (`/providers`, `/connect`, `/model`), copy-on-write `/undo` & `/redo`, scroll-lock with `↓ Bottom`, numbered `&write` diffs, inline `&look` image previews with automatic eviction, and 8 themes.
+- **Native keyboard-first TUI:** 60 fps OpenTUI interface with 100% keyboard navigation + full mouse support, multi-provider switching (`/providers`, `/connect`, `/model` with per-role `Main`/`Explore`/`Work`/`Review`/`Title` tabs), automatic **Gladius** Arena.ai native API integration (`/gladius`, `/prepare`, `/prepared`, ZeBench prepared frontier picker, single-channel battle mode), copy-on-write `/undo` & `/redo`, scroll-lock with `↓ Bottom`, numbered `&write` diffs, inline `&look` image previews with automatic eviction, and 8 themes.
 - **Composable profiles:** Enable or strip any command pack (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`) or individual block (`&thoughts`, `&status`, `&say`) via CLI flags or INI files — including headless non-coding agents.
 
 ## Quickstart
@@ -45,8 +45,8 @@ ctest --test-dir build --output-on-failure
 
 Inside `colo`:
 
-1. **`/connect`** — add an OpenAI-compatible provider (presets for OpenAI, OpenRouter, TokenHarbor, DeepSeek, Ollama, or any custom `/v1` server). Manage multiple endpoints anytime via **`/providers`**.
-2. **`/model`** — pick from live `/v1/models` or enter any custom model ID.
+1. **`/connect`** — add an OpenAI-compatible provider (presets `1..5` for OpenAI, OpenRouter, TokenHarbor, DeepSeek, Ollama) or **`6:Gladius`** (auto-starts `gladius serve` for Arena.ai native streaming, prepared ZeBench frontiers & single-channel battles). Manage multiple endpoints anytime via **`/providers`** or **`/gladius`**.
+2. **`/model`** — pick models for `Main` as well as optional per-role overrides (`Explore`, `Work`, `Review`, `Title`) via `Alt+1..5` or `/model <role> <id>`. On Gladius, browse curated **prepared frontier chats** (with ZeBench scores and opponent siblings), `frontier`, `battle:a`/`b`, and direct models.
 3. **`/effort`** — choose reasoning depth (`off`, `low`, `medium`, `high`).
 4. **Chat** — reference files with `@file`, paste directly with `Ctrl+V`, toggle thoughts with `/thinking`, undo turns & files with `/undo`, or stop a turn with `Esc` twice.
 

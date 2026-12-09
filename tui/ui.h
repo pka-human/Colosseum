@@ -2,6 +2,7 @@
 #include "agent.h"
 #include "arena.h"
 #include "config.h"
+#include "gladius.h"
 #include "llm.h"
 #include <opentui.h>
 
@@ -56,7 +57,8 @@ typedef enum {
     CONNECT,
     MODELS,
     EFFORT,
-    SUBAGENTS
+    SUBAGENTS,
+    GLADIUS
 } Page;
 
 typedef enum {
@@ -86,7 +88,15 @@ typedef enum {
     HIT_TOGGLE_THOUGHTS,
     HIT_SUBAGENT_INSPECT,
     HIT_SUBAGENT_STOP,
-    HIT_SUBAGENT_BACK
+    HIT_SUBAGENT_BACK,
+    HIT_MODELS_REFRESH,
+    HIT_GLADIUS_PREPARE,
+    HIT_GLADIUS_PREPARE_CANCEL,
+    HIT_GLADIUS_REFRESH,
+    HIT_GLADIUS_PRUNE,
+    HIT_GLADIUS_FRONTIER,
+    HIT_GLADIUS_BATTLE,
+    HIT_MODEL_SLOT
 } HitAction;
 
 typedef struct {
@@ -116,6 +126,8 @@ typedef struct {
 typedef struct TurnWork TurnWork;
 typedef struct ModelFetchJob ModelFetchJob;
 typedef struct TitleWork TitleWork;
+typedef struct PrepareWork PrepareWork;
+typedef struct GladiusInfoJob GladiusInfoJob;
 typedef struct {
     const Event *message;
     const char *status;
@@ -197,6 +209,7 @@ typedef struct {
     DiffJob diff;
     TurnWork *work;
     TitleWork *title_work;
+    int auto_titled_sid;
     GHashTable *expanded_cmds;  // GINT_TO_POINTER(cmd_key) -> toggled state inside expanded status
     GPtrArray *redo_entries;    // UndoEntry* for /redo right after /undo
     char *redo_prompt;
@@ -216,12 +229,21 @@ typedef struct {
     char *connect_edit_id; // NULL when adding new provider, else ProviderConfig.id
     char *pending_delete_provider;
     // /model modal state
+    ModelSlot model_slot;
     GString *model_filter;
     size_t model_filter_cursor;
     GPtrArray *fetched_models;  // LlmModelInfo*
     GPtrArray *filtered_models; // char* (ids shown in modal)
     ModelFetchJob *model_fetch;
     char *model_fetch_error;
+    // Gladius dashboard & background prepare job state
+    PrepareWork *prepare_work;
+    char *prepare_status;
+    GPtrArray *prepare_log; // char* recent prepare progress lines
+    GladiusInfoJob *gladius_info_job;
+    GladiusStatus *gladius_status;
+    GPtrArray *gladius_accounts; // GladiusAccountInfo*
+    char *gladius_info_error;
     // Question dock
     Event *question;
     int option, checked, ask_index, ask_total, reveal_turn;
@@ -261,6 +283,8 @@ void work_tick(UI *u, gint64 now);
 void finish_work(UI *u);
 void finish_title_work(UI *u);
 void model_fetch_close(UI *u);
+void prepare_work_close(UI *u);
+void gladius_info_close(UI *u);
 void rebuild_filtered_models(UI *u);
 void pasted_chunk_free(gpointer data);
 bool selection_mouse(UI *u, ot_input_event e);

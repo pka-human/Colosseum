@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "arena.h"
 #include "config.h"
+#include "gladius.h"
 #include "llm.h"
 #include "snapshot.h"
 #include "tools.h"
@@ -1420,6 +1421,505 @@ static void swarm_empty_report_nudge(void) {
     rmdir(dir);
 }
 
+static void gladius_config_and_profile(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-gcfg-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+
+    ColoConfig *cfg = config_load();
+    ProviderConfig *p = config_upsert_gladius(cfg, "gladius", "Gladius", "", "", "frontier",
+                                              "/opt/bin/gladius", "acct-2", true);
+    g_assert_nonnull(p);
+    g_assert_true(config_select_provider(cfg, p->id));
+    g_assert_true(config_is_gladius(cfg));
+    g_assert_true(config_is_connected(cfg));
+    g_assert_true(cfg->gladius_auto_start);
+    g_assert_cmpstr(cfg->gladius_bin, ==, "/opt/bin/gladius");
+    g_assert_cmpstr(cfg->gladius_account, ==, "acct-2");
+    g_assert_cmpstr(cfg->model, ==, "frontier");
+
+    // Per-role model slots & one-shot prepared chat protection!
+    g_autofree char *rerr = NULL;
+    g_assert_false(config_set_slot_model(cfg, MODEL_SLOT_WORK,
+                                         "prepared:11111111-2222-3333-4444-555555555555:a", &rerr));
+    g_assert_nonnull(rerr);
+    g_clear_pointer(&rerr, g_free);
+    g_assert_false(config_set_slot_model(cfg, MODEL_SLOT_TITLE, "frontier", &rerr));
+    g_assert_nonnull(rerr);
+    g_clear_pointer(&rerr, g_free);
+
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_EXPLORE, "gemini-3.8-flash-high", &rerr));
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_WORK, "battle:a", &rerr));
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_REVIEW, "frontier", &rerr));
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_TITLE, "max", &rerr));
+
+    // One-shot prepared chat on Main rolls over to `frontier` once claimed!
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_MAIN,
+                                        "prepared:11111111-2222-3333-4444-555555555555:a", &rerr));
+    g_assert_true(config_is_oneshot_prepared(cfg->model));
+    g_assert_true(config_consume_oneshot_prepared(cfg, "11111111-2222-3333-4444-555555555555"));
+    g_assert_cmpstr(cfg->model, ==, "frontier");
+
+    // Gladius must force &thoughts even when cfg->thoughts_protocol is false.
+    cfg->thoughts_protocol = false;
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    g_assert_cmpint(prof->thoughts, ==, THOUGHTS_REQUIRED);
+    profile_free(prof);
+
+    g_autoptr(GError) err = NULL;
+    g_assert_true(config_save(cfg, &err));
+    g_assert_no_error(err);
+    config_free(cfg);
+
+    ColoConfig *reloaded = config_load();
+    g_assert_true(config_is_gladius(reloaded));
+    g_assert_true(config_is_connected(reloaded));
+    g_assert_true(reloaded->gladius_auto_start);
+    g_assert_cmpstr(reloaded->gladius_bin, ==, "/opt/bin/gladius");
+    g_assert_cmpstr(reloaded->gladius_account, ==, "acct-2");
+    g_assert_cmpstr(reloaded->model, ==, "frontier");
+    g_assert_cmpstr(reloaded->model_explore, ==, "gemini-3.8-flash-high");
+    g_assert_cmpstr(reloaded->model_work, ==, "battle:a");
+    g_assert_cmpstr(reloaded->model_review, ==, "frontier");
+    g_assert_cmpstr(reloaded->model_title, ==, "max");
+
+    // OpenAI providers ALSO support all 4 per-role model overrides!
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    Agent *a = agent_new(&s, reloaded, NULL);
+    g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_REQUIRED);
+    ProviderConfig *op =
+        config_upsert_provider(reloaded, "oai", "OpenAI", "http://127.0.0.1:9/v1", "sk", "gpt-5");
+    g_assert_true(config_select_provider(reloaded, op->id));
+    g_assert_true(config_set_slot_model(reloaded, MODEL_SLOT_EXPLORE, "gpt-5-mini", &rerr));
+    g_assert_true(config_set_slot_model(reloaded, MODEL_SLOT_TITLE, "gpt-5-nano", &rerr));
+    g_assert_cmpstr(reloaded->model_explore, ==, "gpt-5-mini");
+    g_assert_cmpstr(reloaded->model_title, ==, "gpt-5-nano");
+    g_assert_true(config_set_slot_model(reloaded, MODEL_SLOT_EXPLORE, "inherit", &rerr));
+    g_assert_cmpstr(reloaded->model_explore, ==, "");
+    agent_sync_profile(a);
+    g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_OFF);
+
+    agent_free(a);
+    session_close(&s);
+    config_free(reloaded);
+
+    // GLib caches g_get_user_config_dir(), so config_save() may not have used `dir`.
+    g_autofree char *cfg_file = config_path();
+    unlink(cfg_file);
+    rmdir(dir);
+    if (old_xdg) {
+        g_setenv("XDG_CONFIG_HOME", old_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void gladius_prompt_and_errors(void) {
+    GPtrArray *msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("system", "SYS_RULES"));
+    g_ptr_array_add(msgs, llm_message_new("user", "Primer Q"));
+    g_ptr_array_add(msgs, llm_message_new("assistant", "&say Primer A\n&end"));
+    g_ptr_array_add(msgs, llm_message_new("user", "Actual task"));
+
+    g_autofree char *packed = gladius_pack_initial_prompt(msgs);
+    g_assert_nonnull(packed);
+    g_assert_nonnull(strstr(packed, "SYS_RULES"));
+    g_assert_nonnull(strstr(packed, "Primer Q"));
+    g_assert_nonnull(strstr(packed, "Primer A"));
+    g_assert_nonnull(strstr(packed, "Actual task"));
+    g_ptr_array_unref(msgs);
+
+    bool retryable = true;
+    g_assert_cmpint(gladius_classify_error_code("context_too_long", 400, false, &retryable), ==,
+                    LLM_ERR_CONTEXT_OVERFLOW);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("quota_exhausted", 429, false, &retryable), ==,
+                    LLM_ERR_QUOTA);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("rate_limited", 429, true, &retryable), ==,
+                    LLM_ERR_RATE_LIMIT);
+    g_assert_true(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("auth_failed", 401, false, &retryable), ==,
+                    LLM_ERR_AUTH);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("generation_unconfirmed", 502, false, &retryable),
+                    ==, LLM_ERR_INVALID_REQUEST);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("captcha_required", 403, false, &retryable), ==,
+                    LLM_ERR_INVALID_REQUEST);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("undo_limit", 409, false, &retryable), ==,
+                    LLM_ERR_INVALID_REQUEST);
+    g_assert_false(retryable);
+
+    g_assert_cmpint(gladius_classify_error_code("browser_closed", 503, true, &retryable), ==,
+                    LLM_ERR_SERVER);
+    g_assert_true(retryable);
+}
+
+typedef struct {
+    int listen_fd;
+    int port;
+    volatile gint stop;
+    GThread *thread;
+    GMutex lock;
+    int sessions_posts;
+    int turns_posts;
+    int undo_posts;
+    int delete_calls;
+    char *last_sub_req_model;
+    char *last_title_req_model;
+} MockGladiusServer;
+
+static gpointer mock_gladius_thread(gpointer data) {
+    MockGladiusServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop)) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
+        if (poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            continue;
+        }
+        char buf[16384];
+        ssize_t n = read(cfd, buf, sizeof buf - 1);
+        if (n <= 0) {
+            close(cfd);
+            continue;
+        }
+        buf[n] = '\0';
+        const char *eol = strstr(buf, "\r\n");
+        g_autofree char *req_line = eol ? g_strndup(buf, (size_t)(eol - buf)) : g_strdup(buf);
+
+        g_autofree char *resp = NULL;
+        if (g_str_has_prefix(req_line, "GET /v1/health")) {
+            const char *json = "{\"status\":\"ok\",\"nativeApi\":true,\"activeSessions\":0,"
+                               "\"activeTurns\":0,\"pooledAccounts\":1}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(json), json);
+        } else if (g_str_has_prefix(req_line, "GET /v1/models")) {
+            const char *json =
+                "{\"defaultModel\":\"gemini-3.8-flash-high\",\"prepared\":[{"
+                "\"id\":\"prepared:11111111-2222-3333-4444-555555555555:a\","
+                "\"sessionId\":\"11111111-2222-3333-4444-555555555555\","
+                "\"channel\":\"a\",\"provider\":\"Anthropic\","
+                "\"modelName\":\"claude-opus-4-6-thinking\",\"zebenchScore\":10.0,"
+                "\"benchmarkKept\":true,\"accountId\":\"acct-1\",\"used\":false,"
+                "\"sibling\":{\"channel\":\"b\",\"provider\":\"OpenAI\","
+                "\"modelName\":\"gpt-5.4\",\"zebenchScore\":8.5}"
+                "}],\"modes\":["
+                "{\"id\":\"frontier\",\"name\":\"Frontier (auto)\",\"kind\":\"frontier\"},"
+                "{\"id\":\"battle:a\",\"name\":\"Battle A\",\"kind\":\"battle\",\"channel\":\"a\"}"
+                "],\"direct\":["
+                "{\"id\":\"gemini-3.8-flash-high\",\"name\":\"gemini-3.8-flash-high\","
+                "\"inputModalities\":[\"text\",\"image\"],\"free\":true}"
+                "],\"stale\":false}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(json), json);
+        } else if (g_str_has_prefix(req_line, "POST /v1/sessions ")) {
+            g_mutex_lock(&srv->lock);
+            srv->sessions_posts++;
+            bool is_title = strstr(buf, "\"autoDelete\":true") != NULL;
+            bool is_sub = strstr(buf, "§parent") != NULL;
+            if (is_title) {
+                g_free(srv->last_title_req_model);
+                srv->last_title_req_model = g_strdup(buf);
+            } else if (is_sub) {
+                g_free(srv->last_sub_req_model);
+                srv->last_sub_req_model = g_strdup(buf);
+            }
+            g_mutex_unlock(&srv->lock);
+            const char *sse =
+                is_title
+                    ? "event: session\ndata: {\"sessionId\":\"title-chat\",\"accountId\":\"acct-1\","
+                      "\"mode\":\"direct\",\"model\":\"Max Router\"}\n\n"
+                      "event: text\ndata: {\"text\":\"Workspace Inspection\"}\n\n"
+                      "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
+                    : (is_sub
+                           ? "event: session\ndata: {\"sessionId\":\"22222222-3333-4444-5555-666666666666\","
+                             "\"accountId\":\"acct-1\",\"mode\":\"direct\",\"model\":\"gemini-3.8-flash-high\"}\n\n"
+                             "event: text\ndata: {\"text\":\"&thoughts\\nexploring workspace\\n&report status=done\\n"
+                             "Found 0 issues in explore pass.\\n&end\\n\"}\n\n"
+                             "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
+                           : "event: status\ndata: {\"stage\":\"connecting\",\"message\":\"Warm browser\"}\n\n"
+                             "event: session\ndata: {\"sessionId\":\"11111111-2222-3333-4444-555555555555\","
+                             "\"accountId\":\"acct-1\",\"mode\":\"prepared\",\"channel\":\"a\","
+                             "\"model\":\"claude-opus-4-6-thinking\",\"prepared\":true,"
+                             "\"zebenchScore\":10.0}\n\n"
+                             "event: reasoning\ndata: {\"text\":\"planning step\"}\n\n"
+                             "event: text\ndata: {\"text\":\"&thoughts\\nchecking files\\n&ls\\n&end\\n\"}\n\n"
+                             "event: done\ndata: {\"finishReason\":\"stop\","
+                             "\"quota\":{\"remainingPercent\":92.0}}\n\n");
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(sse), sse);
+        } else if (strstr(req_line, "/turns ")) {
+            g_mutex_lock(&srv->lock);
+            srv->turns_posts++;
+            g_mutex_unlock(&srv->lock);
+            bool is_sub_followup = strstr(req_line, "22222222-3333-4444-5555-666666666666") != NULL;
+            const char *sse =
+                is_sub_followup
+                    ? "event: text\ndata: {\"text\":\"&thoughts\\nfollow-up done\\n&report status=done\\n"
+                      "Follow-up confirmed on same Arena chat.\\n&end\\n\"}\n\n"
+                      "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
+                    : "event: text\ndata: {\"text\":\"discarded-bid-text\"}\n\n"
+                      "event: reset\ndata: {\"reason\":\"bid_skipped\"}\n\n"
+                      "event: text\ndata: {\"text\":\"&thoughts\\nchecked ok\\n&say GLADIUS_OK\\n&end\\n\"}\n\n"
+                      "event: done\ndata: {\"finishReason\":\"stop\","
+                      "\"quota\":{\"remainingPercent\":91.0}}\n\n";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(sse), sse);
+        } else if (g_str_has_prefix(req_line, "DELETE /v1/sessions/")) {
+            g_mutex_lock(&srv->lock);
+            srv->delete_calls++;
+            g_mutex_unlock(&srv->lock);
+            const char *json = "{\"deleted\":true}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(json), json);
+        } else if (strstr(req_line, "/undo ")) {
+            g_mutex_lock(&srv->lock);
+            srv->undo_posts++;
+            int uc = srv->undo_posts;
+            g_mutex_unlock(&srv->lock);
+            if (uc == 1) {
+                const char *json = "{\"undone\":true,\"sessionId\":\"11111111-2222-3333-4444-555555555555\"}";
+                resp = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(json), json);
+            } else {
+                const char *json = "{\"error\":{\"code\":\"undo_limit\",\"message\":\"Only 1 undo allowed\",\"retryable\":false}}";
+                resp = g_strdup_printf(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(json), json);
+            }
+        } else {
+            const char *json = "{\"ok\":true}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(json), json);
+        }
+        ssize_t wr = write(cfd, resp, strlen(resp));
+        (void)wr;
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void gladius_native_http_and_undo(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    g_autofree char *dir = g_dir_make_tmp("colosseum-gnative-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+
+    MockGladiusServer srv = {.listen_fd = fd, .port = ntohs(addr.sin_port)};
+    g_mutex_init(&srv.lock);
+    srv.thread = g_thread_new("mock-gladius", mock_gladius_thread, &srv);
+
+    ColoConfig *cfg = config_load();
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d", srv.port);
+    ProviderConfig *p = config_upsert_gladius(cfg, "gladius", "Gladius", url, "tok123", "frontier",
+                                              NULL, NULL, false);
+    g_assert_true(config_select_provider(cfg, p->id));
+
+    // 1. Fetch curated models (prepared + ZeBench + sibling + modes + direct)
+    g_autoptr(GPtrArray) models = NULL;
+    g_autofree char *warn = NULL;
+    g_autofree char *err = NULL;
+    g_assert_true(gladius_fetch_models(cfg, false, false, &models, &warn, &err));
+    g_assert_nonnull(models);
+    g_assert_cmpuint(models->len, ==, 4);
+    const LlmModelInfo *prep = models->pdata[0];
+    g_assert_cmpint(prep->kind, ==, LLM_MODEL_PREPARED);
+    g_assert_cmpfloat(prep->zebench_score, ==, 10.0);
+    g_assert_cmpstr(prep->channel, ==, "a");
+    g_assert_cmpstr(prep->provider_name, ==, "Anthropic");
+    g_assert_nonnull(prep->sibling_summary);
+    g_assert_nonnull(strstr(prep->sibling_summary, "gpt-5.4"));
+    const LlmModelInfo *direct = models->pdata[3];
+    g_assert_cmpint(direct->kind, ==, LLM_MODEL_DIRECT);
+    g_assert_true(direct->is_free);
+    g_assert_nonnull(strstr(direct->capabilities, "image"));
+
+    // 2. Run real agent loop against mock Gladius using one-shot `prepared:*` -> rolls over to `frontier`!
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_MAIN,
+                                        "prepared:11111111-2222-3333-4444-555555555555:a", NULL));
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_EXPLORE, "gemini-3.8-flash-high", NULL));
+    g_assert_true(config_set_slot_model(cfg, MODEL_SLOT_TITLE, "gemini-3.8-flash-high", NULL));
+
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    Agent *a = agent_new(&s, cfg, NULL);
+    g_assert_true(session_note(&s, "Inspect workspace"));
+    AgentOutcome out = agent_run_user(a, "Inspect workspace", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
+    g_assert_cmpstr(a->gladius_account_id, ==, "acct-1");
+    g_assert_cmpstr(a->gladius_mode, ==, "prepared");
+    g_assert_cmpstr(a->gladius_channel, ==, "a");
+    g_assert_true(a->gladius_prepared);
+    g_assert_cmpfloat(a->gladius_zebench_score, ==, 10.0);
+    g_assert_cmpint(a->gladius_last_turn_steps, ==, 2);
+    // One-shot prepared model automatically rolled to `frontier` so /new never reuses it!
+    g_assert_cmpstr(cfg->model, ==, "frontier");
+    g_assert_true(a->gladius_config_dirty);
+    g_autofree char *last_say = session_latest(&s, "say");
+    g_assert_cmpstr(last_say, ==, "GLADIUS_OK");
+
+    // 2b. Gladius auto-title honors configured `model_title` + autoDelete without consuming prepared.
+    g_autofree char *gen_title = agent_generate_title(cfg, "Inspect workspace", NULL);
+    g_assert_cmpstr(gen_title, ==, "Workspace Inspection");
+    g_mutex_lock(&srv.lock);
+    g_assert_nonnull(srv.last_title_req_model);
+    g_assert_nonnull(strstr(srv.last_title_req_model, "\"model\":\"gemini-3.8-flash-high\""));
+    g_mutex_unlock(&srv.lock);
+
+    // 2c. Gladius subagents: reject one-shot prepared:*, honor role model, stateful &submsg, delete on &subfree!
+    const char *skind = NULL;
+    Block bad_sub = {.name = "sub",
+                     .argument = "bad role=work model=prepared:11111111-2222-3333-4444-555555555555:a",
+                     .body = g_string_new("Try reusing prepared")};
+    g_autofree char *bad_res = agent_exec_runtime_command(a, &bad_sub, NULL, &skind);
+    g_string_free(bad_sub.body, true);
+    g_assert_cmpstr(skind, ==, "err");
+    g_assert_nonnull(strstr(bad_res, "single-session"));
+
+    Block exp_sub = {.name = "sub",
+                     .argument = "scout role=explore",
+                     .body = g_string_new("Scan files")};
+    g_autofree char *exp_res = agent_exec_runtime_command(a, &exp_sub, NULL, &skind);
+    g_string_free(exp_sub.body, true);
+    g_assert_cmpstr(skind, ==, "out");
+    g_assert_nonnull(strstr(exp_res, "started"));
+
+    Block wait_b = {.name = "wait", .argument = "t=5", .body = g_string_new("")};
+    g_autofree char *wres1 = agent_exec_runtime_command(a, &wait_b, NULL, &skind);
+    g_assert_cmpstr(skind, ==, "out");
+    g_assert_nonnull(strstr(wres1, "Found 0 issues"));
+    g_mutex_lock(&srv.lock);
+    g_assert_nonnull(srv.last_sub_req_model);
+    g_assert_nonnull(strstr(srv.last_sub_req_model, "\"model\":\"gemini-3.8-flash-high\""));
+    g_mutex_unlock(&srv.lock);
+
+    // Follow-up via &submsg continues the SAME Gladius Arena subagent session (/turns)!
+    Block msg_b = {.name = "submsg", .argument = "scout", .body = g_string_new("Double check")};
+    g_autofree char *mres = agent_exec_runtime_command(a, &msg_b, NULL, &skind);
+    g_string_free(msg_b.body, true);
+    g_assert_cmpstr(skind, ==, "out");
+    g_autofree char *wres2 = agent_exec_runtime_command(a, &wait_b, NULL, &skind);
+    g_string_free(wait_b.body, true);
+    g_assert_cmpstr(skind, ==, "out");
+    g_assert_nonnull(strstr(wres2, "Follow-up confirmed"));
+
+    // &subfree deletes the temporary subagent Arena session remotely!
+    Block free_b = {.name = "subfree", .argument = "scout", .body = g_string_new("")};
+    g_autofree char *fres = agent_exec_runtime_command(a, &free_b, NULL, &skind);
+    g_string_free(free_b.body, true);
+    g_assert_cmpstr(skind, ==, "out");
+    g_mutex_lock(&srv.lock);
+    g_assert_cmpint(srv.delete_calls, >=, 1);
+    g_mutex_unlock(&srv.lock);
+
+    // 3. Test 1-message undo limits & pinned frontier protection
+    // Multi-step (2 Arena turns) on pinned frontier requires /undo force!
+    g_autofree char *umsg1 = NULL;
+    g_assert_false(agent_undo_gladius_prepare(a, false, &umsg1));
+    g_assert_nonnull(umsg1);
+    g_assert_nonnull(strstr(umsg1, "/undo force"));
+
+    // Simulate a 1-step turn -> 1st undo succeeds remotely!
+    a->gladius_last_turn_steps = 1;
+    a->gladius_undone_once = false;
+    g_autofree char *umsg2 = NULL;
+    g_assert_true(agent_undo_gladius_prepare(a, false, &umsg2));
+    g_assert_true(a->gladius_undone_once);
+    g_assert_cmpint(srv.undo_posts, ==, 1);
+
+    // 2nd consecutive undo on pinned frontier without force is blocked!
+    g_autofree char *umsg3 = NULL;
+    g_assert_false(agent_undo_gladius_prepare(a, false, &umsg3));
+    g_assert_nonnull(strstr(umsg3, "/undo force"));
+
+    // 2nd undo WITH force=true keeps pinned frontier and sets §undo notice!
+    g_autofree char *umsg4 = NULL;
+    g_assert_true(agent_undo_gladius_prepare(a, true, &umsg4));
+    g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
+    g_assert_nonnull(a->gladius_pending_notice);
+    g_assert_nonnull(strstr(a->gladius_pending_notice, "§undo"));
+
+    // agent_rebuild_from_session preserves live Gladius binding & pending notice!
+    agent_rebuild_from_session(a);
+    g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
+    g_assert_nonnull(a->gladius_pending_notice);
+
+    // On direct mode (not prepared/battle), 2nd undo cleanly resets Arena session!
+    a->gladius_prepared = false;
+    g_free(a->gladius_mode);
+    a->gladius_mode = g_strdup("direct");
+    a->gladius_undone_once = true;
+    g_autofree char *umsg5 = NULL;
+    g_assert_true(agent_undo_gladius_prepare(a, false, &umsg5));
+    g_assert_null(a->gladius_session_id);
+
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    close(fd);
+    g_free(srv.last_sub_req_model);
+    g_free(srv.last_title_req_model);
+    g_mutex_clear(&srv.lock);
+
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    g_autofree char *rep1 = g_build_filename(dir, ".colosseum", "reports", "scout.md", NULL);
+    g_autofree char *rep2 = g_build_filename(dir, ".colosseum", "reports", "scout-2.md", NULL);
+    unlink(rep1);
+    unlink(rep2);
+    g_autofree char *rep_dir = g_build_filename(dir, ".colosseum", "reports", NULL);
+    rmdir(rep_dir);
+    g_autofree char *col_dir = g_build_filename(dir, ".colosseum", NULL);
+    rmdir(col_dir);
+    rmdir(dir);
+    if (old_xdg) {
+        g_setenv("XDG_CONFIG_HOME", old_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
@@ -1430,6 +1930,9 @@ int main(int argc, char **argv) {
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
     g_test_add_func("/config/persistence", config_persistence);
     g_test_add_func("/llm/error-classification", llm_error_classification);
+    g_test_add_func("/gladius/config-and-profile", gladius_config_and_profile);
+    g_test_add_func("/gladius/prompt-and-errors", gladius_prompt_and_errors);
+    g_test_add_func("/gladius/native-http-and-undo", gladius_native_http_and_undo);
     g_test_add_func("/tools/execution", tools_suite);
     g_test_add_func("/snapshot/undo", snapshot_and_undo);
     g_test_add_func("/swarm/spec", swarm_and_spec);

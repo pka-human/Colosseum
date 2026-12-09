@@ -5,11 +5,14 @@
 #include <sys/stat.h>
 
 const Command commands[] = {
-    {"/providers", "Manage & switch OpenAI-compatible providers", false},
-    {"/connect", "Add a new OpenAI-compatible provider", false},
-    {"/model", "Browse or switch the active model", false},
+    {"/providers", "Manage & switch LLM & Gladius providers", false},
+    {"/connect", "Add an OpenAI provider or Gladius Arena.ai", false},
+    {"/gladius", "Gladius Arena.ai dashboard, accounts & routing", false},
+    {"/prepare", "Prepare frontier Arena.ai battles (ZeBench)", false},
+    {"/prepared", "List, prune, or remove prepared frontier chats", false},
+    {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
-    {"/undo", "Undo last turn and restore workspace snapshot", false},
+    {"/undo", "Undo last turn & files (/undo force on frontier)", false},
     {"/redo", "Restore workspace files from last /undo", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
     {"/subagents", "Inspect active and completed subagents", false},
@@ -47,6 +50,7 @@ static const ProviderPreset PROVIDER_PRESETS[] = {
     {"TokenHarbor", "https://tokenharbor.ai/v1"},
     {"DeepSeek", "https://api.deepseek.com/v1"},
     {"Ollama", "http://localhost:11434/v1"},
+    {"Gladius", ""},
 };
 
 void pasted_chunk_free(gpointer data) {
@@ -65,7 +69,7 @@ int palette(UI *u, int *matches) {
         return 0;
     }
     int n = 0;
-    for (int i = 0; commands[i].name; i++) {
+    for (int i = 0; commands[i].name && n < 48; i++) {
         if (g_str_has_prefix(commands[i].name, s)) {
             matches[n++] = i;
         }
@@ -553,8 +557,37 @@ struct ModelFetchJob {
     ColoConfig *cfg_copy;
     GThread *thread;
     GPtrArray *models;
+    char *warning;
     char *error;
+    bool refresh;
     gint finished;
+};
+
+struct PrepareWork {
+    ColoConfig *cfg_copy;
+    GThread *thread;
+    GMutex lock;
+    int count;
+    int parallel;
+    bool no_undo;
+    char *account;
+    char *job_id;
+    char *status;
+    GPtrArray *lines; // char*
+    char *error;
+    int exit_code;
+    volatile gint cancel;
+    volatile gint finished;
+};
+
+struct GladiusInfoJob {
+    ColoConfig *cfg_copy;
+    GThread *thread;
+    bool refresh_accounts;
+    GladiusStatus *status;
+    GPtrArray *accounts; // GladiusAccountInfo*
+    char *error;
+    volatile gint finished;
 };
 
 static void cb_on_status(const char *status, void *userdata) {
@@ -677,9 +710,17 @@ struct TitleWork {
 
 static ColoConfig *config_clone_minimal(const ColoConfig *src) {
     ColoConfig *c = g_new0(ColoConfig, 1);
+    c->provider_kind = g_strdup(src->provider_kind ? src->provider_kind : "openai");
     c->base_url = g_strdup(src->base_url ? src->base_url : "");
     c->api_key = g_strdup(src->api_key ? src->api_key : "");
     c->model = g_strdup(src->model ? src->model : "");
+    c->model_explore = g_strdup(src->model_explore ? src->model_explore : "");
+    c->model_work = g_strdup(src->model_work ? src->model_work : "");
+    c->model_review = g_strdup(src->model_review ? src->model_review : "");
+    c->model_title = g_strdup(src->model_title ? src->model_title : "");
+    c->gladius_bin = g_strdup(src->gladius_bin ? src->gladius_bin : "");
+    c->gladius_account = g_strdup(src->gladius_account ? src->gladius_account : "");
+    c->gladius_auto_start = src->gladius_auto_start;
     c->effort = g_strdup(src->effort ? src->effort : "off");
     return c;
 }
@@ -710,16 +751,27 @@ void finish_title_work(UI *u) {
     u->title_work = NULL;
 }
 
-static void maybe_start_auto_title(UI *u, const char *user_text) {
+static void maybe_start_auto_title(UI *u, const char *user_text, const char *gladius_account) {
     if (!u->config || !u->config->auto_title || !config_is_connected(u->config) ||
-        u->title_work || !user_text || !*user_text) {
+        u->title_work || !user_text || !*user_text || u->auto_titled_sid == u->session->id) {
         return;
     }
     if (session_has_custom_title(u->session, u->session->id)) {
         return;
     }
+    u->auto_titled_sid = u->session->id;
     TitleWork *tw = g_new0(TitleWork, 1);
     tw->cfg_copy = config_clone_minimal(u->config);
+    if (config_is_gladius(tw->cfg_copy)) {
+        if (!tw->cfg_copy->model_title || !*tw->cfg_copy->model_title) {
+            g_free(tw->cfg_copy->model);
+            tw->cfg_copy->model = g_strdup("max");
+        }
+        if (gladius_account && *gladius_account) {
+            g_free(tw->cfg_copy->gladius_account);
+            tw->cfg_copy->gladius_account = g_strdup(gladius_account);
+        }
+    }
     tw->sid = u->session->id;
     tw->prompt = g_strdup(user_text);
     u->title_work = tw;
@@ -730,7 +782,12 @@ static void dispatch_user_message(UI *u, const char *s);
 
 static gpointer run_model_fetch(gpointer data) {
     ModelFetchJob *job = data;
-    llm_fetch_models(job->cfg_copy, &job->models, &job->error);
+    if (config_is_gladius(job->cfg_copy)) {
+        gladius_fetch_models(job->cfg_copy, job->refresh, false, &job->models, &job->warning,
+                             &job->error);
+    } else {
+        llm_fetch_models(job->cfg_copy, &job->models, &job->error);
+    }
     g_atomic_int_set(&job->finished, 1);
     return NULL;
 }
@@ -744,9 +801,72 @@ void model_fetch_close(UI *u) {
     if (u->model_fetch->models) {
         g_ptr_array_unref(u->model_fetch->models);
     }
+    g_free(u->model_fetch->warning);
     g_free(u->model_fetch->error);
     g_free(u->model_fetch);
     u->model_fetch = NULL;
+}
+
+static bool gladius_model_matches(const LlmModelInfo *info, const char *q) {
+    if (!q || !*q) {
+        return true;
+    }
+    if (contains_ci(info->id, q)) {
+        return true;
+    }
+    if (info->label && contains_ci(info->label, q)) {
+        return true;
+    }
+    if (info->provider_name && contains_ci(info->provider_name, q)) {
+        return true;
+    }
+    if (info->model_name && contains_ci(info->model_name, q)) {
+        return true;
+    }
+    if (info->owned_by && contains_ci(info->owned_by, q)) {
+        return true;
+    }
+    if (info->session_id && contains_ci(info->session_id, q)) {
+        return true;
+    }
+    if (info->account_id && contains_ci(info->account_id, q)) {
+        return true;
+    }
+    if (info->capabilities && contains_ci(info->capabilities, q)) {
+        return true;
+    }
+    if (info->kind == LLM_MODEL_PREPARED &&
+        (contains_ci("prepared", q) || contains_ci("zebench", q))) {
+        return true;
+    }
+    if (info->kind == LLM_MODEL_FRONTIER && contains_ci("frontier", q)) {
+        return true;
+    }
+    if (info->kind == LLM_MODEL_BATTLE && contains_ci("battle", q)) {
+        return true;
+    }
+    if (info->kind == LLM_MODEL_DIRECT && contains_ci("direct", q)) {
+        return true;
+    }
+    return false;
+}
+
+static bool gladius_model_allowed_for_slot(const LlmModelInfo *info, ModelSlot slot) {
+    if (!info) {
+        return true;
+    }
+    if (slot == MODEL_SLOT_MAIN) {
+        return true;
+    }
+    // One-shot prepared chats are strictly single-session and cannot be saved to reusable roles.
+    if (info->kind == LLM_MODEL_PREPARED) {
+        return false;
+    }
+    if (slot == MODEL_SLOT_TITLE &&
+        (info->kind == LLM_MODEL_FRONTIER || info->kind == LLM_MODEL_BATTLE)) {
+        return false;
+    }
+    return true;
 }
 
 void rebuild_filtered_models(UI *u) {
@@ -756,8 +876,93 @@ void rebuild_filtered_models(UI *u) {
     g_ptr_array_set_size(u->filtered_models, 0);
     const char *q = u->model_filter ? u->model_filter->str : "";
     g_autoptr(GHashTable) seen = g_hash_table_new(g_str_hash, g_str_equal);
+    ModelSlot slot = u->model_slot;
+    const char *cur_slot_model = config_get_slot_model(u->config, slot);
 
-    if (u->config && u->config->model && *u->config->model && contains_ci(u->config->model, q)) {
+    // Non-main slots can always be cleared back to inherit/default.
+    if (slot != MODEL_SLOT_MAIN &&
+        (!*q || contains_ci("inherit", q) || contains_ci("default", q) || contains_ci("auto", q))) {
+        g_ptr_array_add(u->filtered_models, g_strdup("(inherit)"));
+        g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+    }
+
+    if (config_is_gladius(u->config)) {
+        if (u->fetched_models && u->fetched_models->len > 0) {
+            // Preserve curated Gladius order: prepared (ZeBench desc, Main only) -> modes -> direct.
+            if (cur_slot_model && *cur_slot_model && contains_ci(cur_slot_model, q) &&
+                (slot == MODEL_SLOT_MAIN || !config_is_oneshot_prepared(cur_slot_model))) {
+                bool in_fetched = false;
+                for (guint i = 0; i < u->fetched_models->len; i++) {
+                    LlmModelInfo *info = u->fetched_models->pdata[i];
+                    if (g_str_equal(info->id, cur_slot_model) &&
+                        gladius_model_allowed_for_slot(info, slot)) {
+                        in_fetched = true;
+                        break;
+                    }
+                }
+                if (!in_fetched && !g_hash_table_contains(seen, cur_slot_model)) {
+                    g_ptr_array_add(u->filtered_models, g_strdup(cur_slot_model));
+                    g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+                }
+            }
+            for (guint i = 0; i < u->fetched_models->len; i++) {
+                LlmModelInfo *info = u->fetched_models->pdata[i];
+                if (!gladius_model_allowed_for_slot(info, slot)) {
+                    continue;
+                }
+                if (!g_hash_table_contains(seen, info->id) && gladius_model_matches(info, q)) {
+                    g_ptr_array_add(u->filtered_models, g_strdup(info->id));
+                    g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+                }
+            }
+        } else {
+            static const char *const defaults_all[] = {"frontier", "battle:a", "battle:b", "max"};
+            static const char *const defaults_title[] = {"max"};
+            const char *const *defs =
+                (slot == MODEL_SLOT_TITLE) ? defaults_title : defaults_all;
+            size_t ndefs =
+                (slot == MODEL_SLOT_TITLE) ? G_N_ELEMENTS(defaults_title) : G_N_ELEMENTS(defaults_all);
+            if (cur_slot_model && *cur_slot_model && contains_ci(cur_slot_model, q) &&
+                !g_hash_table_contains(seen, cur_slot_model)) {
+                g_ptr_array_add(u->filtered_models, g_strdup(cur_slot_model));
+                g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+            }
+            for (size_t i = 0; i < ndefs; i++) {
+                if (!g_hash_table_contains(seen, defs[i]) && contains_ci(defs[i], q)) {
+                    g_ptr_array_add(u->filtered_models, g_strdup(defs[i]));
+                    g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+                }
+            }
+            if (u->config->recent_models) {
+                for (guint i = 0; i < u->config->recent_models->len; i++) {
+                    const char *m = u->config->recent_models->pdata[i];
+                    if (slot != MODEL_SLOT_MAIN && config_is_oneshot_prepared(m)) {
+                        continue;
+                    }
+                    if (slot == MODEL_SLOT_TITLE &&
+                        (g_ascii_strcasecmp(m, "frontier") == 0 ||
+                         g_ascii_strncasecmp(m, "battle", 6) == 0)) {
+                        continue;
+                    }
+                    if (!g_hash_table_contains(seen, m) && contains_ci(m, q)) {
+                        g_ptr_array_add(u->filtered_models, g_strdup(m));
+                        g_hash_table_add(seen,
+                                         u->filtered_models->pdata[u->filtered_models->len - 1]);
+                    }
+                }
+            }
+        }
+        u->picked = CLAMP(u->picked, 0, MAX(0, (int)u->filtered_models->len - 1));
+        return;
+    }
+
+    if (cur_slot_model && *cur_slot_model && contains_ci(cur_slot_model, q) &&
+        !g_hash_table_contains(seen, cur_slot_model)) {
+        g_ptr_array_add(u->filtered_models, g_strdup(cur_slot_model));
+        g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
+    }
+    if (u->config && u->config->model && *u->config->model &&
+        !g_hash_table_contains(seen, u->config->model) && contains_ci(u->config->model, q)) {
         g_ptr_array_add(u->filtered_models, g_strdup(u->config->model));
         g_hash_table_add(seen, u->filtered_models->pdata[u->filtered_models->len - 1]);
     }
@@ -783,19 +988,233 @@ void rebuild_filtered_models(UI *u) {
     u->picked = CLAMP(u->picked, 0, MAX(0, (int)u->filtered_models->len - 1));
 }
 
-static void start_model_fetch(UI *u) {
+static void start_model_fetch(UI *u, bool refresh) {
     model_fetch_close(u);
-    g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
+    if (!refresh) {
+        g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
+    }
     g_clear_pointer(&u->model_fetch_error, g_free);
-    if (!u->config || !u->config->base_url || !*u->config->base_url) {
+    if (!u->config ||
+        (!config_is_gladius(u->config) && (!u->config->base_url || !*u->config->base_url))) {
         u->model_fetch_error =
             g_strdup("No provider configured. Run /connect first, or type a model ID.");
         return;
     }
     ModelFetchJob *job = g_new0(ModelFetchJob, 1);
     job->cfg_copy = config_clone_minimal(u->config);
+    job->refresh = refresh;
     u->model_fetch = job;
     job->thread = g_thread_new("fetch-models", run_model_fetch, job);
+}
+
+static void prepare_on_line(const char *stream, const char *line, void *ud) {
+    PrepareWork *pw = ud;
+    (void)stream;
+    if (!line) {
+        return;
+    }
+    g_autofree char *clean = g_strstrip(g_strdup(line));
+    if (!*clean) {
+        return;
+    }
+    g_mutex_lock(&pw->lock);
+    if (!pw->lines) {
+        pw->lines = g_ptr_array_new_with_free_func(g_free);
+    }
+    if (pw->lines->len >= 40) {
+        g_ptr_array_remove_index(pw->lines, 0);
+    }
+    g_ptr_array_add(pw->lines, g_strdup(clean));
+    g_free(pw->status);
+    pw->status = g_strdup(clean);
+    g_mutex_unlock(&pw->lock);
+}
+
+static bool prepare_should_cancel(void *ud) {
+    PrepareWork *pw = ud;
+    return g_atomic_int_get(&pw->cancel) != 0;
+}
+
+static gpointer run_prepare_thread(gpointer data) {
+    PrepareWork *pw = data;
+    g_autofree char *job_id = NULL;
+    g_autofree char *err = NULL;
+    if (!gladius_start_prepare(pw->cfg_copy, pw->count, pw->parallel, pw->no_undo, pw->account,
+                               &job_id, &err)) {
+        g_mutex_lock(&pw->lock);
+        pw->error = g_strdup(err ? err : "Failed to start gladius prepare");
+        pw->exit_code = -1;
+        g_mutex_unlock(&pw->lock);
+        g_atomic_int_set(&pw->finished, 1);
+        return NULL;
+    }
+    g_mutex_lock(&pw->lock);
+    pw->job_id = g_strdup(job_id);
+    g_free(pw->status);
+    pw->status = g_strdup_printf("Preparing %d frontier battle%s (job %.8s)…", pw->count,
+                                 pw->count == 1 ? "" : "s", job_id);
+    g_mutex_unlock(&pw->lock);
+
+    int exit_code = 0;
+    g_autofree char *stream_err = NULL;
+    bool ok = gladius_stream_job_events(pw->cfg_copy, job_id, prepare_on_line,
+                                        prepare_should_cancel, pw, &exit_code, &stream_err);
+    g_mutex_lock(&pw->lock);
+    pw->exit_code = exit_code;
+    if (!ok && !g_atomic_int_get(&pw->cancel)) {
+        pw->error = g_strdup(stream_err ? stream_err : "Prepare stream failed");
+    } else if (exit_code != 0 && !g_atomic_int_get(&pw->cancel)) {
+        pw->error = g_strdup_printf("gladius prepare exited with code %d", exit_code);
+    }
+    g_mutex_unlock(&pw->lock);
+    g_atomic_int_set(&pw->finished, 1);
+    return NULL;
+}
+
+static void prepare_work_cancel(UI *u) {
+    if (!u->prepare_work) {
+        return;
+    }
+    g_atomic_int_set(&u->prepare_work->cancel, 1);
+    g_mutex_lock(&u->prepare_work->lock);
+    g_autofree char *jid = g_strdup(u->prepare_work->job_id);
+    g_free(u->prepare_work->status);
+    u->prepare_work->status = g_strdup("Cancelling prepare job…");
+    g_mutex_unlock(&u->prepare_work->lock);
+    if (jid && *jid) {
+        g_autofree char *cerr = NULL;
+        gladius_cancel_job(u->prepare_work->cfg_copy, jid, &cerr);
+    }
+    g_free(u->prepare_status);
+    u->prepare_status = g_strdup("Cancelling prepare job…");
+    u->dirty = true;
+}
+
+void prepare_work_close(UI *u) {
+    if (!u->prepare_work) {
+        return;
+    }
+    PrepareWork *pw = u->prepare_work;
+    g_atomic_int_set(&pw->cancel, 1);
+    g_thread_join(pw->thread);
+    g_mutex_clear(&pw->lock);
+    config_free(pw->cfg_copy);
+    g_free(pw->account);
+    g_free(pw->job_id);
+    g_free(pw->status);
+    g_clear_pointer(&pw->lines, g_ptr_array_unref);
+    g_free(pw->error);
+    g_free(pw);
+    u->prepare_work = NULL;
+}
+
+static void start_prepare_work(UI *u, int count, int parallel, bool no_undo, const char *account) {
+    if (u->prepare_work) {
+        notice(u, "A /prepare job is already running. Use /prepare cancel or open /gladius.");
+        return;
+    }
+    PrepareWork *pw = g_new0(PrepareWork, 1);
+    g_mutex_init(&pw->lock);
+    pw->cfg_copy = config_clone_minimal(u->config);
+    // Ensure prepare always talks to Gladius even if user hasn't switched active provider yet.
+    g_free(pw->cfg_copy->provider_kind);
+    pw->cfg_copy->provider_kind = g_strdup("gladius");
+    if (!config_is_gladius(u->config)) {
+        g_free(pw->cfg_copy->base_url);
+        pw->cfg_copy->base_url = g_strdup("");
+        g_free(pw->cfg_copy->api_key);
+        pw->cfg_copy->api_key = g_strdup("");
+        pw->cfg_copy->gladius_auto_start = true;
+    }
+    pw->count = CLAMP(count, 1, 20);
+    pw->parallel = CLAMP(parallel, 1, 6);
+    pw->no_undo = no_undo;
+    pw->account = (account && *account) ? g_strdup(account) : NULL;
+    pw->status = g_strdup_printf("Starting gladius prepare (%d)…", pw->count);
+    pw->lines = g_ptr_array_new_with_free_func(g_free);
+
+    g_free(u->prepare_status);
+    u->prepare_status = g_strdup(pw->status);
+    g_clear_pointer(&u->prepare_log, g_ptr_array_unref);
+    u->prepare_log = g_ptr_array_new_with_free_func(g_free);
+
+    u->prepare_work = pw;
+    pw->thread = g_thread_new("gladius-prepare", run_prepare_thread, pw);
+    u->dirty = true;
+}
+
+static gpointer run_gladius_info_thread(gpointer data) {
+    GladiusInfoJob *job = data;
+    job->status = gladius_get_status(job->cfg_copy);
+    if (job->status && job->status->running) {
+        gladius_fetch_accounts(job->cfg_copy, job->refresh_accounts, false, &job->accounts,
+                               &job->error);
+    } else if (job->status && job->status->error) {
+        job->error = g_strdup(job->status->error);
+    }
+    g_atomic_int_set(&job->finished, 1);
+    return NULL;
+}
+
+void gladius_info_close(UI *u) {
+    if (!u->gladius_info_job) {
+        return;
+    }
+    g_thread_join(u->gladius_info_job->thread);
+    config_free(u->gladius_info_job->cfg_copy);
+    gladius_status_free(u->gladius_info_job->status);
+    g_clear_pointer(&u->gladius_info_job->accounts, g_ptr_array_unref);
+    g_free(u->gladius_info_job->error);
+    g_free(u->gladius_info_job);
+    u->gladius_info_job = NULL;
+}
+
+static void start_gladius_info(UI *u, bool refresh_accounts) {
+    gladius_info_close(u);
+    g_clear_pointer(&u->gladius_info_error, g_free);
+    GladiusInfoJob *job = g_new0(GladiusInfoJob, 1);
+    job->cfg_copy = config_clone_minimal(u->config);
+    g_free(job->cfg_copy->provider_kind);
+    job->cfg_copy->provider_kind = g_strdup("gladius");
+    if (!config_is_gladius(u->config)) {
+        g_free(job->cfg_copy->base_url);
+        job->cfg_copy->base_url = g_strdup("");
+        g_free(job->cfg_copy->api_key);
+        job->cfg_copy->api_key = g_strdup("");
+        job->cfg_copy->gladius_auto_start = true;
+    }
+    job->refresh_accounts = refresh_accounts;
+    u->gladius_info_job = job;
+    job->thread = g_thread_new("gladius-info", run_gladius_info_thread, job);
+    u->dirty = true;
+}
+
+static void ensure_gladius_provider_selected(UI *u, const char *model_if_empty) {
+    if (!config_is_gladius(u->config)) {
+        ProviderConfig *existing = NULL;
+        for (guint i = 0; u->config->providers && i < u->config->providers->len; i++) {
+            ProviderConfig *p = u->config->providers->pdata[i];
+            if (p->kind && g_ascii_strcasecmp(p->kind, "gladius") == 0) {
+                existing = p;
+                break;
+            }
+        }
+        if (existing) {
+            config_select_provider(u->config, existing->id);
+        } else {
+            ProviderConfig *p = config_upsert_gladius(u->config, NULL, "Gladius", "", "",
+                                                      model_if_empty ? model_if_empty : "frontier",
+                                                      NULL, NULL, true);
+            if (p) {
+                config_select_provider(u->config, p->id);
+            }
+        }
+    }
+    if (model_if_empty && (!u->config->model || !*u->config->model)) {
+        config_set_model(u->config, model_if_empty);
+    }
+    agent_clear_gladius_session(u->agent);
+    agent_sync_profile(u->agent);
 }
 
 void work_tick(UI *u, gint64 now) {
@@ -809,15 +1228,104 @@ void work_tick(UI *u, gint64 now) {
     }
     if (u->model_fetch && g_atomic_int_get(&u->model_fetch->finished)) {
         g_thread_join(u->model_fetch->thread);
-        g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
-        u->fetched_models = g_steal_pointer(&u->model_fetch->models);
+        if (u->model_fetch->models) {
+            g_clear_pointer(&u->fetched_models, g_ptr_array_unref);
+            u->fetched_models = g_steal_pointer(&u->model_fetch->models);
+        }
         g_free(u->model_fetch_error);
-        u->model_fetch_error = g_steal_pointer(&u->model_fetch->error);
+        if (u->model_fetch->error && *u->model_fetch->error) {
+            u->model_fetch_error = g_steal_pointer(&u->model_fetch->error);
+        } else if (u->model_fetch->warning && *u->model_fetch->warning) {
+            u->model_fetch_error = g_steal_pointer(&u->model_fetch->warning);
+        } else {
+            u->model_fetch_error = NULL;
+        }
+        g_free(u->model_fetch->warning);
+        g_free(u->model_fetch->error);
         config_free(u->model_fetch->cfg_copy);
         g_free(u->model_fetch);
         u->model_fetch = NULL;
         rebuild_filtered_models(u);
         u->dirty = true;
+    }
+
+    if (u->gladius_info_job && g_atomic_int_get(&u->gladius_info_job->finished)) {
+        g_thread_join(u->gladius_info_job->thread);
+        gladius_status_free(u->gladius_status);
+        u->gladius_status = g_steal_pointer(&u->gladius_info_job->status);
+        g_clear_pointer(&u->gladius_accounts, g_ptr_array_unref);
+        u->gladius_accounts = g_steal_pointer(&u->gladius_info_job->accounts);
+        g_free(u->gladius_info_error);
+        u->gladius_info_error = g_steal_pointer(&u->gladius_info_job->error);
+        config_free(u->gladius_info_job->cfg_copy);
+        g_free(u->gladius_info_job);
+        u->gladius_info_job = NULL;
+        if (u->page == GLADIUS) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+        }
+        u->dirty = true;
+    }
+
+    if (u->prepare_work) {
+        PrepareWork *pw = u->prepare_work;
+        bool prep_changed = false;
+        g_mutex_lock(&pw->lock);
+        if (pw->status && g_strcmp0(u->prepare_status, pw->status) != 0) {
+            g_free(u->prepare_status);
+            u->prepare_status = g_strdup(pw->status);
+            prep_changed = true;
+        }
+        if (pw->lines && (!u->prepare_log || u->prepare_log->len != pw->lines->len ||
+                          (pw->lines->len > 0 &&
+                           g_strcmp0(u->prepare_log->pdata[u->prepare_log->len - 1],
+                                     pw->lines->pdata[pw->lines->len - 1]) != 0))) {
+            g_clear_pointer(&u->prepare_log, g_ptr_array_unref);
+            u->prepare_log = g_ptr_array_new_with_free_func(g_free);
+            for (guint i = 0; i < pw->lines->len; i++) {
+                g_ptr_array_add(u->prepare_log, g_strdup(pw->lines->pdata[i]));
+            }
+            prep_changed = true;
+        }
+        g_mutex_unlock(&pw->lock);
+        if (prep_changed) {
+            if (u->page == GLADIUS) {
+                g_clear_pointer(&u->rows, g_ptr_array_unref);
+            }
+            u->dirty = true;
+        }
+        if (g_atomic_int_get(&pw->finished)) {
+            g_thread_join(pw->thread);
+            bool was_cancelled = g_atomic_int_get(&pw->cancel) != 0;
+            g_autofree char *perr = g_steal_pointer(&pw->error);
+            int pexit = pw->exit_code;
+            g_mutex_clear(&pw->lock);
+            config_free(pw->cfg_copy);
+            g_free(pw->account);
+            g_free(pw->job_id);
+            g_free(pw->status);
+            g_clear_pointer(&pw->lines, g_ptr_array_unref);
+            g_free(pw);
+            u->prepare_work = NULL;
+
+            g_free(u->prepare_status);
+            if (was_cancelled) {
+                u->prepare_status = g_strdup("Prepare cancelled.");
+                notice(u, "Gladius prepare cancelled.");
+            } else if (perr && *perr) {
+                u->prepare_status = g_strdup_printf("Prepare failed: %s", perr);
+                notice(u, u->prepare_status);
+            } else {
+                u->prepare_status = g_strdup_printf("Prepare finished (exit %d).", pexit);
+                notice(u, "Gladius prepare finished! Open /model to see updated prepared chats.");
+            }
+            if (u->page == MODELS && config_is_gladius(u->config)) {
+                start_model_fetch(u, true);
+            } else if (u->page == GLADIUS) {
+                g_clear_pointer(&u->rows, g_ptr_array_unref);
+                start_gladius_info(u, false);
+            }
+            u->dirty = true;
+        }
     }
 
     static gint64 last_sub_tick = 0;
@@ -935,6 +1443,10 @@ void finish_work(UI *u) {
         u->fade_turn = 0;
     }
     refresh(u);
+    if (u->agent && u->agent->gladius_config_dirty) {
+        u->agent->gladius_config_dirty = false;
+        config_save(u->config, NULL);
+    }
 
     // Auto-dispatch next queued user message (FIFO) if turn finished normally without &ask.
     bool ok_for_queue = (kind == WORK_LOCAL && stored) ||
@@ -943,7 +1455,18 @@ void finish_work(UI *u) {
         g_autofree char *next = agent_queue_pop_first(u->agent);
         if (next) {
             dispatch_user_message(u, next);
+            return;
         }
+    }
+
+    // On Gladius, defer auto-titling until Turn 1 completes so we reuse the already-warm
+    // Chromium browser on the same account with model `max` + autoDelete (0ms launch,
+    // zero Turn 1 lock contention, never wastes prepared/frontier chats).
+    if (!u->quit && kind == WORK_AGENT_USER && outcome == AGENT_DONE && !u->question &&
+        config_is_gladius(u->config) && u->agent && u->agent->user_requests &&
+        u->agent->user_requests->len > 0) {
+        const char *first_prompt = u->agent->user_requests->pdata[0];
+        maybe_start_auto_title(u, first_prompt, u->agent->gladius_account_id);
     }
 }
 
@@ -1025,7 +1548,9 @@ static void open_page(UI *u, Page page) {
         g_string_truncate(u->model_filter, 0);
         u->model_filter_cursor = 0;
         rebuild_filtered_models(u);
-        start_model_fetch(u);
+        start_model_fetch(u, false);
+    } else if (page == GLADIUS) {
+        start_gladius_info(u, false);
     } else if (page == EFFORT) {
         u->picked = 1;
         for (int i = 0; i < (int)G_N_ELEMENTS(EFFORT_LEVELS); i++) {
@@ -1124,16 +1649,100 @@ static void save_config_with_notice(UI *u, const char *ok_msg) {
     }
 }
 
+static char *format_role_models_line(const ColoConfig *cfg) {
+    if (!cfg) {
+        return g_strdup("");
+    }
+    const char *me = cfg->model_explore ? cfg->model_explore : "";
+    const char *mw = cfg->model_work ? cfg->model_work : "";
+    const char *mr = cfg->model_review ? cfg->model_review : "";
+    const char *mt = cfg->model_title ? cfg->model_title : "";
+    if (!*me && !*mw && !*mr && !*mt) {
+        return g_strdup("");
+    }
+    GString *s = g_string_new("Roles:     ");
+    bool sep = false;
+    if (*me) {
+        g_string_append_printf(s, "%sexplore=%s", sep ? " · " : "", me);
+        sep = true;
+    }
+    if (*mw) {
+        g_string_append_printf(s, "%swork=%s", sep ? " · " : "", mw);
+        sep = true;
+    }
+    if (*mr) {
+        g_string_append_printf(s, "%sreview=%s", sep ? " · " : "", mr);
+        sep = true;
+    }
+    if (*mt) {
+        g_string_append_printf(s, "%stitle=%s", sep ? " · " : "", mt);
+    }
+    g_string_append_c(s, '\n');
+    return g_string_free(s, false);
+}
+
 static void show_status_notice(UI *u) {
     const AgentStats *st = &u->agent->stats;
     int hit_pct = st->total_prompt_tokens > 0
                       ? (int)((st->total_cached_tokens * 100) / st->total_prompt_tokens)
                       : 0;
     ProviderConfig *prov = config_active_provider(u->config);
+    g_autofree char *roles_line = format_role_models_line(u->config);
+    if (config_is_gladius(u->config)) {
+        const char *endpoint = (u->config->base_url && *u->config->base_url)
+                                   ? u->config->base_url
+                                   : "managed local gladius serve";
+        g_autofree char *arena_line = NULL;
+        if (u->agent->gladius_session_id && *u->agent->gladius_session_id) {
+            g_autofree char *zb =
+                u->agent->gladius_zebench_score >= 0.0
+                    ? g_strdup_printf(" · ZeBench %.2f", u->agent->gladius_zebench_score)
+                    : g_strdup("");
+            g_autofree char *qt =
+                u->agent->gladius_quota_pct >= 0.0
+                    ? g_strdup_printf(" · quota %.0f%%", u->agent->gladius_quota_pct)
+                    : g_strdup("");
+            arena_line = g_strdup_printf(
+                "%.8s… · acct=%s · %s%s%s%s%s · undo=%s", u->agent->gladius_session_id,
+                u->agent->gladius_account_id ? u->agent->gladius_account_id : "auto",
+                u->agent->gladius_mode ? u->agent->gladius_mode : "direct",
+                u->agent->gladius_channel ? ":" : "",
+                u->agent->gladius_channel ? u->agent->gladius_channel : "", zb, qt,
+                u->agent->gladius_undone_once ? "used (1-step)" : "ready (1-step)");
+        } else {
+            arena_line = g_strdup("none yet (starts on next prompt)");
+        }
+        const char *title_mod = (u->config->model_title && *u->config->model_title)
+                                    ? u->config->model_title
+                                    : "max";
+        g_autofree char *title_str =
+            u->config->auto_title ? g_strdup_printf("on (via %s, post-turn)", title_mod)
+                                  : g_strdup("off");
+        g_autofree char *msg = g_strdup_printf(
+            "Session status (Gladius Native API)\n"
+            "Provider:  %s (%s)\n"
+            "Model:     %s   Account: %s\n"
+            "%s"
+            "Arena:     %s\n"
+            "Thoughts:  display=%s   &thoughts=on (forced)   Auto-title: %s\n"
+            "Epoch:     %d (compactions: %d, steps: %d)\n"
+            "Tokens:    ~in %" G_GINT64_FORMAT " · ~out %" G_GINT64_FORMAT "\n"
+            "Workspace: %s",
+            prov ? prov->name : "Gladius", endpoint,
+            *u->config->model ? u->config->model : "frontier",
+            (u->config->gladius_account && *u->config->gladius_account) ? u->config->gladius_account
+                                                                        : "auto (round-robin)",
+            roles_line, arena_line, u->config->show_thoughts ? "on" : "off", title_str, st->epoch,
+            st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
+            u->session->path);
+        notice(u, msg);
+        return;
+    }
     g_autofree char *msg = g_strdup_printf(
         "Session status\n"
         "Provider:  %s (%s)\n"
         "Model:     %s   Effort: %s\n"
+        "%s"
         "Thoughts:  display=%s   &thoughts=%s   Auto-title: %s\n"
         "Epoch:     %d (compactions: %d, steps: %d)\n"
         "Tokens:    in %" G_GINT64_FORMAT " · out %" G_GINT64_FORMAT " · cached %" G_GINT64_FORMAT
@@ -1142,8 +1751,8 @@ static void show_status_notice(UI *u) {
         prov ? prov->name : "(none — run /connect)",
         *u->config->base_url ? u->config->base_url : "not connected",
         *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort,
-        u->config->show_thoughts ? "on" : "off", u->config->thoughts_protocol ? "on" : "off",
-        u->config->auto_title ? "on" : "off",
+        roles_line, u->config->show_thoughts ? "on" : "off",
+        u->config->thoughts_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
         st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
         st->total_cached_tokens, hit_pct, u->session->path);
     notice(u, msg);
@@ -1192,7 +1801,13 @@ static void dispatch_user_message(UI *u, const char *s) {
     }
     refresh(u);
     if (config_is_connected(u->config)) {
-        maybe_start_auto_title(u, s);
+        if (config_is_gladius(u->config)) {
+            if (u->title_work) {
+                g_atomic_int_set(&u->title_work->cancel, 1);
+            }
+        } else {
+            maybe_start_auto_title(u, s, NULL);
+        }
         start_agent_turn(u, WORK_AGENT_USER, s, NULL);
     } else {
         notice(u, "Saved to journal. Run /connect to configure an OpenAI provider.");
@@ -1201,7 +1816,7 @@ static void dispatch_user_message(UI *u, const char *s) {
 
 void submit(UI *u) {
     int previous_session = u->session->id;
-    int matches[32], count = palette(u, matches);
+    int matches[48], count = palette(u, matches);
     if (count) {
         const Command *cmd = &commands[matches[MIN(u->selection, count - 1)]];
         complete_command(u, cmd);
@@ -1265,6 +1880,8 @@ void submit(UI *u) {
                     }
                 }
                 if (found && config_select_provider(u->config, found->id)) {
+                    agent_clear_gladius_session(u->agent);
+                    agent_sync_profile(u->agent);
                     g_autofree char *ok =
                         g_strdup_printf("Active provider: %s (%s)", found->name,
                                         *found->model ? found->model : "pick model with /model");
@@ -1278,21 +1895,242 @@ void submit(UI *u) {
             } else {
                 open_page(u, PROVIDERS);
             }
+        } else if (!strcmp(copy, "/gladius")) {
+            if (!arg || !*arg || g_ascii_strcasecmp(arg, "status") == 0) {
+                open_page(u, GLADIUS);
+            } else {
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                const char *sub = toks->len >= 1 ? toks->pdata[0] : "";
+                if (g_ascii_strcasecmp(sub, "connect") == 0) {
+                    const char *url = toks->len >= 2 ? toks->pdata[1] : "";
+                    const char *tok = toks->len >= 3 ? toks->pdata[2] : "";
+                    bool auto_start = (*url == '\0');
+                    ProviderConfig *p = config_upsert_gladius(u->config, NULL, "Gladius", url, tok,
+                                                              "", NULL, NULL, auto_start);
+                    if (p) {
+                        config_select_provider(u->config, p->id);
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        g_autofree char *ok = g_strdup_printf(
+                            "Connected Gladius (%s · &thoughts forced ON)",
+                            auto_start ? "auto-managed local gladius serve" : p->base_url);
+                        save_config_with_notice(u, ok);
+                        open_page(u, MODELS);
+                    }
+                } else if (g_ascii_strcasecmp(sub, "accounts") == 0) {
+                    bool refresh_acc = toks->len >= 2 &&
+                                       (g_ascii_strcasecmp(toks->pdata[1], "refresh") == 0 ||
+                                        g_ascii_strcasecmp(toks->pdata[1], "--refresh") == 0);
+                    open_page(u, GLADIUS);
+                    if (refresh_acc) {
+                        start_gladius_info(u, true);
+                    }
+                } else if (g_ascii_strcasecmp(sub, "frontier") == 0) {
+                    ensure_gladius_provider_selected(u, NULL);
+                    config_set_model(u->config, "frontier");
+                    agent_clear_gladius_session(u->agent);
+                    agent_sync_profile(u->agent);
+                    save_config_with_notice(
+                        u, "Gladius model set to frontier (claims best ZeBench prepared, "
+                           "falls back to single-channel battle)");
+                } else if (g_ascii_strcasecmp(sub, "battle") == 0) {
+                    const char *ch = (toks->len >= 2 &&
+                                      g_ascii_strcasecmp(toks->pdata[1], "b") == 0)
+                                         ? "b"
+                                         : "a";
+                    g_autofree char *mod = g_strdup_printf("battle:%s", ch);
+                    ensure_gladius_provider_selected(u, NULL);
+                    config_set_model(u->config, mod);
+                    agent_clear_gladius_session(u->agent);
+                    agent_sync_profile(u->agent);
+                    g_autofree char *ok = g_strdup_printf(
+                        "Gladius single-channel battle enabled (%s · keeps channel %s only)", mod,
+                        g_ascii_strcasecmp(ch, "b") == 0 ? "B" : "A");
+                    save_config_with_notice(u, ok);
+                } else if (g_ascii_strcasecmp(sub, "account") == 0 && toks->len >= 2) {
+                    const char *acc = toks->pdata[1];
+                    bool is_auto = g_ascii_strcasecmp(acc, "auto") == 0 ||
+                                   g_ascii_strcasecmp(acc, "none") == 0 ||
+                                   g_ascii_strcasecmp(acc, "clear") == 0;
+                    ensure_gladius_provider_selected(u, "frontier");
+                    config_set_gladius_account(u->config, is_auto ? "" : acc);
+                    agent_clear_gladius_session(u->agent);
+                    g_autofree char *ok = g_strdup_printf(
+                        "Gladius account routing: %s", is_auto ? "auto (round-robin)" : acc);
+                    save_config_with_notice(u, ok);
+                } else if (g_ascii_strcasecmp(sub, "bin") == 0 && toks->len >= 2) {
+                    const char *bin = toks->pdata[1];
+                    ensure_gladius_provider_selected(u, "frontier");
+                    config_set_gladius_bin(u->config, bin);
+                    g_autofree char *ok = g_strdup_printf("Gladius binary path: %s", bin);
+                    save_config_with_notice(u, ok);
+                } else if (g_ascii_strcasecmp(sub, "stop") == 0) {
+                    gladius_shutdown();
+                    agent_clear_gladius_session(u->agent);
+                    notice(u, "Stopped Colosseum-managed Gladius server.");
+                } else {
+                    notice(u, "Usage: /gladius [connect [url] [token] | status | accounts "
+                              "[refresh] | frontier | battle [a|b] | account <id|auto> | bin "
+                              "<path> | stop]");
+                }
+            }
+        } else if (!strcmp(copy, "/prepare")) {
+            int count = 1;
+            int parallel = 1;
+            bool no_undo = false;
+            g_autofree char *acc = NULL;
+            bool want_cancel = false;
+            bool bad_arg = false;
+            if (arg && *arg) {
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                for (guint i = 0; i < toks->len; i++) {
+                    const char *t = toks->pdata[i];
+                    if (g_ascii_strcasecmp(t, "cancel") == 0 ||
+                        g_ascii_strcasecmp(t, "stop") == 0) {
+                        want_cancel = true;
+                    } else if (g_str_equal(t, "--no-undo")) {
+                        no_undo = true;
+                    } else if ((g_str_equal(t, "--parallel") || g_str_equal(t, "-p")) &&
+                               i + 1 < toks->len) {
+                        parallel = atoi(toks->pdata[++i]);
+                    } else if ((g_str_equal(t, "--account") || g_str_equal(t, "-a")) &&
+                               i + 1 < toks->len) {
+                        g_free(acc);
+                        acc = g_strdup(toks->pdata[++i]);
+                    } else if (g_ascii_isdigit(*t)) {
+                        count = atoi(t);
+                    } else {
+                        bad_arg = true;
+                    }
+                }
+            }
+            if (bad_arg || count < 1) {
+                notice(u, "Usage: /prepare [count] [--parallel N] [--no-undo] [--account ID] | "
+                          "/prepare cancel");
+            } else if (want_cancel) {
+                if (u->prepare_work) {
+                    prepare_work_cancel(u);
+                    notice(u, "Cancelling running Gladius prepare job…");
+                } else {
+                    notice(u, "No /prepare job is currently running.");
+                }
+            } else if (u->prepare_work) {
+                notice(u, "A /prepare job is already running. Open /gladius or run /prepare cancel.");
+            } else {
+                start_prepare_work(u, count, parallel, no_undo, acc);
+                g_autofree char *msg = g_strdup_printf(
+                    "Started gladius prepare (count=%d%s). Open /gladius for live progress or "
+                    "/prepare cancel.",
+                    count, no_undo ? ", --no-undo" : "");
+                notice(u, msg);
+            }
+        } else if (!strcmp(copy, "/prepared")) {
+            if (!arg || !*arg) {
+                if (config_is_gladius(u->config)) {
+                    open_page(u, MODELS);
+                } else {
+                    ensure_gladius_provider_selected(u, "frontier");
+                    save_config_with_notice(u, "Switched to Gladius — showing prepared chats.");
+                    open_page(u, MODELS);
+                }
+            } else {
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                const char *sub = toks->len >= 1 ? toks->pdata[0] : "";
+                if (g_ascii_strcasecmp(sub, "prune") == 0) {
+                    int pruned = 0;
+                    g_autofree char *err = NULL;
+                    if (gladius_prune_prepared(u->config, &pruned, &err)) {
+                        g_autofree char *msg = g_strdup_printf(
+                            "Pruned %d used prepared chat%s.", pruned, pruned == 1 ? "" : "s");
+                        notice(u, msg);
+                    } else {
+                        notice(u, err ? err : "Failed to prune prepared chats.");
+                    }
+                } else if ((g_ascii_strcasecmp(sub, "remove") == 0 ||
+                            g_ascii_strcasecmp(sub, "rm") == 0) &&
+                           toks->len >= 2) {
+                    const char *sid = toks->pdata[1];
+                    bool keep_remote = toks->len >= 3 &&
+                                       (g_ascii_strcasecmp(toks->pdata[2], "keep") == 0 ||
+                                        g_ascii_strcasecmp(toks->pdata[2], "--keep-remote") == 0);
+                    int removed = 0;
+                    g_autofree char *err = NULL;
+                    if (gladius_remove_prepared(u->config, sid, keep_remote, &removed, &err)) {
+                        g_autofree char *msg = g_strdup_printf(
+                            "Removed %d prepared entry for %s%s.", removed, sid,
+                            keep_remote ? " (kept remote)" : "");
+                        notice(u, msg);
+                    } else {
+                        notice(u, err ? err : "Failed to remove prepared chat.");
+                    }
+                } else if (g_ascii_strcasecmp(sub, "all") == 0 ||
+                           g_ascii_strcasecmp(sub, "list") == 0) {
+                    bool inc_all = g_ascii_strcasecmp(sub, "all") == 0;
+                    g_autoptr(GPtrArray) list = NULL;
+                    g_autofree char *err = NULL;
+                    if (!gladius_fetch_prepared(u->config, inc_all, &list, &err)) {
+                        notice(u, err ? err : "Failed to load prepared chats.");
+                    } else if (!list || list->len == 0) {
+                        notice(u, "No prepared frontier chats found. Run /prepare to create one.");
+                    } else {
+                        GString *out = g_string_new("Prepared frontier chats (sorted by ZeBench):\n");
+                        for (guint i = 0; i < list->len && i < 16; i++) {
+                            const LlmModelInfo *m = list->pdata[i];
+                            g_autofree char *zb =
+                                m->zebench_score >= 0.0
+                                    ? g_strdup_printf("ZB %.2f", m->zebench_score)
+                                    : g_strdup("ZB —");
+                            g_string_append_printf(
+                                out, "  [%s] %s  (%s · %.8s · acct=%s%s)\n",
+                                m->channel ? m->channel : "?", m->label ? m->label : m->id, zb,
+                                m->session_id ? m->session_id : "?",
+                                m->account_id ? m->account_id : "default",
+                                m->used ? " · USED" : "");
+                        }
+                        if (list->len > 16) {
+                            g_string_append_printf(out, "  … and %u more (open /model to browse)",
+                                                   list->len - 16);
+                        }
+                        notice(u, out->str);
+                        g_string_free(out, true);
+                    }
+                } else {
+                    notice(u, "Usage: /prepared [all | list | prune | remove <session-id> [keep]]");
+                }
+            }
         } else if (!strcmp(copy, "/connect")) {
             if (arg && *arg) {
                 g_autoptr(GPtrArray) toks = tools_tokenize(arg);
                 const char *url = toks->len >= 1 ? toks->pdata[0] : "";
                 const char *key = toks->len >= 2 ? toks->pdata[1] : "";
                 const char *mod = toks->len >= 3 ? toks->pdata[2] : "";
-                ProviderConfig *p = config_upsert_provider(u->config, NULL, NULL, url, key, mod);
-                if (p) {
-                    config_select_provider(u->config, p->id);
-                    g_autofree char *ok = g_strdup_printf(
-                        "Connected %s (%s)%s%s", p->name, p->base_url,
-                        *p->model ? " · " : "", p->model);
-                    save_config_with_notice(u, ok);
-                    if (!*p->model) {
+                if (g_ascii_strcasecmp(url, "gladius") == 0) {
+                    const char *gurl = toks->len >= 2 ? toks->pdata[1] : "";
+                    const char *gtok = toks->len >= 3 ? toks->pdata[2] : "";
+                    bool auto_start = (*gurl == '\0');
+                    ProviderConfig *p = config_upsert_gladius(u->config, NULL, "Gladius", gurl,
+                                                              gtok, "", NULL, NULL, auto_start);
+                    if (p) {
+                        config_select_provider(u->config, p->id);
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        save_config_with_notice(
+                            u, "Connected Gladius (Arena.ai native API · &thoughts forced ON)");
                         open_page(u, MODELS);
+                    }
+                } else {
+                    ProviderConfig *p = config_upsert_provider(u->config, NULL, NULL, url, key, mod);
+                    if (p) {
+                        config_select_provider(u->config, p->id);
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        g_autofree char *ok = g_strdup_printf(
+                            "Connected %s (%s)%s%s", p->name, p->base_url,
+                            *p->model ? " · " : "", p->model);
+                        save_config_with_notice(u, ok);
+                        if (!*p->model) {
+                            open_page(u, MODELS);
+                        }
                     }
                 }
             } else {
@@ -1300,10 +2138,37 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/model")) {
             if (arg && *arg) {
-                config_set_model(u->config, arg);
-                g_autofree char *ok = g_strdup_printf("Model set to %s", u->config->model);
-                save_config_with_notice(u, ok);
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                ModelSlot slot = MODEL_SLOT_MAIN;
+                if (toks->len == 1 && config_parse_model_slot(toks->pdata[0], &slot)) {
+                    u->model_slot = slot;
+                    open_page(u, MODELS);
+                } else if (toks->len >= 2 && config_parse_model_slot(toks->pdata[0], &slot)) {
+                    g_autofree char *merr = NULL;
+                    if (!config_set_slot_model(u->config, slot, toks->pdata[1], &merr)) {
+                        notice(u, merr ? merr : "Invalid model for role.");
+                    } else {
+                        if (slot == MODEL_SLOT_MAIN) {
+                            agent_clear_gladius_session(u->agent);
+                            agent_sync_profile(u->agent);
+                        }
+                        const char *cur = config_get_slot_model(u->config, slot);
+                        g_autofree char *ok =
+                            (cur && *cur)
+                                ? g_strdup_printf("%s model set to %s", config_slot_name(slot), cur)
+                                : g_strdup_printf("%s model cleared (inherits default)",
+                                                  config_slot_name(slot));
+                        save_config_with_notice(u, ok);
+                    }
+                } else {
+                    config_set_model(u->config, arg);
+                    agent_clear_gladius_session(u->agent);
+                    agent_sync_profile(u->agent);
+                    g_autofree char *ok = g_strdup_printf("Model set to %s", u->config->model);
+                    save_config_with_notice(u, ok);
+                }
             } else {
+                u->model_slot = MODEL_SLOT_MAIN;
                 open_page(u, MODELS);
             }
         } else if (!strcmp(copy, "/effort")) {
@@ -1318,42 +2183,54 @@ void submit(UI *u) {
                 open_page(u, EFFORT);
             }
         } else if (!strcmp(copy, "/undo")) {
-            if (u->work) {
+            bool force_undo = arg && *arg && g_ascii_strcasecmp(arg, "force") == 0;
+            if (arg && *arg && !force_undo) {
+                notice(u, "Usage: /undo [force]");
+            } else if (u->work) {
                 notice(u, "Wait for the current turn to finish (or press Esc twice) before /undo.");
             } else {
-                g_autofree char *prompt = NULL;
-                g_autoptr(GPtrArray) entries = NULL;
-                int removed = 0;
-                if (!session_undo_turn(u->session, &prompt, &entries, &removed)) {
-                    notice(u, u->session->error);
+                g_autofree char *gmsg = NULL;
+                if (!agent_undo_gladius_prepare(u->agent, force_undo, &gmsg)) {
+                    notice(u, gmsg ? gmsg : "Cannot undo right now.");
                 } else {
-                    int files_restored = 0;
-                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
-                    if (entries && entries->len > 0) {
-                        undo_restore_entries(u->session->path, entries, &u->redo_entries,
-                                             &files_restored);
+                    g_autofree char *prompt = NULL;
+                    g_autoptr(GPtrArray) entries = NULL;
+                    int removed = 0;
+                    if (!session_undo_turn(u->session, &prompt, &entries, &removed)) {
+                        notice(u, u->session->error);
+                    } else {
+                        int files_restored = 0;
+                        g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                        if (entries && entries->len > 0) {
+                            undo_restore_entries(u->session->path, entries, &u->redo_entries,
+                                                 &files_restored);
+                        }
+                        g_free(u->redo_prompt);
+                        u->redo_prompt = prompt && *prompt ? g_strdup(prompt) : NULL;
+                        agent_rebuild_from_session(u->agent);
+                        g_hash_table_remove_all(u->expanded_cmds);
+                        image_cache_clear(u);
+                        refresh(u);
+                        reset_input(u);
+                        if (prompt && *prompt) {
+                            g_string_assign(u->input, prompt);
+                            u->cursor = u->input->len;
+                        }
+                        g_autofree char *base_msg =
+                            files_restored > 0
+                                ? g_strdup_printf(
+                                      "Undid %d turn%s (restored %d file%s). Edit prompt below or "
+                                      "run /redo.",
+                                      removed, removed == 1 ? "" : "s", files_restored,
+                                      files_restored == 1 ? "" : "s")
+                                : g_strdup_printf("Undid %d turn%s from session.", removed,
+                                                  removed == 1 ? "" : "s");
+                        g_autofree char *msg =
+                            (gmsg && *gmsg) ? g_strdup_printf("%s\n%s", base_msg, gmsg)
+                                            : g_strdup(base_msg);
+                        notice(u, msg);
+                        return; // keep restored prompt in composer!
                     }
-                    g_free(u->redo_prompt);
-                    u->redo_prompt = prompt && *prompt ? g_strdup(prompt) : NULL;
-                    agent_rebuild_from_session(u->agent);
-                    g_hash_table_remove_all(u->expanded_cmds);
-                    image_cache_clear(u);
-                    refresh(u);
-                    reset_input(u);
-                    if (prompt && *prompt) {
-                        g_string_assign(u->input, prompt);
-                        u->cursor = u->input->len;
-                    }
-                    g_autofree char *msg =
-                        files_restored > 0
-                            ? g_strdup_printf("Undid %d turn%s (restored %d file%s). Edit prompt "
-                                              "below or run /redo.",
-                                              removed, removed == 1 ? "" : "s", files_restored,
-                                              files_restored == 1 ? "" : "s")
-                            : g_strdup_printf("Undid %d turn%s from session.", removed,
-                                              removed == 1 ? "" : "s");
-                    notice(u, msg);
-                    return; // keep restored prompt in composer!
                 }
             }
         } else if (!strcmp(copy, "/redo")) {
@@ -1422,12 +2299,17 @@ void submit(UI *u) {
             show_status_notice(u);
         } else if (!strcmp(copy, "/thoughts") || !strcmp(copy, "/thinking")) {
             if (arg && g_str_equal(arg, "protocol")) {
-                u->config->thoughts_protocol = !u->config->thoughts_protocol;
-                agent_sync_profile(u->agent);
-                save_config_with_notice(
-                    u, u->config->thoughts_protocol
-                           ? "Protocol &thoughts enabled (applies to new epochs)"
-                           : "Protocol &thoughts disabled (default)");
+                if (config_is_gladius(u->config)) {
+                    agent_sync_profile(u->agent);
+                    notice(u, "Protocol &thoughts is always forced ON for Gladius stateful chats.");
+                } else {
+                    u->config->thoughts_protocol = !u->config->thoughts_protocol;
+                    agent_sync_profile(u->agent);
+                    save_config_with_notice(
+                        u, u->config->thoughts_protocol
+                               ? "Protocol &thoughts enabled (applies to new epochs)"
+                               : "Protocol &thoughts disabled (default)");
+                }
             } else if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "off"))) {
                 u->config->show_thoughts = g_str_equal(arg, "on");
                 save_config_with_notice(u, u->config->show_thoughts ? "Thoughts display enabled"
@@ -1513,9 +2395,10 @@ void submit(UI *u) {
                    "Ctrl+Bksp/Del  Delete word ← / →   Ctrl+C         Clear input / queue\n"
                    "Ctrl+A / E / K Line start/end/kill Esc twice      Stop running turn\n"
                    "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
-                   "/providers     Switch/add/edit     /model         Browse provider /v1/models\n"
-                   "/thinking      Show/hide thoughts  /activity      Toggle latest status trace\n"
-                   "/undo /redo    Rollback + files    /compact [new] Compact context\n"
+                   "/providers     Switch/add/edit     /model         Models + ZeBench prepared\n"
+                   "/gladius       Arena.ai dashboard  /prepare [N]   Prepare frontier battles\n"
+                   "/prepared      List/prune prepared /undo [force]  Rollback + Arena 1-step undo\n"
+                   "/thinking      Show/hide thoughts  /compact [new] Compact context\n"
                    "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
@@ -1956,6 +2839,19 @@ static void connect_apply_preset(UI *u, int idx) {
     if (idx < 0 || idx >= (int)G_N_ELEMENTS(PROVIDER_PRESETS)) {
         return;
     }
+    if (idx == 5) {
+        ProviderConfig *p = config_upsert_gladius(u->config, u->connect_edit_id, "Gladius", "", "",
+                                                  "", NULL, NULL, true);
+        if (p) {
+            config_select_provider(u->config, p->id);
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
+            save_config_with_notice(
+                u, "Connected Gladius (Arena.ai native API · &thoughts forced ON)");
+            open_page(u, MODELS);
+        }
+        return;
+    }
     g_string_assign(u->connect_fields[0], PROVIDER_PRESETS[idx].name);
     u->connect_cursor[0] = u->connect_fields[0]->len;
     g_string_assign(u->connect_fields[1], PROVIDER_PRESETS[idx].url);
@@ -1968,18 +2864,28 @@ static void connect_save_form(UI *u) {
     g_autofree char *name = g_strstrip(g_strdup(u->connect_fields[0]->str));
     g_autofree char *url = g_strstrip(g_strdup(u->connect_fields[1]->str));
     g_autofree char *key = g_strstrip(g_strdup(u->connect_fields[2]->str));
-    if (!*url) {
+    ProviderConfig *existing =
+        u->connect_edit_id ? config_find_provider(u->config, u->connect_edit_id) : NULL;
+    bool editing_gladius =
+        existing && existing->kind && g_ascii_strcasecmp(existing->kind, "gladius") == 0;
+    if (!editing_gladius && !*url) {
         u->connect_focus = 1;
         return;
     }
-    ProviderConfig *existing =
-        u->connect_edit_id ? config_find_provider(u->config, u->connect_edit_id) : NULL;
     const char *keep_model = existing ? existing->model : "";
     ProviderConfig *p =
-        config_upsert_provider(u->config, u->connect_edit_id, name, url, key, keep_model);
+        editing_gladius
+            ? config_upsert_gladius(u->config, u->connect_edit_id, *name ? name : "Gladius", url,
+                                    key, keep_model, existing->gladius_bin,
+                                    existing->gladius_account, !*url)
+            : config_upsert_provider(u->config, u->connect_edit_id, name, url, key, keep_model);
     if (p) {
         config_select_provider(u->config, p->id);
-        g_autofree char *ok = g_strdup_printf("Saved provider: %s (%s)", p->name, p->base_url);
+        agent_clear_gladius_session(u->agent);
+        agent_sync_profile(u->agent);
+        g_autofree char *ok =
+            g_strdup_printf("Saved provider: %s (%s)", p->name,
+                            *p->base_url ? p->base_url : "managed local gladius serve");
         save_config_with_notice(u, ok);
         if (!*p->model) {
             open_page(u, MODELS);
@@ -1999,7 +2905,7 @@ static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         open_page(u, CHAT);
         return;
     }
-    if ((ctrl || alt) && e.code >= '1' && e.code <= '5') {
+    if ((ctrl || alt) && e.code >= '1' && e.code <= '6') {
         connect_apply_preset(u, (int)(e.code - '1'));
         return;
     }
@@ -2028,8 +2934,25 @@ static void activate_model_pick(UI *u) {
         chosen = u->model_filter->str;
     }
     if (chosen && *chosen) {
-        config_set_model(u->config, chosen);
-        g_autofree char *ok = g_strdup_printf("Model set to %s", u->config->model);
+        const char *val = g_str_equal(chosen, "(inherit)") ? "" : chosen;
+        g_autofree char *merr = NULL;
+        if (!config_set_slot_model(u->config, u->model_slot, val, &merr)) {
+            open_page(u, CHAT);
+            notice(u, merr ? merr : "Invalid model for this role.");
+            return;
+        }
+        if (u->model_slot == MODEL_SLOT_MAIN) {
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
+        }
+        const char *cur = config_get_slot_model(u->config, u->model_slot);
+        g_autofree char *ok =
+            u->model_slot == MODEL_SLOT_MAIN
+                ? g_strdup_printf("Model set to %s", cur)
+                : ((cur && *cur)
+                       ? g_strdup_printf("%s model set to %s", config_slot_name(u->model_slot), cur)
+                       : g_strdup_printf("%s model cleared (inherits default)",
+                                         config_slot_name(u->model_slot)));
         open_page(u, CHAT);
         save_config_with_notice(u, ok);
     } else {
@@ -2038,12 +2961,41 @@ static void activate_model_pick(UI *u) {
 }
 
 static void models_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
+    bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
+    bool alt = (e.modifiers & OT_INPUT_MOD_ALT) != 0;
+    uint32_t ckey = ctrl ? ctrl_latin_key(e.code) : e.code;
     if (e.code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
         return;
     }
     if (e.code == OT_INPUT_KEY_TAB) {
         open_page(u, PROVIDERS);
+        return;
+    }
+    if ((alt || ctrl) && e.code >= '1' && e.code <= '5') {
+        u->model_slot = (ModelSlot)(e.code - '1');
+        u->picked = 0;
+        rebuild_filtered_models(u);
+        return;
+    }
+    if (!ctrl && !alt && u->model_filter->len == 0 &&
+        (e.code == OT_INPUT_KEY_LEFT || e.code == OT_INPUT_KEY_RIGHT)) {
+        int next = ((int)u->model_slot + (e.code == OT_INPUT_KEY_RIGHT ? 1 : MODEL_SLOT_COUNT - 1)) %
+                   MODEL_SLOT_COUNT;
+        u->model_slot = (ModelSlot)next;
+        u->picked = 0;
+        rebuild_filtered_models(u);
+        return;
+    }
+    if (ctrl && ckey == 'r') {
+        start_model_fetch(u, true);
+        return;
+    }
+    if (ctrl && ckey == 'p' && config_is_gladius(u->config)) {
+        if (!u->prepare_work) {
+            start_prepare_work(u, 1, 1, false, NULL);
+        }
+        open_page(u, GLADIUS);
         return;
     }
     if (e.code == OT_INPUT_KEY_UP) {
@@ -2078,6 +3030,8 @@ static void activate_provider_pick(UI *u, bool open_models_after) {
     }
     ProviderConfig *p = u->config->providers->pdata[u->picked];
     config_select_provider(u->config, p->id);
+    agent_clear_gladius_session(u->agent);
+    agent_sync_profile(u->agent);
     g_autofree char *ok = g_strdup_printf("Switched provider to %s%s%s", p->name,
                                           *p->model ? " · " : "", p->model);
     save_config_with_notice(u, ok);
@@ -2178,6 +3132,62 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     if (code == OT_INPUT_KEY_ESCAPE) {
         open_page(u, CHAT);
         return;
+    }
+    if (u->page == GLADIUS) {
+        if (lkey == 'm') {
+            ensure_gladius_provider_selected(u, "frontier");
+            open_page(u, MODELS);
+            return;
+        }
+        if (lkey == 'p') {
+            if (!u->prepare_work) {
+                start_prepare_work(u, 1, 1, false, NULL);
+                g_clear_pointer(&u->rows, g_ptr_array_unref);
+            }
+            return;
+        }
+        if (lkey == 'c' && u->prepare_work) {
+            prepare_work_cancel(u);
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            return;
+        }
+        if (lkey == 'r') {
+            start_gladius_info(u, true);
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            return;
+        }
+        if (lkey == 'f') {
+            ensure_gladius_provider_selected(u, NULL);
+            config_set_model(u->config, "frontier");
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
+            save_config_with_notice(u, "Gladius switched to frontier mode.");
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            return;
+        }
+        if (lkey == 'b') {
+            ensure_gladius_provider_selected(u, NULL);
+            config_set_model(u->config, "battle:a");
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
+            save_config_with_notice(u, "Gladius switched to single-channel battle:a.");
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            return;
+        }
+        if (lkey == 'x') {
+            int pruned = 0;
+            g_autofree char *err = NULL;
+            if (gladius_prune_prepared(u->config, &pruned, &err)) {
+                g_autofree char *msg = g_strdup_printf("Pruned %d used prepared chat%s.", pruned,
+                                                       pruned == 1 ? "" : "s");
+                notice(u, msg);
+                start_gladius_info(u, false);
+            } else {
+                notice(u, err ? err : "Failed to prune prepared chats.");
+            }
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            return;
+        }
     }
     if (u->page == SUBAGENTS && u->subagent_detail_idx >= 0 &&
         (code == OT_INPUT_KEY_BACKSPACE || code == 8)) {
@@ -2369,7 +3379,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             }
             u->dirty = true;
         }
-        int matches[32];
+        int matches[48];
         int count = u->page == CHAT ? palette(u, matches) : 0;
         int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
         if (count || mcount) {
@@ -2585,6 +3595,62 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                             g_clear_pointer(&u->rows, g_ptr_array_unref);
                         }
                         break;
+                    case HIT_MODELS_REFRESH:
+                        start_model_fetch(u, true);
+                        break;
+                    case HIT_GLADIUS_PREPARE:
+                        if (!u->prepare_work) {
+                            start_prepare_work(u, 1, 1, false, NULL);
+                        }
+                        if (u->page != GLADIUS) {
+                            open_page(u, GLADIUS);
+                        } else {
+                            g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        }
+                        break;
+                    case HIT_GLADIUS_PREPARE_CANCEL:
+                        prepare_work_cancel(u);
+                        g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        break;
+                    case HIT_GLADIUS_REFRESH:
+                        start_gladius_info(u, true);
+                        g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        break;
+                    case HIT_GLADIUS_PRUNE: {
+                        int pruned = 0;
+                        g_autofree char *err = NULL;
+                        if (gladius_prune_prepared(u->config, &pruned, &err)) {
+                            g_autofree char *msg = g_strdup_printf(
+                                "Pruned %d used prepared chat%s.", pruned, pruned == 1 ? "" : "s");
+                            notice(u, msg);
+                            start_gladius_info(u, false);
+                        } else {
+                            notice(u, err ? err : "Failed to prune prepared chats.");
+                        }
+                        g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        break;
+                    }
+                    case HIT_GLADIUS_FRONTIER:
+                        ensure_gladius_provider_selected(u, NULL);
+                        config_set_model(u->config, "frontier");
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        save_config_with_notice(u, "Gladius switched to frontier mode.");
+                        g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        break;
+                    case HIT_GLADIUS_BATTLE:
+                        ensure_gladius_provider_selected(u, NULL);
+                        config_set_model(u->config, "battle:a");
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        save_config_with_notice(u, "Gladius switched to single-channel battle:a.");
+                        g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        break;
+                    case HIT_MODEL_SLOT:
+                        u->model_slot = (ModelSlot)CLAMP(hit.arg, 0, MODEL_SLOT_COUNT - 1);
+                        u->picked = 0;
+                        rebuild_filtered_models(u);
+                        break;
                     }
                     break;
                 }
@@ -2626,7 +3692,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     if (e.kind != OT_INPUT_KEY || e.action == OT_INPUT_KEY_RELEASE) {
         return;
     }
-    int matches[32], count = palette(u, matches);
+    int matches[48], count = palette(u, matches);
     int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
     bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
     uint32_t ckey = ctrl ? ctrl_latin_key(e.code) : e.code;

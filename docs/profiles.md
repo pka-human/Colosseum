@@ -36,7 +36,10 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 | `--replay <file\|->` | Replay a raw protocol message offline (`-` reads stdin). |
 | `--finish <complete\|length\|unknown>` | Finish reason simulated during `--replay`. |
 | `--base-url <url>`, `--api-key <key>` | Override active provider endpoint / API key. |
-| `--model <id>`, `--effort <off\|low\|medium\|high>` | Override model ID or reasoning effort. |
+| `--model <id>`, `--effort <off\|low\|medium\|high>` | Override primary model ID or reasoning effort. |
+| `--model-explore <id>`, `--model-work <id>`, `--model-review <id>`, `--model-title <id>` | Optional per-role model overrides for `explore`/`work`/`review` subagents and automatic session titles (works for both OpenAI-compatible providers and Gladius). |
+| `--gladius` | Use Gladius native Arena.ai API backend (auto-starts managed `gladius serve` if no `--base-url` is given, forces `&thoughts` protocol). |
+| `--gladius-bin <path>`, `--gladius-account <id>` | Override `gladius` executable path or pin a specific Arena.ai account ID. |
 | `--memory` | Use an ephemeral in-memory SQLite database instead of persisting to disk. |
 | `--no-motion` | Disable TUI animations. |
 | `--no-auto-title` / `--auto-title` | Disable or enable automatic LLM session title generation. |
@@ -116,7 +119,10 @@ Used as fallbacks when a setting is not configured in `$XDG_CONFIG_HOME/colosseu
 | --- | --- |
 | `COLOSSEUM_BASE_URL` / `OPENAI_BASE_URL` | Default OpenAI-compatible API base URL. |
 | `COLOSSEUM_API_KEY` / `OPENAI_API_KEY` | Default API key. |
-| `COLOSSEUM_MODEL` | Default model ID. |
+| `COLOSSEUM_MODEL` | Default primary model ID. |
+| `COLOSSEUM_MODEL_EXPLORE`, `COLOSSEUM_MODEL_WORK`, `COLOSSEUM_MODEL_REVIEW`, `COLOSSEUM_MODEL_TITLE` | Optional per-role model overrides for subagents and auto-titling. |
+| `COLOSSEUM_GLADIUS_BIN` / `GLADIUS_BIN` | Override path to the `gladius` binary. |
+| `COLOSSEUM_GLADIUS_ACCOUNT` | Pin a specific Gladius account ID (otherwise round-robin). |
 | `COLOSSEUM_EFFORT` | Default reasoning effort (`off`, `low`, `medium`, `high`). |
 | `COLOSSEUM_REDUCED_MOTION` | If set, disables TUI animations. |
 | `XDG_CONFIG_HOME` | Config & theme directory (default `~/.config/colosseum/`). |

@@ -1116,6 +1116,195 @@ def subagent_ui_and_compact_expand(exe, root, env):
         os.close(slave)
 
 
+def gladius_ui_workflow(exe, root, env):
+    """Verify /connect 6:Gladius preset, ZeBench /model picker, and /gladius dashboard against a mock API."""
+    import http.server
+    import json
+    import threading
+
+    class MockGladiusHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_json(self, payload, status=200):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith('/v1/health'):
+                self._send_json({
+                    'status': 'ok',
+                    'nativeApi': True,
+                    'activeSessions': 0,
+                    'activeTurns': 0,
+                    'pooledAccounts': ['acct-1'],
+                })
+            elif self.path.startswith('/v1/models'):
+                self._send_json({
+                    'defaultModel': 'gemini-3.8-flash-high',
+                    'prepared': [{
+                        'id': 'prepared:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:a',
+                        'sessionId': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                        'channel': 'a',
+                        'provider': 'Anthropic',
+                        'modelName': 'claude-opus-4-6-thinking',
+                        'zebenchScore': 10.0,
+                        'benchmarkKept': True,
+                        'accountId': 'acct-1',
+                        'used': False,
+                        'sibling': {
+                            'channel': 'b',
+                            'provider': 'OpenAI',
+                            'modelName': 'gpt-5.4',
+                            'zebenchScore': 8.2,
+                        },
+                    }],
+                    'modes': [
+                        {'id': 'frontier', 'name': 'Frontier (auto)', 'kind': 'frontier'},
+                        {'id': 'battle:a', 'name': 'Battle A (single-channel)', 'kind': 'battle', 'channel': 'a'},
+                    ],
+                    'direct': [
+                        {
+                            'id': 'gemini-3.8-flash-high',
+                            'name': 'gemini-3.8-flash-high',
+                            'inputModalities': ['text', 'image'],
+                            'free': True,
+                        },
+                    ],
+                    'stale': False,
+                })
+            elif self.path.startswith('/v1/prepared'):
+                self._send_json({'entries': [{
+                    'id': 'prepared:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:a',
+                    'sessionId': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                    'channel': 'a', 'provider': 'Anthropic',
+                    'modelName': 'claude-opus-4-6-thinking',
+                    'zebenchScore': 10.0, 'accountId': 'acct-1', 'used': False,
+                }], 'total': 1})
+            elif self.path.startswith('/v1/accounts'):
+                self._send_json({
+                    'accounts': [{
+                        'id': 'acct-1',
+                        'label': 'Primary',
+                        'identity': 'dev@example.com',
+                        'enabled': True,
+                        'pooled': True,
+                        'status': 'active',
+                        'authStatus': 'authenticated',
+                        'quota': {'remainingPercent': 85.0},
+                        'limits': [],
+                    }],
+                })
+            else:
+                self._send_json({'ok': True})
+
+    httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockGladiusHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    cfg_dir = pathlib.Path(env['XDG_CONFIG_HOME'], 'gladius-ui-cfg')
+    cfg_dir.mkdir(exist_ok=True)
+    test_env = {**env, 'XDG_CONFIG_HOME': str(cfg_dir)}
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 112, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--memory', '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=test_env)
+    pending = bytearray()
+
+    def until(text, timeout=5.0):
+        marker = text.encode()
+        stop = time.monotonic() + timeout
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-450:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    def escape():
+        while select.select([master], [], [], 0.04)[0]:
+            os.read(master, 65536)
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+    try:
+        until('Welcome aboard, Captain!')
+
+        # 1. /connect displays 6:Gladius preset
+        os.write(master, b'/connect\r')
+        until('6:Gladius')
+        until('Cancel')
+        escape()
+
+        # 2. /gladius connect <mock-url> opens /model with Role bar + ZeBench prepared + modes + direct!
+        pending.clear()
+        os.write(master, f'/gladius connect http://127.0.0.1:{port} test-tok\r'.encode())
+        until('Models · Gladius [main]')
+        until('1:Main')
+        until('2:Explore')
+        until('5:Title')
+        until('[PREP A]')
+        until('ZB 10.00')
+        until('[FRONTIER]')
+        until('[BATTLE A]')
+        until('[DIRECT]')
+        until('acct: acct-1')
+        until('sibling: b: OpenAI/gpt-5.4')
+        # Switch role tab to 2:Explore via Alt+2 -> hides one-shot prepared chats!
+        pending.clear()
+        os.write(master, b'\x1b2')
+        until('one-shot prepared chats are Main-only')
+        escape()
+
+        # 2b. Per-role /model commands + rejection of one-shot prepared chat on reusable subagent role!
+        pending.clear()
+        os.write(master, b'/model explore gemini-3.8-flash-high\r')
+        until('explore model set')
+        until('8-flash-high')
+        pending.clear()
+        os.write(master, b'/model work prepared:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:a\r')
+        until('single-session only')
+
+        # 3. /gladius opens Dashboard showing status, accounts & prepared pool!
+        pending.clear()
+        os.write(master, b'/gladius\r')
+        until('Gladius · Arena.ai Native API')
+        until('Running (external server)')
+        until('1 unused prepared chat ready')
+        until('acct-1')
+        until('quota 85%')
+        # Press 'b' to switch to single-channel battle:a
+        pending.clear()
+        os.write(master, b'b')
+        until('battle:a')
+        escape()
+
+        # 4. /status confirms Gladius Native API + forced &thoughts + Roles + max auto-title!
+        pending.clear()
+        os.write(master, b'/status\r')
+        until('Gladius Native API')
+        until('explore=gemini-3.8-flash-high')
+        until('&thoughts=on (forced)')
+        until('via max, post-turn')
+
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -1152,6 +1341,7 @@ def main():
         expand_read(exe, root, env)
         expand_look_image(exe, root, env)
         subagent_ui_and_compact_expand(exe, root, env)
+        gladius_ui_workflow(exe, root, env)
         scroll_lock_and_bottom(exe, root, env)
         thoughts_and_pasted_yellow(exe, root, env)
         editing_and_ctrl_keys(exe, root, env)

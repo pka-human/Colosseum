@@ -243,8 +243,9 @@ static ot_status loop(UI *u) {
         bool modal_anim = u->modal_opened && now < u->modal_opened + 220000;
         bool notice_anim = u->notice_opened && now < u->notice_opened + 190000;
         bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->work ||
-                                    u->model_fetch || u->diff.pid || reveal || modal_anim ||
-                                    notice_anim || u->animating || u->closing);
+                                    u->model_fetch || u->prepare_work || u->gladius_info_job ||
+                                    u->diff.pid || reveal || modal_anim || notice_anim ||
+                                    u->animating || u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
             u->frame_seq++;
             if (u->closing) {
@@ -313,7 +314,8 @@ static ot_status loop(UI *u) {
         int wait = 1000;
         bool sub_working = u->agent && agent_working_subagent_count(u->agent) > 0;
         if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
-            u->work || sub_working || u->model_fetch || u->title_work) {
+            u->work || sub_working || u->model_fetch || u->prepare_work || u->gladius_info_job ||
+            u->title_work) {
             wait = reveal || modal_anim || notice_anim || u->work || sub_working ||
                            (u->art_moving && u->art_amount < 1)
                        ? 16
@@ -424,7 +426,14 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     finish_work(&u);
     finish_title_work(&u);
     model_fetch_close(&u);
+    prepare_work_close(&u);
+    gladius_info_close(&u);
     agent_free(u.agent);
+    g_clear_pointer(&u.gladius_status, gladius_status_free);
+    g_clear_pointer(&u.gladius_accounts, g_ptr_array_unref);
+    g_free(u.gladius_info_error);
+    g_free(u.prepare_status);
+    g_clear_pointer(&u.prepare_log, g_ptr_array_unref);
     g_ptr_array_unref(u.events);
     diff_close(&u.diff);
     g_array_unref(u.hits);

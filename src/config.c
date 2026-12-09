@@ -36,9 +36,16 @@ static void provider_free(gpointer data) {
     }
     g_free(p->id);
     g_free(p->name);
+    g_free(p->kind);
     g_free(p->base_url);
     g_free(p->api_key);
     g_free(p->model);
+    g_free(p->model_explore);
+    g_free(p->model_work);
+    g_free(p->model_review);
+    g_free(p->model_title);
+    g_free(p->gladius_bin);
+    g_free(p->gladius_account);
     if (p->recent_models) {
         g_ptr_array_unref(p->recent_models);
     }
@@ -153,23 +160,46 @@ static char *slugify_unique(const ColoConfig *cfg, const char *name) {
 
 static void sync_from_active(ColoConfig *cfg) {
     ProviderConfig *p = config_active_provider(cfg);
+    g_free(cfg->provider_kind);
     g_free(cfg->base_url);
     g_free(cfg->api_key);
     g_free(cfg->model);
+    g_free(cfg->model_explore);
+    g_free(cfg->model_work);
+    g_free(cfg->model_review);
+    g_free(cfg->model_title);
+    g_free(cfg->gladius_bin);
+    g_free(cfg->gladius_account);
     g_ptr_array_set_size(cfg->recent_models, 0);
     if (p) {
+        cfg->provider_kind = g_strdup((p->kind && *p->kind) ? p->kind : "openai");
         cfg->base_url = g_strdup(p->base_url ? p->base_url : "");
         cfg->api_key = g_strdup(p->api_key ? p->api_key : "");
         cfg->model = g_strdup(p->model ? p->model : "");
+        cfg->model_explore = g_strdup(p->model_explore ? p->model_explore : "");
+        cfg->model_work = g_strdup(p->model_work ? p->model_work : "");
+        cfg->model_review = g_strdup(p->model_review ? p->model_review : "");
+        cfg->model_title = g_strdup(p->model_title ? p->model_title : "");
+        cfg->gladius_bin = g_strdup(p->gladius_bin ? p->gladius_bin : "");
+        cfg->gladius_account = g_strdup(p->gladius_account ? p->gladius_account : "");
+        cfg->gladius_auto_start = p->gladius_auto_start;
         if (p->recent_models) {
             for (guint i = 0; i < p->recent_models->len; i++) {
                 g_ptr_array_add(cfg->recent_models, g_strdup(p->recent_models->pdata[i]));
             }
         }
     } else {
+        cfg->provider_kind = g_strdup("openai");
         cfg->base_url = g_strdup("");
         cfg->api_key = g_strdup("");
         cfg->model = g_strdup("");
+        cfg->model_explore = g_strdup("");
+        cfg->model_work = g_strdup("");
+        cfg->model_review = g_strdup("");
+        cfg->model_title = g_strdup("");
+        cfg->gladius_bin = g_strdup("");
+        cfg->gladius_account = g_strdup("");
+        cfg->gladius_auto_start = false;
     }
 }
 
@@ -207,8 +237,18 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
     if (!p) {
         p = g_new0(ProviderConfig, 1);
         p->id = (id && *id) ? g_strdup(id) : slugify_unique(cfg, clean_name);
+        p->kind = g_strdup("openai");
+        p->model_explore = g_strdup("");
+        p->model_work = g_strdup("");
+        p->model_review = g_strdup("");
+        p->model_title = g_strdup("");
+        p->gladius_bin = g_strdup("");
+        p->gladius_account = g_strdup("");
         p->recent_models = g_ptr_array_new_with_free_func(g_free);
         g_ptr_array_add(cfg->providers, p);
+    } else if (!p->kind || !*p->kind) {
+        g_free(p->kind);
+        p->kind = g_strdup("openai");
     }
     g_free(p->name);
     p->name = g_strdup(clean_name);
@@ -221,7 +261,7 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
         g_free(p->model);
         p->model = g_strdup(model);
         g_strstrip(p->model);
-        if (*p->model) {
+        if (*p->model && !config_is_oneshot_prepared(p->model)) {
             add_recent_to(p->recent_models, p->model);
         }
     } else if (!p->model) {
@@ -230,6 +270,39 @@ ProviderConfig *config_upsert_provider(ColoConfig *cfg, const char *id, const ch
     if (!cfg->active_provider || !*cfg->active_provider || g_str_equal(cfg->active_provider, p->id)) {
         g_free(cfg->active_provider);
         cfg->active_provider = g_strdup(p->id);
+        sync_from_active(cfg);
+    }
+    return p;
+}
+
+ProviderConfig *config_upsert_gladius(ColoConfig *cfg, const char *id, const char *name,
+                                      const char *base_url, const char *api_key, const char *model,
+                                      const char *gladius_bin, const char *gladius_account,
+                                      bool auto_start) {
+    if (!cfg) {
+        return NULL;
+    }
+    const char *use_id = (id && *id) ? id : "gladius";
+    const char *use_name = (name && *name) ? name : "Gladius (Arena.ai)";
+    const char *use_model = (model && *model) ? model : "frontier";
+    ProviderConfig *p =
+        config_upsert_provider(cfg, use_id, use_name, base_url ? base_url : "",
+                               api_key ? api_key : "", use_model);
+    if (!p) {
+        return NULL;
+    }
+    g_free(p->kind);
+    p->kind = g_strdup("gladius");
+    if (gladius_bin) {
+        g_free(p->gladius_bin);
+        p->gladius_bin = g_strstrip(g_strdup(gladius_bin));
+    }
+    if (gladius_account) {
+        g_free(p->gladius_account);
+        p->gladius_account = g_strstrip(g_strdup(gladius_account));
+    }
+    p->gladius_auto_start = auto_start;
+    if (cfg->active_provider && g_str_equal(cfg->active_provider, p->id)) {
         sync_from_active(cfg);
     }
     return p;
@@ -273,9 +346,17 @@ bool config_delete_provider(ColoConfig *cfg, const char *id) {
 
 ColoConfig *config_load(void) {
     ColoConfig *cfg = g_new0(ColoConfig, 1);
+    cfg->provider_kind = g_strdup("openai");
     cfg->base_url = g_strdup("");
     cfg->api_key = g_strdup("");
     cfg->model = g_strdup("");
+    cfg->model_explore = g_strdup("");
+    cfg->model_work = g_strdup("");
+    cfg->model_review = g_strdup("");
+    cfg->model_title = g_strdup("");
+    cfg->gladius_bin = g_strdup("");
+    cfg->gladius_account = g_strdup("");
+    cfg->gladius_auto_start = false;
     cfg->effort = g_strdup("low");
     cfg->max_tokens = 32768;
     cfg->context_window = 128000;
@@ -301,15 +382,53 @@ ColoConfig *config_load(void) {
                 continue;
             }
             g_autofree char *name = g_key_file_get_string(kf, *g, "name", NULL);
+            g_autofree char *kind = g_key_file_get_string(kf, *g, "kind", NULL);
             g_autofree char *url = g_key_file_get_string(kf, *g, "base_url", NULL);
             g_autofree char *key = g_key_file_get_string(kf, *g, "api_key", NULL);
             g_autofree char *model = g_key_file_get_string(kf, *g, "model", NULL);
             g_autofree char *recent = g_key_file_get_string(kf, *g, "recent_models", NULL);
-            if (!url || !*url) {
+            bool is_gladius = kind && g_ascii_strcasecmp(kind, "gladius") == 0;
+            if (!is_gladius && (!url || !*url)) {
                 continue;
             }
-            ProviderConfig *p = config_upsert_provider(cfg, pid, name, url, key, model ? model : "");
-            load_recent_csv(p->recent_models, recent);
+            ProviderConfig *p = NULL;
+            if (is_gladius) {
+                g_autofree char *gbin = g_key_file_get_string(kf, *g, "gladius_bin", NULL);
+                g_autofree char *gacc = g_key_file_get_string(kf, *g, "gladius_account", NULL);
+                g_autoptr(GError) berr = NULL;
+                bool gauto = g_key_file_get_boolean(kf, *g, "gladius_auto_start", &berr);
+                if (berr) {
+                    gauto = (!url || !*url);
+                }
+                p = config_upsert_gladius(cfg, pid, name, url ? url : "", key ? key : "",
+                                          (model && *model) ? model : "frontier",
+                                          gbin ? gbin : "", gacc ? gacc : "", gauto);
+            } else {
+                p = config_upsert_provider(cfg, pid, name, url, key, model ? model : "");
+            }
+            if (p) {
+                g_autofree char *me = g_key_file_get_string(kf, *g, "model_explore", NULL);
+                g_autofree char *mw = g_key_file_get_string(kf, *g, "model_work", NULL);
+                g_autofree char *mr = g_key_file_get_string(kf, *g, "model_review", NULL);
+                g_autofree char *mt = g_key_file_get_string(kf, *g, "model_title", NULL);
+                if (me && *me && !(is_gladius && config_is_oneshot_prepared(me))) {
+                    g_free(p->model_explore);
+                    p->model_explore = g_strstrip(g_strdup(me));
+                }
+                if (mw && *mw && !(is_gladius && config_is_oneshot_prepared(mw))) {
+                    g_free(p->model_work);
+                    p->model_work = g_strstrip(g_strdup(mw));
+                }
+                if (mr && *mr && !(is_gladius && config_is_oneshot_prepared(mr))) {
+                    g_free(p->model_review);
+                    p->model_review = g_strstrip(g_strdup(mr));
+                }
+                if (mt && *mt && !(is_gladius && config_is_oneshot_prepared(mt))) {
+                    g_free(p->model_title);
+                    p->model_title = g_strstrip(g_strdup(mt));
+                }
+                load_recent_csv(p->recent_models, recent);
+            }
         }
 
         // 2. Active provider from [general] or legacy [provider].
@@ -412,9 +531,42 @@ ColoConfig *config_load(void) {
     if (env_model && *env_model && !*cfg->model) {
         config_set_model(cfg, env_model);
     }
+    const char *env_me = g_getenv("COLOSSEUM_MODEL_EXPLORE");
+    if (env_me && *env_me && (!cfg->model_explore || !*cfg->model_explore)) {
+        config_set_slot_model(cfg, MODEL_SLOT_EXPLORE, env_me, NULL);
+    }
+    const char *env_mw = g_getenv("COLOSSEUM_MODEL_WORK");
+    if (env_mw && *env_mw && (!cfg->model_work || !*cfg->model_work)) {
+        config_set_slot_model(cfg, MODEL_SLOT_WORK, env_mw, NULL);
+    }
+    const char *env_mr = g_getenv("COLOSSEUM_MODEL_REVIEW");
+    if (env_mr && *env_mr && (!cfg->model_review || !*cfg->model_review)) {
+        config_set_slot_model(cfg, MODEL_SLOT_REVIEW, env_mr, NULL);
+    }
+    const char *env_mt = g_getenv("COLOSSEUM_MODEL_TITLE");
+    if (env_mt && *env_mt && (!cfg->model_title || !*cfg->model_title)) {
+        config_set_slot_model(cfg, MODEL_SLOT_TITLE, env_mt, NULL);
+    }
     const char *env_effort = g_getenv("COLOSSEUM_EFFORT");
     if (env_effort && *env_effort) {
         config_set_effort(cfg, env_effort);
+    }
+    if (!cfg->gladius_bin || !*cfg->gladius_bin) {
+        const char *env_gbin = g_getenv("COLOSSEUM_GLADIUS_BIN");
+        if (!env_gbin || !*env_gbin) {
+            env_gbin = g_getenv("GLADIUS_BIN");
+        }
+        if (env_gbin && *env_gbin) {
+            g_free(cfg->gladius_bin);
+            cfg->gladius_bin = g_strdup(env_gbin);
+        }
+    }
+    if (!cfg->gladius_account || !*cfg->gladius_account) {
+        const char *env_gacc = g_getenv("COLOSSEUM_GLADIUS_ACCOUNT");
+        if (env_gacc && *env_gacc) {
+            g_free(cfg->gladius_account);
+            cfg->gladius_account = g_strdup(env_gacc);
+        }
     }
 
     return cfg;
@@ -444,9 +596,33 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         ProviderConfig *p = cfg->providers->pdata[i];
         g_autofree char *grp = g_strdup_printf("provider.%s", p->id);
         g_key_file_set_string(kf, grp, "name", p->name ? p->name : p->id);
+        if (p->kind && *p->kind && !g_str_equal(p->kind, "openai")) {
+            g_key_file_set_string(kf, grp, "kind", p->kind);
+        }
         g_key_file_set_string(kf, grp, "base_url", p->base_url ? p->base_url : "");
         g_key_file_set_string(kf, grp, "api_key", p->api_key ? p->api_key : "");
         g_key_file_set_string(kf, grp, "model", p->model ? p->model : "");
+        if (p->model_explore && *p->model_explore) {
+            g_key_file_set_string(kf, grp, "model_explore", p->model_explore);
+        }
+        if (p->model_work && *p->model_work) {
+            g_key_file_set_string(kf, grp, "model_work", p->model_work);
+        }
+        if (p->model_review && *p->model_review) {
+            g_key_file_set_string(kf, grp, "model_review", p->model_review);
+        }
+        if (p->model_title && *p->model_title) {
+            g_key_file_set_string(kf, grp, "model_title", p->model_title);
+        }
+        if (p->kind && g_str_equal(p->kind, "gladius")) {
+            g_key_file_set_boolean(kf, grp, "gladius_auto_start", p->gladius_auto_start);
+            if (p->gladius_bin && *p->gladius_bin) {
+                g_key_file_set_string(kf, grp, "gladius_bin", p->gladius_bin);
+            }
+            if (p->gladius_account && *p->gladius_account) {
+                g_key_file_set_string(kf, grp, "gladius_account", p->gladius_account);
+            }
+        }
         if (p->recent_models && p->recent_models->len > 0) {
             g_autoptr(GString) csv = g_string_new(NULL);
             for (guint j = 0; j < p->recent_models->len; j++) {
@@ -493,9 +669,16 @@ void config_free(ColoConfig *cfg) {
     if (!cfg) {
         return;
     }
+    g_free(cfg->provider_kind);
     g_free(cfg->base_url);
     g_free(cfg->api_key);
     g_free(cfg->model);
+    g_free(cfg->model_explore);
+    g_free(cfg->model_work);
+    g_free(cfg->model_review);
+    g_free(cfg->model_title);
+    g_free(cfg->gladius_bin);
+    g_free(cfg->gladius_account);
     g_free(cfg->effort);
     g_free(cfg->active_provider);
     if (cfg->recent_models) {
@@ -541,20 +724,206 @@ void config_set_api_key(ColoConfig *cfg, const char *key) {
 }
 
 void config_set_model(ColoConfig *cfg, const char *model) {
-    g_free(cfg->model);
-    cfg->model = g_strdup(model ? model : "");
-    g_strstrip(cfg->model);
-    if (*cfg->model) {
-        add_recent_to(cfg->recent_models, cfg->model);
+    config_set_slot_model(cfg, MODEL_SLOT_MAIN, model, NULL);
+}
+
+const char *config_slot_name(ModelSlot slot) {
+    switch (slot) {
+    case MODEL_SLOT_MAIN:
+        return "main";
+    case MODEL_SLOT_EXPLORE:
+        return "explore";
+    case MODEL_SLOT_WORK:
+        return "work";
+    case MODEL_SLOT_REVIEW:
+        return "review";
+    case MODEL_SLOT_TITLE:
+        return "title";
+    default:
+        return "main";
     }
-    ProviderConfig *p = config_active_provider(cfg);
-    if (p) {
-        g_free(p->model);
-        p->model = g_strdup(cfg->model);
-        if (*cfg->model) {
-            add_recent_to(p->recent_models, cfg->model);
+}
+
+bool config_parse_model_slot(const char *name, ModelSlot *out) {
+    if (!name || !*name) {
+        return false;
+    }
+    if (g_ascii_strcasecmp(name, "main") == 0 || g_ascii_strcasecmp(name, "default") == 0) {
+        if (out) {
+            *out = MODEL_SLOT_MAIN;
+        }
+        return true;
+    }
+    if (g_ascii_strcasecmp(name, "explore") == 0) {
+        if (out) {
+            *out = MODEL_SLOT_EXPLORE;
+        }
+        return true;
+    }
+    if (g_ascii_strcasecmp(name, "work") == 0 || g_ascii_strcasecmp(name, "worker") == 0) {
+        if (out) {
+            *out = MODEL_SLOT_WORK;
+        }
+        return true;
+    }
+    if (g_ascii_strcasecmp(name, "review") == 0 || g_ascii_strcasecmp(name, "critic") == 0) {
+        if (out) {
+            *out = MODEL_SLOT_REVIEW;
+        }
+        return true;
+    }
+    if (g_ascii_strcasecmp(name, "title") == 0 || g_ascii_strcasecmp(name, "titles") == 0) {
+        if (out) {
+            *out = MODEL_SLOT_TITLE;
+        }
+        return true;
+    }
+    return false;
+}
+
+const char *config_get_slot_model(const ColoConfig *cfg, ModelSlot slot) {
+    if (!cfg) {
+        return "";
+    }
+    switch (slot) {
+    case MODEL_SLOT_MAIN:
+        return cfg->model ? cfg->model : "";
+    case MODEL_SLOT_EXPLORE:
+        return cfg->model_explore ? cfg->model_explore : "";
+    case MODEL_SLOT_WORK:
+        return cfg->model_work ? cfg->model_work : "";
+    case MODEL_SLOT_REVIEW:
+        return cfg->model_review ? cfg->model_review : "";
+    case MODEL_SLOT_TITLE:
+        return cfg->model_title ? cfg->model_title : "";
+    default:
+        return "";
+    }
+}
+
+bool config_is_oneshot_prepared(const char *model) {
+    if (!model) {
+        return false;
+    }
+    while (*model == ' ' || *model == '\t') {
+        model++;
+    }
+    return g_ascii_strncasecmp(model, "prepared:", 9) == 0;
+}
+
+static bool is_gladius_battle_or_frontier_spec(const char *model) {
+    if (!model || !*model) {
+        return false;
+    }
+    return config_is_oneshot_prepared(model) || g_ascii_strcasecmp(model, "frontier") == 0 ||
+           g_ascii_strcasecmp(model, "battle") == 0 ||
+           g_ascii_strncasecmp(model, "battle:", 7) == 0;
+}
+
+bool config_set_slot_model(ColoConfig *cfg, ModelSlot slot, const char *model, char **err_out) {
+    if (err_out) {
+        *err_out = NULL;
+    }
+    if (!cfg) {
+        return false;
+    }
+    g_autofree char *clean = g_strstrip(g_strdup(model ? model : ""));
+    if (slot != MODEL_SLOT_MAIN &&
+        (g_ascii_strcasecmp(clean, "inherit") == 0 || g_ascii_strcasecmp(clean, "default") == 0 ||
+         g_ascii_strcasecmp(clean, "clear") == 0 || g_ascii_strcasecmp(clean, "none") == 0 ||
+         g_str_equal(clean, "-"))) {
+        clean[0] = '\0';
+    }
+    // One-shot prepared chats belong to a single Arena session and can NEVER be saved as
+    // reusable subagent or title model defaults.
+    if (slot != MODEL_SLOT_MAIN && config_is_gladius(cfg) && *clean) {
+        if (config_is_oneshot_prepared(clean)) {
+            if (err_out) {
+                *err_out = g_strdup(
+                    "Prepared chats are single-session only and cannot be reused for subagents or "
+                    "titles. Choose 'frontier', 'battle:a', or a direct model instead.");
+            }
+            return false;
+        }
+        if (slot == MODEL_SLOT_TITLE && is_gladius_battle_or_frontier_spec(clean)) {
+            if (err_out) {
+                *err_out = g_strdup(
+                    "Session titles require a direct model (e.g. 'max' or a fast direct model), "
+                    "not 'frontier' or 'battle:*'.");
+            }
+            return false;
         }
     }
+
+    char **cfg_field = NULL;
+    switch (slot) {
+    case MODEL_SLOT_MAIN:
+        cfg_field = &cfg->model;
+        break;
+    case MODEL_SLOT_EXPLORE:
+        cfg_field = &cfg->model_explore;
+        break;
+    case MODEL_SLOT_WORK:
+        cfg_field = &cfg->model_work;
+        break;
+    case MODEL_SLOT_REVIEW:
+        cfg_field = &cfg->model_review;
+        break;
+    case MODEL_SLOT_TITLE:
+        cfg_field = &cfg->model_title;
+        break;
+    default:
+        return false;
+    }
+    g_free(*cfg_field);
+    *cfg_field = g_strdup(clean);
+    if (*clean && !config_is_oneshot_prepared(clean)) {
+        add_recent_to(cfg->recent_models, clean);
+    }
+
+    ProviderConfig *p = config_active_provider(cfg);
+    if (p) {
+        char **p_field = NULL;
+        switch (slot) {
+        case MODEL_SLOT_MAIN:
+            p_field = &p->model;
+            break;
+        case MODEL_SLOT_EXPLORE:
+            p_field = &p->model_explore;
+            break;
+        case MODEL_SLOT_WORK:
+            p_field = &p->model_work;
+            break;
+        case MODEL_SLOT_REVIEW:
+            p_field = &p->model_review;
+            break;
+        case MODEL_SLOT_TITLE:
+            p_field = &p->model_title;
+            break;
+        default:
+            break;
+        }
+        if (p_field) {
+            g_free(*p_field);
+            *p_field = g_strdup(clean);
+        }
+        if (*clean && !config_is_oneshot_prepared(clean)) {
+            add_recent_to(p->recent_models, clean);
+        }
+    }
+    return true;
+}
+
+bool config_consume_oneshot_prepared(ColoConfig *cfg, const char *claimed_session_id) {
+    if (!cfg || !config_is_gladius(cfg) || !config_is_oneshot_prepared(cfg->model)) {
+        return false;
+    }
+    if (claimed_session_id && *claimed_session_id &&
+        !strstr(cfg->model, claimed_session_id)) {
+        return false;
+    }
+    config_set_slot_model(cfg, MODEL_SLOT_MAIN, "frontier", NULL);
+    return true;
 }
 
 bool config_set_effort(ColoConfig *cfg, const char *effort) {
@@ -577,8 +946,44 @@ bool config_set_effort(ColoConfig *cfg, const char *effort) {
     return false;
 }
 
+void config_set_gladius_bin(ColoConfig *cfg, const char *bin) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->gladius_bin);
+    cfg->gladius_bin = g_strstrip(g_strdup(bin ? bin : ""));
+    ProviderConfig *p = config_active_provider(cfg);
+    if (p) {
+        g_free(p->gladius_bin);
+        p->gladius_bin = g_strdup(cfg->gladius_bin);
+    }
+}
+
+void config_set_gladius_account(ColoConfig *cfg, const char *account) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->gladius_account);
+    cfg->gladius_account = g_strstrip(g_strdup(account ? account : ""));
+    ProviderConfig *p = config_active_provider(cfg);
+    if (p) {
+        g_free(p->gladius_account);
+        p->gladius_account = g_strdup(cfg->gladius_account);
+    }
+}
+
+bool config_is_gladius(const ColoConfig *cfg) {
+    return cfg && cfg->provider_kind && g_str_equal(cfg->provider_kind, "gladius");
+}
+
 bool config_is_connected(const ColoConfig *cfg) {
-    return cfg && cfg->base_url && *cfg->base_url && cfg->model && *cfg->model;
+    if (!cfg) {
+        return false;
+    }
+    if (config_is_gladius(cfg)) {
+        return cfg->gladius_auto_start || (cfg->base_url && *cfg->base_url);
+    }
+    return cfg->base_url && *cfg->base_url && cfg->model && *cfg->model;
 }
 
 char *config_chat_url(const ColoConfig *cfg) {

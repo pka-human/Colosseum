@@ -20,6 +20,7 @@ add_library(arena_core
   src/workspace.c
   src/snapshot.c
   src/tools.c
+  src/gladius.c
   src/llm.c
   src/session.c
   src/agent.c)

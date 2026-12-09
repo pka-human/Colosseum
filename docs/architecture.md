@@ -18,7 +18,8 @@ src/
   tools.{h,c}      Tool executor (&read cache, &write, &edit, &patch, &find, &grep, &mv, &rm, &bash,
                    &bg*, &timer, &wait, &web, &fetch, &look, &digest, &skill)
   llm.{h,c}        OpenAI-compatible SSE streaming client (libcurl + json-glib) & /v1/models fetcher
-  agent.{h,c}      Multi-step agent loop, KV-cache epochs, &ask pause/resume, compaction, subagents & critique
+  gladius.{h,c}    Gladius native Arena.ai REST+SSE client, managed `gladius serve` lifecycle, prepared/account APIs
+  agent.{h,c}      Multi-step agent loop, KV-cache epochs, &ask pause/resume, compaction, subagents & critique, Gladius stateful session & 1-step undo sync
   session.c        SQLite journal (WAL), turn timing, activity pairing, undo metadata, Markdown export
   arena.h          Shared core types and interfaces
 
@@ -49,6 +50,7 @@ tests/
 - **Copy-on-write `/undo`:** Before mutating any workspace file, only that exact file's pre-image (or creation marker) is recorded into `.colosseum/undo/`. No full-tree Git scans, sub-millisecond dispatch latency even in multi-gigabyte directories.
 - **Workspace policy:** Relative, absolute, and `~/` paths are supported; `.git`, `.env`, `.env.*`, and internal `.colosseum/` paths (other than `.colosseum/tmp/` and `.colosseum/sketchpad/`) are blocked from writes.
 - **Zero-leak terminal images:** Expanded `&look` previews decode, downscale immediately, destroy the full-resolution OpenTUI image handle, cap live thumbnails at 4, and run `image_cache_prune()` every frame so any collapsed, offscreen, or modal-covered image is destroyed immediately.
+- **Gladius native stateful backend (`src/gladius.c`):** Auto-discovers `gladius` and spawns a managed `gladius serve --port 0 --token <ephemeral>` using unlinked temp stdio files (zero broken-pipe `SIGPIPE`), streaming typed SSE frames (`status`, `session`, `reasoning`, `text`, `metadata`, `reset`, `done`, `error`) with keepalive-aware silence timeouts. Forces `&thoughts` (`THOUGHTS_REQUIRED`) so chain-of-thought persists across stateful Arena turns and feeds `/compact`, rolls one-shot `prepared:<uuid>:<ch>` defaults back to `frontier` once claimed, syncs 1-step Arena `/undo` (with pinned frontier protection + `/undo force` `§undo` notice), defers auto-titling post-Turn-1 on the already-warm browser (`model_title` or `max` with `autoDelete`), and supports per-role subagent model routing (`explore`, `work`, `review`) with remote cleanup on `&subfree`.
 
 ---
 

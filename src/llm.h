@@ -48,17 +48,51 @@ typedef struct {
     bool cancelled;
     char *error;
     char *raw_error;
+    // Gladius native session metadata (populated when using Gladius backend).
+    char *gladius_session_id;
+    char *gladius_account_id;
+    char *gladius_mode;
+    char *gladius_model_label;
+    char *gladius_channel;
+    char *gladius_routed_org;
+    char *gladius_fallback;
+    char *gladius_error_code;
+    bool gladius_prepared;
+    double gladius_zebench_score; // <0 when not applicable
+    double gladius_quota_pct;     // <0 when unknown
 } LlmResponse;
+
+typedef enum {
+    LLM_MODEL_STANDARD = 0,
+    LLM_MODEL_PREPARED,
+    LLM_MODEL_FRONTIER,
+    LLM_MODEL_BATTLE,
+    LLM_MODEL_DIRECT
+} LlmModelKind;
 
 typedef struct {
     char *id;
     char *label;
     char *owned_by;
+    LlmModelKind kind;
+    char *provider_name;
+    char *model_name;
+    char *session_id;
+    char *account_id;
+    char *channel;
+    char *capabilities;
+    char *sibling_summary;
+    double zebench_score; // <0 when not applicable
+    bool benchmark_kept;
+    bool used;
+    bool is_free;
 } LlmModelInfo;
 
 typedef struct {
     void (*on_reasoning)(const char *delta, size_t len, void *userdata);
     void (*on_content)(const char *delta, size_t len, void *userdata);
+    void (*on_status)(const char *status, void *userdata);
+    void (*on_reset)(const char *reason, void *userdata);
     void (*on_retry)(int attempt, int max_attempts, int delay_ms, const char *reason,
                      void *userdata);
     bool (*should_cancel)(void *userdata);

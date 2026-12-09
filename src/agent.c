@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "gladius.h"
 #include "snapshot.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -31,6 +32,8 @@ typedef struct SubAgent {
     char *report_status;
     char *report_path;
     char *report_body;
+    char *gladius_session_id;
+    bool gladius_prepared;
     gint64 started_us;
     gint64 finished_us;
     gint64 last_active_us;
@@ -47,20 +50,80 @@ static void timer_free(gpointer data) {
     g_free(t);
 }
 
-static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *model_override) {
+static bool is_gladius_frontier_spec(const char *model) {
+    if (!model || !*model) {
+        return false;
+    }
+    return g_ascii_strncasecmp(model, "prepared:", 9) == 0 ||
+           g_ascii_strcasecmp(model, "frontier") == 0 ||
+           g_ascii_strcasecmp(model, "battle") == 0 ||
+           g_ascii_strncasecmp(model, "battle:", 7) == 0;
+}
+
+static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
+                                        const char *model_override) {
     ColoConfig *c = g_new0(ColoConfig, 1);
+    c->provider_kind = g_strdup(src && src->provider_kind ? src->provider_kind : "openai");
     c->base_url = g_strdup(src && src->base_url ? src->base_url : "");
     c->api_key = g_strdup(src && src->api_key ? src->api_key : "");
-    const char *m = (model_override && *model_override && !g_str_equal(model_override, "main") &&
-                     !g_str_equal(model_override, "fast"))
-                        ? model_override
-                        : (src && src->model ? src->model : "");
-    c->model = g_strdup(m);
+    c->gladius_bin = g_strdup(src && src->gladius_bin ? src->gladius_bin : "");
+    c->gladius_account = g_strdup(src && src->gladius_account ? src->gladius_account : "");
+    c->gladius_auto_start = src ? src->gladius_auto_start : false;
+
+    ModelSlot role_slot = MODEL_SLOT_WORK;
+    if (role && g_str_equal(role, "explore")) {
+        role_slot = MODEL_SLOT_EXPLORE;
+    } else if (role && g_str_equal(role, "review")) {
+        role_slot = MODEL_SLOT_REVIEW;
+    }
+    const char *role_model = src ? config_get_slot_model(src, role_slot) : "";
+    const char *explore_model = src ? config_get_slot_model(src, MODEL_SLOT_EXPLORE) : "";
+    const char *main_model = (src && src->model) ? src->model : "";
+
+    const char *m = NULL;
+    bool explicit_real = model_override && *model_override &&
+                         !g_str_equal(model_override, "main") &&
+                         !g_str_equal(model_override, "fast");
+    if (explicit_real) {
+        m = model_override;
+    } else if (model_override && g_str_equal(model_override, "fast")) {
+        if (*explore_model) {
+            m = explore_model;
+        } else if (config_is_gladius(c)) {
+            m = "max";
+        } else {
+            m = main_model;
+        }
+    } else if (model_override && g_str_equal(model_override, "main")) {
+        m = main_model;
+        // Inheriting main on Gladius never reuses a one-shot prepared chat or silently burns
+        // extra frontier slots unless the role explicitly opted into frontier/battle.
+        if (config_is_gladius(c) && is_gladius_frontier_spec(m)) {
+            m = "max";
+        }
+    } else if (*role_model) {
+        // Explicit per-role configuration (works for BOTH OpenAI providers and Gladius!).
+        m = role_model;
+    } else {
+        m = main_model;
+        if (config_is_gladius(c) && is_gladius_frontier_spec(m)) {
+            m = "max";
+        }
+    }
+    // Never reuse a one-shot prepared:<uuid>:<ch> in a subagent config.
+    if (config_is_gladius(c) && config_is_oneshot_prepared(m)) {
+        m = "frontier";
+    }
+    c->model = g_strdup(m ? m : "");
+    c->model_explore = g_strdup("");
+    c->model_work = g_strdup("");
+    c->model_review = g_strdup("");
+    c->model_title = g_strdup("");
     c->effort = g_strdup(src && src->effort ? src->effort : "low");
     c->max_tokens = src && src->max_tokens > 0 ? src->max_tokens : 32768;
     c->context_window = src && src->context_window > 0 ? src->context_window : 128000;
     c->show_thoughts = false;
-    c->thoughts_protocol = src ? src->thoughts_protocol : false;
+    c->thoughts_protocol = (src && src->thoughts_protocol) || config_is_gladius(c);
     c->use_primer = src ? src->use_primer : true;
     c->auto_title = false;
     c->recent_models = g_ptr_array_new_with_free_func(g_free);
@@ -90,6 +153,12 @@ static void subagent_free(gpointer data) {
         return;
     }
     subagent_stop_and_join(sub);
+    if (sub->gladius_session_id && config_is_gladius(sub->cfg)) {
+        // Delete temporary direct/battle subagent chats remotely; keep used prepared chats
+        // untouched remotely (already marked used in Gladius PreparedStore).
+        gladius_session_delete(sub->cfg, sub->gladius_session_id, !sub->gladius_prepared, NULL);
+    }
+    g_free(sub->gladius_session_id);
     tool_context_free(sub->tools);
     profile_free(sub->profile);
     config_free(sub->cfg);
@@ -180,7 +249,10 @@ static void archive_subagent_locked(Agent *a, SubAgentSnapshot *snap) {
 
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     ProtocolProfile *p = profile_new_default();
-    if (cfg && cfg->thoughts_protocol) {
+    // Arena.ai is a stateful chat protocol where hidden reasoning frames may not be
+    // carried between turns; enabling protocol &thoughts keeps reasoning visible
+    // across turns and populates §handover section H for /compact.
+    if (cfg && (cfg->thoughts_protocol || config_is_gladius(cfg))) {
         profile_set_thoughts(p, THOUGHTS_REQUIRED);
     } else {
         profile_set_thoughts(p, THOUGHTS_OFF);
@@ -451,6 +523,8 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->recent_actions = g_ptr_array_new_with_free_func(g_free);
     a->recent_thoughts = g_ptr_array_new_with_free_func(g_free);
     a->stats.epoch = 1;
+    a->gladius_zebench_score = -1.0;
+    a->gladius_quota_pct = -1.0;
     a->cache_key = make_cache_key(session, a->stats.epoch);
     init_epoch_prefix(a);
     return a;
@@ -512,7 +586,161 @@ void agent_free(Agent *a) {
     g_free(a->cache_key);
     g_free(a->last_handover);
     g_free(a->last_error);
+    agent_clear_gladius_session(a);
     g_free(a);
+}
+
+void agent_clear_gladius_session(Agent *a) {
+    if (!a) {
+        return;
+    }
+    g_clear_pointer(&a->gladius_session_id, g_free);
+    g_clear_pointer(&a->gladius_account_id, g_free);
+    g_clear_pointer(&a->gladius_mode, g_free);
+    g_clear_pointer(&a->gladius_model_label, g_free);
+    g_clear_pointer(&a->gladius_channel, g_free);
+    g_clear_pointer(&a->gladius_routed_org, g_free);
+    g_clear_pointer(&a->gladius_pending_notice, g_free);
+    a->gladius_prepared = false;
+    a->gladius_zebench_score = -1.0;
+    a->gladius_quota_pct = -1.0;
+    a->gladius_last_turn_steps = 0;
+    a->gladius_undone_once = false;
+}
+
+static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
+    if (!a || !resp) {
+        return;
+    }
+    if (resp->gladius_session_id && *resp->gladius_session_id) {
+        g_free(a->gladius_session_id);
+        a->gladius_session_id = g_strdup(resp->gladius_session_id);
+    }
+    if (resp->gladius_account_id && *resp->gladius_account_id) {
+        g_free(a->gladius_account_id);
+        a->gladius_account_id = g_strdup(resp->gladius_account_id);
+    }
+    if (resp->gladius_mode && *resp->gladius_mode) {
+        g_free(a->gladius_mode);
+        a->gladius_mode = g_strdup(resp->gladius_mode);
+    }
+    if (resp->gladius_model_label && *resp->gladius_model_label) {
+        g_free(a->gladius_model_label);
+        a->gladius_model_label = g_strdup(resp->gladius_model_label);
+    }
+    if (resp->gladius_channel && *resp->gladius_channel) {
+        g_free(a->gladius_channel);
+        a->gladius_channel = g_strdup(resp->gladius_channel);
+    }
+    if (resp->gladius_routed_org && *resp->gladius_routed_org) {
+        g_free(a->gladius_routed_org);
+        a->gladius_routed_org = g_strdup(resp->gladius_routed_org);
+    }
+    if (resp->gladius_prepared) {
+        a->gladius_prepared = true;
+    }
+    if (resp->gladius_zebench_score >= 0.0) {
+        a->gladius_zebench_score = resp->gladius_zebench_score;
+    }
+    if (resp->gladius_quota_pct >= 0.0) {
+        a->gladius_quota_pct = resp->gladius_quota_pct;
+    }
+    // Prepared chats are strictly single-session: once claimed, roll the configured default
+    // from one-shot `prepared:<uuid>:<ch>` back to `frontier` while keeping this live session
+    // pinned to `a->gladius_session_id`.
+    if (a->gladius_session_id && config_consume_oneshot_prepared(a->config, a->gladius_session_id)) {
+        a->gladius_config_dirty = true;
+    }
+}
+
+bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out) {
+    if (msg_out) {
+        *msg_out = NULL;
+    }
+    if (!a || !config_is_gladius(a->config) || !a->gladius_session_id ||
+        !*a->gladius_session_id) {
+        return true;
+    }
+    bool is_battle = a->gladius_prepared ||
+                     (a->gladius_mode && (g_str_equal(a->gladius_mode, "battle") ||
+                                          g_str_equal(a->gladius_mode, "prepared") ||
+                                          g_str_equal(a->gladius_mode, "frontier")));
+
+    // Case A: Exact 1-step turn and not yet undone on Arena — perform native remote undo.
+    if (a->gladius_last_turn_steps == 1 && !a->gladius_undone_once) {
+        g_autofree char *ecode = NULL;
+        g_autofree char *err = NULL;
+        if (gladius_session_undo(a->config, a->gladius_session_id, &ecode, &err)) {
+            a->gladius_undone_once = true;
+            a->gladius_last_turn_steps = 0;
+            if (msg_out) {
+                *msg_out = g_strdup("Arena.ai 1-message undo synced.");
+            }
+            return true;
+        }
+        bool is_limit = ecode && g_str_equal(ecode, "undo_limit");
+        if (!is_limit && !force) {
+            if (msg_out) {
+                *msg_out = g_strdup_printf(
+                    "Arena.ai remote undo failed (%s). Run '/undo force' to restore files locally.",
+                    err ? err : "unknown error");
+            }
+            return false;
+        }
+    }
+
+    // Case B: Direct model (>1 step or repeat undo) — reset Arena session cleanly;
+    // next prompt opens a fresh Arena chat on the same direct model with rolled-back history.
+    if (!is_battle) {
+        const char *m = (a->config->model && *a->config->model) ? a->config->model : "direct";
+        agent_clear_gladius_session(a);
+        if (msg_out) {
+            *msg_out = g_strdup_printf(
+                "Arena.ai only supports 1-message undo; rolled back locally and will resume "
+                "cleanly in a new Arena chat (%s) on your next prompt.",
+                m);
+        }
+        return true;
+    }
+
+    // Case C: Pinned frontier/battle session (>1 step or repeat undo) — protect the frontier model!
+    if (!force) {
+        g_autofree char *short_sid = g_strndup(a->gladius_session_id, 8);
+        if (msg_out) {
+            if (a->gladius_undone_once) {
+                *msg_out = g_strdup_printf(
+                    "Arena.ai only allows undoing 1 message (remote undo was already used on "
+                    "pinned frontier session %s). Run '/undo force' to restore files locally and "
+                    "keep this frontier model (§undo notice sent next turn), or '/new' for a fresh "
+                    "chat.",
+                    short_sid);
+            } else {
+                *msg_out = g_strdup_printf(
+                    "Arena.ai only allows undoing 1 message, but the last turn used %d steps on "
+                    "pinned frontier session %s. Run '/undo force' to restore files locally and "
+                    "keep this frontier model (§undo notice sent next turn), or '/new' for a fresh "
+                    "chat.",
+                    a->gladius_last_turn_steps, short_sid);
+            }
+        }
+        return false;
+    }
+
+    // Case D: Explicit `/undo force` — keep pinned frontier session and notify model on next turn.
+    a->gladius_undone_once = true;
+    a->gladius_last_turn_steps = 0;
+    g_free(a->gladius_pending_notice);
+    a->gladius_pending_notice = g_strdup(
+        "§undo\n"
+        "The user rolled back the previous turn and restored workspace files locally. "
+        "Treat the previous turn's file edits and claims as reverted; re-read any file "
+        "before editing.\n");
+    if (msg_out) {
+        *msg_out = g_strdup(
+            "Restored locally while keeping pinned frontier session (§undo notice will be sent "
+            "with your next prompt).");
+    }
+    return true;
 }
 
 void agent_reset(Agent *a) {
@@ -541,6 +769,7 @@ void agent_reset(Agent *a) {
     a->review_plateau_streak = 0;
     a->stats = (AgentStats){.epoch = 1};
     a->epoch_started = false;
+    agent_clear_gladius_session(a);
     g_free(a->cache_key);
     a->cache_key = make_cache_key(a->session, a->stats.epoch);
     g_clear_pointer(&a->last_error, g_free);
@@ -551,7 +780,33 @@ void agent_rebuild_from_session(Agent *a) {
     if (!a || !a->session) {
         return;
     }
+    // Preserve live Gladius/Arena session state across local SQLite rebuilds
+    // (e.g. after a synced 1-turn Arena undo or `/undo force` on a pinned frontier).
+    g_autofree char *keep_sid = g_steal_pointer(&a->gladius_session_id);
+    g_autofree char *keep_acc = g_steal_pointer(&a->gladius_account_id);
+    g_autofree char *keep_mode = g_steal_pointer(&a->gladius_mode);
+    g_autofree char *keep_label = g_steal_pointer(&a->gladius_model_label);
+    g_autofree char *keep_ch = g_steal_pointer(&a->gladius_channel);
+    g_autofree char *keep_org = g_steal_pointer(&a->gladius_routed_org);
+    g_autofree char *keep_notice = g_steal_pointer(&a->gladius_pending_notice);
+    bool keep_prep = a->gladius_prepared;
+    double keep_score = a->gladius_zebench_score;
+    double keep_quota = a->gladius_quota_pct;
+    bool keep_undone = a->gladius_undone_once;
+
     agent_reset(a);
+
+    a->gladius_session_id = g_steal_pointer(&keep_sid);
+    a->gladius_account_id = g_steal_pointer(&keep_acc);
+    a->gladius_mode = g_steal_pointer(&keep_mode);
+    a->gladius_model_label = g_steal_pointer(&keep_label);
+    a->gladius_channel = g_steal_pointer(&keep_ch);
+    a->gladius_routed_org = g_steal_pointer(&keep_org);
+    a->gladius_pending_notice = g_steal_pointer(&keep_notice);
+    a->gladius_prepared = keep_prep;
+    a->gladius_zebench_score = keep_score;
+    a->gladius_quota_pct = keep_quota;
+    a->gladius_undone_once = keep_undone;
     g_autoptr(GPtrArray) evs = session_events(a->session, 200);
     bool have_any = false;
     for (guint i = 0; i < evs->len; i++) {
@@ -693,7 +948,9 @@ void agent_sync_profile(Agent *a) {
         return;
     }
     tool_context_set_llm(a->tools, a->config);
-    ThoughtsMode want = a->config->thoughts_protocol ? THOUGHTS_REQUIRED : THOUGHTS_OFF;
+    ThoughtsMode want = (a->config->thoughts_protocol || config_is_gladius(a->config))
+                            ? THOUGHTS_REQUIRED
+                            : THOUGHTS_OFF;
     if (a->profile->thoughts != want) {
         profile_set_thoughts(a->profile, want);
         if (!a->epoch_started) {
@@ -731,9 +988,36 @@ char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,
             "markdown, and no trailing punctuation."));
     g_ptr_array_add(msgs, llm_message_new("user", wrapped));
 
-    LlmCallbacks lcb = {
-        .should_cancel = title_should_cancel, .max_retries = 1, .userdata = (void *)cancel_flag};
-    LlmResponse *resp = llm_chat_stream(&tcfg, msgs, NULL, cancel_flag ? &lcb : NULL);
+    const char *title_model = config_get_slot_model(cfg, MODEL_SLOT_TITLE);
+    if (title_model && *title_model && !config_is_gladius(cfg)) {
+        tcfg.model = (char *)title_model;
+    }
+    LlmResponse *resp = NULL;
+    if (config_is_gladius(cfg)) {
+        const char *gmod = (title_model && *title_model && !is_gladius_frontier_spec(title_model))
+                               ? title_model
+                               : "max";
+        GladiusTurnOpts gopts = {
+            .model = gmod,
+            .account =
+                (cfg->gladius_account && *cfg->gladius_account) ? cfg->gladius_account : NULL,
+            .auto_delete = true,
+            .is_auxiliary = true,
+        };
+        LlmCallbacks gcb = {
+            .should_cancel = title_should_cancel,
+            .max_retries = -1,
+            .userdata = (void *)cancel_flag,
+        };
+        resp = gladius_turn_stream(&tcfg, msgs, &gopts, &gcb);
+    } else {
+        LlmCallbacks lcb = {
+            .should_cancel = title_should_cancel,
+            .max_retries = 1,
+            .userdata = (void *)cancel_flag,
+        };
+        resp = llm_chat_stream(&tcfg, msgs, NULL, cancel_flag ? &lcb : NULL);
+    }
     char *title = NULL;
     if (resp && !resp->error && resp->content && *resp->content) {
         g_autofree char *clean = g_strdup(resp->content);
@@ -1065,6 +1349,13 @@ static void sub_append_trace(SubAgent *sub, const char *fmt, ...) {
 
 static bool is_meta_command(const char *name);
 
+static void sub_on_status(const char *status, void *userdata) {
+    SubAgent *sub = userdata;
+    if (sub && status && *status) {
+        sub_set_live_status(sub, "%s", status);
+    }
+}
+
 static gpointer subagent_thread_fn(gpointer data) {
     SubAgent *sub = data;
     int noreport_nudges = 0, empty_report_nudges = 0, parse_errors = 0, empty_errors = 0;
@@ -1083,21 +1374,43 @@ static gpointer subagent_thread_fn(gpointer data) {
             return NULL;
         }
         sub_set_live_status(sub, "step %d · Thinking", step + 1);
-        // Drain inbox messages (Spec §7.4: delivered as §parent without interrupting active step).
+        // Drain inbox messages into ONE combined user message so stateful Gladius follow-ups
+        // deliver every queued §parent message (and OpenAI never gets consecutive user messages).
         g_mutex_lock(&sub->lock);
-        for (guint i = 0; i < sub->inbox->len; i++) {
-            const char *m = sub->inbox->pdata[i];
-            g_autofree char *esc = tools_escape_sigils(m);
-            g_autofree char *wrapped = g_strdup_printf("§parent\n%s", esc);
-            append_message_to(sub->history, "user", wrapped, NULL);
+        if (sub->inbox->len > 0) {
+            g_autoptr(GString) combined = g_string_new(NULL);
+            for (guint i = 0; i < sub->inbox->len; i++) {
+                const char *m = sub->inbox->pdata[i];
+                g_autofree char *esc = tools_escape_sigils(m);
+                g_string_append_printf(combined, "%s§parent\n%s", i ? "\n\n" : "", esc);
+            }
+            g_ptr_array_set_size(sub->inbox, 0);
+            append_message_to(sub->history, "user", combined->str, NULL);
         }
-        g_ptr_array_set_size(sub->inbox, 0);
         g_mutex_unlock(&sub->lock);
 
         prune_old_history_images(sub->history, 4);
         g_autofree char *ckey = g_strdup_printf("%s-sub-%s", sub->parent->cache_key, sub->name);
-        LlmCallbacks lcb = {.should_cancel = sub_should_cancel, .max_retries = 3, .userdata = sub};
-        LlmResponse *resp = llm_chat_stream(sub->cfg, sub->history, ckey, &lcb);
+        LlmCallbacks lcb = {.on_status = sub_on_status,
+                            .should_cancel = sub_should_cancel,
+                            .max_retries = 3,
+                            .userdata = sub};
+        LlmResponse *resp = NULL;
+        if (config_is_gladius(sub->cfg)) {
+            GladiusTurnOpts gopts = {
+                .arena_session_id = sub->gladius_session_id,
+                .model = sub->cfg->model,
+                .account = sub->cfg->gladius_account,
+            };
+            resp = gladius_turn_stream(sub->cfg, sub->history, &gopts, &lcb);
+            if (resp && resp->gladius_session_id && *resp->gladius_session_id &&
+                !sub->gladius_session_id) {
+                sub->gladius_session_id = g_strdup(resp->gladius_session_id);
+                sub->gladius_prepared = resp->gladius_prepared;
+            }
+        } else {
+            resp = llm_chat_stream(sub->cfg, sub->history, ckey, &lcb);
+        }
         if (!resp || resp->cancelled || sub_should_cancel(sub)) {
             llm_response_free(resp);
             g_mutex_lock(&sub->lock);
@@ -1114,6 +1427,12 @@ static gpointer subagent_thread_fn(gpointer data) {
                 sub->history->len > 6) {
                 overflow_retried = true;
                 llm_response_free(resp);
+                if (config_is_gladius(sub->cfg) && sub->gladius_session_id) {
+                    gladius_session_delete(sub->cfg, sub->gladius_session_id,
+                                           !sub->gladius_prepared, NULL);
+                    g_clear_pointer(&sub->gladius_session_id, g_free);
+                    sub->gladius_prepared = false;
+                }
                 // Keep system + initial task (0..1) and last 4 messages, dropping middle turns.
                 while (sub->history->len > 6) {
                     g_ptr_array_remove_index(sub->history, 2);
@@ -1335,6 +1654,11 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
         *kind = "err";
         return g_strdup("sub denied: fork is forbidden for role=review");
     }
+    if (config_is_gladius(a->config) && config_is_oneshot_prepared(model_alias)) {
+        *kind = "err";
+        return g_strdup("sub denied: prepared chats are single-session only; use model=frontier, "
+                        "battle:a, or a direct model");
+    }
     g_autofree char *brief = g_strstrip(g_strdup(body ? body : ""));
     if (!*brief) {
         *kind = "err";
@@ -1419,7 +1743,7 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     sub->started_us = g_get_monotonic_time();
     sub->brief = g_strdup(brief);
     sub->live_status = g_strdup("Starting");
-    sub->cfg = clone_config_for_sub(a->config, model_alias);
+    sub->cfg = clone_config_for_sub(a->config, role, model_alias);
     sub->profile = make_subagent_profile(a, role);
     sub->tools = tool_context_new(a->session->root, a->session->path);
     tool_context_share_hashes(sub->tools, a->tools->read_hashes, &a->hash_lock);
@@ -2043,6 +2367,38 @@ static void live_on_content(const char *delta, size_t len, void *userdata) {
             lp->say_buf->len ? g_strdup_printf("%s\n%s", lp->say_buf->str, lp->line_buf->str)
                              : g_strdup(lp->line_buf->str);
         lp->cb->on_say_stream(preview, lp->cb->userdata);
+    }
+}
+
+static void live_on_status(const char *status, void *userdata) {
+    LiveParse *lp = userdata;
+    if (lp->cb && lp->cb->on_status && status && *status && !lp->has_explicit_status) {
+        lp->cb->on_status(status, lp->cb->userdata);
+    }
+}
+
+static void live_on_reset(const char *reason, void *userdata) {
+    LiveParse *lp = userdata;
+    g_string_set_size(lp->line_buf, 0);
+    g_string_set_size(lp->say_buf, 0);
+    g_string_set_size(lp->reasoning_buf, 0);
+    lp->in_say = false;
+    lp->saw_reasoning = false;
+    lp->saw_content = false;
+    lp->has_explicit_status = false;
+    if (!lp->cb) {
+        return;
+    }
+    if (lp->cb->on_say_stream) {
+        lp->cb->on_say_stream("", lp->cb->userdata);
+    }
+    if (lp->cb->on_reasoning_stream) {
+        lp->cb->on_reasoning_stream("", lp->cb->userdata);
+    }
+    if (lp->cb->on_status) {
+        g_autofree char *st = g_strdup_printf("Gladius: %s (restarting reply)",
+                                              reason ? reason : "reset");
+        lp->cb->on_status(st, lp->cb->userdata);
     }
 }
 
@@ -2679,7 +3035,18 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         LlmCallbacks lcb = {.should_cancel = agent_should_cancel, .max_retries = 2, .userdata = a};
         int min_words = before_tokens >= 4000 ? 120 : 25;
 
-        LlmResponse *resp = llm_chat_stream(a->config, probe, a->cache_key, &lcb);
+        LlmResponse *resp = NULL;
+        if (config_is_gladius(a->config)) {
+            GladiusTurnOpts gopts = {
+                .arena_session_id = a->gladius_session_id,
+                .model = a->config->model,
+                .account = a->config->gladius_account,
+            };
+            resp = gladius_turn_stream(a->config, probe, &gopts, &lcb);
+            agent_record_gladius_meta(a, resp);
+        } else {
+            resp = llm_chat_stream(a->config, probe, a->cache_key, &lcb);
+        }
         if (!resp || resp->cancelled || g_atomic_int_get(&a->cancel)) {
             cancelled = true;
             llm_response_free(resp);
@@ -2704,7 +3071,18 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
                     missing ? "missing sections: " : "handover too brief",
                     missing ? missing : "", words, min_words);
                 append_message_to(probe, "user", fix, NULL);
-                LlmResponse *r2 = llm_chat_stream(a->config, probe, a->cache_key, &lcb);
+                LlmResponse *r2 = NULL;
+                if (config_is_gladius(a->config)) {
+                    GladiusTurnOpts gopts = {
+                        .arena_session_id = a->gladius_session_id,
+                        .model = a->config->model,
+                        .account = a->config->gladius_account,
+                    };
+                    r2 = gladius_turn_stream(a->config, probe, &gopts, &lcb);
+                    agent_record_gladius_meta(a, r2);
+                } else {
+                    r2 = llm_chat_stream(a->config, probe, a->cache_key, &lcb);
+                }
                 if (!r2 || r2->cancelled || g_atomic_int_get(&a->cancel)) {
                     cancelled = true;
                 } else if (!r2->error && r2->content && *r2->content) {
@@ -2796,6 +3174,17 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     a->stats.epoch++;
     a->stats.compactions++;
     a->epoch_started = true;
+    if (config_is_gladius(a->config)) {
+        // Start a fresh Arena chat for the new compacted epoch so Arena's
+        // server-side context window actually resets. If the previous model was a
+        // specific consumed `prepared:<id>:<ch>`, roll over to `frontier` so the
+        // new epoch claims the next best prepared chat (or fresh single-channel battle).
+        bool was_prepared = a->config->model && g_ascii_strncasecmp(a->config->model, "prepared:", 9) == 0;
+        agent_clear_gladius_session(a);
+        if (was_prepared) {
+            config_set_model(a->config, "frontier");
+        }
+    }
     tool_context_reset_epoch(a->tools);
     g_free(a->cache_key);
     a->cache_key = make_cache_key(a->session, a->stats.epoch);
@@ -3004,12 +3393,33 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         LlmCallbacks lcb = {
             .on_reasoning = live_on_reasoning,
             .on_content = live_on_content,
+            .on_status = live_on_status,
+            .on_reset = live_on_reset,
             .on_retry = live_on_retry,
             .should_cancel = live_should_cancel,
             .userdata = &lp,
         };
 
-        LlmResponse *resp = llm_chat_stream(a->config, a->history, a->cache_key, &lcb);
+        LlmResponse *resp = NULL;
+        if (config_is_gladius(a->config)) {
+            GladiusTurnOpts gopts = {
+                .arena_session_id = a->gladius_session_id,
+                .model = a->config->model,
+                .account = a->config->gladius_account,
+            };
+            resp = gladius_turn_stream(a->config, a->history, &gopts, &lcb);
+            if (resp && !resp->error && !resp->cancelled) {
+                agent_record_gladius_meta(a, resp);
+                a->gladius_last_turn_steps++;
+                a->gladius_undone_once = false;
+            } else if (resp && resp->gladius_session_id && *resp->gladius_session_id &&
+                       !a->gladius_session_id) {
+                // Record accepted session even if a late stream error happened.
+                agent_record_gladius_meta(a, resp);
+            }
+        } else {
+            resp = llm_chat_stream(a->config, a->history, a->cache_key, &lcb);
+        }
         g_string_free(lp.line_buf, true);
         g_string_free(lp.say_buf, true);
         g_string_free(lp.reasoning_buf, true);
@@ -3400,6 +3810,7 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
     // Reset per-user-turn critique round counters (Spec §7.8) and copy-on-write undo tracker.
     a->review_rounds = 0;
     a->review_plateau_streak = 0;
+    a->gladius_last_turn_steps = 0;
     g_mutex_lock(&a->undo_lock);
     a->current_user_turn = a->session->last_turn;
     a->undo_seq = 0;
@@ -3408,23 +3819,28 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
 
     if (!config_is_connected(a->config)) {
         g_free(a->last_error);
-        a->last_error = g_strdup("Not connected. Run /connect to configure your OpenAI endpoint.");
+        a->last_error = g_strdup(
+            "Not connected. Run /connect (OpenAI) or /gladius (Arena.ai via Gladius).");
         return AGENT_ERROR;
     }
 
     g_ptr_array_add(a->user_requests, g_strdup(user_text));
     g_autofree char *esc_user = tools_escape_sigils(user_text);
+    g_autofree char *pending_undo = g_steal_pointer(&a->gladius_pending_notice);
 
     if (!a->epoch_started) {
         a->epoch_started = true;
         g_autofree char *env = build_env_section(a);
         g_autofree char *ctx = build_ctx_section(a);
         g_autofree char *msg =
-            ctx ? g_strdup_printf("%s\n%s\n§user\n%s", env, ctx, esc_user)
-                : g_strdup_printf("%s\n§user\n%s", env, esc_user);
+            ctx ? g_strdup_printf("%s\n%s\n%s§user\n%s", env, ctx,
+                                  pending_undo ? pending_undo : "", esc_user)
+                : g_strdup_printf("%s\n%s§user\n%s", env, pending_undo ? pending_undo : "",
+                                  esc_user);
         append_message(a, "user", msg, NULL);
     } else {
-        g_autofree char *msg = g_strdup_printf("§user\n%s", esc_user);
+        g_autofree char *msg =
+            g_strdup_printf("%s§user\n%s", pending_undo ? pending_undo : "", esc_user);
         append_message(a, "user", msg, NULL);
     }
 

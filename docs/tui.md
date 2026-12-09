@@ -13,15 +13,18 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | Command | Description |
 | --- | --- |
 | `/providers [name]` | Open the provider manager (`Enter` use, `A` add, `E` edit, `M` models, `D`/`Del` delete) or switch directly by name. Alias: `/provider`. |
-| `/connect [url] [key] [model]` | Add a new OpenAI-compatible provider with quick presets (`Alt+1..5` / `Ctrl+1..5` for OpenAI, OpenRouter, TokenHarbor, DeepSeek, Ollama) or configure inline. |
-| `/model [id]` | Browse live `/v1/models` for the active provider with instant filtering (`Tab` switches provider, `PgUp`/`PgDn` scrolls list), or type any custom model ID. |
-| `/effort [off\|low\|medium\|high]` | Set reasoning effort depth. |
+| `/connect [url] [key] [model]` | Add an OpenAI-compatible provider or Gladius Arena.ai (`Alt+1..6` / `Ctrl+1..6` presets: OpenAI, OpenRouter, TokenHarbor, DeepSeek, Ollama, **6:Gladius**). |
+| `/gladius [subcmd]` | Open the Gladius Arena.ai dashboard (server status, active Arena session, accounts/quotas, prepared pool, live `/prepare` log), or run inline: `connect [url] [token]`, `accounts [refresh]`, `frontier`, `battle [a\|b]`, `account <id\|auto>`, `bin <path>`, `stop`. |
+| `/prepare [N] [--parallel P] [--no-undo] [--account ID]` | Launch a background `gladius prepare` job with live progress in the footer and `/gladius` dashboard (`/prepare cancel` to stop). |
+| `/prepared [all\|list\|prune\|remove <id> [keep]]` | Browse unused prepared frontier chats (sorted by ZeBench score), prune consumed entries, or remove a session. |
+| `/model [role] [id\|inherit]` | Open the model picker with clickable/`Alt+1..5` **role tabs** (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`) for **all** providers. On Gladius, shows curated prepared frontier chats (with ZeBench scores & siblings), `frontier`, `battle:a`/`b`, and direct models (`Ctrl+R` refresh, `Ctrl+P` prepare). One-shot `prepared:<uuid>:<ch>` chats are single-session (`Main` only) and auto-roll to `frontier` once claimed. |
+| `/effort [off\|low\|medium\|high]` | Set reasoning effort depth (OpenAI-compatible providers). |
 
 ### Conversation & Workspace
 
 | Command | Description |
 | --- | --- |
-| `/undo` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. |
+| `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. On Gladius, syncs Arena.ai's 1-message undo natively; on pinned frontier/battle sessions beyond 1 message, protects the session and requires `/undo force` (keeps the frontier model and sends a `§undo` notice on next turn). |
 | `/redo` | Re-apply workspace files backed up by the latest `/undo`. |
 | `/compact` | Compact the conversation into a fresh KV-cache epoch via warm `§compact` → `&handover`. |
 | `/thinking`, `/thoughts [on\|off\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/off` in the top bar), or toggle protocol `&thoughts`. |
@@ -86,9 +89,10 @@ All `Ctrl+...` and modal letter shortcuts work identically in both English and R
 
 | Context | Keys |
 | --- | --- |
-| `/connect` | `Tab` / `↓` next field · `Shift+Tab` / `↑` previous field · `Alt+1..5` / `Ctrl+1..5` presets · `Ctrl+V` paste · `Ctrl+C` clear field · `Enter` save · `Esc` cancel. |
+| `/connect` | `Tab` / `↓` next field · `Shift+Tab` / `↑` previous field · `Alt+1..6` / `Ctrl+1..6` presets (`6:Gladius`) · `Ctrl+V` paste · `Ctrl+C` clear field · `Enter` save · `Esc` cancel. |
 | `/providers` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `Enter` select · `A`/`+` add · `E` edit · `M` models · `D`/`Del` delete · `Esc` close. |
-| `/model` | Type to filter or enter custom ID · `↑`/`↓` select · `PageUp`/`PageDown` page · `Tab` switch provider · `Ctrl+C` clear filter · `Enter` confirm. |
+| `/model` | `Alt+1..5` (or `←`/`→` on empty filter) switch role tab (`Main`/`Explore`/`Work`/`Review`/`Title`) · Type to filter or enter custom ID · `↑`/`↓` select · `PageUp`/`PageDown` page · `Ctrl+R` refresh · `Ctrl+P` prepare (Gladius) · `Tab` switch provider · `Ctrl+C` clear filter · `Enter` confirm. |
+| `/gladius` | `M` models · `P` prepare +1 · `C` cancel prepare · `F` frontier · `B` single-channel `battle:a` · `R` refresh accounts/quotas · `X` prune used prepared · `↑`/`↓` scroll · `Esc` close. |
 | `/sessions`, `/theme`, `/effort` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `D`/`Del` delete session · `Enter` confirm · `Esc` cancel. |
 | `/todo`, `/diff` | `↑`/`↓` or `j`/`k` scroll · `PageUp`/`PageDown` page · `Home`/`End` jump · `Esc` close. |
 | Delete confirmation | `Y` or `Enter` confirm · `N` or `Esc` cancel. |

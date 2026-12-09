@@ -96,7 +96,7 @@ static void add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const
     }
     Hit h = {.x = x, .y = y, .w = w, .arg = arg, .action = action, .cmd = cmd};
     g_array_append_val(u->hits, h);
-    int matches[32];
+    int matches[48];
     bool popup_open = u->page == CHAT && (u->notice || palette(u, matches) > 0 ||
                                           (u->mention_matches && u->mention_matches->len > 0));
     if (hover_bg && hovered(u, x, y, w) && (modal_hit || !popup_open)) {
@@ -1037,13 +1037,13 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         const char *cmd;
         const char *desc;
     } hints[] = {
-        {"/providers", "Switch, edit or add OpenAI-compatible providers"},
-        {"/connect", "Add a new provider (OpenAI, OpenRouter, Ollama…)"},
-        {"/model", "Browse live /v1/models or enter a custom ID"},
+        {"/providers", "Switch, edit or add OpenAI / Gladius providers"},
+        {"/connect", "Add a provider (OpenAI, OpenRouter, Ollama, Gladius…)"},
+        {"/gladius", "Arena.ai native API, accounts & prepared frontiers"},
+        {"/model", "Browse live models & ZeBench prepared frontier chats"},
         {"/effort", "Set reasoning effort (off · low · medium · high)"},
         {"/compact", "Compact conversation context into a new epoch"},
         {"/sessions", "Resume or manage workspace sessions"},
-        {"/theme", "Preview and select a color theme"},
         {"/help", "Controls, @files, paste & shortcuts"},
     };
     bool stacked = w < 88;
@@ -1091,9 +1091,14 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
     ProviderConfig *prov = config_active_provider(u->config);
     if (top + 1 < y + h) {
         if (connected) {
-            g_autofree char *conn = g_strdup_printf("● %s / %s · effort: %s",
-                                                    prov ? prov->name : "Provider",
-                                                    u->config->model, u->config->effort);
+            g_autofree char *conn =
+                config_is_gladius(u->config)
+                    ? g_strdup_printf("● %s / %s · &thoughts:on",
+                                      prov ? prov->name : "Gladius",
+                                      *u->config->model ? u->config->model : "frontier")
+                    : g_strdup_printf("● %s / %s · effort: %s",
+                                      prov ? prov->name : "Provider", u->config->model,
+                                      u->config->effort);
             label(c, left, top + 1, text_col_w, ADDED, false, conn);
         } else {
             label(c, left, top + 1, text_col_w, MUTED, false,
@@ -1136,7 +1141,7 @@ static void clip_images_above(UI *u, int cutoff_y, int box_x, int box_w) {
 }
 static void overlays(UI *u, int x, int base, int width, gint64 now) {
     Canvas *c = &u->canvas;
-    int list[32], n = palette(u, list);
+    int list[48], n = palette(u, list);
     int mn = (!n && u->page == CHAT) ? mention_candidates(u) : 0;
     int w = MIN(width, 68);
     if (n || mn) {
@@ -1592,6 +1597,202 @@ static void subagent_detail_rows(UI *u, const SubAgentSnapshot *sub, GPtrArray *
     }
 }
 
+static int zebench_color(double score) {
+    if (score >= 9.0) {
+        return ADDED;
+    }
+    if (score >= 7.5) {
+        return ACCENT;
+    }
+    if (score >= 5.0) {
+        return EMPHASIS;
+    }
+    return MUTED;
+}
+
+static char *short_gladius_model(const char *model) {
+    if (!model || !*model) {
+        return g_strdup("frontier");
+    }
+    if (g_str_has_prefix(model, "prepared:")) {
+        const char *rest = model + strlen("prepared:");
+        const char *colon = strchr(rest, ':');
+        size_t idlen = colon ? (size_t)(colon - rest) : strlen(rest);
+        g_autofree char *sid = g_strndup(rest, MIN(idlen, (size_t)8));
+        return colon ? g_strdup_printf("prep:%s%s", sid, colon) : g_strdup_printf("prep:%s", sid);
+    }
+    return g_strdup(model);
+}
+
+static void gladius_dashboard_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
+    static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    const char *spin = sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0];
+
+    // Section 1: Server & Config
+    wrap(rows, "Server & Routing", width,
+         (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+    if (u->gladius_info_job) {
+        g_autofree char *ld = g_strdup_printf("%s Querying Gladius native API…", spin);
+        wrap(rows, ld, width, (Style){.color = ACCENT, .indent = 3});
+    } else if (u->gladius_status) {
+        const GladiusStatus *st = u->gladius_status;
+        if (st->running) {
+            g_autofree char *sline = g_strdup_printf(
+                "● Running (%s)  ·  %s  ·  warm browsers: %d  ·  sessions: %d",
+                st->managed ? "managed by colo" : "external server",
+                st->url ? st->url : "127.0.0.1", st->pooled_accounts, st->active_sessions);
+            wrap(rows, sline, width,
+                 (Style){.color = ADDED, .indent = 3, .bold = true, .selectable = true});
+        } else {
+            g_autofree char *sline = g_strdup_printf(
+                "○ Not running  ·  %s", st->error ? st->error : "will auto-start on first prompt");
+            wrap(rows, sline, width, (Style){.color = REMOVED, .indent = 3, .selectable = true});
+        }
+        if (st->binary_path && *st->binary_path) {
+            g_autofree char *bline = g_strdup_printf("binary: %s", st->binary_path);
+            wrap(rows, bline, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+        }
+    } else {
+        wrap(rows, "Status pending…", width, (Style){.color = MUTED, .indent = 3});
+    }
+    if (u->gladius_info_error && *u->gladius_info_error) {
+        wrap(rows, u->gladius_info_error, width, (Style){.color = REMOVED, .indent = 3});
+    }
+
+    g_autofree char *cfg_line = g_strdup_printf(
+        "active provider: %s  ·  model: %s  ·  account: %s  ·  &thoughts: ON (forced)",
+        config_is_gladius(u->config) ? "Gladius" : "(not selected — click Frontier/Battle/Models)",
+        (u->config->model && *u->config->model) ? u->config->model : "frontier",
+        (u->config->gladius_account && *u->config->gladius_account) ? u->config->gladius_account
+                                                                    : "auto (round-robin)");
+    wrap(rows, cfg_line, width, (Style){.color = TEXT, .indent = 3, .selectable = true});
+
+    // Section 2: Active Arena Session
+    gap(rows);
+    wrap(rows, "Active Arena.ai Session", width,
+         (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+    if (u->agent && u->agent->gladius_session_id && *u->agent->gladius_session_id) {
+        g_autofree char *zb =
+            u->agent->gladius_zebench_score >= 0.0
+                ? g_strdup_printf("  ·  ZeBench %.2f", u->agent->gladius_zebench_score)
+                : g_strdup("");
+        g_autofree char *qt =
+            u->agent->gladius_quota_pct >= 0.0
+                ? g_strdup_printf("  ·  quota %.0f%%", u->agent->gladius_quota_pct)
+                : g_strdup("");
+        g_autofree char *a1 = g_strdup_printf(
+            "session: %s  ·  acct: %s", u->agent->gladius_session_id,
+            u->agent->gladius_account_id ? u->agent->gladius_account_id : "auto");
+        wrap(rows, a1, width, (Style){.color = TEXT, .indent = 3, .selectable = true});
+        g_autofree char *a2 = g_strdup_printf(
+            "mode: %s%s%s  ·  model: %s%s%s",
+            u->agent->gladius_mode ? u->agent->gladius_mode : "direct",
+            u->agent->gladius_channel ? " (ch " : "",
+            u->agent->gladius_channel ? u->agent->gladius_channel : "",
+            u->agent->gladius_model_label ? u->agent->gladius_model_label
+                                          : (u->config->model ? u->config->model : "direct"),
+            u->agent->gladius_channel ? ")" : "", zb);
+        g_autofree char *a2_full = g_strconcat(a2, qt, NULL);
+        wrap(rows, a2_full, width, (Style){.color = TEXT, .indent = 3, .selectable = true});
+        const char *undo_desc =
+            u->agent->gladius_undone_once
+                ? "1-step Arena undo already used — next /undo needs /undo force (on frontier) or resets direct chat"
+                : "1-step Arena undo available (synced automatically on /undo)";
+        wrap(rows, undo_desc, width, (Style){.color = MUTED, .indent = 3});
+    } else {
+        wrap(rows, "No active Arena session yet — will start automatically on your next prompt.",
+             width, (Style){.color = MUTED, .indent = 3});
+    }
+
+    // Section 3: Prepared Frontier Pool
+    gap(rows);
+    wrap(rows, "Prepared Frontier Pool (ZeBench)", width,
+         (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+    if (u->gladius_status && u->gladius_status->running) {
+        if (u->gladius_status->unused_prepared > 0) {
+            g_autofree char *zb_s =
+                u->gladius_status->top_zebench_score >= 0.0
+                    ? g_strdup_printf("  ·  best ZeBench %.2f (%s)",
+                                      u->gladius_status->top_zebench_score,
+                                      u->gladius_status->top_prepared_label
+                                          ? u->gladius_status->top_prepared_label
+                                          : "frontier")
+                    : g_strdup("");
+            g_autofree char *pline = g_strdup_printf(
+                "%d unused prepared chat%s ready%s", u->gladius_status->unused_prepared,
+                u->gladius_status->unused_prepared == 1 ? "" : "s", zb_s);
+            wrap(rows, pline, width,
+                 (Style){.color = ADDED, .indent = 3, .bold = true, .selectable = true});
+        } else {
+            wrap(rows, "0 unused prepared chats. Press P (or /prepare) to prepare frontier battles.",
+                 width, (Style){.color = MUTED, .indent = 3});
+        }
+    } else {
+        wrap(rows, "Start or refresh Gladius to inspect prepared chats.", width,
+             (Style){.color = MUTED, .indent = 3});
+    }
+
+    // Section 4: Accounts & Quotas
+    gap(rows);
+    wrap(rows, "Accounts & Quotas", width,
+         (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+    if (u->gladius_accounts && u->gladius_accounts->len > 0) {
+        for (guint i = 0; i < u->gladius_accounts->len; i++) {
+            const GladiusAccountInfo *a = u->gladius_accounts->pdata[i];
+            bool ok = a->enabled && (!a->status || g_str_equal(a->status, "active"));
+            const char *mark = a->pooled ? "●" : (ok ? "◆" : "○");
+            int ink = !ok ? REMOVED : (a->quota_known && a->quota_pct <= 5.0 ? REMOVED : ADDED);
+            g_autofree char *qstr =
+                a->quota_known ? g_strdup_printf("quota %.0f%%", a->quota_pct)
+                               : g_strdup("quota —");
+            g_autofree char *lstr =
+                a->active_limits > 0 ? g_strdup_printf(" · %d limit(s)", a->active_limits)
+                                     : g_strdup("");
+            g_autofree char *rstr = (a->reset_local && *a->reset_local)
+                                        ? g_strdup_printf(" · reset %s", a->reset_local)
+                                        : g_strdup("");
+            g_autofree char *line = g_strdup_printf(
+                "%s (%s)  ·  %s  ·  %s%s%s%s", a->id ? a->id : "?",
+                (a->identity && *a->identity) ? a->identity : (a->label ? a->label : "account"),
+                a->status ? a->status : "unknown", qstr, a->pooled ? " · warm" : "", lstr, rstr);
+            wrap(rows, line, width,
+                 (Style){.mark = mark, .color = TEXT, .ink = ink, .indent = 3, .selectable = true});
+            if (a->error && *a->error) {
+                wrap(rows, a->error, width, (Style){.color = REMOVED, .indent = 5});
+            }
+        }
+    } else if (!u->gladius_info_job) {
+        wrap(rows, "No accounts reported yet (run `gladius account add` or press R to refresh).",
+             width, (Style){.color = MUTED, .indent = 3});
+    }
+
+    // Section 5: Live /prepare job log
+    if (u->prepare_work || (u->prepare_log && u->prepare_log->len > 0) ||
+        (u->prepare_status && *u->prepare_status)) {
+        gap(rows);
+        g_autofree char *phdr =
+            u->prepare_work ? g_strdup_printf("%s Prepare Job (running)", spin)
+                            : g_strdup("Last Prepare Job");
+        wrap(rows, phdr, width,
+             (Style){.mark = "▸",
+                     .color = u->prepare_work ? ACCENT : MUTED,
+                     .ink = u->prepare_work ? ACCENT : MUTED,
+                     .indent = 2,
+                     .bold = true});
+        if (u->prepare_status && *u->prepare_status) {
+            wrap(rows, u->prepare_status, width,
+                 (Style){.color = u->prepare_work ? ACCENT : TEXT, .indent = 3});
+        }
+        if (u->prepare_log && u->prepare_log->len > 0) {
+            guint start = u->prepare_log->len > 10 ? u->prepare_log->len - 10 : 0;
+            for (guint i = start; i < u->prepare_log->len; i++) {
+                wrap(rows, u->prepare_log->pdata[i], width,
+                     (Style){.color = MUTED, .indent = 3, .selectable = true});
+            }
+        }
+    }
+}
+
 static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     static const struct {
@@ -1604,11 +1805,15 @@ static void modal(UI *u, gint64 now) {
         {"high", "Deep reasoning for complex tasks"},
     };
     static const char *const preset_labels[] = {"OpenAI", "OpenRouter", "TokenHarbor", "DeepSeek",
-                                                "Ollama"};
+                                                "Ollama", "Gladius"};
+    bool is_gladius_models = (u->page == MODELS && config_is_gladius(u->config));
     int max_w = u->page == DIFF ? 96
-                : (u->page == SUBAGENTS
-                       ? 92
-                       : (u->page == CONNECT || u->page == MODELS || u->page == PROVIDERS ? 82 : 74));
+                : (is_gladius_models || u->page == CONNECT ? 96
+                   : (u->page == GLADIUS
+                          ? 94
+                          : (u->page == SUBAGENTS
+                                 ? 92
+                                 : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74))));
     int w = MIN(u->chat_area.w, max_w);
     int body = w - 6;
     bool sub_detail = u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx >= 0 &&
@@ -1622,14 +1827,31 @@ static void modal(UI *u, gint64 now) {
     if (u->page == CONNECT) {
         count = 12;
         title = u->connect_edit_id ? "Edit provider" : "Add provider";
-        hint = "Tab/↑↓ field   Alt+1..5 preset   Ctrl+V paste   Enter save   Esc cancel";
+        hint = "Tab/↑↓ field   Alt+1..6 preset (6:Gladius)   Ctrl+V paste   Enter save";
     } else if (u->page == MODELS) {
         int nmodels = u->filtered_models ? (int)u->filtered_models->len : 0;
-        count = CLAMP(nmodels, 1, 12) + 4;
+        count = CLAMP(nmodels, 1, is_gladius_models ? 13 : 11) + (is_gladius_models ? 6 : 5);
         ProviderConfig *prov = config_active_provider(u->config);
-        heading = g_strdup_printf("Models · %s", prov ? prov->name : "no provider");
+        heading = is_gladius_models
+                      ? g_strdup_printf("Models · Gladius [%s]", config_slot_name(u->model_slot))
+                      : g_strdup_printf("Models · %s [%s]", prov ? prov->name : "no provider",
+                                        config_slot_name(u->model_slot));
         title = heading;
-        hint = "Type filter or custom ID   Click/Enter pick   Tab switch provider";
+        hint = is_gladius_models
+                   ? "Alt+1..5 role   Type filter   Enter pick   ^R refresh   ^P prepare   Tab provider"
+                   : "Alt+1..5 role   Type filter or ID   Click/Enter pick   Tab provider";
+    } else if (u->page == GLADIUS) {
+        if (!u->rows || u->layout_width != body || u->gladius_info_job || u->prepare_work) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            u->rows = g_ptr_array_new_with_free_func(g_free);
+            u->layout_width = body;
+            gladius_dashboard_rows(u, u->rows, body, now);
+        }
+        count = (int)u->rows->len + 2;
+        title = "Gladius · Arena.ai Native API";
+        hint = u->prepare_work
+                   ? "M models   C cancel prepare   F frontier   B battle:a   R refresh   Esc close"
+                   : "M models   P prepare +1   F frontier   B battle:a   R refresh   X prune   Esc close";
     } else if (u->page == PROVIDERS) {
         int np = u->config->providers ? (int)u->config->providers->len : 0;
         count = CLAMP(np + 1, 2, 12);
@@ -1730,8 +1952,8 @@ static void modal(UI *u, gint64 now) {
         int py = y + 2;
         if (py < content_bottom) {
             int px = x + 3;
-            label(c, px, py, 8, MUTED, false, "Presets:");
-            px += 9;
+            label(c, px, py, 6, MUTED, false, "Quick:");
+            px += 7;
             for (int p = 0; p < (int)G_N_ELEMENTS(preset_labels); p++) {
                 g_autofree char *plbl = g_strdup_printf("%d:%s", p + 1, preset_labels[p]);
                 int plen = (int)strlen(plbl) + 2;
@@ -1790,48 +2012,160 @@ static void modal(UI *u, gint64 now) {
             label(c, cx, by, cw, TEXT, false, cancel_lbl);
         }
     } else if (u->page == MODELS) {
-        // Clickable [Switch provider] pill on top bar
+        // Row 1 (y + 2): clickable Role Target Bar (works for ALL providers: OpenAI & Gladius!)
         if (y + 2 < content_bottom) {
-            const char *sw_lbl = "Switch provider [Tab]";
-            int sw_w = (int)strlen(sw_lbl);
-            int filter_w = MAX(10, body - sw_w - 3);
-            rect(c, x + 3, y + 2, filter_w, 1, RAISED);
-            label(c, x + 4, y + 2, 1, ACCENT, true, "›");
-            if (u->model_filter->len) {
-                editor_line(u, x + 6, y + 2, filter_w - 4, u->model_filter->str,
-                            u->model_filter_cursor, false);
-            } else {
-                label(c, x + 6, y + 2, filter_w - 4, MUTED, false,
-                      "Filter models or type custom ID…");
+            static const char *const slot_labels[MODEL_SLOT_COUNT] = {"1:Main", "2:Explore",
+                                                                      "3:Work", "4:Review",
+                                                                      "5:Title"};
+            int rx = x + 3;
+            label(c, rx, y + 2, 5, MUTED, false, "Role:");
+            rx += 6;
+            for (int sl = 0; sl < MODEL_SLOT_COUNT; sl++) {
+                const char *sval = config_get_slot_model(u->config, (ModelSlot)sl);
+                bool has_val = (sl != MODEL_SLOT_MAIN) && sval && *sval;
+                bool active_sl = (int)u->model_slot == sl;
+                g_autofree char *plbl =
+                    has_val ? g_strdup_printf(" %s● ", slot_labels[sl])
+                            : g_strdup_printf(" %s ", slot_labels[sl]);
+                int pw = (int)g_utf8_strlen(plbl, -1);
+                if (rx + pw >= x + w - 2) {
+                    break;
+                }
+                bool hov = hovered(u, rx, y + 2, pw);
+                rect(c, rx, y + 2, pw, 1, active_sl ? ACCENT : (hov ? BORDER : RAISED));
+                add_hit(u, rx, y + 2, pw, HIT_MODEL_SLOT, sl, NULL, false, true);
+                label(c, rx, y + 2, pw,
+                      active_sl ? INK : (has_val ? ACCENT : (hov ? ACCENT : TEXT)),
+                      active_sl || hov, plbl);
+                rx += pw + 1;
             }
-            int sx = x + 3 + filter_w + 2;
-            if (sx + sw_w < x + w - 1) {
-                bool shov = hovered(u, sx, y + 2, sw_w);
-                rect(c, sx, y + 2, sw_w, 1, shov ? BORDER : RAISED);
-                add_hit(u, sx, y + 2, sw_w, HIT_MODELS_SWITCH_PROVIDER, 0, NULL, false, true);
-                label(c, sx, y + 2, sw_w, shov ? ACCENT : MUTED, false, sw_lbl);
+            const char *cur_val = config_get_slot_model(u->config, u->model_slot);
+            if (rx + 8 < x + w - 2) {
+                g_autofree char *cur_disp =
+                    (cur_val && *cur_val) ? g_strdup_printf("= %s", cur_val)
+                                          : g_strdup("= (inherit)");
+                label(c, rx + 1, y + 2, MAX(0, x + w - 2 - rx - 1), MUTED, false, cur_disp);
             }
         }
-        int status_y = y + 3;
+        // Row 2 (y + 3): clickable top action bar (filter box + Gladius/Provider pills)
+        int filter_y = y + 3;
+        if (filter_y < content_bottom) {
+            int right_edge = x + w - 2;
+            const char *sw_lbl = is_gladius_models ? "[Provider]" : "Switch provider [Tab]";
+            int sw_w = (int)strlen(sw_lbl);
+            int sx = right_edge - sw_w;
+            if (sx > x + 22) {
+                bool shov = hovered(u, sx, filter_y, sw_w);
+                rect(c, sx, filter_y, sw_w, 1, shov ? BORDER : RAISED);
+                add_hit(u, sx, filter_y, sw_w, HIT_MODELS_SWITCH_PROVIDER, 0, NULL, false, true);
+                label(c, sx, filter_y, sw_w, shov ? ACCENT : MUTED, false, sw_lbl);
+                right_edge = sx - 1;
+            }
+            if (is_gladius_models) {
+                const char *gl_lbl = "[Gladius]";
+                int gl_w = (int)strlen(gl_lbl);
+                if (right_edge - gl_w > x + 24) {
+                    int gx = right_edge - gl_w;
+                    bool ghov = hovered(u, gx, filter_y, gl_w);
+                    rect(c, gx, filter_y, gl_w, 1, ghov ? BORDER : RAISED);
+                    add_hit(u, gx, filter_y, gl_w, HIT_OPEN_PAGE, GLADIUS, NULL, false, true);
+                    label(c, gx, filter_y, gl_w, ghov ? ACCENT : TEXT, false, gl_lbl);
+                    right_edge = gx - 1;
+                }
+                const char *pr_lbl = "[Prepare ^P]";
+                int pr_w = (int)strlen(pr_lbl);
+                if (right_edge - pr_w > x + 24) {
+                    int px = right_edge - pr_w;
+                    bool phov = hovered(u, px, filter_y, pr_w);
+                    rect(c, px, filter_y, pr_w, 1, phov ? BORDER : RAISED);
+                    add_hit(u, px, filter_y, pr_w, HIT_GLADIUS_PREPARE, 0, NULL, false, true);
+                    label(c, px, filter_y, pr_w, phov ? ADDED : ADDED, false, pr_lbl);
+                    right_edge = px - 1;
+                }
+                const char *rf_lbl = "[Refresh ^R]";
+                int rf_w = (int)strlen(rf_lbl);
+                if (right_edge - rf_w > x + 22) {
+                    int rx = right_edge - rf_w;
+                    bool rhov = hovered(u, rx, filter_y, rf_w);
+                    rect(c, rx, filter_y, rf_w, 1, rhov ? BORDER : RAISED);
+                    add_hit(u, rx, filter_y, rf_w, HIT_MODELS_REFRESH, 0, NULL, false, true);
+                    label(c, rx, filter_y, rf_w, rhov ? ACCENT : ACCENT, false, rf_lbl);
+                    right_edge = rx - 1;
+                }
+            }
+            int filter_w = MAX(10, right_edge - (x + 3) - 1);
+            rect(c, x + 3, filter_y, filter_w, 1, RAISED);
+            label(c, x + 4, filter_y, 1, ACCENT, true, "›");
+            if (u->model_filter->len) {
+                editor_line(u, x + 6, filter_y, filter_w - 4, u->model_filter->str,
+                            u->model_filter_cursor, false);
+            } else {
+                label(c, x + 6, filter_y, filter_w - 4, MUTED, false,
+                      is_gladius_models
+                          ? (u->model_slot == MODEL_SLOT_MAIN
+                                 ? "Filter prepared, ZeBench, frontier, or direct…"
+                                 : (u->model_slot == MODEL_SLOT_TITLE
+                                        ? "Filter direct models for session titles…"
+                                        : "Filter frontier, battle, or direct models…"))
+                          : "Filter models or type custom ID…");
+            }
+        }
+        int status_y = y + 4;
         if (status_y < content_bottom) {
             if (u->model_fetch) {
                 static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-                g_autofree char *loading = g_strdup_printf(
-                    "%s Fetching %s/models…",
-                    sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0], u->config->base_url);
+                g_autofree char *loading =
+                    is_gladius_models
+                        ? g_strdup_printf("%s Loading Gladius prepared chats & Arena catalog…",
+                                          sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0])
+                        : g_strdup_printf("%s Fetching %s/models…",
+                                          sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0],
+                                          u->config->base_url);
                 label(c, x + 3, status_y, body, ACCENT, false, loading);
-            } else if (u->model_fetch_error) {
+            } else if (u->model_fetch_error &&
+                       (!u->fetched_models || u->fetched_models->len == 0)) {
                 label(c, x + 3, status_y, body, REMOVED, false, u->model_fetch_error);
+            } else if (is_gladius_models) {
+                int n_prep = 0, n_mode = 0, n_dir = 0;
+                for (guint i = 0; u->filtered_models && i < u->filtered_models->len; i++) {
+                    const LlmModelInfo *mi = find_fetched_model(u, u->filtered_models->pdata[i]);
+                    if (!mi) {
+                        continue;
+                    }
+                    if (mi->kind == LLM_MODEL_PREPARED) {
+                        n_prep++;
+                    } else if (mi->kind == LLM_MODEL_FRONTIER || mi->kind == LLM_MODEL_BATTLE) {
+                        n_mode++;
+                    } else {
+                        n_dir++;
+                    }
+                }
+                g_autofree char *st = NULL;
+                if (u->model_slot != MODEL_SLOT_MAIN) {
+                    st = g_strdup_printf(
+                        "%d modes · %d direct  (one-shot prepared chats are Main-only)", n_mode,
+                        n_dir);
+                } else if (u->model_fetch_error) {
+                    st = g_strdup_printf("%d prepared · %d modes · %d direct  ·  %s", n_prep,
+                                         n_mode, n_dir, u->model_fetch_error);
+                } else {
+                    st = g_strdup_printf("%d prepared · %d modes · %d direct", n_prep, n_mode,
+                                         n_dir);
+                }
+                label(c, x + 3, status_y, body, u->model_fetch_error ? EMPHASIS : MUTED, false, st);
             } else {
                 int total = u->filtered_models ? (int)u->filtered_models->len : 0;
                 g_autofree char *st =
-                    g_strdup_printf("%d model%s available", total, total == 1 ? "" : "s");
+                    g_strdup_printf("%d option%s available for %s", total, total == 1 ? "" : "s",
+                                    config_slot_name(u->model_slot));
                 label(c, x + 3, status_y, body, MUTED, false, st);
             }
         }
-        int list_y = y + 4;
-        int list_h = MAX(0, content_bottom - list_y);
+        int detail_reserve = (is_gladius_models && content_bottom - (y + 5) >= 3) ? 1 : 0;
+        int list_y = y + 5;
+        int list_h = MAX(0, content_bottom - list_y - detail_reserve);
         int total = u->filtered_models ? (int)u->filtered_models->len : 0;
+        const char *cur_slot_val = config_get_slot_model(u->config, u->model_slot);
         if (total == 0 && list_h > 0) {
             g_autofree char *custom =
                 u->model_filter->len
@@ -1844,19 +2178,180 @@ static void modal(UI *u, gint64 now) {
                 int line = list_y + i - first;
                 bool selected = i == u->picked;
                 const char *id = u->filtered_models->pdata[i];
-                bool active = u->config->model && g_str_equal(u->config->model, id);
+                bool is_inherit = g_str_equal(id, "(inherit)");
+                bool active = is_inherit ? (!cur_slot_val || !*cur_slot_val)
+                                         : (cur_slot_val && g_str_equal(cur_slot_val, id));
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
                 add_hit(u, x + 1, line, w - 2, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : (active ? "★" : " "));
-                const LlmModelInfo *info = find_fetched_model(u, id);
-                int id_w = (info && info->owned_by && w >= 56) ? body - 16 : body - 2;
-                label(c, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active, id);
-                if (info && info->owned_by && w >= 56) {
-                    label(c, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by);
+                const LlmModelInfo *info = is_inherit ? NULL : find_fetched_model(u, id);
+                if (is_inherit) {
+                    const char *desc =
+                        is_gladius_models
+                            ? (u->model_slot == MODEL_SLOT_TITLE
+                                   ? "(default) — use `max` on warm browser (auto-delete)"
+                                   : "(inherit) — direct main model, or `max` if main is frontier")
+                            : "(inherit) — use main provider model";
+                    label(c, x + 4, line, body - 2, active ? ACCENT : ADDED, selected || active,
+                          desc);
+                } else if (is_gladius_models && info) {
+                    int cx = x + 4;
+                    int right_lim = x + w - 2;
+                    if (info->kind == LLM_MODEL_PREPARED) {
+                        g_autofree char *ch_up =
+                            g_ascii_strup(info->channel ? info->channel : "?", -1);
+                        g_autofree char *tag = g_strdup_printf("[PREP %s]", ch_up);
+                        label(c, cx, line, 8, info->used ? MUTED : ACCENT, !info->used, tag);
+                        cx += 9;
+                        // Right-aligned metadata: ZeBench score + short session/acct
+                        g_autofree char *zb =
+                            info->zebench_score >= 0.0
+                                ? g_strdup_printf("ZB %5.2f", info->zebench_score)
+                                : g_strdup("ZB   —  ");
+                        g_autofree char *meta = g_strdup_printf(
+                            "%.8s%s%s%s", info->session_id ? info->session_id : "",
+                            info->account_id ? " · " : "", info->account_id ? info->account_id : "",
+                            info->used ? " [USED]" : "");
+                        int zb_w = 8;
+                        int meta_w = (w >= 76) ? MIN((int)strlen(meta), 22) : 0;
+                        int name_w = MAX(8, right_lim - cx - zb_w - (meta_w ? meta_w + 2 : 0) - 1);
+                        g_autofree char *disp =
+                            (info->provider_name && info->model_name)
+                                ? g_strdup_printf("%s / %s", info->provider_name, info->model_name)
+                                : g_strdup(id);
+                        label(c, cx, line, name_w,
+                              info->used ? MUTED : (active ? ACCENT : TEXT),
+                              selected || active, disp);
+                        int zbx = cx + name_w + 1;
+                        if (zbx + zb_w <= right_lim) {
+                            label(c, zbx, line, zb_w,
+                                  info->zebench_score >= 0.0 ? zebench_color(info->zebench_score)
+                                                             : MUTED,
+                                  info->zebench_score >= 9.0, zb);
+                        }
+                        if (meta_w > 0 && zbx + zb_w + 2 + meta_w <= right_lim) {
+                            label(c, zbx + zb_w + 2, line, meta_w, MUTED, false, meta);
+                        }
+                    } else if (info->kind == LLM_MODEL_FRONTIER) {
+                        label(c, cx, line, 10, ADDED, true, "[FRONTIER]");
+                        cx += 11;
+                        const char *disp =
+                            (info->model_name && *info->model_name)
+                                ? info->model_name
+                                : "frontier — auto-claim best ZeBench prepared, fallback battle:a";
+                        label(c, cx, line, MAX(8, right_lim - cx), active ? ACCENT : TEXT,
+                              selected || active, disp);
+                    } else if (info->kind == LLM_MODEL_BATTLE) {
+                        g_autofree char *ch_up =
+                            g_ascii_strup(info->channel ? info->channel : "A", -1);
+                        g_autofree char *tag = g_strdup_printf("[BATTLE %s]", ch_up);
+                        label(c, cx, line, 10, EMPHASIS, true, tag);
+                        cx += 11;
+                        const char *disp =
+                            (info->model_name && *info->model_name) ? info->model_name : id;
+                        label(c, cx, line, MAX(8, right_lim - cx), active ? ACCENT : TEXT,
+                              selected || active, disp);
+                    } else {
+                        label(c, cx, line, 8, MUTED, false, "[DIRECT]");
+                        cx += 9;
+                        g_autofree char *tail = g_strdup_printf(
+                            "%s%s%s%s", info->owned_by ? info->owned_by : "",
+                            (info->capabilities && *info->capabilities) ? " [" : "",
+                            (info->capabilities && *info->capabilities) ? info->capabilities : "",
+                            (info->capabilities && *info->capabilities) ? "]" : "");
+                        int free_w = info->is_free ? 7 : 0;
+                        int tail_w = (w >= 64 && *tail) ? MIN((int)strlen(tail), 26) : 0;
+                        int id_w = MAX(8, right_lim - cx - tail_w - free_w - (tail_w ? 2 : 0));
+                        label(c, cx, line, id_w, active ? ACCENT : TEXT, selected || active, id);
+                        int tx = cx + id_w + 1;
+                        if (tail_w > 0 && tx + tail_w <= right_lim) {
+                            label(c, tx, line, tail_w, MUTED, false, tail);
+                            tx += tail_w + 1;
+                        }
+                        if (free_w > 0 && tx + free_w <= right_lim) {
+                            label(c, tx, line, free_w, ADDED, false, "(free)");
+                        }
+                    }
+                } else {
+                    int id_w = (info && info->owned_by && w >= 56) ? body - 16 : body - 2;
+                    label(c, x + 4, line, id_w, active ? ACCENT : TEXT, selected || active, id);
+                    if (info && info->owned_by && w >= 56) {
+                        label(c, x + 4 + id_w + 1, line, 14, MUTED, false, info->owned_by);
+                    }
                 }
             }
+        }
+        // Selected model detail strip (full UUID, sibling, account, single-channel note)
+        if (detail_reserve && total > 0 && u->picked >= 0 && u->picked < total) {
+            int dy = content_bottom - 1;
+            rect(c, x + 1, dy, w - 2, 1, INK);
+            const char *sid = u->filtered_models->pdata[u->picked];
+            const LlmModelInfo *sel_info = find_fetched_model(u, sid);
+            g_autofree char *detail = NULL;
+            if (sel_info && sel_info->kind == LLM_MODEL_PREPARED) {
+                detail = g_strdup_printf(
+                    "Session: %s · acct: %s%s%s",
+                    sel_info->session_id ? sel_info->session_id : "?",
+                    sel_info->account_id ? sel_info->account_id : "default",
+                    (sel_info->sibling_summary && *sel_info->sibling_summary) ? " · sibling: " : "",
+                    (sel_info->sibling_summary && *sel_info->sibling_summary)
+                        ? sel_info->sibling_summary
+                        : "");
+            } else if (sel_info && sel_info->kind == LLM_MODEL_FRONTIER) {
+                detail = g_strdup("Auto-claims highest-ZeBench unused prepared chat on an eligible "
+                                  "account; falls back to single-channel battle:a.");
+            } else if (sel_info && sel_info->kind == LLM_MODEL_BATTLE) {
+                detail = g_strdup("Single-channel battle trick: stops rival channel & streams only "
+                                  "the selected frontier channel.");
+            } else if (sel_info && sel_info->kind == LLM_MODEL_DIRECT) {
+                detail = g_strdup_printf(
+                    "Direct Arena chat · org: %s · caps: %s · &thoughts forced ON",
+                    sel_info->owned_by ? sel_info->owned_by : "arena",
+                    (sel_info->capabilities && *sel_info->capabilities) ? sel_info->capabilities
+                                                                        : "text");
+            } else {
+                detail = g_strdup_printf("Gladius target: %s · &thoughts forced ON", sid);
+            }
+            label(c, x + 3, dy, body, MUTED, false, detail);
+        }
+    } else if (u->page == GLADIUS) {
+        // Clickable action pills row
+        int ay = y + 2;
+        if (ay < content_bottom) {
+            struct {
+                const char *lbl;
+                HitAction act;
+                int arg;
+                int fg;
+            } btns[] = {
+                {"[Models M]", HIT_OPEN_PAGE, MODELS, ACCENT},
+                {u->prepare_work ? "[Cancel C]" : "[Prepare +1 P]",
+                 u->prepare_work ? HIT_GLADIUS_PREPARE_CANCEL : HIT_GLADIUS_PREPARE, 0,
+                 u->prepare_work ? REMOVED : ADDED},
+                {"[Frontier F]", HIT_GLADIUS_FRONTIER, 0, TEXT},
+                {"[Battle:A B]", HIT_GLADIUS_BATTLE, 0, EMPHASIS},
+                {"[Refresh R]", HIT_GLADIUS_REFRESH, 0, TEXT},
+                {"[Prune X]", HIT_GLADIUS_PRUNE, 0, MUTED},
+            };
+            int bx = x + 3;
+            for (size_t i = 0; i < G_N_ELEMENTS(btns); i++) {
+                int bw = (int)strlen(btns[i].lbl);
+                if (bx + bw >= x + w - 2) {
+                    break;
+                }
+                bool hov = hovered(u, bx, ay, bw);
+                rect(c, bx, ay, bw, 1, hov ? BORDER : RAISED);
+                add_hit(u, bx, ay, bw, btns[i].act, btns[i].arg, NULL, false, true);
+                label(c, bx, ay, bw, hov ? ACCENT : btns[i].fg, hov, btns[i].lbl);
+                bx += bw + 1;
+            }
+        }
+        int gy = y + 4;
+        int gh = MAX(0, content_bottom - gy);
+        if (u->rows && gh > 0) {
+            timeline(u, u->rows, x + 3, gy, body, gh, false);
         }
     } else if (u->pending_delete_provider) {
         if (cur_h >= 7) {
@@ -1922,7 +2417,12 @@ static void modal(UI *u, gint64 now) {
                 label(c, x + 4, line, name_w, is_act ? ACCENT : TEXT, selected || is_act, p->name);
                 int url_w = MAX(0, body - name_w - btn_zone - 2);
                 if (url_w > 4) {
-                    label(c, x + 5 + name_w, line, url_w, MUTED, false, p->base_url);
+                    const char *sub_txt =
+                        (p->kind && g_ascii_strcasecmp(p->kind, "gladius") == 0 &&
+                         (!p->base_url || !*p->base_url))
+                            ? "managed local gladius serve"
+                            : p->base_url;
+                    label(c, x + 5 + name_w, line, url_w, MUTED, false, sub_txt);
                 }
                 if (btn_zone) {
                     int bx = x + w - 2 - btn_zone;
@@ -2203,10 +2703,24 @@ void view(UI *u, gint64 now) {
         ep > 1 ? g_strdup_printf("Epoch %d · #%03d", ep, u->session->id)
                : g_strdup_printf("#%03d", u->session->id);
     g_autofree char *eff_lbl = g_strdup_printf("effort:%s", u->config->effort);
-    g_autofree char *mod_lbl =
-        config_is_connected(u->config)
-            ? g_strdup_printf("%s/%s", prov ? prov->name : "", u->config->model)
-            : g_strdup("Not connected");
+    g_autofree char *mod_lbl = NULL;
+    if (config_is_gladius(u->config)) {
+        g_autofree char *short_m =
+            (u->agent && u->agent->gladius_session_id && u->agent->gladius_model_label &&
+             *u->agent->gladius_model_label)
+                ? g_strdup(u->agent->gladius_model_label)
+                : short_gladius_model(u->config->model);
+        if (u->agent && u->agent->gladius_zebench_score >= 0.0) {
+            mod_lbl = g_strdup_printf("%s/%s (ZB %.1f)", prov ? prov->name : "Gladius", short_m,
+                                      u->agent->gladius_zebench_score);
+        } else {
+            mod_lbl = g_strdup_printf("%s/%s", prov ? prov->name : "Gladius", short_m);
+        }
+    } else if (config_is_connected(u->config)) {
+        mod_lbl = g_strdup_printf("%s/%s", prov ? prov->name : "", u->config->model);
+    } else {
+        mod_lbl = g_strdup("Not connected");
+    }
     int right_x = dx + width;
     if (width >= 68) {
         int sw = (int)g_utf8_strlen(sess_lbl, -1);
@@ -2245,7 +2759,18 @@ void view(UI *u, gint64 now) {
             right_x -= 2;
         }
     }
-    if (width >= 54 && config_is_connected(u->config)) {
+    if (width >= 54 && config_is_gladius(u->config)) {
+        const char *gl_lbl =
+            (u->agent && u->agent->gladius_session_id && *u->agent->gladius_session_id)
+                ? "Gladius●"
+                : "Gladius";
+        int gw = (int)g_utf8_strlen(gl_lbl, -1);
+        right_x -= gw;
+        add_hit(u, right_x, 0, gw, HIT_OPEN_PAGE, GLADIUS, NULL, true, false);
+        label(c, right_x, 0, gw,
+              (u->agent && u->agent->gladius_session_id) ? ADDED : ACCENT, false, gl_lbl);
+        right_x -= 2;
+    } else if (width >= 54 && config_is_connected(u->config)) {
         int ew = (int)g_utf8_strlen(eff_lbl, -1);
         right_x -= ew;
         add_hit(u, right_x, 0, ew, HIT_OPEN_PAGE, EFFORT, NULL, true, false);
@@ -2340,7 +2865,7 @@ void view(UI *u, gint64 now) {
             u->prev_chat_len = new_len;
         }
         timeline(u, u->chat_rows, dx + 1, top, chat_width, available, true);
-        int pmatch[32];
+        int pmatch[48];
         bool popup_up = palette(u, pmatch) > 0 || mention_candidates(u) > 0;
         if (u->page == CHAT && u->chat_scroll > 0 && !asking && !u->notice && !popup_up &&
             available >= 2) {
@@ -2363,6 +2888,13 @@ void view(UI *u, gint64 now) {
     } else if (u->work) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false,
               "Running…     Esc ×2 stop     Click activity to inspect     Ctrl+Q quit");
+    } else if (u->prepare_work) {
+        static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+        g_autofree char *pl = g_strdup_printf(
+            "%s %s   (/gladius to view · /prepare cancel)",
+            sp[u->motion ? (now / 80000) % G_N_ELEMENTS(sp) : 0],
+            u->prepare_status ? u->prepare_status : "Preparing frontier battles…");
+        label(c, dx + 1, h - 1, width - 2, ACCENT, false, pl);
     } else if (!asking) {
         label(c, dx + 1, h - 1, width - 2, MUTED, false,
               width < 60 ? "/ commands   @ file   Ctrl+V paste"

@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "config.h"
+#include "gladius.h"
 #include "ui.h"
 #include <errno.h>
 #include <getopt.h>
@@ -177,6 +178,10 @@ int main(int argc, char **argv) {
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
     const char *packs_csv = NULL, *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
+    const char *cli_model_explore = NULL, *cli_model_work = NULL;
+    const char *cli_model_review = NULL, *cli_model_title = NULL;
+    const char *cli_gladius_bin = NULL, *cli_gladius_account = NULL;
+    bool cli_gladius = false;
     bool motion = getenv("COLOSSEUM_REDUCED_MOTION") == NULL;
     Finish finish = COMPLETE;
     bool verbose = false, print_prompt = false, compact_between = false;
@@ -201,7 +206,14 @@ int main(int argc, char **argv) {
         OPT_API_KEY,
         OPT_EFFORT,
         OPT_PROMPT,
-        OPT_COMPACT_BETWEEN
+        OPT_COMPACT_BETWEEN,
+        OPT_GLADIUS,
+        OPT_GLADIUS_BIN,
+        OPT_GLADIUS_ACCOUNT,
+        OPT_MODEL_EXPLORE,
+        OPT_MODEL_WORK,
+        OPT_MODEL_REVIEW,
+        OPT_MODEL_TITLE
     };
     const struct option options[] = {
         {"root", 1, NULL, 'r'},
@@ -212,11 +224,18 @@ int main(int argc, char **argv) {
         {"help", 0, NULL, 'h'},
         {"verbose", 0, NULL, 'v'},
         {"model", 1, NULL, 'M'},
+        {"model-explore", 1, NULL, OPT_MODEL_EXPLORE},
+        {"model-work", 1, NULL, OPT_MODEL_WORK},
+        {"model-review", 1, NULL, OPT_MODEL_REVIEW},
+        {"model-title", 1, NULL, OPT_MODEL_TITLE},
         {"base-url", 1, NULL, OPT_BASE_URL},
         {"api-key", 1, NULL, OPT_API_KEY},
         {"effort", 1, NULL, OPT_EFFORT},
         {"prompt", 1, NULL, OPT_PROMPT},
         {"compact-between", 0, NULL, OPT_COMPACT_BETWEEN},
+        {"gladius", 0, NULL, OPT_GLADIUS},
+        {"gladius-bin", 1, NULL, OPT_GLADIUS_BIN},
+        {"gladius-account", 1, NULL, OPT_GLADIUS_ACCOUNT},
         {"profile", 1, NULL, OPT_PROFILE},
         {"name", 1, NULL, OPT_NAME},
         {"role", 1, NULL, OPT_ROLE},
@@ -251,6 +270,27 @@ int main(int argc, char **argv) {
             break;
         case OPT_COMPACT_BETWEEN:
             compact_between = true;
+            break;
+        case OPT_GLADIUS:
+            cli_gladius = true;
+            break;
+        case OPT_GLADIUS_BIN:
+            cli_gladius_bin = optarg;
+            break;
+        case OPT_GLADIUS_ACCOUNT:
+            cli_gladius_account = optarg;
+            break;
+        case OPT_MODEL_EXPLORE:
+            cli_model_explore = optarg;
+            break;
+        case OPT_MODEL_WORK:
+            cli_model_work = optarg;
+            break;
+        case OPT_MODEL_REVIEW:
+            cli_model_review = optarg;
+            break;
+        case OPT_MODEL_TITLE:
+            cli_model_title = optarg;
             break;
         case 'r':
             root = optarg;
@@ -316,13 +356,16 @@ int main(int argc, char **argv) {
             puts("Colosseum (colo) 1.0 · composable AI coding agent harness\n"
                  "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title]\n"
                  "     [--base-url URL] [--api-key KEY] [--model ID] [--effort off|low|medium|high]\n"
+                 "     [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
+                 "     [--gladius] [--gladius-bin PATH] [--gladius-account ID]\n"
                  "colo --prompt TEXT [--prompt TEXT ...] [--compact-between] [--verbose]\n"
                  "colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n"
                  "colo --print-prompt [--profile FILE] [--name NAME] [--role ROLE]\n"
                  "                    [--packs core,fs,exec,web,vision,subagents,skills|none]\n"
                  "                    [--enable CMD,...] [--disable CMD,...]\n"
                  "                    [--no-thoughts|--with-thoughts] [--no-status] [--no-say]\n\n"
-                 "Inside the TUI: /connect sets endpoint & API key, /model picks a model,\n"
+                 "Inside the TUI: /connect sets endpoint & API key, /gladius connects Arena.ai,\n"
+                 "/prepare prepares frontier chats, /model picks direct or prepared models,\n"
                  "/effort sets reasoning effort, /compact compacts context, Ctrl+Q quits.");
             return 0;
         default:
@@ -335,14 +378,69 @@ int main(int argc, char **argv) {
     }
 
     ColoConfig *cfg = config_load();
-    if (cli_url) {
-        config_set_base_url(cfg, cli_url);
+    if (cli_gladius) {
+        ProviderConfig *gp = config_find_provider(cfg, "gladius");
+        const char *gurl = cli_url ? cli_url : (gp && gp->base_url ? gp->base_url : "");
+        const char *gkey = cli_key ? cli_key : (gp && gp->api_key ? gp->api_key : "");
+        const char *gmod =
+            cli_model ? cli_model : (gp && gp->model && *gp->model ? gp->model : "frontier");
+        const char *gbin =
+            cli_gladius_bin ? cli_gladius_bin : (gp && gp->gladius_bin ? gp->gladius_bin : "");
+        const char *gacc = cli_gladius_account
+                               ? cli_gladius_account
+                               : (gp && gp->gladius_account ? gp->gladius_account : "");
+        bool auto_start = (!gurl || !*gurl);
+        config_upsert_gladius(cfg, "gladius", "Gladius (Arena.ai)", gurl, gkey, gmod, gbin, gacc,
+                              auto_start);
+        config_select_provider(cfg, "gladius");
+    } else {
+        if (cli_url) {
+            config_set_base_url(cfg, cli_url);
+        }
+        if (cli_key) {
+            config_set_api_key(cfg, cli_key);
+        }
+        if (cli_model) {
+            config_set_model(cfg, cli_model);
+        }
+        if (cli_gladius_bin) {
+            config_set_gladius_bin(cfg, cli_gladius_bin);
+        }
+        if (cli_gladius_account) {
+            config_set_gladius_account(cfg, cli_gladius_account);
+        }
     }
-    if (cli_key) {
-        config_set_api_key(cfg, cli_key);
+    if (cli_model_explore) {
+        g_autofree char *merr = NULL;
+        if (!config_set_slot_model(cfg, MODEL_SLOT_EXPLORE, cli_model_explore, &merr)) {
+            fprintf(stderr, "colo: --model-explore: %s\n", merr ? merr : "invalid model");
+            config_free(cfg);
+            return 2;
+        }
     }
-    if (cli_model) {
-        config_set_model(cfg, cli_model);
+    if (cli_model_work) {
+        g_autofree char *merr = NULL;
+        if (!config_set_slot_model(cfg, MODEL_SLOT_WORK, cli_model_work, &merr)) {
+            fprintf(stderr, "colo: --model-work: %s\n", merr ? merr : "invalid model");
+            config_free(cfg);
+            return 2;
+        }
+    }
+    if (cli_model_review) {
+        g_autofree char *merr = NULL;
+        if (!config_set_slot_model(cfg, MODEL_SLOT_REVIEW, cli_model_review, &merr)) {
+            fprintf(stderr, "colo: --model-review: %s\n", merr ? merr : "invalid model");
+            config_free(cfg);
+            return 2;
+        }
+    }
+    if (cli_model_title) {
+        g_autofree char *merr = NULL;
+        if (!config_set_slot_model(cfg, MODEL_SLOT_TITLE, cli_model_title, &merr)) {
+            fprintf(stderr, "colo: --model-title: %s\n", merr ? merr : "invalid model");
+            config_free(cfg);
+            return 2;
+        }
     }
     if (cli_effort && !config_set_effort(cfg, cli_effort)) {
         fputs("Unknown effort. Expected: off, low, medium, or high.\n", stderr);
@@ -397,6 +495,7 @@ int main(int argc, char **argv) {
         code = run_tui(&s, cfg, prof, motion);
     }
     session_close(&s);
+    gladius_shutdown();
     config_free(cfg);
     return code;
 }
