@@ -1082,7 +1082,15 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         return;
     }
     bool connected = config_is_connected(u->config);
-    int block_h = (connected ? 2 : 3) + (int)G_N_ELEMENTS(hints);
+    bool is_gladius = config_is_gladius(u->config);
+    int visible_hints = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
+        if (is_gladius && g_str_equal(hints[i].cmd, "/effort")) {
+            continue;
+        }
+        visible_hints++;
+    }
+    int block_h = (connected ? 2 : 3) + visible_hints;
     int top = y + MAX(0, (h - block_h) / 2);
     if (stacked && arth >= 4) {
         top = y + MAX(0, h - block_h);
@@ -1093,8 +1101,12 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
               "○ Not connected — click /connect below to get started");
     }
     int list_top = top + (connected ? 2 : 3);
+    int row_idx = 0;
     for (size_t i = 0; i < G_N_ELEMENTS(hints); i++) {
-        int row_y = list_top + (int)i;
+        if (is_gladius && g_str_equal(hints[i].cmd, "/effort")) {
+            continue;
+        }
+        int row_y = list_top + row_idx++;
         if (row_y >= y + h) {
             break;
         }

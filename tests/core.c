@@ -1575,6 +1575,7 @@ typedef struct {
     int turns_posts;
     int undo_posts;
     int delete_calls;
+    char *last_main_req;
     char *last_sub_req_model;
     char *last_title_req_model;
 } MockGladiusServer;
@@ -1680,6 +1681,9 @@ static gpointer mock_gladius_thread(gpointer data) {
             } else if (is_sub) {
                 g_free(srv->last_sub_req_model);
                 srv->last_sub_req_model = g_strdup(buf);
+            } else {
+                g_free(srv->last_main_req);
+                srv->last_main_req = g_strdup(buf);
             }
             g_mutex_unlock(&srv->lock);
             const char *sse =
@@ -1961,9 +1965,15 @@ static void gladius_native_http_and_undo(void) {
     g_assert_cmpstr(rec_jid, ==, "job-rec-1");
     g_assert_true(rec_has_pw);
 
+    g_assert_nonnull(srv.last_main_req);
+    g_assert_nonnull(strstr(srv.last_main_req, "§env"));
+    g_assert_null(strstr(srv.last_main_req, "\\neffort:"));
+    g_assert_null(strstr(srv.last_main_req, "\neffort:"));
+
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
     close(fd);
+    g_free(srv.last_main_req);
     g_free(srv.last_sub_req_model);
     g_free(srv.last_title_req_model);
     g_mutex_clear(&srv.lock);

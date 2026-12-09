@@ -1297,6 +1297,12 @@ def gladius_ui_workflow(exe, root, env):
         until('&thoughts=on (forced)')
         until('via max, post-turn')
 
+        # 5. /effort is not configurable on Gladius (refuses modal & informs user)
+        escape()
+        pending.clear()
+        os.write(master, b'/effort high\r')
+        until('not configurable on Gladius')
+
         os.write(master, b'\x11')
         assert proc.wait(timeout=3) == 0
     finally:

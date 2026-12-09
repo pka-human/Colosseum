@@ -13,6 +13,7 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 - Raised the `&write` single-message output budget hint in the system prompt to ~1000 lines.
 - Renamed the top-bar collapsed thoughts indicator from `thoughts:off` to `thoughts:hidden` (and accepted `/thoughts hide|hidden|show`) so it is not confused with protocol `&thoughts` being disabled.
 - Removed the redundant provider/model line from the welcome screen when connected (already displayed in the top-right header).
+- Omitted `effort:` from `§env` and hid/disabled `/effort` when using Gladius (reasoning effort is controlled by Arena.ai, not the client).
 
 ### Fixed
 

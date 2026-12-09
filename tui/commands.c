@@ -72,7 +72,11 @@ int palette(UI *u, int *matches) {
         return 0;
     }
     int n = 0;
+    bool gladius = config_is_gladius(u->config);
     for (int i = 0; commands[i].name && n < 48; i++) {
+        if (gladius && g_str_equal(commands[i].name, "/effort")) {
+            continue;
+        }
         if (g_str_has_prefix(commands[i].name, s)) {
             matches[n++] = i;
         }
@@ -1578,6 +1582,10 @@ static void open_connect_modal(UI *u, const ProviderConfig *edit) {
 }
 
 static void open_page(UI *u, Page page) {
+    if (page == EFFORT && config_is_gladius(u->config)) {
+        notice(u, "Reasoning effort is not configurable on Gladius (Arena.ai controls model reasoning).");
+        return;
+    }
     u->selected = (TextSelection){0};
     if (u->page == THEMES) {
         u->canvas.theme = u->saved_theme;
@@ -1806,7 +1814,7 @@ static void show_status_notice(UI *u) {
             *u->config->model ? u->config->model : "frontier",
             (u->config->gladius_account && *u->config->gladius_account) ? u->config->gladius_account
                                                                         : "auto (round-robin)",
-            roles_line, arena_line, u->config->show_thoughts ? "on" : "off", title_str, st->epoch,
+            roles_line, arena_line, u->config->show_thoughts ? "on" : "hidden", title_str, st->epoch,
             st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
             u->session->path);
         notice(u, msg);
@@ -1825,7 +1833,7 @@ static void show_status_notice(UI *u) {
         prov ? prov->name : "(none — run /connect)",
         *u->config->base_url ? u->config->base_url : "not connected",
         *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort,
-        roles_line, u->config->show_thoughts ? "on" : "off",
+        roles_line, u->config->show_thoughts ? "on" : "hidden",
         u->config->thoughts_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
         st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
         st->total_cached_tokens, hit_pct, u->session->path);
@@ -2350,7 +2358,9 @@ void submit(UI *u) {
                 open_page(u, MODELS);
             }
         } else if (!strcmp(copy, "/effort")) {
-            if (arg && *arg) {
+            if (config_is_gladius(u->config)) {
+                notice(u, "Reasoning effort is not configurable on Gladius (Arena.ai controls model reasoning).");
+            } else if (arg && *arg) {
                 if (config_set_effort(u->config, arg)) {
                     g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
                     save_config_with_notice(u, ok);
