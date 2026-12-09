@@ -425,10 +425,6 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg, 
     g_string_append_printf(s, "instance: %s\n", instance ? instance : "main");
     g_string_append_printf(s, "model: %s\n",
                            (cfg && cfg->model && *cfg->model) ? cfg->model : "unknown");
-    if (!config_is_gladius(cfg)) {
-        g_string_append_printf(s, "effort: %s\n",
-                               (cfg && cfg->effort && *cfg->effort) ? cfg->effort : "off");
-    }
     g_string_append_printf(s, "protocol: 4.1-v8.0\n");
     g_string_append_printf(s, "epoch: %d\n", epoch);
     g_string_append_printf(s, "depth: %d\n", depth);
