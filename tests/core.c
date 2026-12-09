@@ -5,16 +5,35 @@
 #include "llm.h"
 #include "snapshot.h"
 #include "tools.h"
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <json-glib/json-glib.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET test_sock_t;
+#define TEST_INVALID_SOCK INVALID_SOCKET
+#define test_sock_close(s) closesocket(s)
+#define test_sock_poll(p, n, t) WSAPoll((p), (n), (t))
+#define TEST_POLLIN POLLRDNORM
+#define test_sock_read(s, b, n) recv((s), (b), (int)(n), 0)
+#define test_sock_write(s, b, n) send((s), (b), (int)(n), 0)
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+typedef int test_sock_t;
+#define TEST_INVALID_SOCK (-1)
+#define test_sock_close(s) close(s)
+#define test_sock_poll(p, n, t) poll((p), (n), (t))
+#define TEST_POLLIN POLLIN
+#define test_sock_read(s, b, n) read((s), (b), (n))
+#define test_sock_write(s, b, n) write((s), (b), (n))
+#endif
 
 static void grammar(void) {
     const char *raw = "\xef\xbb\xbf&status Checking\r\n&plan Goal\r\n&todo\r\n[~] "
@@ -84,8 +103,11 @@ static void reader(void) {
     g_assert_nonnull(dir);
     g_autofree char *file = g_build_filename(dir, "alpha", NULL);
     g_assert_true(g_file_set_contents(file, "first\n&read\n§out\nlast", -1, NULL));
-    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    int root = workspace_open_root(dir);
+    g_assert_cmpint(root, >=, 0);
+#ifndef _WIN32
     g_assert_cmpint(symlinkat("/", root, "link"), ==, 0);
+#endif
     const char *kind;
     g_autofree char *out = workspace_read(root, "alpha:2-3", &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -111,9 +133,11 @@ static void reader(void) {
     g_assert_true(g_file_set_contents(file, "a\0b", 3, NULL));
     g_autofree char *binary = workspace_read(root, "alpha", &kind);
     g_assert_nonnull(strstr(binary, "binary"));
+#ifndef _WIN32
     unlinkat(root, "link", 0);
+#endif
     unlink(file);
-    close(root);
+    workspace_close_root(root);
     rmdir(dir);
 }
 static int scalar(Session *s, const char *query) {
@@ -333,7 +357,8 @@ static void composable_profiles(void) {
 static void scratch_and_sketchpad(void) {
     g_autofree char *dir = g_dir_make_tmp("colosseum-scratch-XXXXXX", NULL);
     g_assert_nonnull(dir);
-    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    int root = workspace_open_root(dir);
+    g_assert_cmpint(root, >=, 0);
     const char *kind;
 
     g_autofree char *w1 =
@@ -360,12 +385,17 @@ static void scratch_and_sketchpad(void) {
     g_assert_cmpstr(kind, ==, "err");
     g_assert_nonnull(strstr(r3, "denied"));
 
-    unlinkat(root, ".colosseum/tmp/smoke.js", 0);
-    unlinkat(root, ".colosseum/sketchpad/notes.md", 0);
-    unlinkat(root, ".colosseum/tmp", AT_REMOVEDIR);
-    unlinkat(root, ".colosseum/sketchpad", AT_REMOVEDIR);
-    unlinkat(root, ".colosseum", AT_REMOVEDIR);
-    close(root);
+    g_autofree char *p1 = g_build_filename(dir, ".colosseum", "tmp", "smoke.js", NULL);
+    g_autofree char *p2 = g_build_filename(dir, ".colosseum", "sketchpad", "notes.md", NULL);
+    g_autofree char *d1 = g_build_filename(dir, ".colosseum", "tmp", NULL);
+    g_autofree char *d2 = g_build_filename(dir, ".colosseum", "sketchpad", NULL);
+    g_autofree char *d3 = g_build_filename(dir, ".colosseum", NULL);
+    unlink(p1);
+    unlink(p2);
+    rmdir(d1);
+    rmdir(d2);
+    rmdir(d3);
+    workspace_close_root(root);
     rmdir(dir);
 }
 static void config_persistence(void) {
@@ -448,7 +478,8 @@ static void tools_suite(void) {
     g_assert_nonnull(dir);
     g_autofree char *fpath = g_build_filename(dir, "sample.txt", NULL);
     g_assert_true(g_file_set_contents(fpath, "alpha\nbeta\ngamma\n", -1, NULL));
-    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    int root = workspace_open_root(dir);
+    g_assert_cmpint(root, >=, 0);
     ToolContext *tc = tool_context_new(root, dir);
     const char *kind = NULL;
 
@@ -527,7 +558,7 @@ static void tools_suite(void) {
     g_string_free(rm_blk.body, true);
     g_string_free(look_blk.body, true);
     tool_context_free(tc);
-    close(root);
+    workspace_close_root(root);
 }
 static void snapshot_and_undo(void) {
     g_autofree char *dir = g_dir_make_tmp("colosseum-undo-XXXXXX", NULL);
@@ -943,7 +974,7 @@ typedef struct {
 } MockReply;
 
 typedef struct {
-    int listen_fd;
+    test_sock_t listen_fd;
     int port;
     volatile gint stop;
     GThread *thread;
@@ -986,13 +1017,13 @@ static char *make_sse_chunk(const char *content) {
 static gpointer mock_sse_thread(gpointer data) {
     MockSseServer *srv = data;
     while (!g_atomic_int_get(&srv->stop)) {
-        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, 50);
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = TEST_POLLIN};
+        int pr = test_sock_poll(&pfd, 1, 50);
         if (pr <= 0) {
             continue;
         }
-        int cfd = accept(srv->listen_fd, NULL, NULL);
-        if (cfd < 0) {
+        test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
             continue;
         }
         GString *req = g_string_new(NULL);
@@ -1000,7 +1031,7 @@ static gpointer mock_sse_thread(gpointer data) {
         size_t content_len = 0;
         char buf[4096];
         for (;;) {
-            ssize_t n = read(cfd, buf, sizeof buf);
+            ssize_t n = test_sock_read(cfd, buf, sizeof buf);
             if (n <= 0) {
                 break;
             }
@@ -1015,7 +1046,7 @@ static gpointer mock_sse_thread(gpointer data) {
                         content_len = (size_t)strtoull(cl + 15, NULL, 10);
                     }
                     if (strstr(hdr, "expect: 100-continue")) {
-                        ssize_t u_ = write(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+                        ssize_t u_ = test_sock_write(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
                         (void)u_;
                     }
                 }
@@ -1053,13 +1084,13 @@ static gpointer mock_sse_thread(gpointer data) {
         size_t sent = 0;
         size_t total = strlen(http);
         while (sent < total) {
-            ssize_t w = write(cfd, http + sent, total - sent);
+            ssize_t w = test_sock_write(cfd, http + sent, total - sent);
             if (w <= 0) {
                 break;
             }
             sent += (size_t)w;
         }
-        close(cfd);
+        test_sock_close(cfd);
         g_string_free(req, true);
     }
     return NULL;
@@ -1086,10 +1117,10 @@ static void assert_strict_alternation_json(const char *json_body) {
 }
 
 static void compact_llm_spec(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    g_assert_cmpint(fd, >=, 0);
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
     int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
     struct sockaddr_in addr = {.sin_family = AF_INET,
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                                .sin_port = 0};
@@ -1250,7 +1281,7 @@ static void compact_llm_spec(void) {
 
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
-    close(fd);
+    test_sock_close(fd);
     g_ptr_array_unref(srv.replies);
     g_ptr_array_unref(srv.requests);
     g_mutex_clear(&srv.lock);
@@ -1314,10 +1345,10 @@ static void swarm_snapshots(void) {
 }
 
 static void swarm_empty_report_nudge(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    g_assert_cmpint(fd, >=, 0);
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
     int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
     struct sockaddr_in addr = {.sin_family = AF_INET,
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                                .sin_port = 0};
@@ -1404,7 +1435,7 @@ static void swarm_empty_report_nudge(void) {
 
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
-    close(fd);
+    test_sock_close(fd);
     g_ptr_array_unref(srv.replies);
     g_ptr_array_unref(srv.requests);
     g_mutex_clear(&srv.lock);
@@ -1566,7 +1597,7 @@ static void gladius_prompt_and_errors(void) {
 }
 
 typedef struct {
-    int listen_fd;
+    test_sock_t listen_fd;
     int port;
     volatile gint stop;
     GThread *thread;
@@ -1585,18 +1616,18 @@ typedef struct {
 static gpointer mock_gladius_thread(gpointer data) {
     MockGladiusServer *srv = data;
     while (!g_atomic_int_get(&srv->stop)) {
-        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
-        if (poll(&pfd, 1, 50) <= 0) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
             continue;
         }
-        int cfd = accept(srv->listen_fd, NULL, NULL);
-        if (cfd < 0) {
+        test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
             continue;
         }
         char buf[16384];
-        ssize_t n = read(cfd, buf, sizeof buf - 1);
+        ssize_t n = test_sock_read(cfd, buf, sizeof buf - 1);
         if (n <= 0) {
-            close(cfd);
+            test_sock_close(cfd);
             continue;
         }
         buf[n] = '\0';
@@ -1786,9 +1817,9 @@ static gpointer mock_gladius_thread(gpointer data) {
                 "Connection: close\r\n\r\n%s",
                 strlen(json), json);
         }
-        ssize_t wr = write(cfd, resp, strlen(resp));
+        ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
         (void)wr;
-        close(cfd);
+        test_sock_close(cfd);
     }
     return NULL;
 }
@@ -1800,10 +1831,10 @@ static void capture_live_todo_cb(const char *todo, void *ud) {
 }
 
 static void gladius_native_http_and_undo(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    g_assert_cmpint(fd, >=, 0);
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
     int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
     struct sockaddr_in addr = {.sin_family = AF_INET,
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                                .sin_port = 0};
@@ -2022,7 +2053,7 @@ static void gladius_native_http_and_undo(void) {
 
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
-    close(fd);
+    test_sock_close(fd);
     g_free(srv.last_main_req);
     g_free(srv.last_recover_req);
     g_free(srv.last_sub_req_model);
@@ -2049,7 +2080,7 @@ static void gladius_native_http_and_undo(void) {
 }
 
 typedef struct {
-    int listen_fd;
+    test_sock_t listen_fd;
     int port;
     GThread *thread;
     volatile gint stop;
@@ -2060,18 +2091,18 @@ typedef struct {
 static gpointer mock_no_thinking_thread(gpointer data) {
     MockNoThinkingServer *srv = data;
     while (!g_atomic_int_get(&srv->stop)) {
-        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
-        if (poll(&pfd, 1, 50) <= 0) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
             continue;
         }
-        int cfd = accept(srv->listen_fd, NULL, NULL);
-        if (cfd < 0) {
+        test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
             continue;
         }
         char buf[16384];
-        ssize_t n = read(cfd, buf, sizeof buf - 1);
+        ssize_t n = test_sock_read(cfd, buf, sizeof buf - 1);
         if (n <= 0) {
-            close(cfd);
+            test_sock_close(cfd);
             continue;
         }
         buf[n] = '\0';
@@ -2096,18 +2127,18 @@ static gpointer mock_no_thinking_thread(gpointer data) {
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(sse), sse);
         }
-        ssize_t wr = write(cfd, resp, strlen(resp));
+        ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
         (void)wr;
-        close(cfd);
+        test_sock_close(cfd);
     }
     return NULL;
 }
 
 static void llm_thinking_unsupported_fallback(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    g_assert_cmpint(fd, >=, 0);
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
     int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
     struct sockaddr_in addr = {.sin_family = AF_INET,
                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
                                .sin_port = 0};
@@ -2151,10 +2182,14 @@ static void llm_thinking_unsupported_fallback(void) {
     config_free(cfg);
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
-    close(fd);
+    test_sock_close(fd);
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/finish-at-every-byte", gate);

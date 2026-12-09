@@ -60,11 +60,32 @@ bool session_resume(Session *s, int id) {
     s->last_turn = 0;
     return true;
 }
+static char *canonical_root(const char *root) {
+#ifdef _WIN32
+    char *abs = _fullpath(NULL, root, 0);
+    if (!abs) {
+        return NULL;
+    }
+    for (char *p = abs; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    size_t len = strlen(abs);
+    while (len > 3 && abs[len - 1] == '/') {
+        abs[--len] = '\0';
+    }
+    return abs;
+#else
+    return realpath(root, NULL);
+#endif
+}
+
 bool session_open(Session *s, const char *root, const char *database) {
     *s = (Session){.root = -1};
     g_mutex_init(&s->lock);
-    s->path = realpath(root, NULL);
-    if (!s->path || (s->root = open(s->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
+    s->path = canonical_root(root);
+    if (!s->path || (s->root = workspace_open_root(s->path)) < 0) {
         return fail(s, g_strerror(errno));
     }
     g_autofree char *file = NULL;
@@ -128,7 +149,7 @@ void session_close(Session *s) {
         sqlite3_close(s->db);
     }
     if (s->root >= 0) {
-        close(s->root);
+        workspace_close_root(s->root);
     }
     free(s->path);
     g_mutex_clear(&s->lock);

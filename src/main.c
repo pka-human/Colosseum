@@ -9,6 +9,10 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifndef COLOSSEUM_VERSION
+#define COLOSSEUM_VERSION "1.2.0"
+#endif
+
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {
     FILE *file = !strcmp(path, "-") ? stdin : fopen(path, "rb");
     if (!file) {
@@ -222,6 +226,7 @@ int main(int argc, char **argv) {
         {"memory", 0, NULL, 'm'},
         {"no-motion", 0, NULL, 'n'},
         {"help", 0, NULL, 'h'},
+        {"version", 0, NULL, 'V'},
         {"verbose", 0, NULL, 'v'},
         {"model", 1, NULL, 'M'},
         {"model-explore", 1, NULL, OPT_MODEL_EXPLORE},
@@ -352,9 +357,12 @@ int main(int argc, char **argv) {
         case OPT_PRINT_PROMPT:
             print_prompt = true;
             break;
+        case 'V':
+            puts("Colosseum (colo) " COLOSSEUM_VERSION);
+            return 0;
         case 'h':
-            puts("Colosseum (colo) 1.0 · composable AI coding agent harness\n"
-                 "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title]\n"
+            puts("Colosseum (colo) " COLOSSEUM_VERSION " · composable AI coding agent harness\n"
+                 "colo [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "     [--base-url URL] [--api-key KEY] [--model ID] [--effort off|low|medium|high]\n"
                  "     [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "     [--gladius] [--gladius-bin PATH] [--gladius-account ID]\n"

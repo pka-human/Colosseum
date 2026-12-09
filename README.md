@@ -34,7 +34,9 @@
 
 ## Quickstart
 
-Requires Linux (glibc, x86-64/arm64), a C23 compiler, CMake 3.24+, `pkg-config`, GLib 2.72+, SQLite 3, `libcurl`, `json-glib-1.0`, and `libcmark`.
+Download a prebuilt archive for **Linux (x64/arm64)**, **macOS (arm64/x64)**, or **Windows (x64)** from [GitHub Releases](https://github.com/pka-human/Colosseum/releases), extract it, and run `./colo` (or `colo.exe`).
+
+Or build from source on Linux, macOS, or Windows (MSYS2 UCRT64) with a C23 compiler, CMake 3.24+, `pkg-config`, GLib 2.72+, SQLite 3, `libcurl`, `json-glib-1.0`, and `libcmark`:
 
 ```sh
 cmake -S . -B build -G Ninja

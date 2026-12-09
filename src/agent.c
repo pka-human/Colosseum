@@ -5,7 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/utsname.h>
+#endif
 
 typedef struct SubAgent {
     char *name;
@@ -401,7 +403,7 @@ static char *run_git_short(const char *root, char **argv) {
     int status = 0;
     if (!g_spawn_sync(root, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL,
                       NULL, &out, NULL, &status, NULL) ||
-        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        !g_spawn_check_wait_status(status, NULL)) {
         return NULL;
     }
     return g_strstrip(g_steal_pointer(&out));
@@ -413,10 +415,14 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg, 
     char *branch_argv[] = {"git", "rev-parse", "--abbrev-ref", "HEAD", NULL};
     g_autofree char *branch = run_git_short(root_path, branch_argv);
 
+#ifdef _WIN32
+    g_autofree char *os_str = g_strdup("Windows (x86_64)");
+#else
     struct utsname uts;
     g_autofree char *os_str =
         uname(&uts) == 0 ? g_strdup_printf("%s %s (%s)", uts.sysname, uts.release, uts.machine)
-                         : g_strdup("Linux");
+                         : g_strdup("Unix");
+#endif
 
     g_autoptr(GDateTime) dt = g_date_time_new_now_local();
     g_autofree char *now_str = g_date_time_format_iso8601(dt);

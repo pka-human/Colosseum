@@ -1325,7 +1325,8 @@ def main():
         (root / '.env').write_text('PRIVATE_SENTINEL\n')
         subprocess.run(['git', 'init', '-q', root], check=True)
         subprocess.run(['git', '-C', root, 'add', '-f', 'example.txt', '.env'], check=True)
-        env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp, 'XDG_CONFIG_HOME': tmp}
+        env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp,
+               'XDG_CONFIG_HOME': tmp, 'COLOSSEUM_NO_HOST_CLIPBOARD': '1'}
         for k in ('COLOSSEUM_REDUCED_MOTION', 'COLOSSEUM_BASE_URL', 'OPENAI_BASE_URL',
                   'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'TOKENHARBOR_API_KEY',
                   'COLOSSEUM_MODEL', 'COLOSSEUM_EFFORT',

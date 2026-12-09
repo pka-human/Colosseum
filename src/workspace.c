@@ -7,6 +7,105 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+static bool is_abs_path(const char *p) {
+    if (!p || !*p) {
+        return false;
+    }
+    if (p[0] == '/' || p[0] == '\\') {
+        return true;
+    }
+#ifdef _WIN32
+    if (g_ascii_isalpha(p[0]) && p[1] == ':') {
+        return true;
+    }
+#endif
+    return false;
+}
+
+#ifdef _WIN32
+#define WIN_ROOT_BASE 10000
+static GMutex g_win_roots_lock;
+static GPtrArray *g_win_roots;
+
+int workspace_open_root(const char *path) {
+    if (!path || !*path || !g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    g_mutex_lock(&g_win_roots_lock);
+    if (!g_win_roots) {
+        g_win_roots = g_ptr_array_new();
+    }
+    int slot = -1;
+    for (guint i = 0; i < g_win_roots->len; i++) {
+        if (!g_win_roots->pdata[i]) {
+            g_win_roots->pdata[i] = g_strdup(path);
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = (int)g_win_roots->len;
+        g_ptr_array_add(g_win_roots, g_strdup(path));
+    }
+    g_mutex_unlock(&g_win_roots_lock);
+    return WIN_ROOT_BASE + slot;
+}
+
+void workspace_close_root(int root) {
+    if (root < WIN_ROOT_BASE) {
+        return;
+    }
+    guint idx = (guint)(root - WIN_ROOT_BASE);
+    g_mutex_lock(&g_win_roots_lock);
+    if (g_win_roots && idx < g_win_roots->len && g_win_roots->pdata[idx]) {
+        g_free(g_win_roots->pdata[idx]);
+        g_win_roots->pdata[idx] = NULL;
+    }
+    g_mutex_unlock(&g_win_roots_lock);
+}
+
+static char *win_resolve_path(int root, const char *expanded) {
+    if (is_abs_path(expanded)) {
+        return g_strdup(expanded);
+    }
+    if (root < WIN_ROOT_BASE) {
+        errno = EBADF;
+        return NULL;
+    }
+    guint idx = (guint)(root - WIN_ROOT_BASE);
+    g_mutex_lock(&g_win_roots_lock);
+    const char *base = (g_win_roots && idx < g_win_roots->len) ? g_win_roots->pdata[idx] : NULL;
+    char *joined = base ? g_build_filename(base, expanded, NULL) : NULL;
+    g_mutex_unlock(&g_win_roots_lock);
+    if (!joined) {
+        errno = EBADF;
+    }
+    return joined;
+}
+#else
+int workspace_open_root(const char *path) {
+    if (!path || !*path) {
+        errno = ENOENT;
+        return -1;
+    }
+    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+void workspace_close_root(int root) {
+    if (root >= 0) {
+        close(root);
+    }
+}
+#endif
+
 static char *failure(const char **kind, const char *code, const char *detail) {
     *kind = "err";
     return g_strdup_printf("read %s: %s", code, detail);
@@ -29,7 +128,7 @@ static char *expand_tilde(const char *path) {
     if (!path) {
         return g_strdup("");
     }
-    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\\' || path[1] == '\0')) {
         const char *home = g_get_home_dir();
         if (home && *home) {
             return g_strconcat(home, path + 1, NULL);
@@ -43,7 +142,7 @@ static bool check_path_policy(const char *path, bool for_write) {
     if (!path || !*path) {
         return false;
     }
-    g_auto(GStrv) parts = g_strsplit(path, "/", -1);
+    g_auto(GStrv) parts = g_strsplit_set(path, "/\\", -1);
     for (int i = 0; parts[i]; i++) {
         const char *part = parts[i];
         if (!*part || !strcmp(part, ".")) {
@@ -68,27 +167,10 @@ static bool check_path_policy(const char *path, bool for_write) {
     return true;
 }
 
-static int open_path(int root, const char *raw_path) {
-    g_autofree char *expanded = expand_tilde(raw_path);
-    if (!check_path_policy(expanded, false)) {
-        errno = EACCES;
-        return -1;
-    }
-    if (expanded[0] == '/') {
-        return open(expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    }
-    return openat(root, expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-}
-
 static int by_name(gconstpointer a, gconstpointer b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
-static char *directory(int fd, const char *path, const char **kind) {
-    DIR *dir = fdopendir(fd);
-    if (!dir) {
-        close(fd);
-        return failure(kind, "io", g_strerror(errno));
-    }
+static char *read_dir_stream(DIR *dir, const char *path, const char **kind) {
     g_autoptr(GPtrArray) entries = g_ptr_array_new_with_free_func(g_free);
     struct dirent *e;
     errno = 0;
@@ -127,6 +209,30 @@ static char *directory(int fd, const char *path, const char **kind) {
     }
     return g_string_free(out, false);
 }
+
+#ifndef _WIN32
+static int open_path(int root, const char *raw_path) {
+    g_autofree char *expanded = expand_tilde(raw_path);
+    if (!check_path_policy(expanded, false)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (expanded[0] == '/') {
+        return open(expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    return openat(root, expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+
+static char *directory(int fd, const char *path, const char **kind) {
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return failure(kind, "io", g_strerror(errno));
+    }
+    return read_dir_stream(dir, path, kind);
+}
+#endif
+
 char *workspace_read(int root, const char *argument, const char **kind) {
     *kind = "out";
     g_autofree char *path = g_strdup(argument);
@@ -147,6 +253,34 @@ char *workspace_read(int root, const char *argument, const char **kind) {
             }
         }
     }
+#ifdef _WIN32
+    g_autofree char *expanded = expand_tilde(path);
+    if (!check_path_policy(expanded, false)) {
+        return failure(kind, "denied", path);
+    }
+    g_autofree char *full = win_resolve_path(root, expanded);
+    if (!full) {
+        return failure(kind, "denied", path);
+    }
+    struct stat st;
+    if (stat(full, &st) < 0) {
+        return failure(kind, errno == ENOENT ? "notfound" : "denied", path);
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(full);
+        if (!dir) {
+            return failure(kind, "io", g_strerror(errno));
+        }
+        return read_dir_stream(dir, path, kind);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return failure(kind, "denied", "expected a regular file or directory");
+    }
+    int fd = open(full, O_RDONLY | O_BINARY);
+    if (fd < 0) {
+        return failure(kind, errno == ENOENT ? "notfound" : "denied", path);
+    }
+#else
     int fd = open_path(root, path);
     if (fd < 0) {
         return failure(kind, errno == ENOENT ? "notfound" : "denied", path);
@@ -163,10 +297,11 @@ char *workspace_read(int root, const char *argument, const char **kind) {
         close(fd);
         return failure(kind, "denied", "expected a regular file or directory");
     }
+#endif
     const size_t max = 2 * 1024 * 1024;
     g_autoptr(GByteArray) bytes = g_byte_array_new();
     unsigned char buf[8192];
-    ssize_t n;
+    ssize_t n = 0;
     while (bytes->len <= max) {
         n = read(fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) {
@@ -236,6 +371,7 @@ static char *write_failure(const char **kind, const char *code, const char *deta
     return g_strdup_printf("write %s: %s", code, detail);
 }
 
+#ifndef _WIN32
 static bool mkdir_parents_at(int root, const char *rel_dir) {
     if (!rel_dir || !*rel_dir || !strcmp(rel_dir, ".")) {
         return true;
@@ -260,6 +396,7 @@ static bool mkdir_parents_at(int root, const char *rel_dir) {
     g_string_free(acc, true);
     return true;
 }
+#endif
 
 char *workspace_write(int root, const char *argument, const char *body, const char **kind) {
     *kind = "out";
@@ -267,7 +404,25 @@ char *workspace_write(int root, const char *argument, const char *body, const ch
     if (!check_path_policy(expanded, true)) {
         return write_failure(kind, "denied", argument ? argument : "");
     }
-    bool is_abs = expanded[0] == '/';
+    struct stat st;
+    bool existed = false;
+    int fd = -1;
+#ifdef _WIN32
+    g_autofree char *full = win_resolve_path(root, expanded);
+    if (!full) {
+        return write_failure(kind, "denied", argument ? argument : "");
+    }
+    g_autofree char *parent = g_path_get_dirname(full);
+    if (g_mkdir_with_parents(parent, 0755) < 0) {
+        return write_failure(kind, "io", argument);
+    }
+    existed = stat(full, &st) == 0;
+    if (existed && !S_ISREG(st.st_mode)) {
+        return write_failure(kind, "denied", argument);
+    }
+    fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
+#else
+    bool is_abs = is_abs_path(expanded);
     g_autofree char *parent = g_path_get_dirname(expanded);
     if (is_abs) {
         if (g_mkdir_with_parents(parent, 0755) < 0) {
@@ -278,13 +433,13 @@ char *workspace_write(int root, const char *argument, const char *body, const ch
             return write_failure(kind, "io", argument);
         }
     }
-    struct stat st;
-    bool existed = (is_abs ? stat(expanded, &st) : fstatat(root, expanded, &st, 0)) == 0;
+    existed = (is_abs ? stat(expanded, &st) : fstatat(root, expanded, &st, 0)) == 0;
     if (existed && !S_ISREG(st.st_mode)) {
         return write_failure(kind, "denied", argument);
     }
-    int fd = is_abs ? open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
-                    : openat(root, expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    fd = is_abs ? open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+                : openat(root, expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
     if (fd < 0) {
         return write_failure(kind, errno == EACCES ? "denied" : "io", argument);
     }

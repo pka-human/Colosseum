@@ -4,8 +4,14 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
 ### Added
 
+- **Cross-platform builds & GitHub Actions Releases (Linux, macOS, Windows)**:
+  - Extended `cmake/OpenTUI.cmake`, `CMakeLists.txt`, workspace/process/terminal layers, and `core_tests` for Linux (`x64`/`arm64`), macOS (`arm64`/`x64`), and native Windows (`x64` via MSYS2 UCRT64).
+  - Added `.github/workflows/ci.yml` (cross-platform build & test matrix) and `.github/workflows/release.yml` (automated self-contained `.tar.gz`/`.zip` archives + `SHA256SUMS.txt` attached to GitHub Releases on `v*` tags).
+  - Added `--version` CLI flag (`colo --version`) and CMake `install()` targets with portable `$ORIGIN` / `@executable_path` RPATHs.
 - Added `/clear` (alias for `/new`) and `/models` (alias for `/model`) slash commands.
 - Streamed `&todo` updates live into the sidebar as soon as the model writes `&todo` (before long `&write` blocks finish).
 - Added client-side automatic recovery (`POST /v1/sessions/{id}/recover`) in `gladius_turn_stream` whenever a Gladius SSE stream drops or ends before `event: done`.
@@ -13,7 +19,6 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 ### Changed
 
 - Rendered streamed `&say` above live status/subagents so live streaming matches the committed chat order without a status block appearing above `&say`.
-
 - Raised the `&write` single-message output budget hint in the system prompt to ~1000 lines.
 - Renamed the top-bar collapsed thoughts indicator from `thoughts:off` to `thoughts:hidden` (and accepted `/thoughts hide|hidden|show`) so it is not confused with protocol `&thoughts` being disabled.
 - Removed the redundant provider/model line from the welcome screen when connected (already displayed in the top-right header).
@@ -45,5 +50,6 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
-[Unreleased]: https://github.com/pka-human/Colosseum/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/pka-human/Colosseum/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/pka-human/Colosseum/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/pka-human/Colosseum/compare/66116d1...v1.1.0

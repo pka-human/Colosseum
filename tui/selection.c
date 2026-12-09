@@ -204,6 +204,9 @@ void clipboard_copy_text(UI *u, const char *text) {
 
 static char *fallback_cli_paste(void) {
     const char *const cmds[][5] = {
+#ifdef __APPLE__
+        {"pbpaste", NULL, NULL, NULL, NULL},
+#endif
         {"wl-paste", "--no-newline", NULL, NULL, NULL},
         {"xclip", "-o", "-selection", "clipboard", NULL},
         {"xsel", "-ob", NULL, NULL, NULL},

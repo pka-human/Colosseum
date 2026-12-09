@@ -5,6 +5,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 static const char *const EFFORTS[] = {"off", "low", "medium", "high"};
 
 char *config_path(void) {
@@ -639,7 +646,7 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         return false;
     }
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0600);
     if (fd < 0) {
         g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno),
                     "Could not write config: %s", g_strerror(errno));
@@ -660,7 +667,9 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         }
         off += (size_t)w;
     }
+#ifndef _WIN32
     fchmod(fd, 0600);
+#endif
     close(fd);
     return true;
 }

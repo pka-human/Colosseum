@@ -5,14 +5,24 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <share.h>
+#include <windows.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#endif
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 typedef struct {
     char *sha256;
@@ -21,13 +31,62 @@ typedef struct {
 
 typedef struct {
     char *name;
-    pid_t pid;
+    GPid pid;
     char *log_path;
     size_t read_offset;
     bool exited;
     bool exit_reported;
     int exit_code;
 } BgJob;
+
+static int stat_nofollow(const char *path, struct stat *st, bool *is_link) {
+    if (is_link) {
+        *is_link = false;
+    }
+#ifdef _WIN32
+    return stat(path, st);
+#else
+    int r = lstat(path, st);
+    if (r == 0 && is_link) {
+        *is_link = S_ISLNK(st->st_mode);
+    }
+    return r;
+#endif
+}
+
+static bool bg_pid_valid(GPid pid) {
+#ifdef _WIN32
+    return pid != NULL;
+#else
+    return pid > 0;
+#endif
+}
+
+static bool bg_job_poll_locked(BgJob *j) {
+    if (!j || j->exited || !bg_pid_valid(j->pid)) {
+        return j ? j->exited : true;
+    }
+#ifdef _WIN32
+    if (WaitForSingleObject((HANDLE)j->pid, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess((HANDLE)j->pid, &code);
+        g_spawn_close_pid(j->pid);
+        j->pid = (GPid)0;
+        j->exited = true;
+        j->exit_code = (int)code;
+        return true;
+    }
+    return false;
+#else
+    int st = 0;
+    if (waitpid((pid_t)j->pid, &st, WNOHANG) == (pid_t)j->pid) {
+        j->exited = true;
+        j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        return true;
+    }
+    return false;
+#endif
+}
 
 static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
     "# Design & UI Review Skill (Colosseum Rubric)\n"
@@ -69,26 +128,36 @@ static void read_cache_free(gpointer data) {
 }
 
 static void bg_job_kill_locked(BgJob *j) {
-    if (!j || j->exited || j->pid <= 0) {
+    if (!j || j->exited || !bg_pid_valid(j->pid)) {
         return;
     }
-    kill(-j->pid, SIGTERM);
+#ifdef _WIN32
+    TerminateProcess((HANDLE)j->pid, 1);
+    WaitForSingleObject((HANDLE)j->pid, 2000);
+    g_spawn_close_pid(j->pid);
+    j->pid = (GPid)0;
+    j->exited = true;
+    j->exit_code = -1;
+#else
+    pid_t pid = (pid_t)j->pid;
+    kill(-pid, SIGTERM);
     for (int i = 0; i < 10; i++) {
         int st = 0;
-        pid_t r = waitpid(j->pid, &st, WNOHANG);
-        if (r == j->pid) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
             j->exited = true;
             j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
             return;
         }
         g_usleep(20000);
     }
-    kill(-j->pid, SIGKILL);
+    kill(-pid, SIGKILL);
     int st = 0;
-    while (waitpid(j->pid, &st, 0) < 0 && errno == EINTR) {
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
     }
     j->exited = true;
     j->exit_code = -1;
+#endif
 }
 
 static void bg_job_free(gpointer data) {
@@ -113,6 +182,17 @@ ToolContext *tool_context_new(int root_fd, const char *root_path) {
     ToolContext *tc = g_new0(ToolContext, 1);
     tc->root_fd = root_fd;
     tc->root_path = g_strdup(root_path ? root_path : ".");
+#ifdef _WIN32
+    for (char *p = tc->root_path; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    size_t rlen = strlen(tc->root_path);
+    while (rlen > 3 && tc->root_path[rlen - 1] == '/') {
+        tc->root_path[--rlen] = '\0';
+    }
+#endif
     tc->read_hashes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     tc->owns_read_hashes = true;
     tc->read_ranges = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, read_cache_free);
@@ -259,13 +339,7 @@ GPtrArray *tool_context_poll_bg_exits(ToolContext *tc) {
     g_hash_table_iter_init(&it, tc->bg_jobs);
     while (g_hash_table_iter_next(&it, &k, &v)) {
         BgJob *j = v;
-        if (!j->exited && j->pid > 0) {
-            int st = 0;
-            if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
-                j->exited = true;
-                j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            }
-        }
+        bg_job_poll_locked(j);
         if (j->exited && !j->exit_reported) {
             j->exit_reported = true;
             if (!events) {
@@ -288,14 +362,8 @@ bool tool_context_has_running_bg(ToolContext *tc) {
     g_hash_table_iter_init(&it, tc->bg_jobs);
     while (g_hash_table_iter_next(&it, &k, &v)) {
         BgJob *j = v;
-        if (!j->exited && j->pid > 0) {
-            int st = 0;
-            if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
-                j->exited = true;
-                j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            } else {
-                return true;
-            }
+        if (!bg_job_poll_locked(j)) {
+            return true;
         }
     }
     return false;
@@ -323,13 +391,7 @@ char *tool_context_describe_bg(ToolContext *tc) {
     g_hash_table_iter_init(&it, tc->bg_jobs);
     while (g_hash_table_iter_next(&it, &k, &v)) {
         BgJob *j = v;
-        if (!j->exited && j->pid > 0) {
-            int st = 0;
-            if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
-                j->exited = true;
-                j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            }
-        }
+        bg_job_poll_locked(j);
         if (s->len) {
             g_string_append(s, ", ");
         }
@@ -548,8 +610,32 @@ static bool allowed_colosseum_write(const char *sub) {
     return !strcmp(sub, "tmp") || !strcmp(sub, "sketchpad");
 }
 
+static bool is_abs_tool_path(const char *p) {
+    if (!p || !*p) {
+        return false;
+    }
+    if (p[0] == '/' || p[0] == '\\') {
+        return true;
+    }
+#ifdef _WIN32
+    if (g_ascii_isalpha(p[0]) && p[1] == ':') {
+        return true;
+    }
+#endif
+    return false;
+}
+
 static char *normalize_abs_path(const char *abs_in) {
-    g_auto(GStrv) parts = g_strsplit(abs_in, "/", -1);
+    const char *rest = abs_in;
+    char drive[3] = {0};
+#ifdef _WIN32
+    if (g_ascii_isalpha(abs_in[0]) && abs_in[1] == ':') {
+        drive[0] = abs_in[0];
+        drive[1] = ':';
+        rest = abs_in + 2;
+    }
+#endif
+    g_auto(GStrv) parts = g_strsplit_set(rest, "/\\", -1);
     g_autoptr(GPtrArray) stack = g_ptr_array_new();
     for (int i = 0; parts[i]; i++) {
         if (!*parts[i] || !strcmp(parts[i], ".")) {
@@ -564,9 +650,9 @@ static char *normalize_abs_path(const char *abs_in) {
         g_ptr_array_add(stack, parts[i]);
     }
     if (stack->len == 0) {
-        return g_strdup("/");
+        return drive[0] ? g_strdup_printf("%s/", drive) : g_strdup("/");
     }
-    GString *out = g_string_new(NULL);
+    GString *out = g_string_new(drive[0] ? drive : NULL);
     for (guint i = 0; i < stack->len; i++) {
         g_string_append_c(out, '/');
         g_string_append(out, (const char *)stack->pdata[i]);
@@ -586,14 +672,15 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
         return NULL;
     }
     g_autofree char *expanded = NULL;
-    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\' || raw[1] == '\0')) {
         const char *home = g_get_home_dir();
         expanded = (home && *home) ? g_strconcat(home, raw + 1, NULL) : g_strdup(raw);
     } else {
         expanded = g_strdup(raw);
     }
     g_autofree char *joined =
-        expanded[0] == '/' ? g_strdup(expanded) : g_build_filename(tc->root_path, expanded, NULL);
+        is_abs_tool_path(expanded) ? g_strdup(expanded)
+                                   : g_build_filename(tc->root_path, expanded, NULL);
     g_autofree char *full = normalize_abs_path(joined);
 
     // Check internal harness & secret protection on every path segment.
@@ -749,7 +836,7 @@ static char *do_write(ToolContext *tc, const char *arg, const char *body, const 
         return g_strdup_printf("write %s: %s", reason, arg ? arg : "");
     }
     struct stat st;
-    bool existed = lstat(abs, &st) == 0;
+    bool existed = stat_nofollow(abs, &st, NULL) == 0;
     if (existed) {
         g_autofree char *cur_hash = sha256_file(abs);
         g_autofree char *known = hash_get(tc, key);
@@ -987,7 +1074,7 @@ static char *do_patch(ToolContext *tc, const char *arg, const char *body, const 
     bool spawned = g_spawn_sync(tc->root_path, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
                                 &stdout_s, &stderr_s, &exit_status, NULL);
     unlink(tmp_path);
-    if (!spawned || !WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0) {
+    if (!spawned || !g_spawn_check_wait_status(exit_status, NULL)) {
         *kind = "err";
         const char *msg = (stderr_s && *stderr_s) ? stderr_s : (stdout_s ? stdout_s : "patch failed");
         g_autofree char *clean = g_strstrip(g_strdup(msg));
@@ -1032,7 +1119,8 @@ static void find_walk(const char *abs_dir, const char *rel_prefix, GPatternSpec 
                 ? g_strdup_printf("%s/%s", rel_prefix, e->d_name)
                 : g_strdup(e->d_name);
         struct stat st;
-        if (lstat(child_abs, &st) < 0 || S_ISLNK(st.st_mode)) {
+        bool is_link = false;
+        if (stat_nofollow(child_abs, &st, &is_link) < 0 || is_link) {
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
@@ -1216,7 +1304,11 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
         *kind = "err";
         return g_strdup("grep io: failed to run grep");
     }
+#ifdef _WIN32
+    int code = status;
+#else
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+#endif
     if (code != 0 && code != 1) {
         *kind = "err";
         g_autofree char *msg = g_strstrip(g_strdup(err_s ? err_s : "grep error"));
@@ -1270,11 +1362,11 @@ static char *do_mv(ToolContext *tc, const char *arg, const char **kind) {
                                (const char *)toks->pdata[0], (const char *)toks->pdata[1]);
     }
     struct stat st;
-    if (lstat(abs_src, &st) < 0) {
+    if (stat_nofollow(abs_src, &st, NULL) < 0) {
         *kind = "err";
         return g_strdup_printf("mv notfound: %s", key_src);
     }
-    if (lstat(abs_dst, &st) == 0) {
+    if (stat_nofollow(abs_dst, &st, NULL) == 0) {
         *kind = "err";
         return g_strdup_printf("mv exists: %s", key_dst);
     }
@@ -1311,7 +1403,7 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
         return g_strdup_printf("rm %s: %s", reason, (const char *)toks->pdata[0]);
     }
     struct stat st;
-    if (lstat(abs, &st) < 0) {
+    if (stat_nofollow(abs, &st, NULL) < 0) {
         *kind = "err";
         return g_strdup_printf("rm notfound: %s", key);
     }
@@ -1347,6 +1439,55 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
     return g_strdup_printf("rm %s: moved to trash", key);
 }
 
+#ifdef _WIN32
+static char **build_scrubbed_win_env(void) {
+    static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
+                                          "TOKENHARBOR_API_KEY", "ANTHROPIC_API_KEY",
+                                          "GEMINI_API_KEY"};
+    char **envp = g_get_environ();
+    for (size_t i = 0; i < G_N_ELEMENTS(secrets); i++) {
+        envp = g_environ_unsetenv(envp, secrets[i]);
+    }
+    envp = g_environ_setenv(envp, "CI", "1", TRUE);
+    envp = g_environ_setenv(envp, "TERM", "dumb", TRUE);
+    envp = g_environ_setenv(envp, "PAGER", "cat", TRUE);
+    envp = g_environ_setenv(envp, "GIT_TERMINAL_PROMPT", "0", TRUE);
+    return envp;
+}
+
+static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char *log_path,
+                                   GPid *pid_out, char **err_out) {
+    int logfd = _sopen(log_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _SH_DENYNO,
+                       _S_IREAD | _S_IWRITE);
+    if (logfd < 0) {
+        if (err_out) {
+            *err_out = g_strdup(g_strerror(errno));
+        }
+        return false;
+    }
+    int devnull = open("NUL", O_RDONLY);
+    g_autofree char *bash = g_find_program_in_path("bash");
+    if (!bash && g_file_test("C:/Program Files/Git/bin/bash.exe", G_FILE_TEST_IS_REGULAR)) {
+        bash = g_strdup("C:/Program Files/Git/bin/bash.exe");
+    }
+    g_auto(GStrv) envp = build_scrubbed_win_env();
+    char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", (char *)(body ? body : ""), NULL};
+    char *cmd_argv[] = {"cmd.exe", "/C", (char *)(body ? body : ""), NULL};
+    char **argv = bash ? bash_argv : cmd_argv;
+    GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD | (bash ? 0 : G_SPAWN_SEARCH_PATH);
+    g_autoptr(GError) gerr = NULL;
+    bool ok = g_spawn_async_with_fds(cwd, argv, envp, flags, NULL, NULL, pid_out, devnull, logfd,
+                                     logfd, &gerr);
+    if (devnull >= 0) {
+        close(devnull);
+    }
+    close(logfd);
+    if (!ok && err_out) {
+        *err_out = g_strdup(gerr ? gerr->message : "spawn failed");
+    }
+    return ok;
+}
+#else
 static void scrub_child_env(void) {
     static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
                                           "TOKENHARBOR_API_KEY", "ANTHROPIC_API_KEY",
@@ -1359,6 +1500,7 @@ static void scrub_child_env(void) {
     setenv("PAGER", "cat", 1);
     setenv("GIT_TERMINAL_PROMPT", "0", 1);
 }
+#endif
 
 // Strip ANSI/OSC escapes and collapse carriage-return progress bars cleanly (Spec §4.4).
 static char *clean_terminal_output(const char *raw) {
@@ -1495,13 +1637,50 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
     g_mkdir_with_parents(run_dir, 0700);
     g_autofree char *log_path = g_strdup_printf("%s/bash-%d-%d.log", run_dir, (int)getpid(),
                                                 ++tc->bg_seq);
+
+    gint64 t0 = g_get_monotonic_time();
+    gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
+    bool timed_out = false, cancelled = false, child_done = false;
+    int exit_code = 0;
+    GPid child_pid = (GPid)0;
+
+#ifdef _WIN32
+    g_autofree char *spawn_err = NULL;
+    if (!win_spawn_shell_to_log(abs_cwd, body, log_path, &child_pid, &spawn_err)) {
+        unlink(log_path);
+        *kind = "err";
+        return g_strdup_printf("bash io: %s", spawn_err ? spawn_err : "spawn failed");
+    }
+    while (!child_done) {
+        if (WaitForSingleObject((HANDLE)child_pid, 0) == WAIT_OBJECT_0) {
+            DWORD wcode = 0;
+            GetExitCodeProcess((HANDLE)child_pid, &wcode);
+            exit_code = (int)wcode;
+            g_spawn_close_pid(child_pid);
+            child_pid = (GPid)0;
+            child_done = true;
+            break;
+        }
+        if (is_cancelled(tc)) {
+            cancelled = true;
+            TerminateProcess((HANDLE)child_pid, 1);
+            WaitForSingleObject((HANDLE)child_pid, 2000);
+            g_spawn_close_pid(child_pid);
+            child_pid = (GPid)0;
+            break;
+        }
+        if (g_get_monotonic_time() >= deadline) {
+            timed_out = true;
+            break;
+        }
+        g_usleep(20000);
+    }
+#else
     int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (logfd < 0) {
         *kind = "err";
         return g_strdup_printf("bash io: %s", g_strerror(errno));
     }
-
-    gint64 t0 = g_get_monotonic_time();
     pid_t pid = fork();
     if (pid < 0) {
         close(logfd);
@@ -1527,15 +1706,14 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         _exit(127);
     }
     close(logfd);
+    child_pid = (GPid)pid;
 
-    gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
-    bool timed_out = false, cancelled = false, child_done = false;
     int status = 0;
-
     while (!child_done) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) {
             child_done = true;
+            exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             break;
         }
         if (is_cancelled(tc)) {
@@ -1551,6 +1729,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         }
         g_usleep(20000);
     }
+#endif
 
     double dt = (g_get_monotonic_time() - t0) / 1000000.0;
     g_autofree char *raw_data = NULL;
@@ -1572,11 +1751,17 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
     if (timed_out) {
         // Spec §4.4: timeout moves process to background as job<N> unless it starts with sleep.
         if (starts_with_sleep(body)) {
-            kill(-pid, SIGTERM);
+#ifdef _WIN32
+            TerminateProcess((HANDLE)child_pid, 1);
+            WaitForSingleObject((HANDLE)child_pid, 2000);
+            g_spawn_close_pid(child_pid);
+#else
+            kill(-(pid_t)child_pid, SIGTERM);
             g_usleep(50000);
-            kill(-pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            kill(-(pid_t)child_pid, SIGKILL);
+            while (waitpid((pid_t)child_pid, &status, 0) < 0 && errno == EINTR) {
             }
+#endif
             unlink(log_path);
             *kind = "err";
             return *formatted
@@ -1584,11 +1769,15 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
                        : g_strdup_printf("bash timeout after %ds", timeout_sec);
         }
         g_autofree char *jname = g_strdup_printf("job%d", tc->bg_seq);
+#ifdef _WIN32
+        g_autofree char *jlog = g_strdup(log_path);
+#else
         g_autofree char *jlog = g_strdup_printf("%s/%s.log", run_dir, jname);
         rename(log_path, jlog);
+#endif
         BgJob *j = g_new0(BgJob, 1);
         j->name = g_strdup(jname);
-        j->pid = pid;
+        j->pid = child_pid;
         j->log_path = g_strdup(jlog);
         g_hash_table_insert(tc->bg_jobs, g_strdup(jname), j);
         *kind = "out";
@@ -1602,12 +1791,11 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
     }
 
     unlink(log_path);
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    if (code != 0) {
+    if (exit_code != 0) {
         *kind = "err";
         return *formatted
-                   ? g_strdup_printf("bash exit %d (%.1fs)\n%s", code, dt, formatted)
-                   : g_strdup_printf("bash exit %d (%.1fs)", code, dt);
+                   ? g_strdup_printf("bash exit %d (%.1fs)\n%s", exit_code, dt, formatted)
+                   : g_strdup_printf("bash exit %d (%.1fs)", exit_code, dt);
     }
     *kind = "out";
     return *formatted ? g_strdup_printf("bash (exit 0, %.1fs)\n%s", dt, formatted)
@@ -1656,6 +1844,16 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     g_autofree char *run_dir = g_build_filename(tc->root_path, ".colosseum", "run", NULL);
     g_mkdir_with_parents(run_dir, 0700);
     g_autofree char *log_path = g_strdup_printf("%s/%s.log", run_dir, name);
+    GPid child_pid = (GPid)0;
+    int display_pid = 0;
+#ifdef _WIN32
+    g_autofree char *spawn_err = NULL;
+    if (!win_spawn_shell_to_log(tc->root_path, body, log_path, &child_pid, &spawn_err)) {
+        *kind = "err";
+        return g_strdup_printf("bg io: %s", spawn_err ? spawn_err : "spawn failed");
+    }
+    display_pid = (int)GetProcessId((HANDLE)child_pid);
+#else
     int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (logfd < 0) {
         *kind = "err";
@@ -1685,10 +1883,13 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
         _exit(127);
     }
     close(logfd);
+    child_pid = (GPid)pid;
+    display_pid = (int)pid;
+#endif
 
     BgJob *j = g_new0(BgJob, 1);
     j->name = g_strdup(name);
-    j->pid = pid;
+    j->pid = child_pid;
     j->log_path = g_strdup(log_path);
     g_hash_table_insert(tc->bg_jobs, g_strdup(name), j);
 
@@ -1701,10 +1902,7 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
                 matched_ready = true;
                 break;
             }
-            int st = 0;
-            if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
-                j->exited = true;
-                j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            if (bg_job_poll_locked(j)) {
                 break;
             }
             g_usleep(50000);
@@ -1722,8 +1920,8 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
         return g_strdup_printf("bg %s: exited early (code %d); log=.colosseum/run/%s.log", name,
                                j->exit_code, name);
     }
-    return g_strdup_printf("bg %s: started (pid %d)%s; log=.colosseum/run/%s.log", name, (int)pid,
-                           matched_ready && ready ? " [ready]" : "", name);
+    return g_strdup_printf("bg %s: started (pid %d)%s; log=.colosseum/run/%s.log", name,
+                           display_pid, matched_ready && ready ? " [ready]" : "", name);
 }
 
 static char *do_bglog(ToolContext *tc, const char *arg, const char **kind) {
@@ -1747,13 +1945,7 @@ static char *do_bglog(ToolContext *tc, const char *arg, const char **kind) {
             only_new = true;
         }
     }
-    if (!j->exited) {
-        int st = 0;
-        if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
-            j->exited = true;
-            j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        }
-    }
+    bg_job_poll_locked(j);
     g_autofree char *data = NULL;
     gsize len = 0;
     if (!g_file_get_contents(j->log_path, &data, &len, NULL)) {

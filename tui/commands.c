@@ -110,9 +110,15 @@ static void walk_workspace_files(const char *abs_dir, const char *rel_prefix, in
             rel_prefix && *rel_prefix ? g_strdup_printf("%s/%s", rel_prefix, e->d_name)
                                       : g_strdup(e->d_name);
         struct stat st;
+#ifdef _WIN32
+        if (stat(abs_child, &st) < 0) {
+            continue;
+        }
+#else
         if (lstat(abs_child, &st) < 0 || S_ISLNK(st.st_mode)) {
             continue;
         }
+#endif
         if (S_ISDIR(st.st_mode)) {
             walk_workspace_files(abs_child, rel_child, depth + 1, deadline_us, out);
         } else if (S_ISREG(st.st_mode)) {

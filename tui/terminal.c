@@ -1,15 +1,30 @@
 #include "ui.h"
 #include <errno.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #define ABI(T) .struct_size = sizeof(T), .abi_version = OT_CONTEXT_ABI_VERSION
 static volatile sig_atomic_t stopped, resized;
+#ifdef _WIN32
+static BOOL WINAPI on_win_ctrl(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT ||
+        ctrl_type == CTRL_SHUTDOWN_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+        stopped = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
 static void on_signal(int sig) {
     if (sig == SIGWINCH) {
         resized = 1;
@@ -17,6 +32,7 @@ static void on_signal(int sig) {
         stopped = 1;
     }
 }
+#endif
 static void color16(uint16_t out[4], int rgb) {
     out[0] = (rgb >> 16) & 255;
     out[1] = (rgb >> 8) & 255;
@@ -79,12 +95,27 @@ void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char 
                               (uint32_t)len, NULL, 0);
 }
 static void dimensions(Canvas *c) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        int rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        c->w = cols > 0 ? MIN(cols, 600) : 80;
+        c->h = rows > 0 ? MIN(rows, 300) : 24;
+    } else {
+        c->w = 80;
+        c->h = 24;
+    }
+    c->px_w = 0;
+    c->px_h = 0;
+#else
     struct winsize size = {0};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
     c->w = size.ws_col ? MIN(size.ws_col, 600) : 80;
     c->h = size.ws_row ? MIN(size.ws_row, 300) : 24;
     c->px_w = size.ws_xpixel;
     c->px_h = size.ws_ypixel;
+#endif
 }
 static ot_status drain(Canvas *c) {
     uint32_t sent;
@@ -210,6 +241,20 @@ static ot_status loop(UI *u) {
         if ((err = ot_session_get_terminal_state(c->ctx, &c->session, &phase))) {
             return err;
         }
+#ifdef _WIN32
+        {
+            CONSOLE_SCREEN_BUFFER_INFO csbi;
+            if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+                int cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+                int rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+                int nw = cols > 0 ? MIN(cols, 600) : 80;
+                int nh = rows > 0 ? MIN(rows, 300) : 24;
+                if (nw != c->w || nh != c->h) {
+                    resized = 1;
+                }
+            }
+        }
+#endif
         if (resized) {
             resized = 0;
             u->selected = (TextSelection){0};
@@ -339,6 +384,43 @@ static ot_status loop(UI *u) {
         if (phase != OT_TERMINAL_ACTIVE || result.status == OT_PUMP_AGAIN || u->dirty) {
             wait = 1;
         }
+#ifdef _WIN32
+        HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD wr = WaitForSingleObject(h_in, (DWORD)MAX(0, wait));
+        if (wr == WAIT_FAILED) {
+            return OT_OUTPUT_FAILED;
+        }
+        if (wr == WAIT_OBJECT_0) {
+            // Drain any non-key console events (window resize, focus, menu) so ReadFile never
+            // blocks waiting for VT bytes when only a resize/focus record woke WaitForSingleObject.
+            bool have_key = false;
+            for (;;) {
+                INPUT_RECORD rec;
+                DWORD nrec = 0;
+                if (!PeekConsoleInputW(h_in, &rec, 1, &nrec) || nrec == 0) {
+                    break;
+                }
+                if (rec.EventType == KEY_EVENT) {
+                    have_key = true;
+                    break;
+                }
+                if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+                    resized = 1;
+                }
+                ReadConsoleInputW(h_in, &rec, 1, &nrec);
+            }
+            if (have_key) {
+                uint8_t buf[4096];
+                DWORD got = 0;
+                if (!ReadFile(h_in, buf, (DWORD)sizeof buf, &got, NULL) || got == 0) {
+                    break;
+                }
+                if ((err = feed(u, buf, (size_t)got, &input_deadline))) {
+                    return err;
+                }
+            }
+        }
+#else
         struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
         int n = poll(&input, 1, wait);
         if (n < 0 && errno == EINTR) {
@@ -357,6 +439,7 @@ static ot_status loop(UI *u) {
                 return err;
             }
         }
+#endif
     }
     return OT_OK;
 }
@@ -366,6 +449,30 @@ static void clear_visible_image(gpointer data) {
 }
 int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool motion) {
     session->interactive = true;
+#ifdef _WIN32
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD orig_in_mode = 0, orig_out_mode = 0;
+    if (!GetConsoleMode(h_in, &orig_in_mode) || !GetConsoleMode(h_out, &orig_out_mode)) {
+        fputs("The TUI needs a terminal. Use --prompt, --replay FILE, or --help.\n", stderr);
+        return 2;
+    }
+    UINT orig_in_cp = GetConsoleCP();
+    UINT orig_out_cp = GetConsoleOutputCP();
+    SetConsoleCP(CP_UTF8);
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(on_win_ctrl, TRUE);
+    DWORD raw_in = (orig_in_mode & ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT |
+                                            ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE)) |
+                   ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
+    DWORD raw_out = orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+    if (!SetConsoleMode(h_in, raw_in) || !SetConsoleMode(h_out, raw_out)) {
+        SetConsoleMode(h_in, orig_in_mode);
+        SetConsoleMode(h_out, orig_out_mode);
+        fputs("Failed to enable Windows virtual terminal console mode.\n", stderr);
+        return 1;
+    }
+#else
     struct termios original, raw;
     if (!isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &original) < 0) {
         fputs("The TUI needs a terminal. Use --prompt, --replay FILE, or --help.\n", stderr);
@@ -387,6 +494,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
         perror("tcsetattr");
         return 1;
     }
+#endif
     g_autofree char *name = g_path_get_basename(session->path);
     UI u = {.session = session,
             .config = config,
@@ -414,15 +522,29 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     refresh(&u);
     ot_status err = start(&u.canvas);
     if (!err) {
-        if (g_getenv("WAYLAND_DISPLAY") || g_getenv("WAYLAND_SOCKET") || g_getenv("DISPLAY")) {
+        if (!g_getenv("COLOSSEUM_NO_HOST_CLIPBOARD")) {
+#if defined(__APPLE__) || defined(_WIN32)
             u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 4, 4, NULL, 0) == 0;
+#else
+            if (g_getenv("WAYLAND_DISPLAY") || g_getenv("WAYLAND_SOCKET") || g_getenv("DISPLAY")) {
+                u.host_clipboard = ot_clipboard_service_create(u.canvas.ctx, 4, 4, NULL, 0) == 0;
+            }
+#endif
         }
         err = loop(&u);
     }
     clipboard_close(&u);
     image_cache_clear(&u);
     stop(&u.canvas);
+#ifdef _WIN32
+    SetConsoleMode(h_in, orig_in_mode);
+    SetConsoleMode(h_out, orig_out_mode);
+    SetConsoleCP(orig_in_cp);
+    SetConsoleOutputCP(orig_out_cp);
+    SetConsoleCtrlHandler(on_win_ctrl, FALSE);
+#else
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+#endif
     finish_work(&u);
     finish_title_work(&u);
     model_fetch_close(&u);

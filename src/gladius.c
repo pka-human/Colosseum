@@ -3,14 +3,23 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <json-glib/json-glib.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#endif
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 #define GLADIUS_RETRY_AFTER_MAX_MS 120000
 
@@ -19,11 +28,41 @@
 // ---------------------------------------------------------------------------
 
 static GMutex g_mgr_lock;
-static GPid g_managed_pid = 0;
+static GPid g_managed_pid = (GPid)0;
 static char *g_managed_url = NULL;
 static char *g_managed_token = NULL;
 static char *g_managed_bin = NULL;
+static char *g_managed_out_path = NULL;
+static char *g_managed_err_path = NULL;
 static bool g_atexit_registered = false;
+
+static bool managed_pid_valid(GPid pid) {
+#ifdef _WIN32
+    return pid != NULL;
+#else
+    return pid > 0;
+#endif
+}
+
+static bool managed_pid_exited(GPid pid) {
+#ifdef _WIN32
+    return WaitForSingleObject((HANDLE)pid, 0) == WAIT_OBJECT_0;
+#else
+    int st = 0;
+    return waitpid((pid_t)pid, &st, WNOHANG) != 0;
+#endif
+}
+
+static ssize_t read_fd_from_start(int fd, char *buf, size_t max) {
+#ifdef _WIN32
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        return -1;
+    }
+    return read(fd, buf, (unsigned int)max);
+#else
+    return pread(fd, buf, max, 0);
+#endif
+}
 
 static void ensure_curl_global(void) {
     static gsize inited = 0;
@@ -63,8 +102,12 @@ static bool is_executable_file(const char *path) {
     if (!path || !*path) {
         return false;
     }
+#ifdef _WIN32
+    return g_file_test(path, G_FILE_TEST_IS_REGULAR);
+#else
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+#endif
 }
 
 char *gladius_find_binary(const ColoConfig *cfg) {
@@ -90,12 +133,21 @@ char *gladius_find_binary(const ColoConfig *cfg) {
     }
     const char *home = g_get_home_dir();
     if (home && *home) {
+#ifdef _WIN32
+        const char *rels[] = {
+            ".local/bin/gladius.exe",
+            ".cargo/bin/gladius.exe",
+            "Desktop/Gladius/target/release/gladius.exe",
+            "Desktop/Gladius/target/debug/gladius.exe",
+        };
+#else
         const char *rels[] = {
             ".local/bin/gladius",
             ".cargo/bin/gladius",
             "Desktop/Gladius/target/release/gladius",
             "Desktop/Gladius/target/debug/gladius",
         };
+#endif
         for (size_t i = 0; i < G_N_ELEMENTS(rels); i++) {
             g_autofree char *cand = g_build_filename(home, rels[i], NULL);
             if (is_executable_file(cand)) {
@@ -103,10 +155,17 @@ char *gladius_find_binary(const ColoConfig *cfg) {
             }
         }
     }
+#ifdef _WIN32
+    const char *siblings[] = {
+        "../Gladius/target/release/gladius.exe",
+        "../Gladius/target/debug/gladius.exe",
+    };
+#else
     const char *siblings[] = {
         "../Gladius/target/release/gladius",
         "../Gladius/target/debug/gladius",
     };
+#endif
     for (size_t i = 0; i < G_N_ELEMENTS(siblings); i++) {
         if (is_executable_file(siblings[i])) {
             return g_canonicalize_filename(siblings[i], NULL);
@@ -118,13 +177,17 @@ char *gladius_find_binary(const ColoConfig *cfg) {
 static char *generate_random_token(void) {
     GString *s = g_string_sized_new(32);
     unsigned char buf[16];
+    bool ok = false;
+#ifdef _WIN32
+    ok = BCryptGenRandom(NULL, buf, (ULONG)sizeof(buf), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    ssize_t got = 0;
     if (fd >= 0) {
-        got = read(fd, buf, sizeof(buf));
+        ok = read(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf);
         close(fd);
     }
-    if (got != (ssize_t)sizeof(buf)) {
+#endif
+    if (!ok) {
         for (size_t i = 0; i < sizeof(buf); i++) {
             buf[i] = (unsigned char)g_random_int_range(0, 256);
         }
@@ -309,7 +372,13 @@ static bool probe_health(const char *url, const char *token, bool *native_out, c
 }
 
 static void stop_managed_locked(void) {
-    if (g_managed_pid > 0) {
+    if (managed_pid_valid(g_managed_pid)) {
+#ifdef _WIN32
+        TerminateProcess((HANDLE)g_managed_pid, 0);
+        WaitForSingleObject((HANDLE)g_managed_pid, 5000);
+        g_spawn_close_pid(g_managed_pid);
+        g_managed_pid = (GPid)0;
+#else
         pid_t pid = (pid_t)g_managed_pid;
         kill(pid, SIGTERM);
         int status = 0;
@@ -328,6 +397,15 @@ static void stop_managed_locked(void) {
         }
         g_spawn_close_pid(g_managed_pid);
         g_managed_pid = 0;
+#endif
+    }
+    if (g_managed_out_path) {
+        unlink(g_managed_out_path);
+        g_clear_pointer(&g_managed_out_path, g_free);
+    }
+    if (g_managed_err_path) {
+        unlink(g_managed_err_path);
+        g_clear_pointer(&g_managed_err_path, g_free);
     }
     g_clear_pointer(&g_managed_url, g_free);
     g_clear_pointer(&g_managed_token, g_free);
@@ -343,14 +421,20 @@ void gladius_shutdown(void) {
 bool gladius_is_managed_running(void) {
     g_mutex_lock(&g_mgr_lock);
     bool alive = false;
-    if (g_managed_pid > 0) {
-        int st = 0;
-        pid_t r = waitpid((pid_t)g_managed_pid, &st, WNOHANG);
-        if (r == 0) {
+    if (managed_pid_valid(g_managed_pid)) {
+        if (!managed_pid_exited(g_managed_pid)) {
             alive = true;
         } else {
             g_spawn_close_pid(g_managed_pid);
-            g_managed_pid = 0;
+            g_managed_pid = (GPid)0;
+            if (g_managed_out_path) {
+                unlink(g_managed_out_path);
+                g_clear_pointer(&g_managed_out_path, g_free);
+            }
+            if (g_managed_err_path) {
+                unlink(g_managed_err_path);
+                g_clear_pointer(&g_managed_err_path, g_free);
+            }
             g_clear_pointer(&g_managed_url, g_free);
             g_clear_pointer(&g_managed_token, g_free);
             g_clear_pointer(&g_managed_bin, g_free);
@@ -364,7 +448,7 @@ static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int tim
     char buf[8192];
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
     while (g_get_monotonic_time() < deadline) {
-        ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+        ssize_t n = read_fd_from_start(fd, buf, sizeof(buf) - 1);
         if (n > 0) {
             buf[n] = '\0';
             char *nl = strchr(buf, '\n');
@@ -377,10 +461,9 @@ static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int tim
                 return true;
             }
         }
-        int st = 0;
-        if (waitpid((pid_t)pid, &st, WNOHANG) != 0) {
+        if (managed_pid_exited(pid)) {
             // Child exited — check once more if it flushed a line right before exit.
-            n = pread(fd, buf, sizeof(buf) - 1, 0);
+            n = read_fd_from_start(fd, buf, sizeof(buf) - 1);
             if (n > 0) {
                 buf[n] = '\0';
                 char *nl = strchr(buf, '\n');
@@ -450,9 +533,8 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
         g_atexit_registered = true;
     }
 
-    if (g_managed_pid > 0 && g_managed_url) {
-        int st = 0;
-        if (waitpid((pid_t)g_managed_pid, &st, WNOHANG) == 0) {
+    if (managed_pid_valid(g_managed_pid) && g_managed_url) {
+        if (!managed_pid_exited(g_managed_pid)) {
             bool native = false;
             if (probe_health(g_managed_url, g_managed_token, &native, NULL) && native) {
                 if (url_out) {
@@ -483,20 +565,25 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
     char *argv[] = {
         bin, "serve", "--port", "0", "--token", token, "--max-running", "4", NULL,
     };
-    // Redirect stdin to /dev/null and stdout/stderr to anonymous unlinked temp files so
-    // gladius serve and its Chromium children never hit SIGPIPE/EPIPE on closed pipes and
-    // never leave temp files behind on exit.
+    // Redirect stdin to null device and stdout/stderr to temp files so gladius serve and its
+    // Chromium children never hit SIGPIPE/EPIPE on closed pipes and never leave temp files behind.
+#ifdef _WIN32
+    int devnull_fd = open("NUL", O_RDONLY);
+#else
     int devnull_fd = open("/dev/null", O_RDONLY);
+#endif
     g_autofree char *out_path = NULL;
     g_autofree char *err_path = NULL;
     int stdout_fd = g_file_open_tmp("colosseum-gladius-out-XXXXXX", &out_path, NULL);
     int stderr_fd = g_file_open_tmp("colosseum-gladius-err-XXXXXX", &err_path, NULL);
+#ifndef _WIN32
     if (out_path) {
         unlink(out_path);
     }
     if (err_path) {
         unlink(err_path);
     }
+#endif
     if (stdout_fd < 0 || stderr_fd < 0) {
         if (devnull_fd >= 0) {
             close(devnull_fd);
@@ -507,6 +594,14 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
         if (stderr_fd >= 0) {
             close(stderr_fd);
         }
+#ifdef _WIN32
+        if (out_path) {
+            unlink(out_path);
+        }
+        if (err_path) {
+            unlink(err_path);
+        }
+#endif
         g_mutex_unlock(&g_mgr_lock);
         if (err_out) {
             *err_out = g_strdup("Failed to create temporary stdio files for `gladius serve`");
@@ -514,7 +609,7 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
         return false;
     }
 
-    GPid pid = 0;
+    GPid pid = (GPid)0;
     g_autoptr(GError) serr = NULL;
     GSpawnFlags flags = G_SPAWN_DO_NOT_REAP_CHILD;
     if (!g_spawn_async_with_fds(NULL, argv, NULL, flags, NULL, NULL, &pid, devnull_fd, stdout_fd,
@@ -524,6 +619,14 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
         }
         close(stdout_fd);
         close(stderr_fd);
+#ifdef _WIN32
+        if (out_path) {
+            unlink(out_path);
+        }
+        if (err_path) {
+            unlink(err_path);
+        }
+#endif
         g_mutex_unlock(&g_mgr_lock);
         if (err_out) {
             *err_out = g_strdup_printf("Failed to start `%s serve`: %s", bin, serr->message);
@@ -540,12 +643,16 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
 
     if (!got_line || !line) {
         char ebuf[512] = {0};
-        ssize_t n = pread(stderr_fd, ebuf, sizeof(ebuf) - 1, 0);
+        ssize_t n = read_fd_from_start(stderr_fd, ebuf, sizeof(ebuf) - 1);
         if (n > 0) {
             ebuf[n] = '\0';
         }
         close(stderr_fd);
         g_managed_pid = pid;
+#ifdef _WIN32
+        g_managed_out_path = g_steal_pointer(&out_path);
+        g_managed_err_path = g_steal_pointer(&err_path);
+#endif
         stop_managed_locked();
         g_mutex_unlock(&g_mgr_lock);
         g_strstrip(ebuf);
@@ -556,6 +663,10 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
         return false;
     }
     close(stderr_fd);
+#ifdef _WIN32
+    g_managed_out_path = g_steal_pointer(&out_path);
+    g_managed_err_path = g_steal_pointer(&err_path);
+#endif
 
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, line, -1, NULL)) {

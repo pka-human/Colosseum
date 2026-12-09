@@ -6,6 +6,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 #define UNDO_MAX_FILE_BYTES (16 * 1024 * 1024)
 
 UndoEntry *undo_entry_new(const char *abs_path, bool existed, const char *backup_path) {
@@ -27,7 +34,7 @@ void undo_entry_free(gpointer data) {
 }
 
 static bool copy_file_exact(const char *src, const char *dst) {
-    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (in_fd < 0) {
         return false;
     }
@@ -41,8 +48,8 @@ static bool copy_file_exact(const char *src, const char *dst) {
         close(in_fd);
         return false;
     }
-    mode_t mode = (st.st_mode & 0777) ? (st.st_mode & 0777) : 0644;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    int mode = (st.st_mode & 0777) ? (int)(st.st_mode & 0777) : 0644;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, mode);
     if (out_fd < 0) {
         close(in_fd);
         return false;
@@ -83,7 +90,11 @@ UndoEntry *undo_capture_file(const char *root_path, int user_turn, const char *a
         return NULL;
     }
     struct stat st;
+#ifdef _WIN32
+    if (stat(abs_path, &st) < 0) {
+#else
     if (lstat(abs_path, &st) < 0) {
+#endif
         if (errno == ENOENT) {
             return undo_entry_new(abs_path, false, NULL);
         }
@@ -115,7 +126,7 @@ static void prune_empty_parents_under(const char *root_path, const char *abs_fil
             break;
         }
         // Only prune empty directories strictly inside workspace root (not unrelated system dirs).
-        if (strncmp(dir, root_path, rlen) != 0 || dir[rlen] != '/') {
+        if (strncmp(dir, root_path, rlen) != 0 || (dir[rlen] != '/' && dir[rlen] != '\\')) {
             break;
         }
         if (strstr(dir, "/.git") || strstr(dir, "/.colosseum")) {
