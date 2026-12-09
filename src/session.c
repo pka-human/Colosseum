@@ -724,14 +724,18 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
         include_thoughts
             ? "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
               "('say','user','partial','status','ask','compact','thoughts','reasoning') THEN body "
-              "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
+              "WHEN body LIKE 'wait:%' OR body LIKE '§from %' THEN substr(body,1,240) "
+              "WHEN instr(body,char(10))>0 THEN substr(body,1,min(160,instr(body,char(10))-1)) "
+              "ELSE substr(body,1,160) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('plan','todo') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id"
             : "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
               "('say','user','partial','status','ask','compact') THEN body "
-              "ELSE substr(body,1,8) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
+              "WHEN body LIKE 'wait:%' OR body LIKE '§from %' THEN substr(body,1,240) "
+              "WHEN instr(body,char(10))>0 THEN substr(body,1,min(160,instr(body,char(10))-1)) "
+              "ELSE substr(body,1,160) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
@@ -789,7 +793,7 @@ char *activity_summary(GPtrArray *events, guint first, guint end, bool group_too
     }
     return g_string_free(s, false);
 }
-static bool is_known_header_line(const char *line) {
+static bool is_known_header_line_for(const char *line, const char *parent_cmd) {
     if (!line) {
         return false;
     }
@@ -806,6 +810,10 @@ static bool is_known_header_line(const char *line) {
     char name[24];
     memcpy(name, line + 1, n);
     name[n] = '\0';
+    if (parent_cmd && (!strcmp(parent_cmd, "sub") || !strcmp(parent_cmd, "submsg")) &&
+        !strcmp(name, "report")) {
+        return false;
+    }
     static const char *const cmds[] = {
         "thoughts", "status", "plan",  "todo",   "say",     "ask",    "end",    "read",
         "write",    "edit",   "patch", "find",   "grep",    "mv",     "rm",     "bash",
@@ -886,7 +894,7 @@ GPtrArray *session_activity(Session *s, int turn) {
                         (p[plen] == '\0' || p[plen] == ' ' || p[plen] == '\t' || p[plen] == '\r')) {
                         GString *full = g_string_new(g_strchomp(p));
                         if (command_takes_body(cname)) {
-                            while (*line && !is_known_header_line(*line)) {
+                            while (*line && !is_known_header_line_for(*line, cname)) {
                                 char *bl = g_strchomp(*line++);
                                 if (full->len < 64 * 1024) {
                                     g_string_append_c(full, '\n');

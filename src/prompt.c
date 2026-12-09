@@ -66,8 +66,9 @@ char *prompt_build(const ProtocolProfile *p) {
     g_string_append(
         out,
         "- **Hard stop (`&end`):** Put `&end` **only once**, on the very last line of the entire "
-        "message — never between commands in a batch. Stop generating immediately after `&end`, "
-        "with zero characters after it.\n"
+        "message. `&end` is NOT a block closer — never place `&end` between `&write`/`&edit`/`&bash` "
+        "commands; a block ends automatically at the next `&` command. Stop generating immediately "
+        "after `&end`, with zero characters after it.\n"
         "- **Batching:** One message is one batch. Combine independent commands in a single turn "
         "to minimize round-trips.\n");
     if (has_fs) {
@@ -191,12 +192,13 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(
             out,
             "# Planning\n"
-            "No modes: act directly on trivial 1-2 step tasks. For larger tasks, inspect first "
-            "with read-only commands if needed, then batch `&plan`/`&todo` with the first actions "
-            "in one kickoff message. Keep `&plan` in English and `&todo` in the user's language. "
-            "Keep at most one `[~]` item in `&todo`, include an updated `&todo` whenever a step "
-            "finishes and the next begins so live progress stays accurate, and mark all completed "
-            "items `[x]` before finishing.\n\n");
+            "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
+            "including a new follow-up request in the same session after an older `[x]` list), "
+            "inspect first with read-only commands if needed, then batch `&plan`/`&todo` with the "
+            "first actions in one kickoff message. Keep `&plan` in English and `&todo` in the "
+            "user's language. Keep at most one `[~]` item in `&todo`, include an updated `&todo` "
+            "in the same batch whenever a step finishes and the next begins so live progress stays "
+            "accurate, and mark all items `[x]` before final `&say`.\n\n");
     }
 
     // # Commands
@@ -263,9 +265,12 @@ char *prompt_build(const ProtocolProfile *p) {
                 "- **Subagents (`&sub`):** Delegate independent exploration (`role=explore`), "
                 "parallel edits (`role=work owns=<globs>`), or independent critique "
                 "(`role=review`, no `fork`) with a self-contained English brief. Use `&wait` to "
-                "collect `§from` reports, `&submsg` to follow up, and `&subfree` when done. "
-                "Subagents (depth >= 1) MUST finish with `&report [status=done|partial|blocked|failed]` "
-                "(and `verdict=pass|revise better=N same=N worse=N` for `role=review`) + `&end`.\n"
+                "collect `§from` reports, `&submsg` to follow up, and `&subfree <name1>,<name2>` "
+                "to free finished subagents once no longer needed (before your final `&say`). "
+                "Subagents (depth >= 1) already know protocol syntax and `&report` — put all "
+                "findings directly inside the `&report` body (never empty, never write "
+                "`.colosseum/reports/` manually) and do not put unescaped `&report` or `&end` "
+                "lines at column 0 inside a `&sub` brief.\n"
                 "- **Critique (`role=review`):** For UI/design or requested reviews, spawn a fresh "
                 "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per turn.\n");
         }

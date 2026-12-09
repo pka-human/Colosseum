@@ -14,6 +14,35 @@ typedef enum {
     AGENT_ERROR
 } AgentOutcome;
 
+typedef enum {
+    SUB_STATE_WORKING = 0,
+    SUB_STATE_IDLE,
+    SUB_STATE_ABORTED,
+    SUB_STATE_FREED
+} SubAgentState;
+
+typedef struct {
+    char *name;
+    char *role;
+    char *model;
+    char *owns_csv;
+    char *live_status;
+    char *brief;
+    char *verdict;
+    char *report_status;
+    char *report_path;
+    char *report_body;
+    GPtrArray *changed_files; // char*
+    GPtrArray *trace;         // char*
+    SubAgentState state;
+    int review_round;
+    int turns;
+    int total_tokens;
+    gint64 started_us;
+    gint64 finished_us;
+    gint64 last_active_us;
+} SubAgentSnapshot;
+
 typedef struct {
     void (*on_status)(const char *status, void *userdata);
     void (*on_say_stream)(const char *say_text, void *userdata);
@@ -47,8 +76,12 @@ typedef struct {
     GHashTable *undo_seen;     // abs_path -> already backed up in current_user_turn
     int current_user_turn;
     int undo_seq;
-    GCond async_cond;          // signaled when subagent reports or timer wakes
+    GMutex queue_lock;         // guards queued_users steering queue
+    GPtrArray *queued_users;   // char* queued user messages delivered at next harness reply
+    GCond async_cond;          // signaled when subagent reports, timer wakes, or user queues
     GHashTable *subagents;     // name -> SubAgent*
+    GPtrArray *subagent_archive; // SubAgentSnapshot* (completed/freed/replaced subagents)
+    volatile gint swarm_seq;   // bumped on subagent state/step/archive updates
     GPtrArray *timers;         // AgentTimer*
     GPtrArray *async_events;   // char* formatted §from / §wake / §bgexit messages
     int review_rounds;         // role=review launches in current user turn (max 3)
@@ -57,6 +90,7 @@ typedef struct {
     GPtrArray *user_requests;  // char* (for §handover section A)
     GPtrArray *recent_actions; // char* (for §handover section E)
     GPtrArray *recent_thoughts;// char* (for §handover section G)
+    char *last_handover;       // previous LLM &handover text (for merging on repeat compact)
     char *cache_key;
     bool epoch_started;
     AgentStats stats;
@@ -76,6 +110,14 @@ void agent_rebuild_from_session(Agent *a);
 // Request cooperative cancellation from another thread (e.g. Esc in TUI).
 void agent_cancel(Agent *a);
 
+// Thread-safe mid-turn user steering queue (delivered at next harness reply, waking &wait).
+void agent_queue_push(Agent *a, const char *text);
+guint agent_queue_len(Agent *a);
+char *agent_queue_peek_first(Agent *a);
+char *agent_queue_pop_first(Agent *a);
+char *agent_queue_pop_last(Agent *a);
+void agent_queue_clear(Agent *a);
+
 // Sync profile flags (e.g. after toggling protocol &thoughts or switching model).
 void agent_sync_profile(Agent *a);
 
@@ -87,9 +129,19 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
 AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *answer,
                               const AgentCallbacks *cb);
 
-// Run context compaction (Phase 1 warm-cache §compact -> &handover, fallback mechanical -> Phase 2
-// new epoch). Writes human-readable summary into *summary_out if non-NULL.
+// Run context compaction (Phase 1 warm-cache §compact -> &handover, §8.10 separate compact,
+// fallback mechanical -> Phase 2 new epoch). Writes summary into *summary_out if non-NULL.
 bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char **summary_out);
+
+// Subagent telemetry & control for TUI/runtime.
+void subagent_snapshot_free(gpointer data);
+GPtrArray *agent_snapshot_subagents(Agent *a);
+guint agent_working_subagent_count(Agent *a);
+bool agent_stop_subagent(Agent *a, const char *name, char **msg_out);
+
+// Exposed compaction handover extraction & 7-section validator (used by agent_compact & tests).
+char *agent_extract_handover(const char *raw, Finish finish, const ProtocolProfile *prof);
+bool agent_validate_handover(const char *text, int min_words, char **missing_out, int *words_out);
 
 // Ask the configured model for a concise 2-6 word session title (returns NULL on failure/cancel).
 char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,

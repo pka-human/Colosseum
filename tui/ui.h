@@ -55,7 +55,8 @@ typedef enum {
     PROVIDERS,
     CONNECT,
     MODELS,
-    EFFORT
+    EFFORT,
+    SUBAGENTS
 } Page;
 
 typedef enum {
@@ -82,7 +83,10 @@ typedef enum {
     HIT_QUEUE_POP,
     HIT_QUEUE_CLEAR,
     HIT_SCROLL_BOTTOM,
-    HIT_TOGGLE_THOUGHTS
+    HIT_TOGGLE_THOUGHTS,
+    HIT_SUBAGENT_INSPECT,
+    HIT_SUBAGENT_STOP,
+    HIT_SUBAGENT_BACK
 } HitAction;
 
 typedef struct {
@@ -115,6 +119,9 @@ typedef struct TitleWork TitleWork;
 typedef struct {
     const Event *message;
     const char *status;
+    char *auto_status;
+    bool explicit_status;
+    bool has_error;
     int turn, loaded_through;
     guint first, end;
     char *counts;
@@ -184,10 +191,12 @@ typedef struct {
     char *todo, *status, *notice, *project, *draft, *title;
     char *live_say, *live_reasoning;
     Page page;
+    GPtrArray *subagents;       // SubAgentSnapshot* (live + archived + session history)
+    int subagent_detail_idx;    // -1 = list view, >= 0 = detail inspector index
+    gint seen_swarm_seq;
     DiffJob diff;
     TurnWork *work;
     TitleWork *title_work;
-    GPtrArray *queued_messages; // char* user messages queued while a turn is running
     GHashTable *expanded_cmds;  // GINT_TO_POINTER(cmd_key) -> toggled state inside expanded status
     GPtrArray *redo_entries;    // UndoEntry* for /redo right after /undo
     char *redo_prompt;
@@ -224,7 +233,7 @@ typedef struct {
     GPtrArray *history;
     int history_index;
     char *history_draft;
-    int conversation, anchor_turn, anchor_y, hover_x, hover_y;
+    int conversation, anchor_turn, anchor_cmd, anchor_y, hover_x, hover_y;
     int chat_scroll, done_count, todo_count, chat_width, sidebar_width, active_task;
     int picked, saved_theme, pending_delete;
     int selection, scroll, max_scroll, layout_width;

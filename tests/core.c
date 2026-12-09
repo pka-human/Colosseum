@@ -1,10 +1,18 @@
 #include "agent.h"
 #include "arena.h"
 #include "config.h"
+#include "llm.h"
 #include "snapshot.h"
 #include "tools.h"
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <json-glib/json-glib.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static void grammar(void) {
@@ -362,6 +370,7 @@ static void scratch_and_sketchpad(void) {
 static void config_persistence(void) {
     g_autofree char *dir = g_dir_make_tmp("colosseum-cfg-XXXXXX", NULL);
     g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
     g_setenv("XDG_CONFIG_HOME", dir, TRUE);
     g_unsetenv("COLOSSEUM_BASE_URL");
     g_unsetenv("OPENAI_BASE_URL");
@@ -426,6 +435,11 @@ static void config_persistence(void) {
     unlink(cpath);
     g_autofree char *cdir = g_build_filename(dir, "colosseum", NULL);
     rmdir(cdir);
+    if (old_xdg) {
+        g_setenv("XDG_CONFIG_HOME", old_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
     rmdir(dir);
 }
 static void tools_suite(void) {
@@ -521,6 +535,8 @@ static void snapshot_and_undo(void) {
     g_autofree char *f2 = g_build_filename(dir, "sub", "created.txt", NULL);
     g_assert_true(g_file_set_contents(f1, "original\n", -1, NULL));
 
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
     Session s;
     g_assert_true(session_open(&s, dir, ":memory:"));
     ColoConfig *cfg = config_load();
@@ -587,6 +603,8 @@ static void swarm_and_spec(void) {
     g_autofree char *logf = g_build_filename(dir, "app.log", NULL);
     g_assert_true(g_file_set_contents(logf, "line1\nERR boom\nline3\n", -1, NULL));
 
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
     Session s;
     g_assert_true(session_open(&s, dir, ":memory:"));
     ColoConfig *cfg = config_load();
@@ -660,6 +678,7 @@ static void swarm_and_spec(void) {
                       .argument = "critic role=review",
                       .body = g_string_new("Check UI layout")};
         g_autofree char *rc = agent_exec_runtime_command(a, &crit, NULL, &kind);
+        g_string_free(crit.body, true);
         g_assert_cmpstr(kind, ==, "out");
         g_assert_nonnull(strstr(rc, "round="));
     }
@@ -718,17 +737,707 @@ static void swarm_and_spec(void) {
     config_free(cfg);
     session_close(&s);
 }
+
+static void llm_error_classification(void) {
+    // 1. JSON & HTML error message extraction (OpenCode priority order)
+    g_autofree char *m1 =
+        llm_extract_error_message("{\"error\":{\"message\":\"Bad model\"},\"message\":\"outer\"}");
+    g_assert_cmpstr(m1, ==, "Bad model");
+    g_autofree char *m2 = llm_extract_error_message("{\"detail\":\"Not found\"}");
+    g_assert_cmpstr(m2, ==, "Not found");
+    g_autofree char *m3 =
+        llm_extract_error_message("<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head></html>");
+    g_assert_cmpstr(m3, ==, "502 Bad Gateway");
+
+    // 2. Retry-After / Retry-After-Ms parsing & capping
+    g_assert_cmpint(llm_parse_retry_after_ms("Retry-After-Ms", "2500"), ==, 2500);
+    g_assert_cmpint(llm_parse_retry_after_ms("retry-after", "3.5"), ==, 3500);
+    g_assert_cmpint(llm_parse_retry_after_ms("retry-after", "99999"), ==, 120000);
+    g_assert_cmpint(llm_parse_retry_after_ms("retry-after", "garbage"), ==, -1);
+
+    // 3. OpenCode error classification & retryability
+    bool retry = false;
+    g_assert_cmpint(llm_classify_error(401, "Unauthorized", NULL, NULL, &retry), ==, LLM_ERR_AUTH);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(400, "Incorrect API key provided", NULL, NULL, &retry), ==,
+                    LLM_ERR_AUTH);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(402, "Payment required", NULL, NULL, &retry), ==,
+                    LLM_ERR_QUOTA);
+    g_assert_false(retry);
+    g_assert_cmpint(
+        llm_classify_error(429, "You exceeded your current quota, insufficient_quota",
+                           "{\"error\":{\"code\":\"insufficient_quota\"}}", NULL, &retry),
+        ==, LLM_ERR_QUOTA);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(429, "Too many tokens, please wait", NULL, NULL, &retry),
+                    ==, LLM_ERR_RATE_LIMIT);
+    g_assert_true(retry);
+    g_assert_cmpint(
+        llm_classify_error(413, "exceeded this model context window limit", NULL, NULL, &retry),
+        ==, LLM_ERR_CONTEXT_OVERFLOW);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(400, "Prompt too long", NULL, NULL, &retry), ==,
+                    LLM_ERR_CONTEXT_OVERFLOW);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(413, "Request entity too large", NULL, NULL, &retry), ==,
+                    LLM_ERR_PAYLOAD_TOO_LARGE);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(413, "", NULL, NULL, &retry), ==, LLM_ERR_PAYLOAD_TOO_LARGE);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(400, "Too many images in request", NULL, NULL, &retry), ==,
+                    LLM_ERR_MEDIA_LIMIT);
+    g_assert_false(retry);
+    g_assert_cmpint(
+        llm_classify_error(500, "Blocked", "{\"error\":{\"code\":\"sensitive_words_detected\"}}",
+                           NULL, &retry),
+        ==, LLM_ERR_CONTENT_POLICY);
+    g_assert_false(retry);
+    g_assert_cmpint(llm_classify_error(503, "Upstream overloaded", NULL, NULL, &retry), ==,
+                    LLM_ERR_SERVER);
+    g_assert_true(retry);
+    g_assert_cmpint(llm_classify_error(0, "Provider is temporarily unavailable", NULL, NULL, &retry),
+                    ==, LLM_ERR_SERVER);
+    g_assert_true(retry);
+    g_assert_cmpint(llm_classify_error(404, "The model does not exist",
+                                       "{\"error\":{\"code\":\"model_not_found\"}}", NULL, &retry),
+                    ==, LLM_ERR_INVALID_REQUEST);
+    g_assert_false(retry);
+}
+
+static void sub_brief_lenient(void) {
+    ProtocolProfile *def = profile_new_default();
+    profile_set_command_enabled(def, "report", false);
+
+    // &report inside a &sub brief in lenient mode must NOT trigger "command unavailable"!
+    const char *raw =
+        "&status Spawning critic\n"
+        "&sub critic role=review\n"
+        "Inspect the landing page.\n"
+        "&word_example arg\n"
+        "&report status=done verdict=pass better=0 same=0 worse=0\n"
+        "&end\n";
+    Batch *b = protocol_parse_with_profile(raw, strlen(raw), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 2);
+    Block *sub = b->blocks->pdata[1];
+    g_assert_cmpstr(sub->name, ==, "sub");
+    g_assert_nonnull(strstr(sub->body->str, "&report status=done"));
+    g_assert_nonnull(strstr(sub->body->str, "&word_example arg"));
+    batch_free(b);
+
+    // Top-level disabled commands must still be rejected.
+    const char *bad = "&report status=done\n&end\n";
+    b = protocol_parse_with_profile(bad, strlen(bad), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    batch_free(b);
+    profile_free(def);
+}
+
+static gpointer push_queue_after_delay(gpointer data) {
+    Agent *a = data;
+    g_usleep(80000);
+    agent_queue_push(a, "Interrupt now!");
+    return NULL;
+}
+
+static void steering_queue(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-queue-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, NULL);
+
+    g_assert_cmpuint(agent_queue_len(a), ==, 0);
+    agent_queue_push(a, "first");
+    agent_queue_push(a, "second");
+    g_assert_cmpuint(agent_queue_len(a), ==, 2);
+    g_autofree char *peek = agent_queue_peek_first(a);
+    g_assert_cmpstr(peek, ==, "first");
+    g_autofree char *p1 = agent_queue_pop_first(a);
+    g_assert_cmpstr(p1, ==, "first");
+    g_autofree char *p2 = agent_queue_pop_last(a);
+    g_assert_cmpstr(p2, ==, "second");
+    g_assert_cmpuint(agent_queue_len(a), ==, 0);
+
+    // Arm a long timer and confirm agent_queue_push immediately wakes blocked &wait!
+    const char *kind = NULL;
+    Block t_blk = {.name = "timer", .argument = "10 slow", .body = g_string_new("")};
+    g_autofree char *tr = agent_exec_runtime_command(a, &t_blk, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+
+    GThread *pusher = g_thread_new("q-push", push_queue_after_delay, a);
+    gint64 t0 = g_get_monotonic_time();
+    Block w_blk = {.name = "wait", .argument = "t=5", .body = g_string_new("")};
+    g_autofree char *wr = agent_exec_runtime_command(a, &w_blk, NULL, &kind);
+    gint64 elapsed_us = g_get_monotonic_time() - t0;
+    g_thread_join(pusher);
+
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wr, "interrupted by incoming user message"));
+    g_assert_cmpint(elapsed_us, <, 1500000);
+    g_assert_cmpuint(agent_queue_len(a), ==, 1);
+    agent_queue_clear(a);
+    g_assert_cmpuint(agent_queue_len(a), ==, 0);
+
+    g_string_free(t_blk.body, true);
+    g_string_free(w_blk.body, true);
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    rmdir(dir);
+}
+
+static void handover_validation(void) {
+    ProtocolProfile *prof = profile_new_default();
+    profile_set_command_enabled(prof, "handover", true);
+
+    const char *full_handover =
+        "## State\nImplement user login and session refresh.\n"
+        "## Decisions\nUse HS256 JWT with short expiry.\n"
+        "## Code map\nsrc/auth.c handles verification and signing.\n"
+        "## Facts\nAll 12 unit tests pass on Linux gcc-13.\n"
+        "## Dead ends\nOpaque cookie tokens rejected by mobile client.\n"
+        "## In flight\nAdd refresh rotation test in tests/core.c.\n"
+        "## Open questions\nConfirm token TTL with product team.\n";
+
+    g_autofree char *raw_block = g_strdup_printf("&thoughts\nReady.\n&handover\n%s&end\n",
+                                                full_handover);
+    g_autofree char *ext1 = agent_extract_handover(raw_block, COMPLETE, prof);
+    g_assert_nonnull(ext1);
+    g_assert_nonnull(strstr(ext1, "src/auth.c"));
+
+    // Truncated without &end still extracts via manual fallback.
+    g_autofree char *trunc_block = g_strdup_printf("&handover\n%s", full_handover);
+    g_autofree char *ext2 = agent_extract_handover(trunc_block, LENGTH, prof);
+    g_assert_nonnull(ext2);
+    g_assert_nonnull(strstr(ext2, "## Facts"));
+
+    // Raw Markdown 7-section reply (§8.10 summarizer format) extracts cleanly too.
+    g_autofree char *ext3 = agent_extract_handover(full_handover, COMPLETE, prof);
+    g_assert_nonnull(ext3);
+
+    g_autofree char *missing = NULL;
+    int words = 0;
+    g_assert_true(agent_validate_handover(ext1, 20, &missing, &words));
+    g_assert_null(missing);
+    g_assert_cmpint(words, >=, 40);
+
+    const char *partial = "## State\nShort summary.\n## Facts\nBuilds ok.\n";
+    g_assert_false(agent_validate_handover(partial, 5, &missing, &words));
+    g_assert_nonnull(missing);
+    g_assert_nonnull(strstr(missing, "Decisions"));
+    g_assert_nonnull(strstr(missing, "Code map"));
+    g_assert_nonnull(strstr(missing, "In flight"));
+
+    profile_free(prof);
+}
+
+typedef struct {
+    int status;
+    char *content;
+} MockReply;
+
+typedef struct {
+    int listen_fd;
+    int port;
+    volatile gint stop;
+    GThread *thread;
+    GMutex lock;
+    GPtrArray *replies;  // MockReply*
+    guint reply_idx;
+    GPtrArray *requests; // char* JSON bodies
+} MockSseServer;
+
+static char *make_sse_chunk(const char *content) {
+    JsonBuilder *b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "choices");
+    json_builder_begin_array(b);
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "delta");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "content");
+    json_builder_add_string_value(b, content ? content : "");
+    json_builder_end_object(b);
+    json_builder_set_member_name(b, "finish_reason");
+    json_builder_add_string_value(b, "stop");
+    json_builder_end_object(b);
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "usage");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "prompt_tokens");
+    json_builder_add_int_value(b, 200);
+    json_builder_set_member_name(b, "completion_tokens");
+    json_builder_add_int_value(b, 80);
+    json_builder_end_object(b);
+    json_builder_end_object(b);
+    JsonNode *root = json_builder_get_root(b);
+    g_autofree char *json = json_to_string(root, FALSE);
+    json_node_unref(root);
+    g_object_unref(b);
+    return g_strdup_printf("data: %s\n\ndata: [DONE]\n\n", json);
+}
+
+static gpointer mock_sse_thread(gpointer data) {
+    MockSseServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop)) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 50);
+        if (pr <= 0) {
+            continue;
+        }
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            continue;
+        }
+        GString *req = g_string_new(NULL);
+        size_t hdr_end = 0;
+        size_t content_len = 0;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = read(cfd, buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            g_string_append_len(req, buf, n);
+            if (!hdr_end) {
+                char *sep = strstr(req->str, "\r\n\r\n");
+                if (sep) {
+                    hdr_end = (size_t)(sep - req->str) + 4;
+                    g_autofree char *hdr = g_ascii_strdown(req->str, (gssize)hdr_end);
+                    char *cl = strstr(hdr, "content-length:");
+                    if (cl) {
+                        content_len = (size_t)strtoull(cl + 15, NULL, 10);
+                    }
+                    if (strstr(hdr, "expect: 100-continue")) {
+                        ssize_t u_ = write(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+                        (void)u_;
+                    }
+                }
+            }
+            if (hdr_end && req->len >= hdr_end + content_len) {
+                break;
+            }
+        }
+        const char *json_body = (hdr_end && req->len >= hdr_end) ? req->str + hdr_end : "";
+
+        g_mutex_lock(&srv->lock);
+        g_ptr_array_add(srv->requests, g_strdup(json_body));
+        MockReply *rep = srv->reply_idx < srv->replies->len
+                             ? srv->replies->pdata[srv->reply_idx++]
+                             : NULL;
+        g_mutex_unlock(&srv->lock);
+
+        g_autofree char *http = NULL;
+        if (!rep || rep->status != 200) {
+            int code = rep ? rep->status : 400;
+            const char *msg = (rep && rep->content) ? rep->content : "mock error";
+            g_autofree char *err_body =
+                g_strdup_printf("{\"error\":{\"message\":\"%s\"}}", msg);
+            http = g_strdup_printf(
+                "HTTP/1.1 %d Bad Request\r\nContent-Type: application/json\r\n"
+                "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                code, strlen(err_body), err_body);
+        } else {
+            g_autofree char *sse = make_sse_chunk(rep->content);
+            http = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                strlen(sse), sse);
+        }
+        size_t sent = 0;
+        size_t total = strlen(http);
+        while (sent < total) {
+            ssize_t w = write(cfd, http + sent, total - sent);
+            if (w <= 0) {
+                break;
+            }
+            sent += (size_t)w;
+        }
+        close(cfd);
+        g_string_free(req, true);
+    }
+    return NULL;
+}
+
+static void assert_strict_alternation_json(const char *json_body) {
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_assert_true(json_parser_load_from_data(parser, json_body, -1, NULL));
+    JsonObject *root = json_node_get_object(json_parser_get_root(parser));
+    JsonArray *msgs = json_object_get_array_member(root, "messages");
+    g_assert_nonnull(msgs);
+    const char *prev_role = NULL;
+    guint len = json_array_get_length(msgs);
+    g_assert_cmpuint(len, >=, 2);
+    for (guint i = 0; i < len; i++) {
+        JsonObject *m = json_array_get_object_element(msgs, i);
+        const char *role = json_object_get_string_member(m, "role");
+        if (prev_role && !g_str_equal(prev_role, "system")) {
+            g_assert_cmpstr(prev_role, !=, role);
+        }
+        prev_role = role;
+    }
+    g_assert_cmpstr(prev_role, ==, "user");
+}
+
+static void compact_llm_spec(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockSseServer srv = {.listen_fd = fd,
+                         .port = ntohs(addr.sin_port),
+                         .replies = g_ptr_array_new(),
+                         .requests = g_ptr_array_new_with_free_func(g_free)};
+    g_mutex_init(&srv.lock);
+
+    const char *valid_ho =
+        "&thoughts\nPrepared full handover.\n"
+        "&handover\n"
+        "## State\nBuild feature X for user session; initial file inspected and skill loaded.\n"
+        "## Decisions\nKeep plain-text & protocol with append-only epochs for high KV cache.\n"
+        "## Code map\nfile note.txt read into registry; helper functions in src/agent.c.\n"
+        "## Facts\nAll tests pass; verified local file note.txt exists in workspace.\n"
+        "## Dead ends\nNone so far; earlier draft handover missed sections and was retried.\n"
+        "## In flight\nContinue editing note.txt after re-reading it with &read.\n"
+        "## Open questions\nNone pending.\n"
+        "&end\n";
+    const char *sep_md =
+        "## State\nContinued epoch 2 handover for overflow recovery and merged facts.\n"
+        "## Decisions\nStateless separate §8.10 summarizer preserves strict epoch structure.\n"
+        "## Code map\nnote.txt tracked in workspace; design-review skill loaded previously.\n"
+        "## Facts\nLoopback test mock confirmed previous handover included cleanly.\n"
+        "## Dead ends\nSimulated context overflow and HTTP 400 Phase-1 failure handled.\n"
+        "## In flight\nProceed directly with next user-requested change after reading note.txt.\n"
+        "## Open questions\nNone.\n";
+
+    MockReply r1 = {200, "&handover\n## State\nOnly state section here.\n&end\n"};
+    MockReply r2 = {200, (char *)valid_ho};
+    MockReply r3 = {200, (char *)sep_md};
+    MockReply r4 = {400, "phase 1 intentionally rejected"};
+    MockReply r5 = {200, (char *)sep_md};
+    g_ptr_array_add(srv.replies, &r1);
+    g_ptr_array_add(srv.replies, &r2);
+    g_ptr_array_add(srv.replies, &r3);
+    g_ptr_array_add(srv.replies, &r4);
+    g_ptr_array_add(srv.replies, &r5);
+
+    g_autofree char *dir = g_dir_make_tmp("colosseum-compact-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *note_path = g_build_filename(dir, "note.txt", NULL);
+    g_assert_true(g_file_set_contents(note_path, "hello\nworld\n", -1, NULL));
+
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+
+    srv.thread = g_thread_new("mock-sse", mock_sse_thread, &srv);
+
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, NULL);
+    a->epoch_started = true;
+    g_ptr_array_add(a->user_requests, g_strdup("Implement feature X"));
+    // Populate registry + skills + offline subagent + timer before connecting mock provider
+    // so the subagent does not spawn a concurrent HTTP thread racing srv.replies.
+    const char *tk = NULL;
+    Block rb = {.name = "read", .argument = "note.txt", .body = g_string_new("")};
+    g_autofree char *rr = agent_exec_runtime_command(a, &rb, NULL, &tk);
+    g_string_free(rb.body, true);
+    Block sk = {.name = "skill", .argument = "design-review", .body = g_string_new("")};
+    g_autofree char *sr = agent_exec_runtime_command(a, &sk, NULL, &tk);
+    g_string_free(sk.body, true);
+    Block sb = {.name = "sub", .argument = "worker role=work", .body = g_string_new("Check note")};
+    g_autofree char *sbr = agent_exec_runtime_command(a, &sb, NULL, &tk);
+    g_string_free(sb.body, true);
+    Block tb = {.name = "timer", .argument = "60 check", .body = g_string_new("")};
+    g_autofree char *tbr = agent_exec_runtime_command(a, &tb, NULL, &tk);
+    g_string_free(tb.body, true);
+
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    ProviderConfig *p = config_upsert_provider(cfg, "mock", "Mock", url, "sk-test", "test-model");
+    config_select_provider(cfg, p->id);
+
+    // End history with a user message to prove §compact merges cleanly without duplicate user role.
+    g_ptr_array_add(a->history, llm_message_new("user", "§user\nImplement feature X"));
+    g_ptr_array_add(a->history, llm_message_new("assistant", "&read note.txt\n&end"));
+    g_ptr_array_add(a->history, llm_message_new("user", "§out read note.txt lines=1-2/2\n1\thello"));
+
+    // 1. Phase 1 warm-cache compaction (reply 1 missing sections -> §err handover retry -> reply 2).
+    g_autofree char *sum1 = NULL;
+    g_assert_true(agent_compact(a, "manual", NULL, &sum1));
+    g_assert_nonnull(sum1);
+    g_assert_nonnull(strstr(sum1, "LLM handover"));
+    g_assert_cmpint(a->stats.epoch, ==, 2);
+    g_assert_nonnull(a->last_handover);
+
+    g_mutex_lock(&srv.lock);
+    g_assert_cmpuint(srv.requests->len, ==, 2);
+    const char *req1 = srv.requests->pdata[0];
+    const char *req2 = srv.requests->pdata[1];
+    g_mutex_unlock(&srv.lock);
+    assert_strict_alternation_json(req1);
+    assert_strict_alternation_json(req2);
+    g_assert_nonnull(strstr(req1, "compact"));
+    g_assert_nonnull(strstr(req2, "handover:"));
+
+    // Verify new epoch §handover structure & strict role alternation in a->history.
+    bool saw_handover = false;
+    const char *prev_r = NULL;
+    for (guint i = 0; i < a->history->len; i++) {
+        const LlmMessage *m = a->history->pdata[i];
+        if (prev_r && !g_str_equal(prev_r, "system")) {
+            g_assert_cmpstr(prev_r, !=, m->role);
+        }
+        prev_r = m->role;
+        if (strstr(m->content, "§handover epoch=2 reason=manual")) {
+            saw_handover = true;
+            g_assert_nonnull(strstr(m->content, "## A. User requests"));
+            g_assert_nonnull(strstr(m->content, "## D. Agents"));
+            g_assert_nonnull(strstr(m->content, "worker(role=work"));
+            g_assert_nonnull(strstr(m->content, "design-review"));
+            g_assert_nonnull(strstr(m->content, "## E. Workspace"));
+            g_assert_nonnull(strstr(m->content, "note.txt (hash "));
+            g_assert_nonnull(strstr(m->content, "## G. Handover from the previous context"));
+            g_assert_nonnull(strstr(m->content, "## I. Continue"));
+        }
+    }
+    g_assert_true(saw_handover);
+
+    // Check compact note persisted in SQLite includes both summary header and handover body.
+    g_autoptr(GPtrArray) chat = session_chat(&s, 20);
+    bool saw_compact_ev = false;
+    for (guint i = 0; i < chat->len; i++) {
+        const Event *ev = chat->pdata[i];
+        if (g_str_equal(ev->kind, "compact") && strstr(ev->body, "## State") &&
+            strstr(ev->body, "LLM handover")) {
+            saw_compact_ev = true;
+        }
+    }
+    g_assert_true(saw_compact_ev);
+
+    // 2. Spec §8.10 Separate Compact (overflow triggers stateless summarizer + Previous handover).
+    g_autofree char *sum2 = NULL;
+    g_assert_true(agent_compact(a, "overflow", NULL, &sum2));
+    g_assert_nonnull(strstr(sum2, "separate handover"));
+    g_assert_cmpint(a->stats.epoch, ==, 3);
+
+    g_mutex_lock(&srv.lock);
+    g_assert_cmpuint(srv.requests->len, ==, 3);
+    const char *req3 = srv.requests->pdata[2];
+    g_mutex_unlock(&srv.lock);
+    g_assert_nonnull(strstr(req3, "You summarize a coding-agent session"));
+    g_assert_nonnull(strstr(req3, "Previous handover"));
+
+    // 3. Phase 1 error (HTTP 400) -> falls back to §8.10 separate compact, NOT mechanical.
+    g_autofree char *sum3 = NULL;
+    g_assert_true(agent_compact(a, "manual", NULL, &sum3));
+    g_assert_nonnull(strstr(sum3, "separate handover"));
+    g_assert_cmpint(a->stats.epoch, ==, 4);
+
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    close(fd);
+    g_ptr_array_unref(srv.replies);
+    g_ptr_array_unref(srv.requests);
+    g_mutex_clear(&srv.lock);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    unlink(note_path);
+    g_autofree char *col_dir = g_build_filename(dir, ".colosseum", NULL);
+    rmdir(col_dir);
+    if (old_xdg) {
+        g_setenv("XDG_CONFIG_HOME", old_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    rmdir(dir);
+}
+
+static void swarm_snapshots(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-subsnap-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, NULL);
+
+    const char *kind = NULL;
+    Block sb = {.name = "sub",
+                .argument = "ui-worker role=work owns=tui/**",
+                .body = g_string_new("Refactor sidebar view")};
+    g_autofree char *sr = agent_exec_runtime_command(a, &sb, NULL, &kind);
+    g_string_free(sb.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sr, "started"));
+
+    g_autoptr(GPtrArray) snaps1 = agent_snapshot_subagents(a);
+    g_assert_cmpuint(snaps1->len, ==, 1);
+    const SubAgentSnapshot *snap1 = snaps1->pdata[0];
+    g_assert_cmpstr(snap1->name, ==, "ui-worker");
+    g_assert_cmpstr(snap1->role, ==, "work");
+    g_assert_cmpstr(snap1->owns_csv, ==, "tui/**");
+    g_assert_cmpstr(snap1->brief, ==, "Refactor sidebar view");
+    g_assert_cmpint(snap1->state, ==, SUB_STATE_IDLE);
+
+    g_autofree char *stop_msg = NULL;
+    g_assert_true(agent_stop_subagent(a, "ui-worker", &stop_msg));
+    g_assert_nonnull(stop_msg);
+
+    g_autoptr(GPtrArray) snaps2 = agent_snapshot_subagents(a);
+    g_assert_cmpuint(snaps2->len, ==, 1);
+    const SubAgentSnapshot *snap2 = snaps2->pdata[0];
+    g_assert_cmpstr(snap2->name, ==, "ui-worker");
+    g_assert_cmpint(snap2->state, ==, SUB_STATE_FREED);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    rmdir(dir);
+}
+
+static void swarm_empty_report_nudge(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockSseServer srv = {.listen_fd = fd,
+                         .port = ntohs(addr.sin_port),
+                         .replies = g_ptr_array_new(),
+                         .requests = g_ptr_array_new_with_free_func(g_free)};
+    g_mutex_init(&srv.lock);
+
+    MockReply r1 = {200, "&report status=done verdict=pass\n&end\n"};
+    MockReply r2 = {200, "&report status=done verdict=pass\n"
+                         "Full review findings: 0 critical, 1 minor.\n&end\n"};
+    MockReply r3 = {200, "&report status=done verdict=pass\n"
+                         "Follow-up acknowledgement.\n&end\n"};
+    g_ptr_array_add(srv.replies, &r1);
+    g_ptr_array_add(srv.replies, &r2);
+    g_ptr_array_add(srv.replies, &r3);
+
+    g_autofree char *dir = g_dir_make_tmp("colosseum-repnudge-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    srv.thread = g_thread_new("mock-sse-sub", mock_sse_thread, &srv);
+
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    ProviderConfig *p = config_upsert_provider(cfg, "mock", "Mock", url, "sk-test", "test-model");
+    config_select_provider(cfg, p->id);
+    Agent *a = agent_new(&s, cfg, NULL);
+
+    const char *kind = NULL;
+    Block sb = {.name = "sub",
+                .argument = "critic role=review",
+                .body = g_string_new("Review workspace carefully.")};
+    g_autofree char *sr = agent_exec_runtime_command(a, &sb, NULL, &kind);
+    g_string_free(sb.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sr, "round=1"));
+
+    Block wb = {.name = "wait", .argument = "t=5", .body = g_string_new("")};
+    g_autofree char *wr = agent_exec_runtime_command(a, &wb, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wr, "Full review findings"));
+    g_assert_nonnull(strstr(wr, "report=.colosseum/reports/critic-1.md"));
+
+    // Reply 1 had empty &report -> Reply 2 received §err empty-report nudge!
+    g_mutex_lock(&srv.lock);
+    g_assert_cmpuint(srv.requests->len, ==, 2);
+    g_assert_nonnull(strstr(srv.requests->pdata[1], "empty-report"));
+    g_mutex_unlock(&srv.lock);
+
+    g_autofree char *rep1 = g_build_filename(dir, ".colosseum", "reports", "critic-1.md", NULL);
+    g_autofree char *c1 = NULL;
+    g_assert_true(g_file_get_contents(rep1, &c1, NULL, NULL));
+    g_assert_nonnull(strstr(c1, "Full review findings"));
+
+    // Send &submsg follow-up -> must save critic-1-2.md without overwriting critic-1.md!
+    Block mb = {.name = "submsg",
+                .argument = "critic",
+                .body = g_string_new("Confirm your summary.")};
+    g_autofree char *mr = agent_exec_runtime_command(a, &mb, NULL, &kind);
+    g_string_free(mb.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+
+    g_autofree char *wr2 = agent_exec_runtime_command(a, &wb, NULL, &kind);
+    g_string_free(wb.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(wr2, "Follow-up acknowledgement"));
+    g_assert_nonnull(strstr(wr2, "report=.colosseum/reports/critic-1-2.md"));
+
+    g_autofree char *c1_after = NULL;
+    g_assert_true(g_file_get_contents(rep1, &c1_after, NULL, NULL));
+    g_assert_nonnull(strstr(c1_after, "Full review findings"));
+
+    g_autofree char *rep2 = g_build_filename(dir, ".colosseum", "reports", "critic-1-2.md", NULL);
+    g_autofree char *c2 = NULL;
+    g_assert_true(g_file_get_contents(rep2, &c2, NULL, NULL));
+    g_assert_nonnull(strstr(c2, "Follow-up acknowledgement"));
+
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    close(fd);
+    g_ptr_array_unref(srv.replies);
+    g_ptr_array_unref(srv.requests);
+    g_mutex_clear(&srv.lock);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+    unlink(rep1);
+    unlink(rep2);
+    g_autofree char *rep_dir = g_build_filename(dir, ".colosseum", "reports", NULL);
+    rmdir(rep_dir);
+    g_autofree char *col_dir = g_build_filename(dir, ".colosseum", NULL);
+    rmdir(col_dir);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/protocol/composable-profiles", composable_profiles);
+    g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
     g_test_add_func("/config/persistence", config_persistence);
+    g_test_add_func("/llm/error-classification", llm_error_classification);
     g_test_add_func("/tools/execution", tools_suite);
     g_test_add_func("/snapshot/undo", snapshot_and_undo);
     g_test_add_func("/swarm/spec", swarm_and_spec);
+    g_test_add_func("/swarm/snapshots", swarm_snapshots);
+    g_test_add_func("/swarm/empty-report-nudge", swarm_empty_report_nudge);
+    g_test_add_func("/agent/steering-queue", steering_queue);
+    g_test_add_func("/agent/handover-validation", handover_validation);
+    g_test_add_func("/agent/compact-llm-spec", compact_llm_spec);
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
     g_test_add_func("/session/delete", deletion);

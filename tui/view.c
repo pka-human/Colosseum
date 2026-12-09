@@ -207,7 +207,10 @@ static char *duration(gint64 us) {
 static void status_row(UI *u, GPtrArray *rows, const ChatEntry *e, int width, bool live,
                        gint64 now) {
     const char *dots =
-        g_str_has_suffix(e->status, "...") || g_str_has_suffix(e->status, "…") ? "" : "...";
+        (live || e->explicit_status) &&
+                !(g_str_has_suffix(e->status, "...") || g_str_has_suffix(e->status, "…"))
+            ? "..."
+            : "";
     g_autofree char *time = e->elapsed_us ? duration(e->elapsed_us) : NULL;
     g_autofree char *line =
         e->counts || time
@@ -215,10 +218,12 @@ static void status_row(UI *u, GPtrArray *rows, const ChatEntry *e, int width, bo
                               e->counts && time ? ", " : "", time ? time : "")
             : g_strconcat(e->status, dots, NULL);
     const char *mark = e->details ? "▾" : e->turn ? "▸" : "·";
+    int ink = (e->has_error && !e->explicit_status) ? REMOVED : (e->turn ? ACCENT : MUTED);
+    int color = (e->has_error && !e->explicit_status && !e->details) ? REMOVED : MUTED;
     wrap(rows, line, width,
          (Style){.mark = mark,
-                 .color = MUTED,
-                 .ink = e->turn ? ACCENT : MUTED,
+                 .color = color,
+                 .ink = ink,
                  .indent = 3,
                  .turn = e->turn,
                  .live = live,
@@ -242,25 +247,6 @@ static char *question_title(const Event *e) {
     }
     return title;
 }
-static char *utf8_safe_prefix(const char *s, size_t max_bytes) {
-    if (!s) {
-        return g_strdup("");
-    }
-    size_t len = strlen(s);
-    if (len <= max_bytes) {
-        return g_strdup(s);
-    }
-    const char *p = s;
-    const char *end = s + max_bytes;
-    while (*p && p < end) {
-        const char *next = g_utf8_next_char(p);
-        if (next > end) {
-            break;
-        }
-        p = next;
-    }
-    return g_strndup(s, (size_t)(p - s));
-}
 static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
     for (guint i = 0; i < u->entries->len; i++) {
         ChatEntry *entry = &g_array_index(u->entries, ChatEntry, i);
@@ -270,20 +256,42 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                 wrap(rows, e->body, width,
                      (Style){.color = TEXT, .indent = 3, .user = true, .selectable = true});
             } else if (!strcmp(e->kind, "compact")) {
-                wrap(rows, e->body, width,
-                     (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
+                const char *nl = strchr(e->body, '\n');
+                if (nl && nl[1]) {
+                    g_autofree char *first = g_strndup(e->body, (size_t)(nl - e->body));
+                    int cp_key = 0x50000000 | (e->id & 0x0fffffff);
+                    bool open = u->expanded_cmds &&
+                                g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(cp_key));
+                    g_autofree char *hdr = g_strdup_printf(
+                        "%s  (click to %s handover)", first, open ? "hide" : "inspect");
+                    wrap(rows, hdr, width,
+                         (Style){.mark = open ? "▾" : "▸",
+                                 .color = ACCENT,
+                                 .ink = ACCENT,
+                                 .indent = 3,
+                                 .bold = true,
+                                 .cmd_id = cp_key});
+                    if (open) {
+                        formatted(rows, nl + 1, width,
+                                  (Style){.indent = 5, .selectable = true}, true);
+                    }
+                } else {
+                    wrap(rows, e->body, width,
+                         (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
+                }
             } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "thoughts")) {
                 const char *heading = !strcmp(e->kind, "reasoning") ? "Thinking" : "Thoughts";
                 size_t blen = strlen(e->body);
                 bool long_body = blen > 420;
                 int th_key = 0x40000000 | (e->id & 0x3fffffff);
-                bool open = !long_body ||
-                            (u->expanded_cmds &&
-                             g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(th_key)));
+                bool folded = long_body && u->expanded_cmds &&
+                              g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(th_key));
+                bool open = !folded;
                 if (long_body) {
                     glong chars = g_utf8_strlen(e->body, -1);
-                    g_autofree char *hdr = g_strdup_printf(
-                        "%s (%ld chars · click to %s)", heading, chars, open ? "fold" : "expand");
+                    g_autofree char *hdr =
+                        open ? g_strdup_printf("%s (%ld chars · click to fold)", heading, chars)
+                             : g_strdup_printf("%s (%ld chars · click to expand)", heading, chars);
                     wrap(rows, hdr, width,
                          (Style){.mark = open ? "▾" : "▸",
                                  .color = MUTED,
@@ -301,11 +309,6 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                 }
                 if (open) {
                     wrap(rows, e->body, width,
-                         (Style){.color = MUTED, .indent = 5, .selectable = true});
-                } else {
-                    g_autofree char *cut = utf8_safe_prefix(e->body, 360);
-                    g_autofree char *preview = g_strconcat(cut, "…", NULL);
-                    wrap(rows, preview, width,
                          (Style){.color = MUTED, .indent = 5, .selectable = true});
                 }
             } else if (!strcmp(e->kind, "say")) {
@@ -359,25 +362,51 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                              .selectable = true});
             }
         } else {
-            status_row(u, rows, entry, width, i + 1 == u->entries->len && !u->work, now);
+            status_row(u, rows, entry, width, false, now);
         }
-        gap(rows);
+        if (i + 1 < u->entries->len || u->work) {
+            gap(rows);
+        }
     }
     if (u->work) {
         if (u->config && u->config->show_thoughts && u->live_reasoning && *u->live_reasoning) {
             wrap(rows, "Thinking", width,
                  (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
-            size_t rlen = strlen(u->live_reasoning);
-            const char *tail =
-                rlen > 600 ? g_utf8_find_next_char(u->live_reasoning + rlen - 600, NULL)
-                           : u->live_reasoning;
-            wrap(rows, tail ? tail : u->live_reasoning, width,
+            wrap(rows, u->live_reasoning, width,
                  (Style){.color = MUTED, .indent = 5, .selectable = true});
             gap(rows);
         }
         if (u->status && *u->status) {
             status_row(u, rows, &(ChatEntry){.status = u->status}, width, true, now);
             gap(rows);
+        }
+        if (u->subagents && u->subagents->len > 0) {
+            int active_shown = 0;
+            for (guint si = 0; si < u->subagents->len && active_shown < 4; si++) {
+                const SubAgentSnapshot *sub = u->subagents->pdata[si];
+                if (sub->state != SUB_STATE_WORKING) {
+                    continue;
+                }
+                gint64 el_us = sub->started_us ? MAX(0, now - sub->started_us) : 0;
+                g_autofree char *dt = duration(el_us);
+                const char *st = (sub->live_status && *sub->live_status) ? sub->live_status : "working";
+                g_autofree char *rtag =
+                    sub->review_round > 0
+                        ? g_strdup_printf("%s#%d", sub->role ? sub->role : "review",
+                                          sub->review_round)
+                        : g_strdup(sub->role ? sub->role : "work");
+                g_autofree char *line = g_strdup_printf("%s [%s] · %s (%s)", sub->name, rtag, st, dt);
+                wrap(rows, line, width,
+                     (Style){.mark = "  ◉",
+                             .color = MUTED,
+                             .ink = ACCENT,
+                             .indent = 5,
+                             .selectable = false});
+                active_shown++;
+            }
+            if (active_shown > 0) {
+                gap(rows);
+            }
         }
         if (u->live_say && *u->live_say) {
             formatted(rows, u->live_say, width,
@@ -493,6 +522,139 @@ static GPtrArray *extract_look_targets(const char *args) {
     }
     return out;
 }
+static char *extract_kv_attr(const char *hdr, const char *key) {
+    if (!hdr || !key) {
+        return NULL;
+    }
+    g_autofree char *needle = g_strdup_printf("%s=", key);
+    const char *p = hdr;
+    while ((p = strstr(p, needle)) != NULL) {
+        // Check token boundary before key=
+        if (p == hdr || p[-1] == ' ' || p[-1] == '\t' || p[-1] == ',' || p[-1] == '(') {
+            const char *val = p + strlen(needle);
+            size_t len = strcspn(val, " \t\r\n,)");
+            return len > 0 ? g_strndup(val, len) : g_strdup("");
+        }
+        p += strlen(needle);
+    }
+    return NULL;
+}
+
+static bool has_from_reports(const char *body) {
+    return body && (g_str_has_prefix(body, "§from ") || strstr(body, "\n§from ") != NULL);
+}
+
+static void render_subagent_from_cards(UI *u, GPtrArray *rows, const Event *e, guint idx,
+                                       int width) {
+    const char *cur = g_str_has_prefix(e->body, "§from ") ? e->body : strstr(e->body, "\n§from ");
+    if (!cur) {
+        return;
+    }
+    if (*cur == '\n') {
+        cur++;
+    }
+    int card_idx = 0;
+    while (cur && g_str_has_prefix(cur, "§from ")) {
+        const char *next_card = strstr(cur + 6, "\n§from ");
+        const char *nl = strchr(cur, '\n');
+        g_autofree char *hdr_line =
+            nl ? g_strndup(cur, (size_t)(nl - cur)) : g_strdup(cur);
+        const char *body_start = nl ? nl + 1 : cur + strlen(cur);
+        const char *body_end = next_card ? next_card : cur + strlen(cur);
+        g_autofree char *body = body_end > body_start
+                                    ? g_strstrip(g_strndup(body_start, (size_t)(body_end - body_start)))
+                                    : g_strdup("");
+
+        // Parse: "§from <name> status=... round=... verdict=... files=... turns=... tokens=... report=..."
+        const char *np = hdr_line + strlen("§from ");
+        while (*np == ' ') {
+            np++;
+        }
+        size_t nlen = strcspn(np, " \t\r\n");
+        g_autofree char *name = nlen ? g_strndup(np, nlen) : g_strdup("subagent");
+        g_autofree char *status = extract_kv_attr(hdr_line, "status");
+        g_autofree char *round = extract_kv_attr(hdr_line, "round");
+        g_autofree char *verdict = extract_kv_attr(hdr_line, "verdict");
+        g_autofree char *turns = extract_kv_attr(hdr_line, "turns");
+        g_autofree char *tokens = extract_kv_attr(hdr_line, "tokens");
+        g_autofree char *files = extract_kv_attr(hdr_line, "files");
+        g_autofree char *report = extract_kv_attr(hdr_line, "report");
+
+        const char *mark = "   ✓";
+        int ink = ADDED;
+        if (status && g_str_equal(status, "failed")) {
+            mark = "   ✗";
+            ink = REMOVED;
+        } else if ((verdict && g_str_equal(verdict, "revise")) ||
+                   (status && !g_str_equal(status, "done"))) {
+            mark = "   ◈";
+            ink = EMPHASIS;
+        }
+
+        int card_key = e->id ? (0x30000000 | ((e->id * 7 + card_idx) & 0x0fffffff))
+                             : (0x30000000 | (((e->turn << 8) ^ (int)(idx * 13 + card_idx)) & 0x0fffffff));
+        bool toggled = u->expanded_cmds &&
+                       g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(card_key));
+        int blines = *body ? count_lines_in(body) : 0;
+        bool default_open = blines > 0 && blines <= 16;
+        bool open = (blines > 0) && (toggled ? !default_open : default_open);
+
+        GString *badge = g_string_new(NULL);
+        if (round && *round) {
+            g_string_append_printf(badge, "round %s", round);
+        }
+        if (verdict && *verdict) {
+            g_string_append_printf(badge, "%s%s", badge->len ? " · " : "", verdict);
+        } else if (status && *status) {
+            g_string_append_printf(badge, "%s%s", badge->len ? " · " : "", status);
+        }
+
+        GString *stats = g_string_new(NULL);
+        if (turns && *turns) {
+            g_string_append_printf(stats, "%s turns", turns);
+        }
+        if (tokens && *tokens) {
+            int tok = atoi(tokens);
+            g_string_append_printf(stats, "%s%.1fk tok", stats->len ? " · " : "", tok / 1000.0);
+        }
+
+        g_autofree char *card_hdr = g_strdup_printf(
+            "%s  [%s]%s%s%s", name, badge->len ? badge->str : "done",
+            stats->len ? "  " : "", stats->len ? stats->str : "",
+            blines > 0 ? (open ? "  · click to fold" : "  · click to expand") : "");
+        g_string_free(badge, true);
+        g_string_free(stats, true);
+
+        wrap(rows, card_hdr, width,
+             (Style){.mark = mark,
+                     .color = TEXT,
+                     .ink = ink,
+                     .indent = 2,
+                     .bold = true,
+                     .cmd_id = blines > 0 ? card_key : 0,
+                     .selectable = true});
+
+        if (open || blines == 0) {
+            bool has_files = files && *files && !g_str_equal(files, "none");
+            bool has_rep = report && *report;
+            if (has_files || has_rep) {
+                g_autofree char *meta = g_strdup_printf(
+                    "%s%s%s%s%s", has_files ? "files: " : "", has_files ? files : "",
+                    (has_files && has_rep) ? " · " : "", has_rep ? "report: " : "",
+                    has_rep ? report : "");
+                wrap(rows, meta, width,
+                     (Style){.color = MUTED, .indent = 3, .selectable = true});
+            }
+            if (*body && open) {
+                formatted(rows, body, width,
+                          (Style){.color = TEXT, .indent = 3, .selectable = true}, true);
+            }
+        }
+        cur = next_card ? next_card + 1 : NULL;
+        card_idx++;
+    }
+}
+
 static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width) {
     guint first = rows->len;
     width -= 3;
@@ -554,13 +716,143 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                                      (Style){.color = MUTED, .indent = 2, .selectable = false});
                             }
                         }
-                        if (body && body[1]) {
+                        if (g_str_has_prefix(head, "&sub ") && body && body[1]) {
+                const char *np = head + 5;
+                while (*np == ' ') {
+                    np++;
+                }
+                size_t nlen = strcspn(np, " \t");
+                g_autofree char *sname = nlen ? g_strndup(np, nlen) : g_strdup("subagent");
+                g_autofree char *srole = extract_kv_attr(head, "role");
+                g_autofree char *sowns = extract_kv_attr(head, "owns");
+                g_autofree char *sround = NULL;
+                const Event *next = (i + 1 < details->len) ? details->pdata[i + 1] : NULL;
+                bool absorb_next = next && !strcmp(next->kind, "out") &&
+                                   g_str_has_prefix(next->body, "sub ") &&
+                                   strstr(next->body, sname);
+                if (absorb_next) {
+                    sround = extract_kv_attr(next->body, "round");
+                }
+                int blines = count_lines_in(body + 1);
+                bool default_open = blines <= 6;
+                bool open = toggled ? !default_open : default_open;
+                GString *meta = g_string_new(srole ? srole : "work");
+                if (sround && *sround) {
+                    g_string_append_printf(meta, " #%s", sround);
+                }
+                if (sowns && *sowns) {
+                    g_string_append_printf(meta, " · owns %s", sowns);
+                }
+                g_autofree char *hdr = g_strdup_printf(
+                    "subagent %s  [%s]  (%d line%s · click to %s)", sname, meta->str, blines,
+                    blines == 1 ? "" : "s", open ? "fold" : "expand");
+                g_string_free(meta, true);
+                wrap(rows, hdr, width,
+                     (Style){.mark = open ? "   ▾" : "   ▸",
+                             .color = TEXT,
+                             .ink = ACCENT,
+                             .indent = 2,
+                             .cmd_id = cmd_key,
+                             .selectable = false});
+                if (open) {
+                    formatted(rows, body + 1, width, (Style){.indent = 2, .selectable = true},
+                              false);
+                }
+                if (absorb_next) {
+                    i++;
+                }
+                continue;
+            }
+            if (body && body[1]) {
                             wrap(rows, body + 1, width,
                                  (Style){.color = MUTED, .indent = 2, .selectable = true});
                         }
                     }
                     continue;
                 }
+            }
+            if (g_str_has_prefix(head, "&read ")) {
+                const Event *next = (i + 1 < details->len) ? details->pdata[i + 1] : NULL;
+                if (next && !strcmp(next->kind, "out") && g_str_has_prefix(next->body, "read ")) {
+                    const char *nl = strchr(next->body, '\n');
+                    if (nl && nl[1]) {
+                        int rlines = count_lines_in(nl + 1);
+                        bool default_open = rlines <= 12;
+                        bool open = toggled ? !default_open : default_open;
+                        g_autofree char *hdr = g_strdup_printf(
+                            "%s  (%d line%s · click to %s)", head, rlines,
+                            rlines == 1 ? "" : "s", open ? "fold" : "expand");
+                        wrap(rows, hdr, width,
+                             (Style){.mark = open ? "   ▾" : "   ▸",
+                                     .color = TEXT,
+                                     .ink = ACCENT,
+                                     .indent = 2,
+                                     .cmd_id = cmd_key,
+                                     .selectable = false});
+                        if (open) {
+                            g_autofree char *out_hdr =
+                                g_strndup(next->body, (size_t)(nl - next->body));
+                            wrap(rows, out_hdr, width,
+                                 (Style){.color = MUTED, .indent = 2, .selectable = true});
+                            if (strstr(out_hdr, ".diff lines=") ||
+                                strstr(out_hdr, ".patch lines=")) {
+                                patch_rows(rows, nl + 1, width, true);
+                            } else {
+                                formatted(rows, nl + 1, width,
+                                          (Style){.indent = 2, .selectable = true}, false);
+                            }
+                        }
+                        i++;
+                        continue;
+                    }
+                }
+            }
+            if (g_str_has_prefix(head, "&sub ") && body && body[1]) {
+                const char *np = head + 5;
+                while (*np == ' ') {
+                    np++;
+                }
+                size_t nlen = strcspn(np, " \t");
+                g_autofree char *sname = nlen ? g_strndup(np, nlen) : g_strdup("subagent");
+                g_autofree char *srole = extract_kv_attr(head, "role");
+                g_autofree char *sowns = extract_kv_attr(head, "owns");
+                g_autofree char *sround = NULL;
+                const Event *next = (i + 1 < details->len) ? details->pdata[i + 1] : NULL;
+                bool absorb_next = next && !strcmp(next->kind, "out") &&
+                                   g_str_has_prefix(next->body, "sub ") &&
+                                   strstr(next->body, sname);
+                if (absorb_next) {
+                    sround = extract_kv_attr(next->body, "round");
+                }
+                int blines = count_lines_in(body + 1);
+                bool default_open = blines <= 6;
+                bool open = toggled ? !default_open : default_open;
+                GString *meta = g_string_new(srole ? srole : "work");
+                if (sround && *sround) {
+                    g_string_append_printf(meta, " #%s", sround);
+                }
+                if (sowns && *sowns) {
+                    g_string_append_printf(meta, " · owns %s", sowns);
+                }
+                g_autofree char *hdr = g_strdup_printf(
+                    "subagent %s  [%s]  (%d line%s · click to %s)", sname, meta->str, blines,
+                    blines == 1 ? "" : "s", open ? "fold" : "expand");
+                g_string_free(meta, true);
+                wrap(rows, hdr, width,
+                     (Style){.mark = open ? "   ▾" : "   ▸",
+                             .color = TEXT,
+                             .ink = ACCENT,
+                             .indent = 2,
+                             .cmd_id = cmd_key,
+                             .selectable = false});
+                if (open) {
+                    formatted(rows, body + 1, width, (Style){.indent = 2, .selectable = true},
+                              false);
+                }
+                if (absorb_next) {
+                    i++;
+                }
+                continue;
             }
             if (body && body[1]) {
                 int blines = count_lines_in(body + 1);
@@ -597,19 +889,45 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                              .selectable = true});
             }
         } else if (!strcmp(e->kind, "out")) {
+            if (has_from_reports(e->body)) {
+                render_subagent_from_cards(u, rows, e, i, width);
+                continue;
+            }
             const char *nl = strchr(e->body, '\n');
             g_autofree char *header =
                 g_strndup(e->body, nl ? (size_t)(nl - e->body) : strlen(e->body));
-            wrap(rows, header, width, (Style){.color = MUTED, .indent = 2, .selectable = true});
-            if (nl && (strstr(header, ".diff lines=") || strstr(header, ".patch lines="))) {
-                patch_rows(rows, nl + 1, width, true);
-            } else if (nl) {
-                if (g_str_has_prefix(header, "read ")) {
-                    formatted(rows, nl + 1, width, (Style){.indent = 2, .selectable = true}, false);
-                } else {
-                    wrap(rows, nl + 1, width,
-                         (Style){.color = TEXT, .indent = 2, .selectable = true});
+            if (nl && nl[1]) {
+                int olines = count_lines_in(nl + 1);
+                int out_key = e->id ? (0x20000000 | (e->id & 0x1fffffff))
+                                    : (0x20000000 | ((e->turn << 8) ^ (int)(i + 1)));
+                bool toggled = u->expanded_cmds &&
+                               g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(out_key));
+                bool default_open = olines <= 12;
+                bool open = toggled ? !default_open : default_open;
+                g_autofree char *hdr =
+                    g_strdup_printf("%s  (%d line%s · click to %s)", header, olines,
+                                    olines == 1 ? "" : "s", open ? "fold" : "expand");
+                wrap(rows, hdr, width,
+                     (Style){.mark = open ? "   ▾" : "   ▸",
+                             .color = MUTED,
+                             .ink = ACCENT,
+                             .indent = 2,
+                             .cmd_id = out_key,
+                             .selectable = false});
+                if (open) {
+                    if (strstr(header, ".diff lines=") || strstr(header, ".patch lines=")) {
+                        patch_rows(rows, nl + 1, width, true);
+                    } else if (g_str_has_prefix(header, "read ")) {
+                        formatted(rows, nl + 1, width, (Style){.indent = 2, .selectable = true},
+                                  false);
+                    } else {
+                        wrap(rows, nl + 1, width,
+                             (Style){.color = TEXT, .indent = 2, .selectable = true});
+                    }
                 }
+            } else {
+                wrap(rows, header, width,
+                     (Style){.color = MUTED, .indent = 2, .selectable = true});
             }
         } else if (!strcmp(e->kind, "diff")) {
             patch_rows(rows, e->body, width, false);
@@ -629,16 +947,18 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
         u->max_scroll = max;
     }
     int *scroll = chat ? &u->chat_scroll : &u->scroll;
-    if (chat && u->anchor_turn) {
+    if (chat && (u->anchor_cmd || u->anchor_turn)) {
         for (guint i = 0; i < rows->len; i++) {
             Row *r = rows->pdata[i];
-            if (r->style.turn == u->anchor_turn) {
+            if ((u->anchor_cmd && r->style.cmd_id == u->anchor_cmd) ||
+                (!u->anchor_cmd && u->anchor_turn && r->style.turn == u->anchor_turn)) {
                 *scroll = max - (int)i + CLAMP(u->anchor_y - y, 0, MAX(0, h - 3));
                 break;
             }
         }
         if (!u->animating) {
             u->anchor_turn = 0;
+            u->anchor_cmd = 0;
         }
     }
     *scroll = CLAMP(*scroll, 0, max);
@@ -689,17 +1009,26 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
         }
     }
     if (max) {
-        int thumb = MAX(1, h * h / (int)rows->len);
         int rail = chat ? (u->side_area.h > 2 ? u->side_area.x - 1 : u->canvas.w - 2) : x + w;
-        int thumb_y = y + (int)((gint64)(h - thumb) * first / max);
+        int track_h = (chat && u->side_area.h > 2) ? u->side_area.h : h;
+        int thumb = CLAMP((int)((gint64)h * track_h / (int)rows->len), 1, MAX(1, track_h - 1));
+        int travel = track_h - thumb;
+        int thumb_y =
+            y + (first <= 0 ? 0
+                            : (first >= max ? travel : (int)(((gint64)travel * first + max / 2) / max)));
         if (!chat || u->page == CHAT) {
-            u->track = (Area){rail, y, 1, h};
+            u->track = (Area){rail, y, 1, track_h};
             u->thumb_h = thumb;
             u->thumb_y = thumb_y;
         }
-        rect(&u->canvas, rail, y, 1, h, PANEL);
+        rect(&u->canvas, rail, y, 1, track_h, chat ? INK : PANEL);
+        for (int ti = 0; ti < track_h; ti++) {
+            label(&u->canvas, rail, y + ti, 1, BORDER, false, "│");
+        }
+        bool hover_track =
+            u->hover_x == rail && u->hover_y >= y && u->hover_y < y + track_h;
         rect(&u->canvas, rail, thumb_y, 1, thumb,
-             u->grabbing || u->hover_x == rail ? ACCENT : MUTED);
+             u->grabbing || hover_track ? ACCENT : MUTED);
     }
 }
 static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
@@ -1136,6 +1465,133 @@ static const LlmModelInfo *find_fetched_model(const UI *u, const char *id) {
     }
     return NULL;
 }
+static void subagent_state_visual(UI *u, const SubAgentSnapshot *sub, gint64 now,
+                                  const char **icon_out, int *ink_out, const char **state_out) {
+    if (sub->state == SUB_STATE_WORKING) {
+        static const char *const dots[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+        *icon_out = dots[u->motion ? (now / 80000) % G_N_ELEMENTS(dots) : 0];
+        *ink_out = ACCENT;
+        *state_out = "working";
+        return;
+    }
+    if (sub->state == SUB_STATE_ABORTED) {
+        *icon_out = "✗";
+        *ink_out = REMOVED;
+        *state_out = "aborted";
+        return;
+    }
+    if (sub->state == SUB_STATE_FREED) {
+        *icon_out = "○";
+        *ink_out = MUTED;
+        *state_out = "freed";
+        return;
+    }
+    if (sub->report_status && g_str_equal(sub->report_status, "failed")) {
+        *icon_out = "✗";
+        *ink_out = REMOVED;
+        *state_out = "failed";
+        return;
+    }
+    if (sub->verdict && g_str_equal(sub->verdict, "revise")) {
+        *icon_out = "◈";
+        *ink_out = EMPHASIS;
+        *state_out = "revise";
+        return;
+    }
+    if (sub->verdict && g_str_equal(sub->verdict, "pass")) {
+        *icon_out = "✓";
+        *ink_out = ADDED;
+        *state_out = "pass";
+        return;
+    }
+    if (sub->report_status && !g_str_equal(sub->report_status, "done")) {
+        *icon_out = "◈";
+        *ink_out = EMPHASIS;
+        *state_out = sub->report_status;
+        return;
+    }
+    *icon_out = "✓";
+    *ink_out = ADDED;
+    *state_out = "done";
+}
+
+static void subagent_detail_rows(UI *u, const SubAgentSnapshot *sub, GPtrArray *rows, int width,
+                                 gint64 now) {
+    const char *icon = "·", *st_lbl = "idle";
+    int ink = MUTED;
+    subagent_state_visual(u, sub, now, &icon, &ink, &st_lbl);
+    gint64 end_us = sub->finished_us ? sub->finished_us : now;
+    gint64 el_us = sub->started_us ? MAX(0, end_us - sub->started_us) : 0;
+    g_autofree char *dt = sub->started_us ? duration(el_us) : g_strdup("—");
+    g_autofree char *round_suffix =
+        sub->review_round > 0 ? g_strdup_printf(" round=%d", sub->review_round) : g_strdup("");
+    g_autofree char *summary = g_strdup_printf(
+        "%s  ·  role=%s%s  ·  %d turns  ·  %.1fk tok  ·  %s", st_lbl,
+        sub->role ? sub->role : "work", round_suffix,
+        sub->turns, sub->total_tokens / 1000.0, dt);
+    wrap(rows, summary, width, (Style){.mark = icon, .color = TEXT, .ink = ink, .indent = 3, .bold = true});
+    if (sub->owns_csv && *sub->owns_csv) {
+        g_autofree char *o = g_strdup_printf("owns: %s", sub->owns_csv);
+        wrap(rows, o, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+    }
+    if (sub->model && *sub->model) {
+        g_autofree char *m = g_strdup_printf("model: %s", sub->model);
+        wrap(rows, m, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+    }
+    if (sub->changed_files && sub->changed_files->len > 0) {
+        GString *fs = g_string_new("files: ");
+        for (guint i = 0; i < sub->changed_files->len; i++) {
+            g_string_append_printf(fs, "%s%s", i ? ", " : "",
+                                   (const char *)sub->changed_files->pdata[i]);
+        }
+        wrap(rows, fs->str, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+        g_string_free(fs, true);
+    }
+    if (sub->report_path && *sub->report_path) {
+        g_autofree char *rp = g_strdup_printf("report file: %s", sub->report_path);
+        wrap(rows, rp, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+    }
+
+    if ((sub->trace && sub->trace->len > 0) || (sub->live_status && *sub->live_status)) {
+        gap(rows);
+        wrap(rows, "Activity", width,
+             (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+        if (sub->live_status && *sub->live_status && sub->state == SUB_STATE_WORKING) {
+            wrap(rows, sub->live_status, width,
+                 (Style){.mark = "•", .color = ACCENT, .ink = ACCENT, .indent = 3});
+        }
+        if (sub->trace) {
+            for (guint i = 0; i < sub->trace->len; i++) {
+                wrap(rows, sub->trace->pdata[i], width,
+                     (Style){.mark = "›", .color = MUTED, .ink = MUTED, .indent = 3, .selectable = true});
+            }
+        }
+    }
+
+    g_autofree char *disk_report = NULL;
+    const char *rep_body = (sub->report_body && *sub->report_body) ? sub->report_body : NULL;
+    if (!rep_body && sub->report_path && *sub->report_path && u->session && u->session->path) {
+        g_autofree char *abs_rep = g_build_filename(u->session->path, sub->report_path, NULL);
+        if (g_file_get_contents(abs_rep, &disk_report, NULL, NULL) && disk_report && *disk_report) {
+            rep_body = disk_report;
+        }
+    }
+    if (rep_body && *rep_body) {
+        gap(rows);
+        wrap(rows, "Report", width,
+             (Style){.mark = "●", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
+        formatted(rows, rep_body, width, (Style){.color = TEXT, .indent = 3, .selectable = true},
+                  true);
+    }
+
+    if (sub->brief && *sub->brief) {
+        gap(rows);
+        wrap(rows, "Brief", width,
+             (Style){.mark = "◇", .color = MUTED, .ink = MUTED, .indent = 2, .bold = true});
+        wrap(rows, sub->brief, width, (Style){.color = MUTED, .indent = 3, .selectable = true});
+    }
+}
+
 static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     static const struct {
@@ -1149,11 +1605,16 @@ static void modal(UI *u, gint64 now) {
     };
     static const char *const preset_labels[] = {"OpenAI", "OpenRouter", "TokenHarbor", "DeepSeek",
                                                 "Ollama"};
-    int max_w = u->page == DIFF ? 96 : (u->page == CONNECT || u->page == MODELS || u->page == PROVIDERS ? 82 : 74);
+    int max_w = u->page == DIFF ? 96
+                : (u->page == SUBAGENTS
+                       ? 92
+                       : (u->page == CONNECT || u->page == MODELS || u->page == PROVIDERS ? 82 : 74));
     int w = MIN(u->chat_area.w, max_w);
     int body = w - 6;
+    bool sub_detail = u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx >= 0 &&
+                      u->subagent_detail_idx < (int)u->subagents->len;
     bool picker = u->page == SESSIONS || u->page == THEMES || u->page == EFFORT ||
-                  u->page == PROVIDERS;
+                  u->page == PROVIDERS || (u->page == SUBAGENTS && !sub_detail);
     int count = 0;
     const char *hint = "↑↓ scroll", *title = NULL;
     g_autofree char *heading = NULL;
@@ -1179,6 +1640,11 @@ static void modal(UI *u, gint64 now) {
             count = u->sessions ? (int)u->sessions->len : 0;
             title = "Workspace sessions";
             hint = "Click/Enter open   D/Del delete   Esc close";
+        } else if (u->page == SUBAGENTS) {
+            count = u->subagents ? (int)u->subagents->len : 0;
+            heading = g_strdup_printf("Subagents (%d)", count);
+            title = heading;
+            hint = count ? "Click/Enter inspect   X stop   Esc close" : "No subagents yet   Esc close";
         } else if (u->page == EFFORT) {
             count = (int)G_N_ELEMENTS(effort_items);
             title = "Reasoning effort";
@@ -1196,6 +1662,10 @@ static void modal(UI *u, gint64 now) {
             if (u->page == TODO) {
                 todo_rows(u, u->rows, body, true);
             }
+            if (u->page == SUBAGENTS && sub_detail) {
+                subagent_detail_rows(u, u->subagents->pdata[u->subagent_detail_idx], u->rows, body,
+                                     now);
+            }
             if (u->page == DIFF && u->diff.text) {
                 patch_rows(u->rows, u->diff.text, body, false);
             }
@@ -1206,6 +1676,11 @@ static void modal(UI *u, gint64 now) {
         count = (int)u->rows->len;
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
+        } else if (sub_detail) {
+            const SubAgentSnapshot *sub = u->subagents->pdata[u->subagent_detail_idx];
+            heading = g_strdup_printf("Subagent · %s [%s]", sub->name,
+                                      sub->role ? sub->role : "work");
+            hint = "↑↓/PgUp/PgDn scroll   Backspace list   Esc close";
         }
         title = heading ? heading : "Workspace changes";
     }
@@ -1465,7 +1940,9 @@ static void modal(UI *u, gint64 now) {
             }
         }
     } else if (picker) {
-        if (vis_shown > 0) {
+        if (u->page == SUBAGENTS && count == 0 && vis_shown > 0) {
+            label(c, x + 4, y + 2, body - 2, MUTED, false, "No subagents in this session yet.");
+        } else if (vis_shown > 0) {
             bool hex = w >= 46;
             int slot = hex ? 13 : w >= 36 ? 11 : 5;
             int bg_x = x + w - 2 - 2 * slot, accent_x = bg_x + slot;
@@ -1481,7 +1958,10 @@ static void modal(UI *u, gint64 now) {
                 if (selected) {
                     rect(c, x + 1, line, w - 2, 1, RAISED);
                 }
-                int del_w = (u->page == SESSIONS && w >= 48) ? 6 : 0;
+                int del_w = (u->page == SESSIONS && w >= 48) ? 6
+                            : (u->page == SUBAGENTS && w >= 60)
+                                ? 18
+                                : 0;
                 add_hit(u, x + 1, line, w - 2 - del_w, HIT_MODAL_PICK, i, NULL, !selected, true);
                 label(c, x + 2, line, 1, ACCENT, true, selected ? "›" : " ");
                 if (u->page == THEMES) {
@@ -1494,6 +1974,34 @@ static void modal(UI *u, gint64 now) {
                     label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
                           effort_items[i].id);
                     label(c, x + 13, line, MAX(0, body - 10), MUTED, false, effort_items[i].desc);
+                } else if (u->page == SUBAGENTS) {
+                    const SubAgentSnapshot *sub = u->subagents->pdata[i];
+                    const char *icon = "·", *st_lbl = "idle";
+                    int ink = MUTED;
+                    subagent_state_visual(u, sub, now, &icon, &ink, &st_lbl);
+                    label(c, x + 4, line, 2, ink, true, icon);
+                    gint64 end_us = sub->finished_us ? sub->finished_us : now;
+                    gint64 el_us = sub->started_us ? MAX(0, end_us - sub->started_us) : 0;
+                    g_autofree char *dt = sub->started_us ? duration(el_us) : g_strdup("");
+                    g_autofree char *rtag =
+                        sub->review_round > 0 ? g_strdup_printf("#%d", sub->review_round)
+                                              : g_strdup("");
+                    g_autofree char *main_txt = g_strdup_printf(
+                        "%s [%s%s] · %s · %dt %.1fk%s%s%s%s", sub->name,
+                        sub->role ? sub->role : "work", rtag,
+                        st_lbl, sub->turns, sub->total_tokens / 1000.0, *dt ? " · " : "", dt,
+                        (sub->live_status && *sub->live_status) ? " — " : "",
+                        (sub->live_status && *sub->live_status) ? sub->live_status : "");
+                    label(c, x + 6, line, MAX(8, w - 9 - del_w), TEXT, selected, main_txt);
+                    if (del_w) {
+                        int bx = x + w - 2 - del_w;
+                        add_hit(u, bx, line, 9, HIT_SUBAGENT_INSPECT, i, NULL, true, true);
+                        label(c, bx, line, 9, ACCENT, false, "[Inspect]");
+                        if (sub->state == SUB_STATE_WORKING) {
+                            add_hit(u, bx + 10, line, 6, HIT_SUBAGENT_STOP, i, NULL, true, true);
+                            label(c, bx + 10, line, 6, REMOVED, false, "[Stop]");
+                        }
+                    }
                 } else {
                     SessionInfo *s = u->sessions->pdata[i];
                     g_autofree char *text = g_strdup_printf(
@@ -1604,11 +2112,63 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
             }
         }
     }
-    int available = MAX(0, y + h - first_y);
+    int sub_reserve = 0;
+    int live_idx[32];
+    int live_count = 0;
+    if (!compact && u->subagents && h >= 14) {
+        for (guint si = 0; si < u->subagents->len && live_count < 32; si++) {
+            const SubAgentSnapshot *s = u->subagents->pdata[si];
+            if (s->state == SUB_STATE_WORKING || s->state == SUB_STATE_IDLE) {
+                live_idx[live_count++] = (int)si;
+            }
+        }
+    }
+    if (live_count > 0) {
+        sub_reserve = CLAMP(live_count * 2 + 2, 4, MAX(4, h / 3));
+    }
+    int available = MAX(0, y + h - first_y - sub_reserve);
     int start = MAX(0, u->active_task - available + 1);
     for (int i = 0; i < available && start + i < (int)u->sidebar_rows->len; i++) {
         add_hit(u, item_x, first_y + i, item_w, HIT_OPEN_PAGE, TODO, NULL, true, false);
         paint_row(u, u->sidebar_rows->pdata[start + i], item_x, first_y + i, item_w, false);
+    }
+    if (sub_reserve > 0) {
+        int sy = y + h - sub_reserve;
+        int working_n = 0;
+        for (int li = 0; li < live_count; li++) {
+            const SubAgentSnapshot *s = u->subagents->pdata[live_idx[li]];
+            if (s->state == SUB_STATE_WORKING) {
+                working_n++;
+            }
+        }
+        g_autofree char *shdr =
+            working_n > 0 ? g_strdup_printf("Subagents  %d active", working_n)
+                          : g_strdup_printf("Subagents  %d", live_count);
+        add_hit(u, x, sy, w, HIT_OPEN_PAGE, SUBAGENTS, NULL, true, false);
+        label(c, x + inset, sy, inner, ACCENT, true, shdr);
+        int cy = sy + 1;
+        for (int li = 0; li < live_count && cy < y + h; li++) {
+            int sidx = live_idx[li];
+            const SubAgentSnapshot *sub = u->subagents->pdata[sidx];
+            const char *icon = "·", *st_lbl = "idle";
+            int ink = MUTED;
+            subagent_state_visual(u, sub, now, &icon, &ink, &st_lbl);
+            int remaining = live_count - 1 - li;
+            bool two_lines = (cy + 1 + remaining < y + h) &&
+                             (sub->live_status && *sub->live_status);
+            add_hit(u, x, cy, w, HIT_SUBAGENT_INSPECT, sidx, NULL, true, false);
+            label(c, x + inset, cy, 2, ink, true, icon);
+            g_autofree char *row1 = g_strdup_printf(
+                "%s [%s] · %s", sub->name, sub->role ? sub->role : "work", st_lbl);
+            label(c, x + inset + 2, cy, MAX(1, inner - 2), TEXT,
+                  sub->state == SUB_STATE_WORKING, row1);
+            cy++;
+            if (two_lines) {
+                add_hit(u, x, cy, w, HIT_SUBAGENT_INSPECT, sidx, NULL, true, false);
+                label(c, x + inset + 2, cy, MAX(1, inner - 2), MUTED, false, sub->live_status);
+                cy++;
+            }
+        }
     }
 }
 void view(UI *u, gint64 now) {
@@ -1663,6 +2223,28 @@ void view(UI *u, gint64 now) {
         label(c, right_x, 0, tw, u->config->show_thoughts ? ACCENT : MUTED, false, th_lbl);
         right_x -= 2;
     }
+    if (width >= 98 && u->subagents && u->subagents->len > 0) {
+        guint wk = 0, live_n = 0;
+        for (guint si = 0; si < u->subagents->len; si++) {
+            const SubAgentSnapshot *sub = u->subagents->pdata[si];
+            if (sub->state == SUB_STATE_WORKING) {
+                wk++;
+                live_n++;
+            } else if (sub->state == SUB_STATE_IDLE) {
+                live_n++;
+            }
+        }
+        if (live_n > 0) {
+            g_autofree char *ag_lbl =
+                wk > 0 ? g_strdup_printf("agents:%u●", wk)
+                       : g_strdup_printf("agents:%u", live_n);
+            int aw = (int)g_utf8_strlen(ag_lbl, -1);
+            right_x -= aw;
+            add_hit(u, right_x, 0, aw, HIT_OPEN_PAGE, SUBAGENTS, NULL, true, false);
+            label(c, right_x, 0, aw, wk > 0 ? ACCENT : MUTED, wk > 0, ag_lbl);
+            right_x -= 2;
+        }
+    }
     if (width >= 54 && config_is_connected(u->config)) {
         int ew = (int)g_utf8_strlen(eff_lbl, -1);
         right_x -= ew;
@@ -1712,11 +2294,12 @@ void view(UI *u, gint64 now) {
     int base = asking ? question_dock(u, dx, top, h - 1, width, now)
                       : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6), anim_dt);
     // Queued messages banner right above the composer (clickable to edit or clear!)
-    if (!asking && u->queued_messages && u->queued_messages->len > 0 && base - top >= 2) {
+    guint qlen = agent_queue_len(u->agent);
+    if (!asking && qlen > 0 && base - top >= 2) {
         int qy = base - 1;
         base = qy;
-        const char *first_q = u->queued_messages->pdata[0];
-        g_autofree char *flat = g_strdup(first_q);
+        g_autofree char *first_q = agent_queue_peek_first(u->agent);
+        g_autofree char *flat = g_strdup(first_q ? first_q : "");
         for (char *p = flat; *p; p++) {
             if (*p == '\n' || *p == '\r') {
                 *p = ' ';
@@ -1727,8 +2310,7 @@ void view(UI *u, gint64 now) {
         const char *clr_lbl = " × clear ";
         int cw = (int)strlen(clr_lbl);
         int cx = dx + width - cw;
-        g_autofree char *qmsg =
-            g_strdup_printf("Queued (%u): %s", u->queued_messages->len, flat);
+        g_autofree char *qmsg = g_strdup_printf("Queued (%u): %s", qlen, flat);
         int msg_w = MAX(8, cx - dx - 3);
         add_hit(u, dx + 2, qy, msg_w, HIT_QUEUE_POP, 0, NULL, true, false);
         label(c, dx + 2, qy, msg_w, ACCENT, false, qmsg);
@@ -1751,7 +2333,8 @@ void view(UI *u, gint64 now) {
             u->chat_width = chat_width;
             chat_rows(u, u->chat_rows, chat_width, now);
             int new_len = (int)u->chat_rows->len;
-            if (u->chat_scroll > 0 && !u->anchor_turn && old_len > 0 && new_len != old_len) {
+            if (u->chat_scroll > 0 && !u->anchor_turn && !u->anchor_cmd && old_len > 0 &&
+                new_len != old_len) {
                 u->chat_scroll = MAX(0, u->chat_scroll + (new_len - old_len));
             }
             u->prev_chat_len = new_len;

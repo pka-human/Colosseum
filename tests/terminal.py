@@ -322,9 +322,9 @@ def drag_scrollbar(exe, root, env, cols, rows, rail, top):
 
     try:
         wait(b'Lower edge')
-        drag(rows - 4, top)
+        drag(rows - 1 if cols >= 100 else rows - 4, top)
         wait(b'Upper edge')
-        drag(top, rows - 4)
+        drag(top, rows - 1 if cols >= 100 else rows - 4)
         wait(b'Lower edge')
         os.write(master, b'/exit\r')
         assert proc.wait(timeout=3) == 0
@@ -615,14 +615,14 @@ def scroll_lock_and_bottom(exe, root, env):
 
 
 def thoughts_and_pasted_yellow(exe, root, env):
-    """Verify /thinking toggle, UTF-8 safe expandable Thinking, and yellow [Pasted ~N lines] chip."""
+    """Verify /thinking toggle, full un-truncated Thinking + fold toggle, and yellow [Pasted ~N lines] chip."""
     state = pathlib.Path(env['XDG_STATE_HOME'], 'thoughts-paste')
     cfg = pathlib.Path(env['XDG_CONFIG_HOME'], 'thoughts-paste-cfg')
     env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Hello', env=env,
                    capture_output=True, check=True)
     dbfile, = (state / 'colosseum').glob('*.sqlite3')
-    long_ru = ('Проверяю архитектуру игры и вёрстку кнопок. ' * 16).strip()
+    long_ru = ('Проверяю архитектуру игры и вёрстку кнопок. ' * 16).strip() + ' ФИНАЛ_МЫСЛЕЙ_ОК'
     with sqlite3.connect(dbfile) as db:
         cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
                          (b'&say Done\n&end\n',))
@@ -631,7 +631,7 @@ def thoughts_and_pasted_yellow(exe, root, env):
         db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'say','Final answer')", (tid,))
         db.commit()
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 26, 108, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 108, 0, 0))
     proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
                             stdout=slave, stderr=slave, env=env)
     pending = bytearray()
@@ -650,11 +650,12 @@ def thoughts_and_pasted_yellow(exe, root, env):
         until('thoughts:off')
         until('Final answer')
         assert 'Проверяю архитектуру'.encode() not in pending
-        # Toggle via /thinking
+        # Toggle via /thinking -> full thought text renders WITHOUT truncation!
         os.write(master, b'/thinking\r')
         until('thoughts:on')
-        until('click to expand')
+        until('click to fold')
         until('Проверяю архитектуру')
+        until('ФИНАЛ_МЫСЛЕЙ_ОК')
         assert b'\xef\xbf\xbd' not in pending  # no broken UTF-8 replacement char
         # Close notice cleanly (clear pending so we wait for the post-Esc frame!)
         pending.clear()
@@ -684,6 +685,106 @@ def thoughts_and_pasted_yellow(exe, root, env):
             proc.wait()
         os.close(master)
         os.close(slave)
+
+
+def expand_read(exe, root, env):
+    """Verify &read inside an expanded status folds/unfolds cleanly (long starts folded, short expanded)."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'expand-read')
+    env = {**env, 'XDG_STATE_HOME': str(state)}
+    long_file = pathlib.Path(root) / 'long_read.txt'
+    long_file.write_text('\n'.join(f'LINE_{i:02d}' for i in range(1, 21)) + '\n')
+    short_file = pathlib.Path(root) / 'short_read.txt'
+    short_file.write_text('SHORT_ONE\nSHORT_TWO\n')
+    subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Ready', env=env,
+                   capture_output=True, check=True)
+    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    long_body = 'read long_read.txt lines=1-20/20\n' + '\n'.join(f'{i}\tLINE_{i:02d}' for i in range(1, 21))
+    short_body = 'read short_read.txt lines=1-2/2\n1\tSHORT_ONE\n2\tSHORT_TWO'
+    with sqlite3.connect(dbfile) as db:
+        t1 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                        (b'&status Reading long\n&read long_read.txt\n&end\n',)).lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'status','Reading long')", (t1,))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out',?)", (t1, long_body))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,1000,120000,120000)", (t1,))
+        t2 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                        (b'&status Reading short\n&read short_read.txt\n&end\n',)).lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'status','Reading short')", (t2,))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out',?)", (t2, short_body))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,2000,100000,100000)", (t2,))
+        db.commit()
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 108, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    import re
+    seen = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 4
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                chunk = os.read(master, 65536)
+                pending.extend(chunk)
+                seen.extend(chunk)
+        idx = pending.index(marker)
+        prefix = bytes(seen[-len(pending) + idx - 512 : -len(pending) + idx] if len(pending) <= len(seen) else pending[:idx])
+        del pending[:idx + len(marker)]
+        pos = re.findall(rb'\x1b\[(\d+);\d+H', prefix)
+        return int(pos[-1]) if pos else None
+
+    try:
+        long_row = until('Reading long...')
+        short_row = until('Reading short...')
+        assert long_row is not None and short_row is not None
+        # 1. Expand latest status ("Reading short..."), which has a 2-line &read -> starts expanded!
+        os.write(master, b'/activity\r')
+        short_cmd_row = until('&read short_read.txt')
+        until('click to fold')
+        until('SHORT_TWO')
+        assert short_cmd_row is not None
+        # Click &read short_read.txt header to fold it, then click again to expand it!
+        pending.clear()
+        os.write(master, f'\x1b[<0;12;{short_cmd_row}M\x1b[<0;12;{short_cmd_row}m'.encode())
+        until('expand)')
+        pending.clear()
+        os.write(master, f'\x1b[<0;12;{short_cmd_row}M\x1b[<0;12;{short_cmd_row}m'.encode())
+        until('fold)')
+        until('SHORT_TWO')
+        # Collapse Reading short via /activity, then click Reading long header to check folded 20-line &read!
+        pending.clear()
+        os.write(master, b'/activity\r')
+        until('▸')
+        pending.clear()
+        os.write(master, f'\x1b[<0;10;{long_row}M\x1b[<0;10;{long_row}m'.encode())
+        long_cmd_row = until('&read long_read.txt')
+        until('click to expand')
+        assert long_cmd_row is not None
+        assert b'LINE_20' not in pending
+        # Click &read long_read.txt header to expand all 20 lines!
+        pending.clear()
+        os.write(master, f'\x1b[<0;12;{long_cmd_row}M\x1b[<0;12;{long_cmd_row}m'.encode())
+        until('fold)')
+        until('LINE_01')
+        until('LINE_20')
+        # Click &read long_read.txt header again to fold back!
+        pending.clear()
+        os.write(master, f'\x1b[<0;12;{long_cmd_row}M\x1b[<0;12;{long_cmd_row}m'.encode())
+        until('expand)')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+        long_file.unlink(missing_ok=True)
+        short_file.unlink(missing_ok=True)
 
 
 def editing_and_ctrl_keys(exe, root, env):
@@ -875,6 +976,146 @@ def keyboard_only_workflow(exe, root, env):
         os.close(slave)
 
 
+def subagent_ui_and_compact_expand(exe, root, env):
+    """Verify subagent cards, sidebar, /subagents inspector modal, and expandable LLM handover."""
+    import re
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'subagent-ui')
+    env = {**env, 'XDG_STATE_HOME': str(state)}
+    subprocess.run([exe, '--root', root, '--replay', '-', '--memory' if False else '--verbose'],
+                   input=b'&todo\n[~] Check subagent UI\n&say Ready\n&end\n',
+                   capture_output=True, env=env, check=True)
+    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    with sqlite3.connect(dbfile) as db:
+        t1 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                        (b'&sub critic role=review\nCheck layout spacing\n&say Launched critic.\n&end\n',)).lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out','sub critic: started (role=review, round=1)')", (t1,))
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'say','Launched critic.')", (t1,))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,1000,50000,50000)", (t1,))
+
+        wait_out = (
+            "wait: 1 event\n"
+            "§from critic status=done round=1 verdict=revise better=0 same=0 worse=0 "
+            "files=create:.colosseum/tmp/check.py turns=4 tokens=12345 report=.colosseum/reports/critic-1.md\n"
+            "## Findings\n- Fix hero spacing"
+        )
+        t2 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                        (b'&wait\n&end\n',)).lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out',?)", (t2, wait_out))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,2000,150000,150000)", (t2,))
+
+        ho_note = (
+            "Compacted to epoch 2 (LLM handover) · ~9000 → ~2100 tokens\n"
+            "## State\nHANDOVER_DETAIL_MARKER"
+        )
+        t3 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'system','compact','complete')").lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'compact',?)", (t3, ho_note))
+        db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,3000,0,0)", (t3,))
+        db.commit()
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 120, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+    seen = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 5
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-400:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                chunk = os.read(master, 65536)
+                pending.extend(chunk)
+                seen.extend(chunk)
+        idx = pending.index(marker)
+        prefix = bytes(seen[-len(pending) + idx - 512 : -len(pending) + idx] if len(pending) <= len(seen) else pending[:idx])
+        del pending[:idx + len(marker)]
+        pos = re.findall(rb'\x1b\[(\d+);\d+H', prefix)
+        return int(pos[-1]) if pos else None
+
+    try:
+        # Top bar pill, sidebar section, improved subagent label, and folded handover row render cleanly.
+        until('agents:1')
+        wait_row = until('Subagent critic finished (revise')
+        compact_row = until('Compacted to epoch 2 (LLM handover)')
+        until('inspect handover)')
+        until('Subagents  1')
+        assert wait_row is not None and compact_row is not None
+        assert b'HANDOVER_DETAIL_MARKER' not in seen
+        assert b'Waited for subagent' not in seen
+
+        # 1. Click compact row to expand LLM handover details, then click again to fold.
+        pending.clear()
+        os.write(master, f'\x1b[<0;14;{compact_row}M\x1b[<0;14;{compact_row}m'.encode())
+        until('HANDOVER_DETAIL_MARKER')
+        pending.clear()
+        os.write(master, f'\x1b[<0;14;{compact_row}M\x1b[<0;14;{compact_row}m'.encode())
+        until('inspect')
+
+        # 2. Click wait activity row to view structured critic Markdown report card.
+        pending.clear()
+        os.write(master, f'\x1b[<0;14;{wait_row}M\x1b[<0;14;{wait_row}m'.encode())
+        until('round 1')
+        until('Fix hero spacing')
+
+        # 3. Open /subagents inspector modal -> Enter to inspect -> Backspace -> Esc close.
+        pending.clear()
+        os.write(master, b'/subagents\r')
+        until('Subagents (1)')
+        until('review#1')
+        pending.clear()
+        os.write(master, b'\r')
+        until('Subagent · critic [review]')
+        until('Check layout spacing')
+        pending.clear()
+        os.write(master, b'\x7f')
+        until('Subagents (1)')
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+    # 4. When all subagents are freed via &subfree, header/sidebar stay clean while /subagents keeps archive.
+    with sqlite3.connect(dbfile) as db:
+        t4 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
+                        (b'&subfree critic\n&end\n',)).lastrowid
+        db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'out','subfree: freed critic')", (t4,))
+        db.commit()
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 120, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending.clear()
+    seen.clear()
+    try:
+        until('Freed subagent')
+        assert b'agents:' not in seen
+        assert b'Subagents  1' not in seen
+        pending.clear()
+        os.write(master, b'/subagents\r')
+        until('Subagents (1)')
+        until('freed')
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+        os.write(master, b'\x11')
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -908,7 +1149,9 @@ def main():
         for reduced in (False, True):
             spinner(exe, root, env, reduced)
         expand_write(exe, root, env)
+        expand_read(exe, root, env)
         expand_look_image(exe, root, env)
+        subagent_ui_and_compact_expand(exe, root, env)
         scroll_lock_and_bottom(exe, root, env)
         thoughts_and_pasted_yellow(exe, root, env)
         editing_and_ctrl_keys(exe, root, env)

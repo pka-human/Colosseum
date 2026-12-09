@@ -264,6 +264,15 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         }
         g_autofree char *text = g_strndup(start, len);
         const CommandSpec *spec = keyword(profile, text);
+        bool in_code_body =
+            lenient && current &&
+            (g_str_equal(current->name, "write") || g_str_equal(current->name, "edit") ||
+             g_str_equal(current->name, "patch") || g_str_equal(current->name, "bash") ||
+             g_str_equal(current->name, "bg") || g_str_equal(current->name, "sub") ||
+             g_str_equal(current->name, "submsg"));
+        if (in_code_body && spec && !spec->enabled) {
+            spec = NULL;
+        }
         if (ended && !*text) {
             continue;
         }
@@ -302,11 +311,6 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
             g_ptr_array_add(b->blocks, current);
         } else {
-            bool in_code_body =
-                lenient && current &&
-                (g_str_equal(current->name, "write") || g_str_equal(current->name, "edit") ||
-                 g_str_equal(current->name, "patch") || g_str_equal(current->name, "bash") ||
-                 g_str_equal(current->name, "bg"));
             bool in_edit_marker =
                 current && g_str_equal(current->name, "edit") &&
                 (g_str_equal(text, "&search") || g_str_equal(text, "&replace"));

@@ -311,9 +311,10 @@ static ot_status loop(UI *u) {
             continue;
         }
         int wait = 1000;
+        bool sub_working = u->agent && agent_working_subagent_count(u->agent) > 0;
         if (moving || (u->motion && (u->palette_opened == now || u->art_moving)) || u->diff.pid ||
-            u->work || u->model_fetch || u->title_work) {
-            wait = reveal || modal_anim || notice_anim || u->work ||
+            u->work || sub_working || u->model_fetch || u->title_work) {
+            wait = reveal || modal_anim || notice_anim || u->work || sub_working ||
                            (u->art_moving && u->art_amount < 1)
                        ? 16
                        : 60;
@@ -391,6 +392,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .motion = motion,
             .hover_x = -1,
             .hover_y = -1,
+            .subagent_detail_idx = -1,
             .input = g_string_new(NULL),
             .custom = g_string_new(NULL),
             .model_filter = g_string_new(NULL),
@@ -398,7 +400,6 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
             .pasted_chunks = g_ptr_array_new_with_free_func(pasted_chunk_free),
-            .queued_messages = g_ptr_array_new_with_free_func(g_free),
             .expanded_cmds = g_hash_table_new(g_direct_hash, g_direct_equal),
             .image_cache = g_hash_table_new(g_str_hash, g_str_equal),
             .visible_images = g_array_new(false, false, sizeof(VisibleImage)),
@@ -436,12 +437,12 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_clear_pointer(&u.chat_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sessions, g_ptr_array_unref);
+    g_clear_pointer(&u.subagents, g_ptr_array_unref);
     g_clear_pointer(&u.fetched_models, g_ptr_array_unref);
     g_clear_pointer(&u.filtered_models, g_ptr_array_unref);
     g_clear_pointer(&u.workspace_files, g_ptr_array_unref);
     g_clear_pointer(&u.mention_matches, g_ptr_array_unref);
     g_ptr_array_unref(u.pasted_chunks);
-    g_ptr_array_unref(u.queued_messages);
     g_hash_table_unref(u.expanded_cmds);
     g_clear_pointer(&u.redo_entries, g_ptr_array_unref);
     g_free(u.redo_prompt);

@@ -11,7 +11,9 @@ const Command commands[] = {
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
     {"/undo", "Undo last turn and restore workspace snapshot", false},
     {"/redo", "Restore workspace files from last /undo", false},
-    {"/compact", "Compact conversation context into a new epoch", false},
+    {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
+    {"/subagents", "Inspect active and completed subagents", false},
+    {"/agents", "Inspect active and completed subagents", false},
     {"/copy", "Copy the last assistant reply to clipboard", false},
     {"/export", "Export session transcript to Markdown", false},
     {"/rename", "Rename the current session", true},
@@ -186,6 +188,261 @@ static void apply_mention(UI *u, int idx) {
     }
 }
 
+static char *cmd_kv_attr(const char *hdr, const char *key) {
+    if (!hdr || !key) {
+        return NULL;
+    }
+    g_autofree char *needle = g_strdup_printf("%s=", key);
+    const char *p = hdr;
+    while ((p = strstr(p, needle)) != NULL) {
+        if (p == hdr || p[-1] == ' ' || p[-1] == '\t' || p[-1] == ',' || p[-1] == '(') {
+            const char *val = p + strlen(needle);
+            size_t len = strcspn(val, " \t\r\n,)");
+            return len > 0 ? g_strndup(val, len) : g_strdup("");
+        }
+        p += strlen(needle);
+    }
+    return NULL;
+}
+
+static SubAgentSnapshot *find_snapshot_for(GPtrArray *arr, const char *name, int round) {
+    if (!arr || !name) {
+        return NULL;
+    }
+    for (guint i = 0; i < arr->len; i++) {
+        SubAgentSnapshot *s = arr->pdata[i];
+        if (g_strcmp0(s->name, name) == 0 && (round == 0 || s->review_round == round || s->review_round == 0)) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static SubAgentSnapshot *ensure_hist_snapshot(GPtrArray *arr, const char *name, int round) {
+    SubAgentSnapshot *s = find_snapshot_for(arr, name, round);
+    if (s) {
+        if (round > 0 && s->review_round == 0) {
+            s->review_round = round;
+        }
+        return s;
+    }
+    s = g_new0(SubAgentSnapshot, 1);
+    s->name = g_strdup(name);
+    s->role = g_strdup(round > 0 ? "review" : "work");
+    s->state = SUB_STATE_IDLE;
+    s->review_round = round;
+    s->changed_files = g_ptr_array_new_with_free_func(g_free);
+    s->trace = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(arr, s);
+    return s;
+}
+
+static void apply_subfree_line(GPtrArray *list, const char *body) {
+    if (!list || !body || !g_str_has_prefix(body, "subfree:")) {
+        return;
+    }
+    g_auto(GStrv) clauses = g_strsplit(body + strlen("subfree:"), ";", -1);
+    for (char **cp = clauses; *cp; cp++) {
+        char *c = g_strstrip(*cp);
+        SubAgentState st = SUB_STATE_FREED;
+        const char *name = NULL;
+        if (g_str_has_prefix(c, "freed ")) {
+            st = SUB_STATE_FREED;
+            name = g_strstrip(c + 6);
+        } else if (g_str_has_prefix(c, "aborted ")) {
+            st = SUB_STATE_ABORTED;
+            name = c + 8;
+        } else {
+            continue;
+        }
+        size_t nlen = strcspn(name, " \t(");
+        if (!nlen) {
+            continue;
+        }
+        g_autofree char *target = g_strndup(name, nlen);
+        for (guint i = 0; i < list->len; i++) {
+            SubAgentSnapshot *s = list->pdata[i];
+            if (g_strcmp0(s->name, target) == 0 && s->state != SUB_STATE_FREED &&
+                s->state != SUB_STATE_ABORTED) {
+                s->state = st;
+                if (!s->live_status || g_str_equal(s->live_status, "done") ||
+                    g_str_equal(s->live_status, "idle")) {
+                    g_free(s->live_status);
+                    s->live_status = g_strdup(st == SUB_STATE_ABORTED ? "aborted" : "freed");
+                }
+            }
+        }
+    }
+}
+
+static int cmp_ui_snapshot_order(const void *pa, const void *pb) {
+    const SubAgentSnapshot *a = *(const SubAgentSnapshot *const *)pa;
+    const SubAgentSnapshot *b = *(const SubAgentSnapshot *const *)pb;
+    int ra = a->state == SUB_STATE_WORKING ? 0 : (a->state == SUB_STATE_IDLE ? 1 : 2);
+    int rb = b->state == SUB_STATE_WORKING ? 0 : (b->state == SUB_STATE_IDLE ? 1 : 2);
+    if (ra != rb) {
+        return ra - rb;
+    }
+    return g_strcmp0(a->name, b->name);
+}
+
+static void refresh_subagents(UI *u) {
+    GPtrArray *list = u->agent ? agent_snapshot_subagents(u->agent)
+                               : g_ptr_array_new_with_free_func(subagent_snapshot_free);
+    if (u->agent) {
+        u->seen_swarm_seq = g_atomic_int_get(&u->agent->swarm_seq);
+    }
+    int last_turn = -1;
+    for (guint i = 0; u->events && i < u->events->len; i++) {
+        const Event *e = u->events->pdata[i];
+        if (e->body && strcmp(e->kind, "out") == 0 && g_str_has_prefix(e->body, "subfree:")) {
+            apply_subfree_line(list, e->body);
+        }
+        if (e->turn == last_turn) {
+            continue;
+        }
+        if (!e->body || strcmp(e->kind, "out") != 0 ||
+            (!g_str_has_prefix(e->body, "sub ") && !g_str_has_prefix(e->body, "wait:") &&
+             !g_str_has_prefix(e->body, "§from "))) {
+            continue;
+        }
+        last_turn = e->turn;
+        g_autoptr(GPtrArray) act = session_activity(u->session, e->turn);
+        for (guint j = 0; act && j < act->len; j++) {
+            const Event *ae = act->pdata[j];
+            if (!ae->body) {
+                continue;
+            }
+            if (g_str_equal(ae->kind, "command") && g_str_has_prefix(ae->body, "&sub ")) {
+                const char *nl = strchr(ae->body, '\n');
+                g_autofree char *head = nl ? g_strndup(ae->body, (size_t)(nl - ae->body))
+                                           : g_strdup(ae->body);
+                const char *np = head + 5;
+                while (*np == ' ') {
+                    np++;
+                }
+                size_t nlen = strcspn(np, " \t");
+                if (!nlen) {
+                    continue;
+                }
+                g_autofree char *name = g_strndup(np, nlen);
+                g_autofree char *role = cmd_kv_attr(head, "role");
+                g_autofree char *owns = cmd_kv_attr(head, "owns");
+                int round = 0;
+                if (j + 1 < act->len) {
+                    const Event *nxt = act->pdata[j + 1];
+                    if (g_str_equal(nxt->kind, "out") && nxt->body &&
+                        g_str_has_prefix(nxt->body, "sub ") && strstr(nxt->body, name)) {
+                        g_autofree char *rs = cmd_kv_attr(nxt->body, "round");
+                        if (rs) {
+                            round = atoi(rs);
+                        }
+                    }
+                }
+                if (round > 0) {
+                    for (guint k = 0; k < list->len; k++) {
+                        SubAgentSnapshot *prev = list->pdata[k];
+                        if (g_strcmp0(prev->name, name) == 0 && prev->review_round > 0 &&
+                            prev->review_round != round && prev->state == SUB_STATE_IDLE) {
+                            prev->state = SUB_STATE_FREED;
+                        }
+                    }
+                }
+                SubAgentSnapshot *s = ensure_hist_snapshot(list, name, round);
+                if (role && (!s->role || !*s->role)) {
+                    g_free(s->role);
+                    s->role = g_strdup(role);
+                } else if (role) {
+                    g_free(s->role);
+                    s->role = g_strdup(role);
+                }
+                if (owns && !s->owns_csv) {
+                    s->owns_csv = g_strdup(owns);
+                }
+                if (nl && nl[1] && !s->brief) {
+                    s->brief = g_strdup(nl + 1);
+                }
+            } else if (g_str_equal(ae->kind, "out") &&
+                       (g_str_has_prefix(ae->body, "§from ") || strstr(ae->body, "\n§from "))) {
+                const char *cur = g_str_has_prefix(ae->body, "§from ")
+                                      ? ae->body
+                                      : strstr(ae->body, "\n§from ") + 1;
+                while (cur && g_str_has_prefix(cur, "§from ")) {
+                    const char *next_card = strstr(cur + 6, "\n§from ");
+                    const char *nl = strchr(cur, '\n');
+                    g_autofree char *hline =
+                        nl ? g_strndup(cur, (size_t)(nl - cur)) : g_strdup(cur);
+                    const char *np = hline + strlen("§from ");
+                    while (*np == ' ') {
+                        np++;
+                    }
+                    size_t nlen = strcspn(np, " \t\r\n");
+                    if (nlen) {
+                        g_autofree char *name = g_strndup(np, nlen);
+                        g_autofree char *rs = cmd_kv_attr(hline, "round");
+                        g_autofree char *st = cmd_kv_attr(hline, "status");
+                        g_autofree char *vd = cmd_kv_attr(hline, "verdict");
+                        g_autofree char *ts = cmd_kv_attr(hline, "turns");
+                        g_autofree char *tk = cmd_kv_attr(hline, "tokens");
+                        g_autofree char *fl = cmd_kv_attr(hline, "files");
+                        g_autofree char *rp = cmd_kv_attr(hline, "report");
+                        int round = rs ? atoi(rs) : 0;
+                        SubAgentSnapshot *s = ensure_hist_snapshot(list, name, round);
+                        if (st && !s->report_status) {
+                            s->report_status = g_strdup(st);
+                        }
+                        if (vd && !s->verdict) {
+                            s->verdict = g_strdup(vd);
+                        }
+                        if (ts && s->turns == 0) {
+                            s->turns = atoi(ts);
+                        }
+                        if (tk && s->total_tokens == 0) {
+                            s->total_tokens = atoi(tk);
+                        }
+                        if (rp && !s->report_path) {
+                            s->report_path = g_strdup(rp);
+                        }
+                        if (!s->live_status) {
+                            s->live_status =
+                                (vd && *vd) ? g_strdup_printf("%s (verdict=%s)",
+                                                              st ? st : "done", vd)
+                                            : g_strdup(st ? st : "done");
+                        }
+                        if (e->elapsed_us > 0 && !s->started_us) {
+                            s->started_us = 1;
+                            s->finished_us = 1 + e->elapsed_us;
+                        }
+                        if (fl && *fl && !g_str_equal(fl, "none") &&
+                            s->changed_files->len == 0) {
+                            g_auto(GStrv) parts = g_strsplit(fl, ",", -1);
+                            for (char **pp = parts; *pp; pp++) {
+                                g_ptr_array_add(s->changed_files, g_strdup(*pp));
+                            }
+                        }
+                        const char *bstart = nl ? nl + 1 : cur + strlen(cur);
+                        const char *bend = next_card ? next_card : cur + strlen(cur);
+                        if (bend > bstart && !s->report_body) {
+                            g_autofree char *rb = g_strstrip(
+                                g_strndup(bstart, (size_t)(bend - bstart)));
+                            if (*rb) {
+                                s->report_body = g_steal_pointer(&rb);
+                            }
+                        }
+                    }
+                    cur = next_card ? next_card + 1 : NULL;
+                }
+            }
+        }
+    }
+    g_ptr_array_sort(list, cmp_ui_snapshot_order);
+    g_clear_pointer(&u->subagents, g_ptr_array_unref);
+    u->subagents = list;
+    if (u->subagent_detail_idx >= (int)u->subagents->len) {
+        u->subagent_detail_idx = -1;
+    }
+}
+
 void refresh(UI *u) {
     int previous_question = u->question ? u->question->id : 0;
     u->question = NULL;
@@ -203,6 +460,7 @@ void refresh(UI *u) {
     }
     if (!same) {
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
         u->sidebar_amount = 0;
         u->grabbing = false;
         u->reveal_turn = 0;
@@ -238,6 +496,7 @@ void refresh(UI *u) {
         g_array_set_size(u->hits, 0);
     }
     chat_project(u, same);
+    refresh_subagents(u);
     g_free(u->todo);
     u->todo = session_latest(u->session, "todo");
     u->done_count = 0;
@@ -327,6 +586,8 @@ static void cb_on_step_done(void *userdata) {
     g_mutex_lock(&w->lock);
     g_clear_pointer(&w->live_say, g_free);
     g_clear_pointer(&w->live_reasoning, g_free);
+    g_free(w->live_status);
+    w->live_status = g_strdup("Thinking");
     w->step_dirty = true;
     g_mutex_unlock(&w->lock);
 }
@@ -353,7 +614,8 @@ static gpointer run_work_thread(gpointer data) {
             w->error = g_strdup(w->agent->last_error);
         }
     } else if (w->kind == WORK_COMPACT) {
-        w->accepted = agent_compact(w->agent, "manual", &cb, &w->summary);
+        const char *why = (w->raw && *w->raw) ? w->raw : "manual";
+        w->accepted = agent_compact(w->agent, why, &cb, &w->summary);
         if (!w->accepted && !w->summary) {
             w->error = g_strdup("Compaction failed.");
         }
@@ -558,6 +820,27 @@ void work_tick(UI *u, gint64 now) {
         u->dirty = true;
     }
 
+    static gint64 last_sub_tick = 0;
+    if (u->agent && g_atomic_int_get(&u->agent->swarm_seq) != u->seen_swarm_seq) {
+        refresh_subagents(u);
+        last_sub_tick = now;
+        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+        if (u->page == SUBAGENTS) {
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+        }
+        u->dirty = true;
+    } else if (u->agent && agent_working_subagent_count(u->agent) > 0) {
+        gint64 interval = u->motion ? 80000 : 500000;
+        if (now - last_sub_tick >= interval) {
+            last_sub_tick = now;
+            g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+            if (u->page == SUBAGENTS) {
+                g_clear_pointer(&u->rows, g_ptr_array_unref);
+            }
+            u->dirty = true;
+        }
+    }
+
     if (!u->work) {
         return;
     }
@@ -656,10 +939,11 @@ void finish_work(UI *u) {
     // Auto-dispatch next queued user message (FIFO) if turn finished normally without &ask.
     bool ok_for_queue = (kind == WORK_LOCAL && stored) ||
                         (kind != WORK_LOCAL && outcome == AGENT_DONE && !u->question);
-    if (!u->quit && ok_for_queue && u->queued_messages && u->queued_messages->len > 0) {
-        g_autofree char *next = g_strdup(u->queued_messages->pdata[0]);
-        g_ptr_array_remove_index(u->queued_messages, 0);
-        dispatch_user_message(u, next);
+    if (!u->quit && ok_for_queue) {
+        g_autofree char *next = agent_queue_pop_first(u->agent);
+        if (next) {
+            dispatch_user_message(u, next);
+        }
     }
 }
 
@@ -750,6 +1034,9 @@ static void open_page(UI *u, Page page) {
                 break;
             }
         }
+    } else if (page == SUBAGENTS) {
+        u->subagent_detail_idx = -1;
+        refresh_subagents(u);
     }
     u->scroll = 0;
     g_array_set_size(u->hits, 0);
@@ -948,7 +1235,7 @@ void submit(UI *u) {
 
     // Queue non-slash messages cleanly while a turn is running!
     if (u->work && *s != '/') {
-        g_ptr_array_add(u->queued_messages, g_strdup(s));
+        agent_queue_push(u->agent, s);
         reset_input(u);
         u->dirty = true;
         return;
@@ -957,6 +1244,7 @@ void submit(UI *u) {
     if (*s != '/') {
         u->chat_scroll = 0;
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
         dispatch_user_message(u, s);
     } else {
         g_autofree char *copy = g_strdup(s);
@@ -1089,12 +1377,17 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/compact")) {
             if (u->work) {
                 notice(u, "Wait for the current turn to finish before compacting.");
-            } else if (!u->agent->epoch_started) {
+            } else if (!u->agent->epoch_started && (!u->events || !u->events->len)) {
                 notice(u, "Nothing to compact yet. Send a message first.");
+            } else if (arg && *arg && !g_str_equal(arg, "new")) {
+                notice(u, "Usage: /compact [new]");
             } else {
+                const char *mode = (arg && g_str_equal(arg, "new")) ? "separate" : "manual";
                 open_page(u, CHAT);
-                start_agent_turn(u, WORK_COMPACT, NULL, NULL);
+                start_agent_turn(u, WORK_COMPACT, mode, NULL);
             }
+        } else if (!strcmp(copy, "/subagents") || !strcmp(copy, "/agents")) {
+            open_page(u, SUBAGENTS);
         } else if (!strcmp(copy, "/copy")) {
             g_autofree char *last = session_latest(u->session, "say");
             if (last && *last) {
@@ -1166,7 +1459,7 @@ void submit(UI *u) {
             } else if (g_ascii_string_to_unsigned(arg, 10, 1, G_MAXINT, &id, NULL) &&
                        session_resume(u->session, (int)id)) {
                 agent_reset(u->agent);
-                g_ptr_array_set_size(u->queued_messages, 0);
+                agent_queue_clear(u->agent);
                 g_hash_table_remove_all(u->expanded_cmds);
                 image_cache_clear(u);
                 g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
@@ -1200,7 +1493,7 @@ void submit(UI *u) {
                 notice(u, "Stop the current turn before starting a new session.");
             } else if (session_new(u->session)) {
                 agent_reset(u->agent);
-                g_ptr_array_set_size(u->queued_messages, 0);
+                agent_queue_clear(u->agent);
                 g_hash_table_remove_all(u->expanded_cmds);
                 image_cache_clear(u);
                 g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
@@ -1222,8 +1515,8 @@ void submit(UI *u) {
                    "Alt+↑/↓ PgUp/Dn Scroll chat        Home / End / ↓ Jump top / bottom\n"
                    "/providers     Switch/add/edit     /model         Browse provider /v1/models\n"
                    "/thinking      Show/hide thoughts  /activity      Toggle latest status trace\n"
-                   "/undo /redo    Rollback + files    /compact       Compact context\n"
-                   "/copy /export  Copy or save MD     /rename        Rename session   Ctrl+Q Quit");
+                   "/undo /redo    Rollback + files    /compact [new] Compact context\n"
+                   "/subagents     Inspect subagents   /copy /export  Copy or save MD   Ctrl+Q Quit");
         } else {
             notice(u, "Unknown command or missing argument. Type / to browse commands.");
         }
@@ -1260,6 +1553,11 @@ static bool scroll_mouse(UI *u, ot_input_event e) {
     if (!u->grabbing) {
         return false;
     }
+    if (e.action == OT_INPUT_MOUSE_MOVE || e.action == OT_INPUT_MOUSE_SCROLL) {
+        u->grabbing = false;
+        u->dirty = true;
+        return false;
+    }
     int travel = MAX(1, u->track.h - u->thumb_h),
         pos = CLAMP(e.y - u->track.y - u->grab_offset, 0, travel);
     int first = (int)(((gint64)pos * u->max_scroll + travel / 2) / travel);
@@ -1273,6 +1571,7 @@ static bool scroll_mouse(UI *u, ot_input_event e) {
     }
     u->dirty = true;
     u->anchor_turn = 0;
+    u->anchor_cmd = 0;
     return true;
 }
 
@@ -1288,6 +1587,8 @@ static void pick(UI *u, int index) {
         n = (int)G_N_ELEMENTS(EFFORT_LEVELS);
     } else if (u->page == PROVIDERS) {
         n = (u->config->providers ? (int)u->config->providers->len : 0) + 1; // + Add row
+    } else if (u->page == SUBAGENTS) {
+        n = u->subagents ? (int)u->subagents->len : 0;
     }
     u->picked = CLAMP(index, 0, MAX(0, n - 1));
     if (u->page == THEMES) {
@@ -1807,6 +2108,12 @@ static void activate_picker_item(UI *u) {
         activate_provider_pick(u, false);
     } else if (u->page == MODELS) {
         activate_model_pick(u);
+    } else if (u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx < 0 &&
+               u->picked < (int)u->subagents->len) {
+        u->subagent_detail_idx = u->picked;
+        u->scroll = 0;
+        g_clear_pointer(&u->rows, g_ptr_array_unref);
+        u->dirty = true;
     } else if (u->page == SESSIONS && u->sessions && u->sessions->len) {
         SessionInfo *s = u->sessions->pdata[u->picked];
         bool switching = s->id != u->session->id;
@@ -1872,6 +2179,14 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         open_page(u, CHAT);
         return;
     }
+    if (u->page == SUBAGENTS && u->subagent_detail_idx >= 0 &&
+        (code == OT_INPUT_KEY_BACKSPACE || code == 8)) {
+        u->subagent_detail_idx = -1;
+        u->scroll = 0;
+        g_clear_pointer(&u->rows, g_ptr_array_unref);
+        u->dirty = true;
+        return;
+    }
     int delta = 0;
     if (code == OT_INPUT_KEY_UP || lkey == 'k') {
         delta = -1;
@@ -1885,7 +2200,9 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     if (code == OT_INPUT_KEY_PAGE_DOWN) {
         delta = MAX(1, u->canvas.h - 8);
     }
-    if (u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS) {
+    if ((u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS &&
+         u->page != SUBAGENTS) ||
+        (u->page == SUBAGENTS && u->subagent_detail_idx >= 0)) {
         if (code == OT_INPUT_KEY_HOME) {
             u->scroll = 0;
         } else if (code == OT_INPUT_KEY_END) {
@@ -1933,6 +2250,20 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         (code == OT_INPUT_KEY_DELETE || lkey == 'd')) {
         SessionInfo *s = u->sessions->pdata[u->picked];
         u->pending_delete = s->id;
+        return;
+    }
+    if (u->page == SUBAGENTS && u->subagent_detail_idx < 0 && u->subagents && u->subagents->len &&
+        (code == OT_INPUT_KEY_DELETE || lkey == 'x') && u->picked < (int)u->subagents->len) {
+        const SubAgentSnapshot *sub = u->subagents->pdata[u->picked];
+        g_autofree char *msg = NULL;
+        if (agent_stop_subagent(u->agent, sub->name, &msg)) {
+            refresh_subagents(u);
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            u->dirty = true;
+            if (msg) {
+                notice(u, msg);
+            }
+        }
         return;
     }
     if (code == OT_INPUT_KEY_ENTER) {
@@ -2086,8 +2417,11 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 u->option = CLAMP(u->option + (e.code ? 1 : -1), 0, option_count(u));
             } else if (u->page == CHAT) {
                 u->chat_scroll = CLAMP(u->chat_scroll - delta, 0, u->max_scroll);
+                u->anchor_turn = 0;
+                u->anchor_cmd = 0;
             } else if (u->page == THEMES || u->page == SESSIONS || u->page == MODELS ||
-                       u->page == EFFORT || u->page == PROVIDERS) {
+                       u->page == EFFORT || u->page == PROVIDERS ||
+                       (u->page == SUBAGENTS && u->subagent_detail_idx < 0)) {
                 pick(u, u->picked + delta);
             } else {
                 u->scroll = CLAMP(u->scroll + delta, 0, u->max_scroll);
@@ -2195,31 +2529,61 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         } else {
                             g_hash_table_add(u->expanded_cmds, key);
                         }
+                        u->anchor_cmd = hit.arg;
+                        u->anchor_y = hit.y;
+                        u->anchor_turn = 0;
                         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
                         break;
                     }
-                    case HIT_QUEUE_POP:
-                        if (u->queued_messages && u->queued_messages->len > 0) {
-                            g_autofree char *q = g_strdup(u->queued_messages->pdata[0]);
-                            g_ptr_array_remove_index(u->queued_messages, 0);
+                    case HIT_QUEUE_POP: {
+                        g_autofree char *q = agent_queue_pop_first(u->agent);
+                        if (q) {
                             reset_input(u);
                             g_string_assign(u->input, q);
                             u->cursor = u->input->len;
                         }
                         break;
+                    }
                     case HIT_QUEUE_CLEAR:
-                        if (u->queued_messages) {
-                            g_ptr_array_set_size(u->queued_messages, 0);
-                        }
+                        agent_queue_clear(u->agent);
                         break;
                     case HIT_SCROLL_BOTTOM:
                         u->chat_scroll = 0;
                         u->anchor_turn = 0;
+                        u->anchor_cmd = 0;
                         break;
                     case HIT_TOGGLE_THOUGHTS:
                         u->config->show_thoughts = !u->config->show_thoughts;
                         config_save(u->config, NULL);
                         refresh(u);
+                        break;
+                    case HIT_SUBAGENT_INSPECT:
+                        open_page(u, SUBAGENTS);
+                        if (u->subagents && hit.arg >= 0 && hit.arg < (int)u->subagents->len) {
+                            u->picked = hit.arg;
+                            u->subagent_detail_idx = hit.arg;
+                            g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        }
+                        break;
+                    case HIT_SUBAGENT_STOP:
+                        if (u->subagents && hit.arg >= 0 && hit.arg < (int)u->subagents->len) {
+                            const SubAgentSnapshot *sub = u->subagents->pdata[hit.arg];
+                            g_autofree char *msg = NULL;
+                            if (agent_stop_subagent(u->agent, sub->name, &msg)) {
+                                refresh_subagents(u);
+                                g_clear_pointer(&u->rows, g_ptr_array_unref);
+                                if (msg) {
+                                    notice(u, msg);
+                                }
+                            }
+                        }
+                        break;
+                    case HIT_SUBAGENT_BACK:
+                        if (u->page == SUBAGENTS) {
+                            u->subagent_detail_idx = -1;
+                            u->scroll = 0;
+                            g_clear_pointer(&u->rows, g_ptr_array_unref);
+                        }
                         break;
                     }
                     break;
@@ -2307,8 +2671,8 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             if (u->mention_matches) {
                 g_ptr_array_set_size(u->mention_matches, 0);
             }
-        } else if (u->queued_messages && u->queued_messages->len > 0) {
-            g_ptr_array_set_size(u->queued_messages, 0);
+        } else if (agent_queue_len(u->agent) > 0) {
+            agent_queue_clear(u->agent);
             u->copy_message = "Cleared queued messages";
             u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
@@ -2350,8 +2714,8 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         } else if (mcount > 0) {
             u->mention_dismissed = true;
             g_ptr_array_set_size(u->mention_matches, 0);
-        } else if (u->queued_messages && u->queued_messages->len > 0) {
-            g_ptr_array_set_size(u->queued_messages, 0);
+        } else if (agent_queue_len(u->agent) > 0) {
+            agent_queue_clear(u->agent);
             u->copy_message = "Cleared queued messages";
             u->copied_until = g_get_monotonic_time() + 1800000;
         } else if (u->work && u->work->kind != WORK_LOCAL) {
@@ -2386,37 +2750,44 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     } else if (e.code == OT_INPUT_KEY_PAGE_UP) {
         u->chat_scroll = CLAMP(u->chat_scroll + MAX(1, u->canvas.h - 8), 0, u->max_scroll);
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if (e.code == OT_INPUT_KEY_PAGE_DOWN) {
         u->chat_scroll = CLAMP(u->chat_scroll - MAX(1, u->canvas.h - 8), 0, u->max_scroll);
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if ((e.modifiers & OT_INPUT_MOD_ALT) && e.code == OT_INPUT_KEY_UP) {
         u->chat_scroll = CLAMP(u->chat_scroll + 3, 0, u->max_scroll);
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if ((e.modifiers & OT_INPUT_MOD_ALT) && e.code == OT_INPUT_KEY_DOWN) {
         u->chat_scroll = CLAMP(u->chat_scroll - 3, 0, u->max_scroll);
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if (ctrl && e.code == OT_INPUT_KEY_UP) {
         u->chat_scroll = CLAMP(u->chat_scroll + 3, 0, u->max_scroll);
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if (e.code == OT_INPUT_KEY_HOME && !u->input->len && u->max_scroll > 0) {
         u->chat_scroll = u->max_scroll;
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if ((e.code == OT_INPUT_KEY_END && !u->input->len && u->chat_scroll > 0) ||
                (ctrl && e.code == OT_INPUT_KEY_DOWN && u->chat_scroll > 0)) {
         u->chat_scroll = 0;
         u->anchor_turn = 0;
+        u->anchor_cmd = 0;
     } else if (!ctrl && (e.code == OT_INPUT_KEY_UP || e.code == OT_INPUT_KEY_DOWN)) {
         if (e.code == OT_INPUT_KEY_DOWN && u->chat_scroll > 0 && !u->input->len &&
             u->history_index >= (int)u->history->len) {
             u->chat_scroll = 0;
             u->anchor_turn = 0;
-        } else if (e.code == OT_INPUT_KEY_UP && !u->input->len && u->queued_messages &&
-                   u->queued_messages->len > 0) {
-            guint last = u->queued_messages->len - 1;
-            g_autofree char *q = g_strdup(u->queued_messages->pdata[last]);
-            g_ptr_array_remove_index(u->queued_messages, last);
-            g_string_assign(u->input, q);
-            u->cursor = u->input->len;
+            u->anchor_cmd = 0;
+        } else if (e.code == OT_INPUT_KEY_UP && !u->input->len && agent_queue_len(u->agent) > 0) {
+            g_autofree char *q = agent_queue_pop_last(u->agent);
+            if (q) {
+                g_string_assign(u->input, q);
+                u->cursor = u->input->len;
+            }
         } else if (!move_line(u->input, &u->cursor, e.code == OT_INPUT_KEY_DOWN)) {
             history_move(u, e.code == OT_INPUT_KEY_UP ? -1 : 1);
         }

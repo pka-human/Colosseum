@@ -119,6 +119,7 @@ ToolContext *tool_context_new(int root_fd, const char *root_path) {
     tc->bg_jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, bg_job_free);
     tc->pending_images = g_ptr_array_new_with_free_func(tool_image_free);
     tc->changed_files = g_ptr_array_new_with_free_func(g_free);
+    tc->loaded_skills = g_ptr_array_new_with_free_func(g_free);
     return tc;
 }
 
@@ -134,6 +135,7 @@ void tool_context_free(ToolContext *tc) {
     g_ptr_array_unref(tc->pending_images);
     g_clear_pointer(&tc->owns_globs, g_ptr_array_unref);
     g_ptr_array_unref(tc->changed_files);
+    g_clear_pointer(&tc->loaded_skills, g_ptr_array_unref);
     g_free(tc->root_path);
     g_free(tc);
 }
@@ -152,6 +154,9 @@ void tool_context_reset_epoch(ToolContext *tc) {
         g_mutex_unlock(tc->hash_lock);
     }
     g_hash_table_remove_all(tc->read_ranges);
+    if (tc->loaded_skills) {
+        g_ptr_array_set_size(tc->loaded_skills, 0);
+    }
 }
 
 void tool_context_set_cancel(ToolContext *tc, volatile gint *cancel_flag) {
@@ -294,6 +299,118 @@ bool tool_context_has_running_bg(ToolContext *tc) {
         }
     }
     return false;
+}
+
+static void record_loaded_skill(ToolContext *tc, const char *name) {
+    if (!tc || !tc->loaded_skills || !name || !*name) {
+        return;
+    }
+    for (guint i = 0; i < tc->loaded_skills->len; i++) {
+        if (g_str_equal((const char *)tc->loaded_skills->pdata[i], name)) {
+            return;
+        }
+    }
+    g_ptr_array_add(tc->loaded_skills, g_strdup(name));
+}
+
+char *tool_context_describe_bg(ToolContext *tc) {
+    if (!tc || !tc->bg_jobs || g_hash_table_size(tc->bg_jobs) == 0) {
+        return NULL;
+    }
+    GString *s = g_string_new(NULL);
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, tc->bg_jobs);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        BgJob *j = v;
+        if (!j->exited && j->pid > 0) {
+            int st = 0;
+            if (waitpid(j->pid, &st, WNOHANG) == j->pid) {
+                j->exited = true;
+                j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            }
+        }
+        if (s->len) {
+            g_string_append(s, ", ");
+        }
+        if (j->exited) {
+            g_string_append_printf(s, "%s exited(%d)", j->name, j->exit_code);
+        } else {
+            g_string_append_printf(s, "%s running", j->name);
+        }
+    }
+    return g_string_free(s, false);
+}
+
+char *tool_context_describe_registry(ToolContext *tc) {
+    if (!tc) {
+        return NULL;
+    }
+    GString *s = g_string_new(NULL);
+    if (tc->changed_files && tc->changed_files->len > 0) {
+        g_string_append(s, "changed: ");
+        guint limit = MIN(tc->changed_files->len, 24u);
+        for (guint i = 0; i < limit; i++) {
+            if (i) {
+                g_string_append(s, ", ");
+            }
+            g_string_append(s, (const char *)tc->changed_files->pdata[i]);
+        }
+        if (tc->changed_files->len > limit) {
+            g_string_append_printf(s, " (+%u more)", tc->changed_files->len - limit);
+        }
+    }
+    if (tc->read_hashes) {
+        if (tc->hash_lock) {
+            g_mutex_lock(tc->hash_lock);
+        }
+        guint total = g_hash_table_size(tc->read_hashes);
+        if (total > 0) {
+            if (s->len) {
+                g_string_append_c(s, '\n');
+            }
+            g_string_append(s, "registry: ");
+            GHashTableIter it;
+            gpointer k, v;
+            g_hash_table_iter_init(&it, tc->read_hashes);
+            guint shown = 0;
+            while (g_hash_table_iter_next(&it, &k, &v) && shown < 24) {
+                const char *path = k;
+                const char *hash = v;
+                g_autofree char *h8 = hash ? g_strndup(hash, 8) : g_strdup("?");
+                if (shown) {
+                    g_string_append(s, ", ");
+                }
+                g_string_append_printf(s, "%s (hash %s)", path, h8);
+                shown++;
+            }
+            if (total > shown) {
+                g_string_append_printf(s, " (+%u more)", total - shown);
+            }
+        }
+        if (tc->hash_lock) {
+            g_mutex_unlock(tc->hash_lock);
+        }
+    }
+    if (!s->len) {
+        g_string_free(s, true);
+        return NULL;
+    }
+    return g_string_free(s, false);
+}
+
+char *tool_context_describe_skills(ToolContext *tc) {
+    if (!tc || !tc->loaded_skills || tc->loaded_skills->len == 0) {
+        return NULL;
+    }
+    GString *s = g_string_new(NULL);
+    for (guint i = 0; i < tc->loaded_skills->len; i++) {
+        if (i) {
+            g_string_append(s, ", ");
+        }
+        g_string_append(s, (const char *)tc->loaded_skills->pdata[i]);
+    }
+    return g_string_free(s, false);
 }
 
 static bool is_cancelled(const ToolContext *tc) {
@@ -1923,7 +2040,8 @@ static char *run_aux_llm(const ToolContext *tc, const char *system_prompt, const
     g_autoptr(GPtrArray) msgs = g_ptr_array_new_with_free_func(llm_message_free);
     g_ptr_array_add(msgs, llm_message_new("system", system_prompt));
     g_ptr_array_add(msgs, llm_message_new("user", user_prompt));
-    LlmResponse *resp = llm_chat_stream(&aux, msgs, NULL, NULL);
+    LlmCallbacks lcb = {.max_retries = 1};
+    LlmResponse *resp = llm_chat_stream(&aux, msgs, NULL, &lcb);
     char *out = NULL;
     if (resp && !resp->error && resp->content && *resp->content) {
         out = g_strstrip(g_strdup(resp->content));
@@ -2307,10 +2425,12 @@ static char *do_skill(ToolContext *tc, const char *arg, const char **kind) {
         g_strdup_printf("%s/.colosseum/skills/%s.md", tc->root_path, name);
     g_autofree char *data = NULL;
     if (g_file_get_contents(path, &data, NULL, NULL)) {
+        record_loaded_skill(tc, name);
         *kind = "out";
         return g_strdup_printf("skill %s\n%s", name, data);
     }
     if (g_str_equal(name, "design-review")) {
+        record_loaded_skill(tc, name);
         *kind = "out";
         return g_strdup_printf("skill design-review\n%s", BUILTIN_DESIGN_REVIEW_SKILL);
     }

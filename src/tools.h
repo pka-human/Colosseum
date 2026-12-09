@@ -21,6 +21,7 @@ typedef struct {
     GPtrArray *pending_images;  // ToolImage* queued by &look for next user message
     GPtrArray *owns_globs;      // optional char* glob patterns for work subagent writes
     GPtrArray *changed_files;   // char* ("write path", "edit path", ...) tracked by harness
+    GPtrArray *loaded_skills;   // char* loaded skill names in current epoch
     bool read_only;             // true for explore subagent (no writes, no bash)
     bool review_mode;           // true for review subagent (can only write .colosseum/tmp/)
     const struct ColoConfig *llm_config; // optional LLM config for &digest / &fetch extraction
@@ -49,6 +50,9 @@ GPtrArray *tool_context_take_images(ToolContext *tc);
 // Poll background jobs for newly exited ones (returns array of char* messages, or NULL).
 GPtrArray *tool_context_poll_bg_exits(ToolContext *tc);
 bool tool_context_has_running_bg(ToolContext *tc);
+char *tool_context_describe_bg(ToolContext *tc);
+char *tool_context_describe_registry(ToolContext *tc);
+char *tool_context_describe_skills(ToolContext *tc);
 void tool_image_free(gpointer data);
 
 // Execute one protocol action block. Sets *kind to "out" or "err", returns newly allocated
