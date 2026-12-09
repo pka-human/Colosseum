@@ -2272,8 +2272,10 @@ typedef struct {
     const AgentCallbacks *cb;
     GString *line_buf;
     GString *say_buf;
+    GString *todo_buf;
     GString *reasoning_buf;
     bool in_say;
+    bool in_todo;
     bool saw_reasoning;
     bool saw_content;
     bool has_explicit_status;
@@ -2288,6 +2290,7 @@ static void live_handle_line(LiveParse *lp, const char *line) {
         const CommandSpec *sp = profile_find_command(lp->agent->profile, line + 1, n);
         if (sp) {
             lp->in_say = false;
+            lp->in_todo = false;
             const char *tail = line + 1 + n;
             while (*tail == ' ' || *tail == '\t') {
                 tail++;
@@ -2296,6 +2299,9 @@ static void live_handle_line(LiveParse *lp, const char *line) {
                 g_autofree char *st = g_strchomp(g_strdup(tail));
                 lp->has_explicit_status = true;
                 lp->cb->on_status(st, lp->cb->userdata);
+            } else if (g_str_equal(sp->name, "todo")) {
+                lp->in_todo = true;
+                g_string_set_size(lp->todo_buf, 0);
             } else if (g_str_equal(sp->name, "say")) {
                 lp->in_say = true;
                 if (*tail) {
@@ -2314,6 +2320,27 @@ static void live_handle_line(LiveParse *lp, const char *line) {
             }
             return;
         }
+    }
+    if (lp->in_todo) {
+        const char *item = line;
+        while (*item == ' ' || *item == '\t') {
+            item++;
+        }
+        if ((g_str_has_prefix(item, "- [") || g_str_has_prefix(item, "* ["))) {
+            item += 2;
+        }
+        if ((g_str_has_prefix(item, "[ ] ") || g_str_has_prefix(item, "[~] ") ||
+             g_str_has_prefix(item, "[x] ")) &&
+            item[4]) {
+            if (lp->todo_buf->len) {
+                g_string_append_c(lp->todo_buf, '\n');
+            }
+            g_string_append(lp->todo_buf, item);
+            if (lp->cb->on_todo_stream) {
+                lp->cb->on_todo_stream(lp->todo_buf->str, lp->cb->userdata);
+            }
+        }
+        return;
     }
     if (lp->in_say) {
         if (lp->say_buf->len) {
@@ -2379,8 +2406,10 @@ static void live_on_reset(const char *reason, void *userdata) {
     LiveParse *lp = userdata;
     g_string_set_size(lp->line_buf, 0);
     g_string_set_size(lp->say_buf, 0);
+    g_string_set_size(lp->todo_buf, 0);
     g_string_set_size(lp->reasoning_buf, 0);
     lp->in_say = false;
+    lp->in_todo = false;
     lp->saw_reasoning = false;
     lp->saw_content = false;
     lp->has_explicit_status = false;
@@ -2389,6 +2418,9 @@ static void live_on_reset(const char *reason, void *userdata) {
     }
     if (lp->cb->on_say_stream) {
         lp->cb->on_say_stream("", lp->cb->userdata);
+    }
+    if (lp->cb->on_todo_stream) {
+        lp->cb->on_todo_stream("", lp->cb->userdata);
     }
     if (lp->cb->on_reasoning_stream) {
         lp->cb->on_reasoning_stream("", lp->cb->userdata);
@@ -2405,8 +2437,10 @@ static void live_on_retry(int attempt, int max_attempts, int delay_ms, const cha
     LiveParse *lp = userdata;
     g_string_set_size(lp->line_buf, 0);
     g_string_set_size(lp->say_buf, 0);
+    g_string_set_size(lp->todo_buf, 0);
     g_string_set_size(lp->reasoning_buf, 0);
     lp->in_say = false;
+    lp->in_todo = false;
     lp->saw_reasoning = false;
     lp->saw_content = false;
     lp->has_explicit_status = false;
@@ -2415,6 +2449,9 @@ static void live_on_retry(int attempt, int max_attempts, int delay_ms, const cha
     }
     if (lp->cb->on_say_stream) {
         lp->cb->on_say_stream("", lp->cb->userdata);
+    }
+    if (lp->cb->on_todo_stream) {
+        lp->cb->on_todo_stream("", lp->cb->userdata);
     }
     if (lp->cb->on_reasoning_stream) {
         lp->cb->on_reasoning_stream("", lp->cb->userdata);
@@ -3386,6 +3423,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             .cb = cb,
             .line_buf = g_string_new(NULL),
             .say_buf = g_string_new(NULL),
+            .todo_buf = g_string_new(NULL),
             .reasoning_buf = g_string_new(NULL),
         };
         LlmCallbacks lcb = {
@@ -3420,6 +3458,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         }
         g_string_free(lp.line_buf, true);
         g_string_free(lp.say_buf, true);
+        g_string_free(lp.todo_buf, true);
         g_string_free(lp.reasoning_buf, true);
 
         if (!resp) {

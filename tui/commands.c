@@ -454,6 +454,27 @@ static void refresh_subagents(UI *u) {
     }
 }
 
+static void ui_set_todo(UI *u, const char *todo_text) {
+    g_free(u->todo);
+    u->todo = g_strdup(todo_text);
+    u->done_count = 0;
+    u->todo_count = 0;
+    for (const char *line = u->todo; line && *line;) {
+        if (*line == '[') {
+            u->todo_count++;
+            u->done_count += g_str_has_prefix(line, "[x]");
+        }
+        const char *nl = strchr(line, '\n');
+        line = nl ? nl + 1 : NULL;
+    }
+    g_clear_pointer(&u->sidebar_rows, g_ptr_array_unref);
+}
+
+static void refresh_todo(UI *u) {
+    g_autofree char *latest = session_latest(u->session, "todo");
+    ui_set_todo(u, latest);
+}
+
 void refresh(UI *u) {
     int previous_question = u->question ? u->question->id : 0;
     u->question = NULL;
@@ -508,18 +529,7 @@ void refresh(UI *u) {
     }
     chat_project(u, same);
     refresh_subagents(u);
-    g_free(u->todo);
-    u->todo = session_latest(u->session, "todo");
-    u->done_count = 0;
-    u->todo_count = 0;
-    for (const char *line = u->todo; line && *line;) {
-        if (*line == '[') {
-            u->todo_count++;
-            u->done_count += g_str_has_prefix(line, "[x]");
-        }
-        const char *nl = strchr(line, '\n');
-        line = nl ? nl + 1 : NULL;
-    }
+    refresh_todo(u);
     if (!u->work) {
         g_clear_pointer(&u->status, g_free);
         g_clear_pointer(&u->live_say, g_free);
@@ -551,6 +561,7 @@ struct TurnWork {
     Batch *batch;
     char *live_status;
     char *live_say;
+    char *live_todo;
     char *live_reasoning;
     char *summary;
     char *error;
@@ -615,6 +626,14 @@ static void cb_on_say(const char *say, void *userdata) {
     g_mutex_unlock(&w->lock);
 }
 
+static void cb_on_todo(const char *todo, void *userdata) {
+    TurnWork *w = userdata;
+    g_mutex_lock(&w->lock);
+    g_free(w->live_todo);
+    w->live_todo = g_strdup(todo);
+    g_mutex_unlock(&w->lock);
+}
+
 static void cb_on_reasoning(const char *reasoning, void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
@@ -627,6 +646,7 @@ static void cb_on_step_done(void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
     g_clear_pointer(&w->live_say, g_free);
+    g_clear_pointer(&w->live_todo, g_free);
     g_clear_pointer(&w->live_reasoning, g_free);
     g_free(w->live_status);
     w->live_status = g_strdup("Thinking");
@@ -639,6 +659,7 @@ static gpointer run_work_thread(gpointer data) {
     AgentCallbacks cb = {
         .on_status = cb_on_status,
         .on_say_stream = cb_on_say,
+        .on_todo_stream = cb_on_todo,
         .on_reasoning_stream = cb_on_reasoning,
         .on_step_done = cb_on_step_done,
         .userdata = w,
@@ -1433,6 +1454,8 @@ void work_tick(UI *u, gint64 now) {
 
     bool need_refresh = false;
     bool stream_changed = false;
+    bool todo_changed = false;
+    bool reset_todo = false;
     g_mutex_lock(&u->work->lock);
     if (u->work->live_status && g_strcmp0(u->status, u->work->live_status)) {
         g_free(u->status);
@@ -1443,6 +1466,18 @@ void work_tick(UI *u, gint64 now) {
         g_free(u->live_say);
         u->live_say = g_strdup(u->work->live_say);
         stream_changed = true;
+    }
+    if (u->work->live_todo) {
+        if (*u->work->live_todo) {
+            if (g_strcmp0(u->todo, u->work->live_todo)) {
+                ui_set_todo(u, u->work->live_todo);
+                todo_changed = true;
+            }
+        } else {
+            g_clear_pointer(&u->work->live_todo, g_free);
+            reset_todo = true;
+            todo_changed = true;
+        }
     }
     if (g_strcmp0(u->live_reasoning, u->work->live_reasoning)) {
         g_free(u->live_reasoning);
@@ -1457,8 +1492,13 @@ void work_tick(UI *u, gint64 now) {
 
     if (need_refresh) {
         refresh(u);
-    } else if (stream_changed) {
-        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+    } else if (stream_changed || todo_changed) {
+        if (reset_todo) {
+            refresh_todo(u);
+        }
+        if (stream_changed) {
+            g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+        }
         u->dirty = true;
     }
 
@@ -1487,6 +1527,7 @@ void finish_work(UI *u) {
     g_free(work->ask_title);
     g_free(work->live_status);
     g_free(work->live_say);
+    g_free(work->live_todo);
     g_free(work->live_reasoning);
     if (work->batch) {
         batch_free(work->batch);

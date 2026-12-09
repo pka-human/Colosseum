@@ -1575,7 +1575,9 @@ typedef struct {
     int turns_posts;
     int undo_posts;
     int delete_calls;
+    int recover_posts;
     char *last_main_req;
+    char *last_recover_req;
     char *last_sub_req_model;
     char *last_title_req_model;
 } MockGladiusServer;
@@ -1711,21 +1713,41 @@ static gpointer mock_gladius_thread(gpointer data) {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
                 "Connection: close\r\n\r\n%s",
                 strlen(sse), sse);
+        } else if (strstr(req_line, "/recover ")) {
+            g_mutex_lock(&srv->lock);
+            srv->recover_posts++;
+            g_free(srv->last_recover_req);
+            srv->last_recover_req = g_strdup(buf);
+            g_mutex_unlock(&srv->lock);
+            const char *sse =
+                "event: status\ndata: {\"phase\":\"recovering\",\"message\":\"Recovered\"}\n\n"
+                "event: text\ndata: {\"text\":\"\\n&say RECOVERED_OK\\n&end\\n\"}\n\n"
+                "event: done\ndata: {\"finishReason\":\"stop\",\"recovered\":true}\n\n";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(sse), sse);
         } else if (strstr(req_line, "/turns ")) {
             g_mutex_lock(&srv->lock);
             srv->turns_posts++;
             g_mutex_unlock(&srv->lock);
             bool is_sub_followup = strstr(req_line, "22222222-3333-4444-5555-666666666666") != NULL;
+            bool is_drop_test = strstr(buf, "DROP_STREAM_TEST") != NULL;
             const char *sse =
-                is_sub_followup
-                    ? "event: text\ndata: {\"text\":\"&thoughts\\nfollow-up done\\n&report status=done\\n"
-                      "Follow-up confirmed on same Arena chat.\\n&end\\n\"}\n\n"
-                      "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
-                    : "event: text\ndata: {\"text\":\"discarded-bid-text\"}\n\n"
-                      "event: reset\ndata: {\"reason\":\"bid_skipped\"}\n\n"
-                      "event: text\ndata: {\"text\":\"&thoughts\\nchecked ok\\n&say GLADIUS_OK\\n&end\\n\"}\n\n"
-                      "event: done\ndata: {\"finishReason\":\"stop\","
-                      "\"quota\":{\"remainingPercent\":91.0}}\n\n";
+                is_drop_test
+                    ? "event: session\ndata: {\"sessionId\":\"11111111-2222-3333-4444-555555555555\","
+                      "\"accountId\":\"acct-1\",\"mode\":\"prepared\",\"channel\":\"a\"}\n\n"
+                      "event: text\ndata: {\"text\":\"&thoughts\\npartial before drop\"}\n\n"
+                    : (is_sub_followup
+                           ? "event: text\ndata: {\"text\":\"&thoughts\\nfollow-up done\\n&report status=done\\n"
+                             "Follow-up confirmed on same Arena chat.\\n&end\\n\"}\n\n"
+                             "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
+                           : "event: text\ndata: {\"text\":\"discarded-bid-text\"}\n\n"
+                             "event: reset\ndata: {\"reason\":\"bid_skipped\"}\n\n"
+                             "event: text\ndata: {\"text\":\"&thoughts\\nchecked ok\\n&status Building game\\n"
+                             "&todo\\n[~] Step one\\n[ ] Step two\\n&say\\nGLADIUS_OK\\n&end\\n\"}\n\n"
+                             "event: done\ndata: {\"finishReason\":\"stop\","
+                             "\"quota\":{\"remainingPercent\":91.0}}\n\n");
             resp = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
                 "Connection: close\r\n\r\n%s",
@@ -1769,6 +1791,12 @@ static gpointer mock_gladius_thread(gpointer data) {
         close(cfd);
     }
     return NULL;
+}
+
+static void capture_live_todo_cb(const char *todo, void *ud) {
+    char **slot = ud;
+    g_free(*slot);
+    *slot = g_strdup(todo);
 }
 
 static void gladius_native_http_and_undo(void) {
@@ -1828,8 +1856,12 @@ static void gladius_native_http_and_undo(void) {
     g_assert_true(session_open(&s, dir, ":memory:"));
     Agent *a = agent_new(&s, cfg, NULL);
     g_assert_true(session_note(&s, "Inspect workspace"));
-    AgentOutcome out = agent_run_user(a, "Inspect workspace", NULL);
+    g_autofree char *live_todo_seen = NULL;
+    AgentCallbacks acb = {.on_todo_stream = capture_live_todo_cb, .userdata = &live_todo_seen};
+    AgentOutcome out = agent_run_user(a, "Inspect workspace", &acb);
     g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_nonnull(live_todo_seen);
+    g_assert_cmpstr(live_todo_seen, ==, "[~] Step one\n[ ] Step two");
     g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
     g_assert_cmpstr(a->gladius_account_id, ==, "acct-1");
     g_assert_cmpstr(a->gladius_mode, ==, "prepared");
@@ -1970,10 +2002,29 @@ static void gladius_native_http_and_undo(void) {
     g_assert_null(strstr(srv.last_main_req, "\\neffort:"));
     g_assert_null(strstr(srv.last_main_req, "\neffort:"));
 
+    // 7. Mid-stream SSE drop without `done` triggers POST /v1/sessions/{id}/recover!
+    GPtrArray *rec_msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(rec_msgs, llm_message_new("user", "DROP_STREAM_TEST"));
+    GladiusTurnOpts ropts = {
+        .arena_session_id = "11111111-2222-3333-4444-555555555555",
+        .model = "frontier",
+    };
+    LlmResponse *rec_resp = gladius_turn_stream(cfg, rec_msgs, &ropts, NULL);
+    g_assert_nonnull(rec_resp);
+    g_assert_null(rec_resp->error);
+    g_assert_nonnull(strstr(rec_resp->content, "partial before drop"));
+    g_assert_nonnull(strstr(rec_resp->content, "RECOVERED_OK"));
+    g_assert_cmpint(srv.recover_posts, ==, 1);
+    g_assert_nonnull(srv.last_recover_req);
+    g_assert_nonnull(strstr(srv.last_recover_req, "partial before drop"));
+    llm_response_free(rec_resp);
+    g_ptr_array_unref(rec_msgs);
+
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);
     close(fd);
     g_free(srv.last_main_req);
+    g_free(srv.last_recover_req);
     g_free(srv.last_sub_req_model);
     g_free(srv.last_title_req_model);
     g_mutex_clear(&srv.lock);

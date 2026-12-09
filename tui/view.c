@@ -376,6 +376,20 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                  (Style){.color = MUTED, .indent = 5, .selectable = true});
             gap(rows);
         }
+        // Render streamed &say BEFORE live status/subagents so the live layout matches
+        // the committed chat_project() order with zero stray block appearing above &say.
+        if (u->live_say && *u->live_say) {
+            formatted(rows, u->live_say, width,
+                      (Style){.mark = "●",
+                              .color = TEXT,
+                              .ink = ACCENT,
+                              .indent = 3,
+                              .selectable = true},
+                      true);
+            if ((u->status && *u->status) || (u->subagents && u->subagents->len > 0)) {
+                gap(rows);
+            }
+        }
         if (u->status && *u->status) {
             status_row(u, rows, &(ChatEntry){.status = u->status}, width, true, now);
             gap(rows);
@@ -407,15 +421,6 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
             if (active_shown > 0) {
                 gap(rows);
             }
-        }
-        if (u->live_say && *u->live_say) {
-            formatted(rows, u->live_say, width,
-                      (Style){.mark = "●",
-                              .color = TEXT,
-                              .ink = ACCENT,
-                              .indent = 3,
-                              .selectable = true},
-                      true);
         }
     }
 }

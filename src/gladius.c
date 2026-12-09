@@ -1046,6 +1046,103 @@ static bool sleep_cancellable(const LlmCallbacks *cb, int attempt, int max_attem
     return true;
 }
 
+static bool gladius_recover_turn_stream(const char *base_url, const char *token,
+                                        const char *session_id, const char *channel,
+                                        LlmResponse *resp, const LlmCallbacks *cb) {
+    if (!base_url || !session_id || !*session_id || !resp) {
+        return false;
+    }
+    if (cb && cb->on_status) {
+        cb->on_status("Gladius: stream interrupted, recovering stored reply…", cb->userdata);
+    }
+
+    g_autoptr(JsonBuilder) jb = json_builder_new();
+    json_builder_begin_object(jb);
+    json_builder_set_member_name(jb, "emittedText");
+    json_builder_add_string_value(jb, resp->content ? resp->content : "");
+    if (channel && *channel) {
+        json_builder_set_member_name(jb, "channel");
+        json_builder_add_string_value(jb, channel);
+    }
+    json_builder_set_member_name(jb, "stream");
+    json_builder_add_boolean_value(jb, true);
+    json_builder_end_object(jb);
+
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    JsonNode *jroot = json_builder_get_root(jb);
+    json_generator_set_root(gen, jroot);
+    g_autofree char *payload = json_generator_to_data(gen, NULL);
+    json_node_unref(jroot);
+
+    g_autofree char *url = g_strdup_printf("%s/v1/sessions/%s/recover", base_url, session_id);
+    GladiusSseState rst = {
+        .resp = resp,
+        .cb = cb,
+        .line_buf = g_string_new(NULL),
+        .raw_body = g_string_new(NULL),
+        .content = g_string_new(resp->content ? resp->content : ""),
+        .reasoning = g_string_new(resp->reasoning ? resp->reasoning : ""),
+        .last_rx_us = g_get_monotonic_time(),
+    };
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        g_string_free(rst.line_buf, true);
+        g_string_free(rst.raw_body, true);
+        g_string_free(rst.content, true);
+        g_string_free(rst.reasoning, true);
+        return false;
+    }
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: text/event-stream");
+    g_autofree char *auth = NULL;
+    if (token && *token) {
+        auth = g_strdup_printf("Authorization: Bearer %s", token);
+        headers = curl_slist_append(headers, auth);
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(payload));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, sse_header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &rst);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, sse_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &rst);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, sse_progress_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &rst);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    g_clear_pointer(&resp->error, g_free);
+    g_clear_pointer(&resp->raw_error, g_free);
+    g_clear_pointer(&resp->gladius_error_code, g_free);
+    resp->error_kind = LLM_ERR_NONE;
+
+    CURLcode rrc = curl_easy_perform(curl);
+    long rstatus = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &rstatus);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    g_free(resp->content);
+    g_free(resp->reasoning);
+    resp->content = g_string_free(rst.content, false);
+    resp->reasoning = g_string_free(rst.reasoning, false);
+    g_string_free(rst.line_buf, true);
+    g_string_free(rst.raw_body, true);
+    g_free(rst.cur_event);
+
+    if (rrc == CURLE_OK && rstatus < 400 && rst.got_done && !rst.got_error) {
+        if (resp->finish == UNKNOWN) {
+            resp->finish = COMPLETE;
+        }
+        return true;
+    }
+    return false;
+}
+
 LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                                  const GladiusTurnOpts *opts, const LlmCallbacks *cb) {
     ensure_curl_global();
@@ -1215,6 +1312,42 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
         bool cancelled = !st.silence_timed_out &&
                          ((cb && cb->should_cancel && cb->should_cancel(cb->userdata)) ||
                           rc == CURLE_ABORTED_BY_CALLBACK);
+        if (cancelled) {
+            g_string_free(st.raw_body, true);
+            resp->cancelled = true;
+            resp->error_kind = LLM_ERR_CANCELLED;
+            g_free(resp->error);
+            resp->error = g_strdup("Cancelled");
+            return resp;
+        }
+
+        const char *recover_sid = (resp->gladius_session_id && *resp->gladius_session_id)
+                                      ? resp->gladius_session_id
+                                      : arena_sid;
+        // Only recover once Gladius has confirmed the turn started (`event: session`);
+        // otherwise a dropped connection before submission on a follow-up turn could
+        // read back the previous turn's completed assistant message.
+        bool need_recover =
+            !st.got_done && !st.got_error && st.got_session && recover_sid &&
+            (st.silence_timed_out || rc != CURLE_OK || (st.is_sse && http_status < 400));
+        if (need_recover) {
+            if (gladius_recover_turn_stream(base_url, token, recover_sid, resp->gladius_channel,
+                                            resp, cb)) {
+                g_string_free(st.raw_body, true);
+                size_t total_in_chars = 0;
+                for (guint i = 0; i < messages->len; i++) {
+                    const LlmMessage *m = messages->pdata[i];
+                    total_in_chars += strlen(m->content ? m->content : "");
+                }
+                int est_in = (int)(total_in_chars / 4);
+                int est_out = (int)((strlen(resp->content) + strlen(resp->reasoning)) / 4);
+                resp->usage.prompt_tokens = est_in;
+                resp->usage.completion_tokens = est_out;
+                resp->usage.total_tokens = est_in + est_out;
+                return resp;
+            }
+        }
+
         if (st.silence_timed_out) {
             g_string_free(st.raw_body, true);
             resp->error_kind = LLM_ERR_TRANSPORT;
@@ -1229,14 +1362,6 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                 }
                 continue;
             }
-            return resp;
-        }
-        if (cancelled) {
-            g_string_free(st.raw_body, true);
-            resp->cancelled = true;
-            resp->error_kind = LLM_ERR_CANCELLED;
-            g_free(resp->error);
-            resp->error = g_strdup("Cancelled");
             return resp;
         }
 

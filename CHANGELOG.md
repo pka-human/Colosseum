@@ -7,8 +7,12 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 ### Added
 
 - Added `/clear` (alias for `/new`) and `/models` (alias for `/model`) slash commands.
+- Streamed `&todo` updates live into the sidebar as soon as the model writes `&todo` (before long `&write` blocks finish).
+- Added client-side automatic recovery (`POST /v1/sessions/{id}/recover`) in `gladius_turn_stream` whenever a Gladius SSE stream drops or ends before `event: done`.
 
 ### Changed
+
+- Rendered streamed `&say` above live status/subagents so live streaming matches the committed chat order without a status block appearing above `&say`.
 
 - Raised the `&write` single-message output budget hint in the system prompt to ~1000 lines.
 - Renamed the top-bar collapsed thoughts indicator from `thoughts:off` to `thoughts:hidden` (and accepted `/thoughts hide|hidden|show`) so it is not confused with protocol `&thoughts` being disabled.
