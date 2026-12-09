@@ -30,10 +30,21 @@ typedef struct {
     char *error;
     bool enabled;
     bool pooled;
+    bool has_google_password;
     bool quota_known;
     double quota_pct;
     int active_limits;
 } GladiusAccountInfo;
+
+typedef struct {
+    char *id;
+    char *label;
+    char *identity;
+    char *remote_delete;
+    bool has_google_password;
+    int local_sessions;
+    int local_prepared_labels;
+} GladiusRecyclePreview;
 
 typedef struct {
     const char *arena_session_id; // NULL => POST /v1/sessions; non-NULL => POST /v1/sessions/{id}/turns
@@ -46,6 +57,7 @@ typedef struct {
 
 void gladius_status_free(GladiusStatus *st);
 void gladius_account_info_free(gpointer data);
+void gladius_recycle_preview_free(GladiusRecyclePreview *p);
 
 // Locate the `gladius` executable (config override, env, PATH, cargo/local bin, sibling repo).
 char *gladius_find_binary(const ColoConfig *cfg);
@@ -88,6 +100,14 @@ bool gladius_fetch_prepared(const ColoConfig *cfg, bool include_all, GPtrArray *
 // Launch a tracked `gladius prepare` job; returns job_id for SSE streaming.
 bool gladius_start_prepare(const ColoConfig *cfg, int count, int parallel, bool no_undo,
                            const char *account, char **job_id_out, char **err_out);
+
+// Preview impact of recycling an Arena account (dry-run; no remote mutations).
+bool gladius_recycle_preview(const ColoConfig *cfg, const char *account_id,
+                             GladiusRecyclePreview **out, char **err_out);
+
+// Launch an exclusive `gladius account recycle` job (deletes remote chats & re-signs in).
+bool gladius_start_recycle(const ColoConfig *cfg, const char *account_id, int timeout_secs,
+                           char **job_id_out, bool *has_google_pw_out, char **err_out);
 
 // Stream live stdout/stderr lines from `/v1/jobs/{id}/events` until exit or cancellation.
 bool gladius_stream_job_events(const ColoConfig *cfg, const char *job_id,

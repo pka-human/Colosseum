@@ -1752,27 +1752,31 @@ static void gladius_dashboard_rows(UI *u, GPtrArray *rows, int width, gint64 now
                                         ? g_strdup_printf(" · reset %s", a->reset_local)
                                         : g_strdup("");
             g_autofree char *line = g_strdup_printf(
-                "%s (%s)  ·  %s  ·  %s%s%s%s", a->id ? a->id : "?",
+                "%s (%s)  ·  %s  ·  %s%s%s%s%s", a->id ? a->id : "?",
                 (a->identity && *a->identity) ? a->identity : (a->label ? a->label : "account"),
-                a->status ? a->status : "unknown", qstr, a->pooled ? " · warm" : "", lstr, rstr);
+                a->status ? a->status : "unknown", qstr, a->pooled ? " · warm" : "",
+                a->has_google_password ? " · auto-login" : "", lstr, rstr);
             wrap(rows, line, width,
                  (Style){.mark = mark, .color = TEXT, .ink = ink, .indent = 3, .selectable = true});
             if (a->error && *a->error) {
                 wrap(rows, a->error, width, (Style){.color = REMOVED, .indent = 5});
             }
         }
+        wrap(rows,
+             "Stopped getting frontiers? Run /recycle <id> (preview) or /recycle <id> --yes.",
+             width, (Style){.color = MUTED, .indent = 3});
     } else if (!u->gladius_info_job) {
         wrap(rows, "No accounts reported yet (run `gladius account add` or press R to refresh).",
              width, (Style){.color = MUTED, .indent = 3});
     }
 
-    // Section 5: Live /prepare job log
+    // Section 5: Live /prepare or /recycle job log
     if (u->prepare_work || (u->prepare_log && u->prepare_log->len > 0) ||
         (u->prepare_status && *u->prepare_status)) {
         gap(rows);
         g_autofree char *phdr =
-            u->prepare_work ? g_strdup_printf("%s Prepare Job (running)", spin)
-                            : g_strdup("Last Prepare Job");
+            u->prepare_work ? g_strdup_printf("%s Background Job (running)", spin)
+                            : g_strdup("Last Background Job");
         wrap(rows, phdr, width,
              (Style){.mark = "▸",
                      .color = u->prepare_work ? ACCENT : MUTED,

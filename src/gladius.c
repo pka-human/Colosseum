@@ -1579,6 +1579,7 @@ bool gladius_fetch_accounts(const ColoConfig *cfg, bool refresh, bool live,
             a->error = g_strdup(json_str_or(ao, "error", NULL));
             a->enabled = json_bool_or(ao, "enabled", true);
             a->pooled = json_bool_or(ao, "pooled", false);
+            a->has_google_password = json_bool_or(ao, "hasGooglePassword", false);
             if (json_object_has_member(ao, "quota") && !json_object_get_null_member(ao, "quota")) {
                 JsonNode *qn = json_object_get_member(ao, "quota");
                 if (JSON_NODE_HOLDS_OBJECT(qn)) {
@@ -2109,6 +2110,160 @@ bool gladius_session_stop(const ColoConfig *cfg, const char *arena_session_id, c
         return false;
     }
     return status < 400;
+}
+
+void gladius_recycle_preview_free(GladiusRecyclePreview *p) {
+    if (!p) {
+        return;
+    }
+    g_free(p->id);
+    g_free(p->label);
+    g_free(p->identity);
+    g_free(p->remote_delete);
+    g_free(p);
+}
+
+bool gladius_recycle_preview(const ColoConfig *cfg, const char *account_id,
+                             GladiusRecyclePreview **out, char **err_out) {
+    if (out) {
+        *out = NULL;
+    }
+    if (!account_id || !*account_id) {
+        if (err_out) {
+            *err_out = g_strdup("Specify an account ID to preview recycle");
+        }
+        return false;
+    }
+    g_autofree char *base_url = NULL;
+    g_autofree char *token = NULL;
+    if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
+        return false;
+    }
+    g_autofree char *esc = g_uri_escape_string(account_id, NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/accounts/%s/recycle", esc);
+    long status = 0;
+    g_autofree char *body = NULL;
+    if (!http_request_json(base_url, token, "POST", path, "{\"dryRun\":true}", 15, &status, &body,
+                           err_out)) {
+        return false;
+    }
+    if (status >= 400) {
+        g_autofree char *emsg = NULL;
+        extract_gladius_error(body, status, NULL, &emsg, NULL, NULL);
+        if (err_out) {
+            *err_out = g_strdup_printf("Recycle preview failed (HTTP %ld): %s", status,
+                                       emsg ? emsg : (body ? body : ""));
+        }
+        return false;
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!body || !json_parser_load_from_data(parser, body, -1, NULL)) {
+        if (err_out) {
+            *err_out = g_strdup("Invalid JSON from /v1/accounts/{id}/recycle");
+        }
+        return false;
+    }
+    JsonObject *o = json_node_get_object(json_parser_get_root(parser));
+    if (!o) {
+        if (err_out) {
+            *err_out = g_strdup("Empty response from /v1/accounts/{id}/recycle");
+        }
+        return false;
+    }
+    GladiusRecyclePreview *p = g_new0(GladiusRecyclePreview, 1);
+    p->id = g_strdup(json_str_or(o, "id", account_id));
+    p->label = g_strdup(json_str_or(o, "label", NULL));
+    p->identity = g_strdup(json_str_or(o, "identity", NULL));
+    p->remote_delete = g_strdup(json_str_or(o, "remoteDelete", NULL));
+    p->has_google_password = json_bool_or(o, "hasGooglePassword", false);
+    p->local_sessions = (int)json_int_or(o, "localSessions", 0);
+    p->local_prepared_labels = (int)json_int_or(o, "localPreparedLabels", 0);
+    if (out) {
+        *out = p;
+    } else {
+        gladius_recycle_preview_free(p);
+    }
+    return true;
+}
+
+bool gladius_start_recycle(const ColoConfig *cfg, const char *account_id, int timeout_secs,
+                           char **job_id_out, bool *has_google_pw_out, char **err_out) {
+    if (job_id_out) {
+        *job_id_out = NULL;
+    }
+    if (has_google_pw_out) {
+        *has_google_pw_out = false;
+    }
+    if (!account_id || !*account_id) {
+        if (err_out) {
+            *err_out = g_strdup("Specify an account ID to recycle");
+        }
+        return false;
+    }
+    g_autofree char *base_url = NULL;
+    g_autofree char *token = NULL;
+    if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
+        return false;
+    }
+    g_autoptr(JsonBuilder) jb = json_builder_new();
+    json_builder_begin_object(jb);
+    json_builder_set_member_name(jb, "confirm");
+    json_builder_add_boolean_value(jb, true);
+    if (timeout_secs >= 10) {
+        json_builder_set_member_name(jb, "timeout");
+        json_builder_add_int_value(jb, CLAMP(timeout_secs, 10, 1800));
+    }
+    json_builder_end_object(jb);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    JsonNode *jroot = json_builder_get_root(jb);
+    json_generator_set_root(gen, jroot);
+    g_autofree char *payload = json_generator_to_data(gen, NULL);
+    json_node_unref(jroot);
+
+    g_autofree char *esc = g_uri_escape_string(account_id, NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/accounts/%s/recycle", esc);
+    long status = 0;
+    g_autofree char *body = NULL;
+    if (!http_request_json(base_url, token, "POST", path, payload, 20, &status, &body, err_out)) {
+        return false;
+    }
+    if (status >= 400) {
+        g_autofree char *emsg = NULL;
+        extract_gladius_error(body, status, NULL, &emsg, NULL, NULL);
+        if (err_out) {
+            *err_out = g_strdup_printf("Could not start recycle (HTTP %ld): %s", status,
+                                       emsg ? emsg : (body ? body : ""));
+        }
+        return false;
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!body || !json_parser_load_from_data(parser, body, -1, NULL)) {
+        if (err_out) {
+            *err_out = g_strdup("Invalid JSON from /v1/accounts/{id}/recycle");
+        }
+        return false;
+    }
+    JsonObject *root = json_node_get_object(json_parser_get_root(parser));
+    const char *jid = NULL;
+    if (root && json_object_has_member(root, "job")) {
+        JsonNode *jn = json_object_get_member(root, "job");
+        if (JSON_NODE_HOLDS_OBJECT(jn)) {
+            jid = json_str_or(json_node_get_object(jn), "id", NULL);
+        }
+    }
+    if (!jid || !*jid) {
+        if (err_out) {
+            *err_out = g_strdup("Gladius recycle job returned no job id");
+        }
+        return false;
+    }
+    if (has_google_pw_out && root) {
+        *has_google_pw_out = json_bool_or(root, "hasGooglePassword", false);
+    }
+    if (job_id_out) {
+        *job_id_out = g_strdup(jid);
+    }
+    return true;
 }
 
 bool gladius_session_delete(const ColoConfig *cfg, const char *arena_session_id, bool delete_remote,

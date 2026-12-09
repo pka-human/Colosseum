@@ -1629,6 +1629,46 @@ static gpointer mock_gladius_thread(gpointer data) {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
                 "Connection: close\r\n\r\n%s",
                 strlen(json), json);
+        } else if (g_str_has_prefix(req_line, "GET /v1/accounts")) {
+            const char *json =
+                "{\"accounts\":[{\"id\":\"acct-1\",\"label\":\"main\","
+                "\"identity\":\"owner@example.test\",\"status\":\"active\","
+                "\"authStatus\":\"authenticated\",\"enabled\":true,\"pooled\":true,"
+                "\"hasGooglePassword\":true,\"quota\":{\"remainingPercent\":88.0},"
+                "\"limits\":[]}]}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                "Connection: close\r\n\r\n%s",
+                strlen(json), json);
+        } else if (g_str_has_prefix(req_line, "POST /v1/accounts/acct-1/recycle")) {
+            bool is_dry = strstr(buf, "\"dryRun\":true") != NULL;
+            bool is_confirm = strstr(buf, "\"confirm\":true") != NULL;
+            if (is_dry) {
+                const char *json =
+                    "{\"id\":\"acct-1\",\"label\":\"main\",\"identity\":\"owner@example.test\","
+                    "\"hasGooglePassword\":true,\"localSessions\":4,\"localPreparedLabels\":2,"
+                    "\"remoteDelete\":\"Arena account and all of its chats\"}";
+                resp = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(json), json);
+            } else if (is_confirm) {
+                const char *json =
+                    "{\"job\":{\"id\":\"job-rec-1\",\"status\":\"running\"},"
+                    "\"accountId\":\"acct-1\",\"hasGooglePassword\":true}";
+                resp = g_strdup_printf(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(json), json);
+            } else {
+                const char *json =
+                    "{\"error\":{\"code\":\"confirmation_required\","
+                    "\"message\":\"pass confirm: true\",\"retryable\":false}}";
+                resp = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(json), json);
+            }
         } else if (g_str_has_prefix(req_line, "POST /v1/sessions ")) {
             g_mutex_lock(&srv->lock);
             srv->sessions_posts++;
@@ -1893,6 +1933,33 @@ static void gladius_native_http_and_undo(void) {
     g_autofree char *umsg5 = NULL;
     g_assert_true(agent_undo_gladius_prepare(a, false, &umsg5));
     g_assert_null(a->gladius_session_id);
+
+    // 6. Account fetch (hasGooglePassword) & recycle preview / confirmed start
+    g_autoptr(GPtrArray) accs = NULL;
+    g_autofree char *acc_err = NULL;
+    g_assert_true(gladius_fetch_accounts(cfg, false, false, &accs, &acc_err));
+    g_assert_nonnull(accs);
+    g_assert_cmpuint(accs->len, ==, 1);
+    GladiusAccountInfo *a0 = accs->pdata[0];
+    g_assert_cmpstr(a0->id, ==, "acct-1");
+    g_assert_true(a0->has_google_password);
+
+    GladiusRecyclePreview *prev = NULL;
+    g_autofree char *prev_err = NULL;
+    g_assert_true(gladius_recycle_preview(cfg, "acct-1", &prev, &prev_err));
+    g_assert_nonnull(prev);
+    g_assert_cmpstr(prev->id, ==, "acct-1");
+    g_assert_true(prev->has_google_password);
+    g_assert_cmpint(prev->local_sessions, ==, 4);
+    g_assert_cmpint(prev->local_prepared_labels, ==, 2);
+    gladius_recycle_preview_free(prev);
+
+    g_autofree char *rec_jid = NULL;
+    g_autofree char *rec_err = NULL;
+    bool rec_has_pw = false;
+    g_assert_true(gladius_start_recycle(cfg, "acct-1", 300, &rec_jid, &rec_has_pw, &rec_err));
+    g_assert_cmpstr(rec_jid, ==, "job-rec-1");
+    g_assert_true(rec_has_pw);
 
     g_atomic_int_set(&srv.stop, 1);
     g_thread_join(srv.thread);

@@ -10,6 +10,7 @@ const Command commands[] = {
     {"/gladius", "Gladius Arena.ai dashboard, accounts & routing", false},
     {"/prepare", "Prepare frontier Arena.ai battles (ZeBench)", false},
     {"/prepared", "List, prune, or remove prepared frontier chats", false},
+    {"/recycle", "Recycle a Gladius account to refresh frontier battles", false},
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/effort", "Set reasoning effort (off, low, medium, high)", false},
     {"/undo", "Undo last turn & files (/undo force on frontier)", false},
@@ -567,9 +568,11 @@ struct PrepareWork {
     ColoConfig *cfg_copy;
     GThread *thread;
     GMutex lock;
+    bool is_recycle;
     int count;
     int parallel;
     bool no_undo;
+    int timeout_secs;
     char *account;
     char *job_id;
     char *status;
@@ -1039,10 +1042,17 @@ static gpointer run_prepare_thread(gpointer data) {
     PrepareWork *pw = data;
     g_autofree char *job_id = NULL;
     g_autofree char *err = NULL;
-    if (!gladius_start_prepare(pw->cfg_copy, pw->count, pw->parallel, pw->no_undo, pw->account,
-                               &job_id, &err)) {
+    bool has_google_pw = false;
+    bool started = pw->is_recycle
+                       ? gladius_start_recycle(pw->cfg_copy, pw->account, pw->timeout_secs, &job_id,
+                                               &has_google_pw, &err)
+                       : gladius_start_prepare(pw->cfg_copy, pw->count, pw->parallel, pw->no_undo,
+                                               pw->account, &job_id, &err);
+    if (!started) {
         g_mutex_lock(&pw->lock);
-        pw->error = g_strdup(err ? err : "Failed to start gladius prepare");
+        pw->error = g_strdup(err ? err
+                                 : (pw->is_recycle ? "Failed to start gladius account recycle"
+                                                   : "Failed to start gladius prepare"));
         pw->exit_code = -1;
         g_mutex_unlock(&pw->lock);
         g_atomic_int_set(&pw->finished, 1);
@@ -1051,8 +1061,15 @@ static gpointer run_prepare_thread(gpointer data) {
     g_mutex_lock(&pw->lock);
     pw->job_id = g_strdup(job_id);
     g_free(pw->status);
-    pw->status = g_strdup_printf("Preparing %d frontier battle%s (job %.8s)…", pw->count,
-                                 pw->count == 1 ? "" : "s", job_id);
+    if (pw->is_recycle) {
+        pw->status = g_strdup_printf("Recycling account %s (%s · job %.8s)…",
+                                     pw->account ? pw->account : "?",
+                                     has_google_pw ? "headless auto-login" : "browser window",
+                                     job_id);
+    } else {
+        pw->status = g_strdup_printf("Preparing %d frontier battle%s (job %.8s)…", pw->count,
+                                     pw->count == 1 ? "" : "s", job_id);
+    }
     g_mutex_unlock(&pw->lock);
 
     int exit_code = 0;
@@ -1062,9 +1079,13 @@ static gpointer run_prepare_thread(gpointer data) {
     g_mutex_lock(&pw->lock);
     pw->exit_code = exit_code;
     if (!ok && !g_atomic_int_get(&pw->cancel)) {
-        pw->error = g_strdup(stream_err ? stream_err : "Prepare stream failed");
+        pw->error = g_strdup(stream_err ? stream_err
+                                        : (pw->is_recycle ? "Recycle stream failed"
+                                                          : "Prepare stream failed"));
     } else if (exit_code != 0 && !g_atomic_int_get(&pw->cancel)) {
-        pw->error = g_strdup_printf("gladius prepare exited with code %d", exit_code);
+        pw->error = g_strdup_printf("%s exited with code %d",
+                                    pw->is_recycle ? "gladius account recycle" : "gladius prepare",
+                                    exit_code);
     }
     g_mutex_unlock(&pw->lock);
     g_atomic_int_set(&pw->finished, 1);
@@ -1076,17 +1097,18 @@ static void prepare_work_cancel(UI *u) {
         return;
     }
     g_atomic_int_set(&u->prepare_work->cancel, 1);
+    const char *label = u->prepare_work->is_recycle ? "recycle" : "prepare";
     g_mutex_lock(&u->prepare_work->lock);
     g_autofree char *jid = g_strdup(u->prepare_work->job_id);
     g_free(u->prepare_work->status);
-    u->prepare_work->status = g_strdup("Cancelling prepare job…");
+    u->prepare_work->status = g_strdup_printf("Cancelling %s job…", label);
     g_mutex_unlock(&u->prepare_work->lock);
     if (jid && *jid) {
         g_autofree char *cerr = NULL;
         gladius_cancel_job(u->prepare_work->cfg_copy, jid, &cerr);
     }
     g_free(u->prepare_status);
-    u->prepare_status = g_strdup("Cancelling prepare job…");
+    u->prepare_status = g_strdup_printf("Cancelling %s job…", label);
     u->dirty = true;
 }
 
@@ -1108,24 +1130,29 @@ void prepare_work_close(UI *u) {
     u->prepare_work = NULL;
 }
 
+static ColoConfig *make_gladius_job_config(const ColoConfig *src) {
+    ColoConfig *copy = config_clone_minimal(src);
+    g_free(copy->provider_kind);
+    copy->provider_kind = g_strdup("gladius");
+    if (!config_is_gladius(src)) {
+        g_free(copy->base_url);
+        copy->base_url = g_strdup("");
+        g_free(copy->api_key);
+        copy->api_key = g_strdup("");
+        copy->gladius_auto_start = true;
+    }
+    return copy;
+}
+
 static void start_prepare_work(UI *u, int count, int parallel, bool no_undo, const char *account) {
     if (u->prepare_work) {
-        notice(u, "A /prepare job is already running. Use /prepare cancel or open /gladius.");
+        notice(u, "A Gladius background job is already running. Open /gladius or run /prepare cancel.");
         return;
     }
     PrepareWork *pw = g_new0(PrepareWork, 1);
     g_mutex_init(&pw->lock);
-    pw->cfg_copy = config_clone_minimal(u->config);
-    // Ensure prepare always talks to Gladius even if user hasn't switched active provider yet.
-    g_free(pw->cfg_copy->provider_kind);
-    pw->cfg_copy->provider_kind = g_strdup("gladius");
-    if (!config_is_gladius(u->config)) {
-        g_free(pw->cfg_copy->base_url);
-        pw->cfg_copy->base_url = g_strdup("");
-        g_free(pw->cfg_copy->api_key);
-        pw->cfg_copy->api_key = g_strdup("");
-        pw->cfg_copy->gladius_auto_start = true;
-    }
+    pw->cfg_copy = make_gladius_job_config(u->config);
+    pw->is_recycle = false;
     pw->count = CLAMP(count, 1, 20);
     pw->parallel = CLAMP(parallel, 1, 6);
     pw->no_undo = no_undo;
@@ -1140,6 +1167,30 @@ static void start_prepare_work(UI *u, int count, int parallel, bool no_undo, con
 
     u->prepare_work = pw;
     pw->thread = g_thread_new("gladius-prepare", run_prepare_thread, pw);
+    u->dirty = true;
+}
+
+static void start_recycle_work(UI *u, const char *account, int timeout_secs) {
+    if (u->prepare_work) {
+        notice(u, "A Gladius background job is already running. Open /gladius or cancel it first.");
+        return;
+    }
+    PrepareWork *pw = g_new0(PrepareWork, 1);
+    g_mutex_init(&pw->lock);
+    pw->cfg_copy = make_gladius_job_config(u->config);
+    pw->is_recycle = true;
+    pw->timeout_secs = timeout_secs;
+    pw->account = g_strdup(account);
+    pw->status = g_strdup_printf("Starting gladius account recycle (%s)…", account);
+    pw->lines = g_ptr_array_new_with_free_func(g_free);
+
+    g_free(u->prepare_status);
+    u->prepare_status = g_strdup(pw->status);
+    g_clear_pointer(&u->prepare_log, g_ptr_array_unref);
+    u->prepare_log = g_ptr_array_new_with_free_func(g_free);
+
+    u->prepare_work = pw;
+    pw->thread = g_thread_new("gladius-recycle", run_prepare_thread, pw);
     u->dirty = true;
 }
 
@@ -1296,11 +1347,12 @@ void work_tick(UI *u, gint64 now) {
         if (g_atomic_int_get(&pw->finished)) {
             g_thread_join(pw->thread);
             bool was_cancelled = g_atomic_int_get(&pw->cancel) != 0;
+            bool was_recycle = pw->is_recycle;
+            g_autofree char *acc_done = g_steal_pointer(&pw->account);
             g_autofree char *perr = g_steal_pointer(&pw->error);
             int pexit = pw->exit_code;
             g_mutex_clear(&pw->lock);
             config_free(pw->cfg_copy);
-            g_free(pw->account);
             g_free(pw->job_id);
             g_free(pw->status);
             g_clear_pointer(&pw->lines, g_ptr_array_unref);
@@ -1308,7 +1360,27 @@ void work_tick(UI *u, gint64 now) {
             u->prepare_work = NULL;
 
             g_free(u->prepare_status);
-            if (was_cancelled) {
+            if (was_recycle) {
+                if (was_cancelled) {
+                    u->prepare_status = g_strdup("Recycle cancelled.");
+                    notice(u, "Gladius account recycle cancelled.");
+                } else if (perr && *perr) {
+                    u->prepare_status = g_strdup_printf("Recycle failed: %s", perr);
+                    notice(u, u->prepare_status);
+                } else {
+                    if (u->agent && acc_done && u->agent->gladius_account_id &&
+                        g_str_equal(u->agent->gladius_account_id, acc_done)) {
+                        agent_clear_gladius_session(u->agent);
+                    }
+                    u->prepare_status = g_strdup_printf("Recycled account %s (exit %d).",
+                                                        acc_done ? acc_done : "?", pexit);
+                    g_autofree char *done_msg = g_strdup_printf(
+                        "Account %s recycled & signed back in! Remote chats were reset — run "
+                        "/prepare to stock fresh frontier models.",
+                        acc_done ? acc_done : "?");
+                    notice(u, done_msg);
+                }
+            } else if (was_cancelled) {
                 u->prepare_status = g_strdup("Prepare cancelled.");
                 notice(u, "Gladius prepare cancelled.");
             } else if (perr && *perr) {
@@ -1322,7 +1394,7 @@ void work_tick(UI *u, gint64 now) {
                 start_model_fetch(u, true);
             } else if (u->page == GLADIUS) {
                 g_clear_pointer(&u->rows, g_ptr_array_unref);
-                start_gladius_info(u, false);
+                start_gladius_info(u, was_recycle);
             }
             u->dirty = true;
         }
@@ -2097,6 +2169,110 @@ void submit(UI *u) {
                 } else {
                     notice(u, "Usage: /prepared [all | list | prune | remove <session-id> [keep]]");
                 }
+            }
+        } else if (!strcmp(copy, "/recycle")) {
+            g_autofree char *acc = NULL;
+            bool confirmed = false;
+            bool want_cancel = false;
+            bool bad_arg = false;
+            int timeout_secs = 0;
+            if (arg && *arg) {
+                g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+                for (guint i = 0; i < toks->len; i++) {
+                    const char *t = toks->pdata[i];
+                    if (g_ascii_strcasecmp(t, "cancel") == 0 ||
+                        g_ascii_strcasecmp(t, "stop") == 0) {
+                        want_cancel = true;
+                    } else if (g_str_equal(t, "--yes") || g_str_equal(t, "-y") ||
+                               g_ascii_strcasecmp(t, "yes") == 0) {
+                        confirmed = true;
+                    } else if (g_str_equal(t, "--timeout") && i + 1 < toks->len) {
+                        timeout_secs = atoi(toks->pdata[++i]);
+                    } else if (t[0] != '-' && !acc) {
+                        acc = g_strdup(t);
+                    } else {
+                        bad_arg = true;
+                    }
+                }
+            }
+            if (bad_arg) {
+                notice(u, "Usage: /recycle [account_id] [--yes] [--timeout N] | /recycle cancel");
+            } else if (want_cancel) {
+                if (u->prepare_work && u->prepare_work->is_recycle) {
+                    prepare_work_cancel(u);
+                    notice(u, "Cancelling running Gladius recycle job…");
+                } else {
+                    notice(u, "No /recycle job is currently running.");
+                }
+            } else {
+                ColoConfig *gcfg = make_gladius_job_config(u->config);
+                if (!acc && u->config->gladius_account && *u->config->gladius_account) {
+                    acc = g_strdup(u->config->gladius_account);
+                }
+                if (!acc) {
+                    g_autoptr(GPtrArray) accs = NULL;
+                    g_autofree char *aerr = NULL;
+                    if (!gladius_fetch_accounts(gcfg, false, false, &accs, &aerr)) {
+                        notice(u, aerr ? aerr : "Could not load Gladius accounts.");
+                    } else if (!accs || accs->len == 0) {
+                        notice(u, "No Gladius accounts found. Run `gladius account add --login`.");
+                    } else if (accs->len == 1) {
+                        GladiusAccountInfo *only = accs->pdata[0];
+                        acc = g_strdup(only->id);
+                    } else {
+                        GString *ids = g_string_new("Specify an account ID: /recycle <id> [--yes]\nAccounts: ");
+                        for (guint i = 0; i < accs->len; i++) {
+                            GladiusAccountInfo *a = accs->pdata[i];
+                            g_string_append_printf(ids, "%s%s%s%s", i ? ", " : "",
+                                                   a->id ? a->id : "?",
+                                                   (a->identity && *a->identity) ? " (" : "",
+                                                   (a->identity && *a->identity) ? a->identity : "");
+                            if (a->identity && *a->identity) {
+                                g_string_append_c(ids, ')');
+                            }
+                        }
+                        notice(u, ids->str);
+                        g_string_free(ids, true);
+                    }
+                }
+                if (acc) {
+                    if (!confirmed) {
+                        GladiusRecyclePreview *prev = NULL;
+                        g_autofree char *perr = NULL;
+                        if (!gladius_recycle_preview(gcfg, acc, &prev, &perr)) {
+                            notice(u, perr ? perr : "Failed to preview account recycle.");
+                        } else {
+                            g_autofree char *msg = g_strdup_printf(
+                                "Recycle preview for %s%s%s%s:\n"
+                                "  Deletes Arena account & ALL remote chats (%d local session%s, "
+                                "%d prepared label%s), then re-signs in (%s).\n"
+                                "  To execute: /recycle %s --yes",
+                                prev->id, prev->identity ? " (" : "",
+                                prev->identity ? prev->identity : "", prev->identity ? ")" : "",
+                                prev->local_sessions, prev->local_sessions == 1 ? "" : "s",
+                                prev->local_prepared_labels,
+                                prev->local_prepared_labels == 1 ? "" : "s",
+                                prev->has_google_password
+                                    ? "headless via google-password.txt"
+                                    : "visible browser window for Google sign-in",
+                                prev->id);
+                            notice(u, msg);
+                            gladius_recycle_preview_free(prev);
+                        }
+                    } else if (u->work) {
+                        notice(u, "Wait for the active turn to finish before running /recycle.");
+                    } else if (u->prepare_work) {
+                        notice(u, "A Gladius background job is already running. Open /gladius or cancel it first.");
+                    } else {
+                        start_recycle_work(u, acc, timeout_secs);
+                        g_autofree char *msg = g_strdup_printf(
+                            "Started account recycle for %s (closes pooled browsers, wipes remote "
+                            "chats, re-signs in). Open /gladius for live progress.",
+                            acc);
+                        notice(u, msg);
+                    }
+                }
+                config_free(gcfg);
             }
         } else if (!strcmp(copy, "/connect")) {
             if (arg && *arg) {
