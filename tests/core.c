@@ -1987,6 +1987,112 @@ static void gladius_native_http_and_undo(void) {
     }
 }
 
+typedef struct {
+    int listen_fd;
+    int port;
+    GThread *thread;
+    volatile gint stop;
+    int total_reqs;
+    int effort_rejects;
+} MockNoThinkingServer;
+
+static gpointer mock_no_thinking_thread(gpointer data) {
+    MockNoThinkingServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop)) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
+        if (poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            continue;
+        }
+        char buf[16384];
+        ssize_t n = read(cfd, buf, sizeof buf - 1);
+        if (n <= 0) {
+            close(cfd);
+            continue;
+        }
+        buf[n] = '\0';
+        g_atomic_int_inc(&srv->total_reqs);
+        g_autofree char *resp = NULL;
+        if (strstr(buf, "\"reasoning_effort\"") != NULL) {
+            g_atomic_int_inc(&srv->effort_rejects);
+            const char *err_json =
+                "{\"error\":{\"message\":\"\\\"gemma3:270m\\\" does not support thinking\","
+                "\"type\":\"api_error\"}}";
+            resp = g_strdup_printf(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(err_json), err_json);
+        } else {
+            const char *sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"&say OK\\n&end\\n\"},"
+                "\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            resp = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(sse), sse);
+        }
+        ssize_t wr = write(cfd, resp, strlen(resp));
+        (void)wr;
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void llm_thinking_unsupported_fallback(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockNoThinkingServer srv = {.listen_fd = fd, .port = ntohs(addr.sin_port)};
+    srv.thread = g_thread_new("mock-no-thinking", mock_no_thinking_thread, &srv);
+
+    ColoConfig *cfg = g_new0(ColoConfig, 1);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    cfg->api_key = g_strdup("ollama");
+    cfg->model = g_strdup("gemma3:270m");
+    cfg->effort = g_strdup("low");
+    cfg->max_tokens = 4096;
+
+    GPtrArray *msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("user", "hi"));
+
+    // First call gets 400 ("does not support thinking"), automatically retries without
+    // reasoning_effort, and succeeds.
+    LlmResponse *r1 = llm_chat_stream(cfg, msgs, "cache-key-1", NULL);
+    g_assert_nonnull(r1);
+    g_assert_null(r1->error);
+    g_assert_nonnull(strstr(r1->content, "&say OK"));
+    g_assert_cmpint(g_atomic_int_get(&srv.effort_rejects), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&srv.total_reqs), ==, 2);
+    llm_response_free(r1);
+
+    // Second call uses the remembered capability and skips reasoning_effort immediately (no 400).
+    LlmResponse *r2 = llm_chat_stream(cfg, msgs, "cache-key-1", NULL);
+    g_assert_nonnull(r2);
+    g_assert_null(r2->error);
+    g_assert_cmpint(g_atomic_int_get(&srv.effort_rejects), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&srv.total_reqs), ==, 3);
+    llm_response_free(r2);
+
+    g_ptr_array_unref(msgs);
+    config_free(cfg);
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
@@ -1997,6 +2103,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
     g_test_add_func("/config/persistence", config_persistence);
     g_test_add_func("/llm/error-classification", llm_error_classification);
+    g_test_add_func("/llm/thinking-unsupported-fallback", llm_thinking_unsupported_fallback);
     g_test_add_func("/gladius/config-and-profile", gladius_config_and_profile);
     g_test_add_func("/gladius/prompt-and-errors", gladius_prompt_and_errors);
     g_test_add_func("/gladius/native-http-and-undo", gladius_native_http_and_undo);

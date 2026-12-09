@@ -10,6 +10,10 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 - Renamed the top-bar collapsed thoughts indicator from `thoughts:off` to `thoughts:hidden` (and accepted `/thoughts hide|hidden|show`) so it is not confused with protocol `&thoughts` being disabled.
 - Removed the redundant provider/model line from the welcome screen when connected (already displayed in the top-right header).
 
+### Fixed
+
+- Automatically drop `reasoning_effort` (and remember the model/endpoint pair for subsequent turns) when an OpenAI-compatible provider rejects it with HTTP 400/422 mentioning `thinking`/`think`/`effort` (for example Ollama's `"gemma3:270m" does not support thinking`).
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

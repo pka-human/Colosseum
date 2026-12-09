@@ -1221,10 +1221,45 @@ static bool err_mentions_ci(const LlmResponse *resp, const char *needle) {
     return strstr(l1, ln) != NULL || strstr(l2, ln) != NULL;
 }
 
+static GMutex g_no_effort_lock;
+static GHashTable *g_no_effort_models = NULL; // "url\nmodel" -> GINT_TO_POINTER(1)
+
+static bool is_no_effort_model(const char *url, const char *model) {
+    if (!url || !model) {
+        return false;
+    }
+    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
+    g_mutex_lock(&g_no_effort_lock);
+    bool found = g_no_effort_models && g_hash_table_contains(g_no_effort_models, key);
+    g_mutex_unlock(&g_no_effort_lock);
+    return found;
+}
+
+static void remember_no_effort_model(const char *url, const char *model) {
+    if (!url || !model) {
+        return;
+    }
+    g_mutex_lock(&g_no_effort_lock);
+    if (!g_no_effort_models) {
+        g_no_effort_models = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (g_hash_table_size(g_no_effort_models) < 256) {
+        g_hash_table_add(g_no_effort_models, g_strdup_printf("%s\n%s", url, model));
+    }
+    g_mutex_unlock(&g_no_effort_lock);
+}
+
+static bool err_mentions_effort_or_thinking(const LlmResponse *resp) {
+    return err_mentions_ci(resp, "reasoning_effort") || err_mentions_ci(resp, "reasoning") ||
+           err_mentions_ci(resp, "thinking") || err_mentions_ci(resp, "think") ||
+           err_mentions_ci(resp, "effort");
+}
+
 static bool err_mentions_unknown_field(const LlmResponse *resp) {
     return err_mentions_ci(resp, "unknown") || err_mentions_ci(resp, "unrecognized") ||
            err_mentions_ci(resp, "additional") || err_mentions_ci(resp, "extra") ||
-           err_mentions_ci(resp, "not supported") || err_mentions_ci(resp, "unsupported");
+           err_mentions_ci(resp, "does not support") || err_mentions_ci(resp, "not supported") ||
+           err_mentions_ci(resp, "unsupported");
 }
 
 static bool sleep_cancellable_with_retry_cb(const LlmCallbacks *cb, int attempt, int max_attempts,
@@ -1275,7 +1310,8 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 
     bool send_stream_opts = true;
     bool send_cache_key = prompt_cache_key && *prompt_cache_key;
-    bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off");
+    bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
+                       !is_no_effort_model(url, cfg->model);
     int max_tokens = cfg->max_tokens > 0 ? cfg->max_tokens : 32768;
 
     int max_retries = 6;
@@ -1303,23 +1339,24 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             return resp;
         }
 
-        // Targeted HTTP 400 fallback for incompatible optional OpenAI parameters.
-        if (resp->error_kind == LLM_ERR_INVALID_REQUEST && resp->http_status == 400 &&
-            param_fallbacks < 4) {
-            bool unknown = err_mentions_unknown_field(resp);
-            if (send_cache_key && (err_mentions_ci(resp, "prompt_cache_key") || unknown)) {
+        // Targeted HTTP 400/422 fallback for incompatible optional OpenAI parameters.
+        if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
+            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 5) {
+            // Check explicit parameter errors first (e.g. Ollama's `"gemma3:270m" does not
+            // support thinking`) before generic unknown-field fallbacks.
+            if (send_effort && err_mentions_effort_or_thinking(resp)) {
+                send_effort = false;
+                remember_no_effort_model(url, cfg->model);
+                param_fallbacks++;
+                continue;
+            }
+            if (send_cache_key && err_mentions_ci(resp, "prompt_cache_key")) {
                 send_cache_key = false;
                 param_fallbacks++;
                 continue;
             }
-            if (send_effort &&
-                (err_mentions_ci(resp, "reasoning_effort") || err_mentions_ci(resp, "reasoning"))) {
-                send_effort = false;
-                param_fallbacks++;
-                continue;
-            }
             if (send_stream_opts && (err_mentions_ci(resp, "stream_options") ||
-                                     err_mentions_ci(resp, "include_usage") || unknown)) {
+                                     err_mentions_ci(resp, "include_usage"))) {
                 send_stream_opts = false;
                 param_fallbacks++;
                 continue;
@@ -1331,6 +1368,24 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                 max_tokens = max_tokens > 16384 ? 16384 : 8192;
                 param_fallbacks++;
                 continue;
+            }
+            if (err_mentions_unknown_field(resp)) {
+                if (send_cache_key) {
+                    send_cache_key = false;
+                    param_fallbacks++;
+                    continue;
+                }
+                if (send_effort) {
+                    send_effort = false;
+                    remember_no_effort_model(url, cfg->model);
+                    param_fallbacks++;
+                    continue;
+                }
+                if (send_stream_opts) {
+                    send_stream_opts = false;
+                    param_fallbacks++;
+                    continue;
+                }
             }
         }
 
