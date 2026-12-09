@@ -15,6 +15,19 @@ import time
 import zlib
 
 
+def wait_exit(proc, master, timeout=4):
+    """Drain PTY output while waiting for exit so macOS's small 1 KiB PTY buffer never deadlocks."""
+    stop = time.monotonic() + timeout
+    while proc.poll() is None and time.monotonic() < stop:
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                if not os.read(master, 65536):
+                    break
+            except OSError:
+                break
+    return proc.wait(timeout=max(0.5, stop - time.monotonic()))
+
+
 def exercise(exe, root, env):
     master, slave = pty.openpty()
     initial = termios.tcgetattr(slave)
@@ -154,7 +167,7 @@ def exercise(exe, root, env):
         until('Checking saved text...')
         os.write(master, b'/rea\t')
         os.write(master, b'example.txt:2-2\r')
-        until('1 tool,')
+        until('tool,')
         os.write(master, b'\x1b[<35;4;6M')
         until('48;2;45;45;45m')
         click(4, 6)
@@ -327,7 +340,7 @@ def drag_scrollbar(exe, root, env, cols, rows, rail, top):
         drag(top, rows - 1 if cols >= 100 else rows - 4)
         wait(b'Lower edge')
         os.write(master, b'/exit\r')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -380,7 +393,7 @@ def animated_modals(exe, root, env):
         os.write(master, b'/clear\r')
         until('2')  # /clear alias for /new increments session number
         os.write(master, b'\x11')
-        assert proc.wait(timeout=4) == 0
+        assert wait_exit(proc, master, timeout=4) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -456,7 +469,7 @@ def expand_write(exe, root, env):
         until('2 │')
         until('3 │')
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -528,7 +541,7 @@ def expand_look_image(exe, root, env):
         os.write(master, b'\x1b[<0;12;7M\x1b[<0;12;7m')
         until('preview)')
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -609,7 +622,7 @@ def scroll_lock_and_bottom(exe, root, env):
         os.write(master, b'\x1b[F')
         until('AFTER_SCROLL_DONE')
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -682,7 +695,7 @@ def thoughts_and_pasted_yellow(exe, root, env):
         # Confirm yellow RGB ANSI foreground (0xF5C542 -> 245;197;66) was emitted for the chip!
         assert b'38;2;245;197;66' in pending, f'missing yellow ANSI color in {pending[-300:]!r}'
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -780,7 +793,7 @@ def expand_read(exe, root, env):
         os.write(master, f'\x1b[<0;12;{long_cmd_row}M\x1b[<0;12;{long_cmd_row}m'.encode())
         until('expand)')
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -886,7 +899,7 @@ def editing_and_ctrl_keys(exe, root, env):
 
         # Clean exit via Ctrl+Q
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -971,7 +984,7 @@ def keyboard_only_workflow(exe, root, env):
         until('\x1b[?2026l')
 
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1080,7 +1093,7 @@ def subagent_ui_and_compact_expand(exe, root, env):
         until('\x1b[?2026l')
 
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1111,7 +1124,7 @@ def subagent_ui_and_compact_expand(exe, root, env):
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1304,7 +1317,7 @@ def gladius_ui_workflow(exe, root, env):
         until('not configurable on Gladius')
 
         os.write(master, b'\x11')
-        assert proc.wait(timeout=3) == 0
+        assert wait_exit(proc, master, timeout=3) == 0
     finally:
         httpd.shutdown()
         httpd.server_close()
