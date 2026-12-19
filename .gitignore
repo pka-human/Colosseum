@@ -3,3 +3,4 @@
 /.colosseum/
 /dist/
 /bench/runs/
+/web/node_modules/
