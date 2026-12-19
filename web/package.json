@@ -1,10 +1,10 @@
 {
   "name": "colosseum-web",
   "private": true,
-  "description": "TypeScript source for the embedded Colosseum Web UI. app.js is generated from src/app.ts.",
+  "description": "TypeScript source for the embedded Colosseum Web UI. app.js is generated from src/.",
   "scripts": {
     "check": "tsc -p tsconfig.json --noEmit",
-    "build": "npm run check && esbuild src/app.ts --target=es2020 --outfile=app.js"
+    "build": "npm run check && node build.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
