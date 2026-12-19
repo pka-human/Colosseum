@@ -126,7 +126,6 @@
             <span id="topbar-cache-text" title="Warm KV-cache hit rate" hidden>0% cache</span>
           </div>
           <button class="btn-ghost" id="btn-compact" title="Compact context into a warm handover epoch">Compact</button>
-          <button class="btn-ghost" id="btn-undo" title="Undo last turn and restore files">Undo</button>
           <button class="btn-ghost" id="btn-export" title="Export session as Markdown">Export</button>
           <span class="topbar-sep" aria-hidden="true"></span>
           <button class="icon-btn" id="btn-inspector-toggle" title="Toggle right inspector panel">
@@ -158,6 +157,7 @@
       <div class="workspace-body">
         <!-- VIEW: CHAT -->
         <section class="view active" id="view-chat">
+          <canvas class="colosseum-art" id="colosseum-art" aria-hidden="true"></canvas>
           <div class="chat-scroll" id="chat-scroll">
             <div class="welcome-hero" id="welcome-hero">
               <div class="hero-emblem">
