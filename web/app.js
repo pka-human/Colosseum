@@ -6,6 +6,7 @@
     profile: null,
     sessions: [],
     activeSession: null,
+    draftSession: false,
     themes: [],
     themesMeta: { themes_dir: "", workspace_themes_dir: "" },
     activeThemeIdx: 0,
@@ -88,6 +89,7 @@
     updateModalShown: false,
     restartingForUpdate: false,
     sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
+    studioTab: localStorage.getItem("colo.studioTab") || "packs",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -103,8 +105,144 @@
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
+    el.title = "Click to dismiss";
+    el.addEventListener("click", () => el.remove());
     stack.appendChild(el);
     setTimeout(() => el.remove(), 3400);
+  }
+
+  // ---------- Custom select (keeps the native element for value/events) ----------
+
+  const uiSelectCloseFns = [];
+
+  function closeAllUiSelects() {
+    uiSelectCloseFns.forEach((fn) => fn());
+  }
+
+  function enhanceSelect(sel) {
+    if (!sel || sel.dataset.uiSelect) return;
+    sel.dataset.uiSelect = "1";
+    const wrap = document.createElement("div");
+    wrap.className = "ui-select";
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.classList.add("ui-select-native");
+    sel.setAttribute("tabindex", "-1");
+    wrap.insertAdjacentHTML(
+      "beforeend",
+      `<button type="button" class="ui-select-btn" aria-haspopup="listbox" aria-expanded="false">
+         <span class="ui-select-label"></span>
+         <svg class="ui-select-caret" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+       </button>
+       <div class="ui-select-menu" role="listbox" hidden></div>`
+    );
+    const btn = wrap.querySelector(".ui-select-btn");
+    const menu = wrap.querySelector(".ui-select-menu");
+    const label = wrap.querySelector(".ui-select-label");
+
+    const syncLabel = () => {
+      const opt = sel.selectedOptions && sel.selectedOptions[0];
+      label.textContent = opt ? opt.textContent : "";
+      btn.disabled = sel.disabled;
+    };
+    const closeMenu = () => {
+      menu.hidden = true;
+      btn.setAttribute("aria-expanded", "false");
+    };
+    const rebuild = () => {
+      menu.innerHTML = "";
+      Array.from(sel.options).forEach((opt) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "ui-select-opt" + (opt.selected ? " active" : "");
+        item.setAttribute("role", "option");
+        item.textContent = opt.textContent;
+        item.disabled = opt.disabled;
+        item.addEventListener("click", () => {
+          sel.value = opt.value;
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+          sel.dispatchEvent(new Event("input", { bubbles: true }));
+          syncLabel();
+          closeMenu();
+        });
+        menu.appendChild(item);
+      });
+    };
+
+    uiSelectCloseFns.push(closeMenu);
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!menu.hidden) {
+        closeMenu();
+        return;
+      }
+      closeAllUiSelects();
+      if (typeof closeProviderPopover === "function") closeProviderPopover();
+      rebuild();
+      const r = btn.getBoundingClientRect();
+      menu.classList.toggle("up", r.top > window.innerHeight * 0.55);
+      menu.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+    });
+    document.addEventListener("click", (e) => {
+      if (!wrap.contains(e.target)) closeMenu();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !menu.hidden) closeMenu();
+    });
+    sel.addEventListener("change", syncLabel);
+    new MutationObserver(syncLabel).observe(sel, { childList: true, subtree: true, attributes: true });
+
+    // Programmatic `select.value = x` should update the visible label too.
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      get() {
+        return desc.get.call(sel);
+      },
+      set(v) {
+        desc.set.call(sel, v);
+        syncLabel();
+      },
+    });
+    syncLabel();
+  }
+
+  // ---------- In-app confirm / prompt dialog ----------
+
+  let uiDialogResolve = null;
+
+  function uiDialogOpen(opts = {}) {
+    return new Promise((resolve) => {
+      uiDialogResolve = resolve;
+      $("ui-dialog-title").textContent = opts.title || (opts.input ? "Edit" : "Confirm");
+      $("ui-dialog-msg").textContent = opts.message || "";
+      const inp = $("ui-dialog-input");
+      inp.hidden = !opts.input;
+      inp.value = opts.value || "";
+      inp.placeholder = opts.placeholder || "";
+      const ok = $("ui-dialog-ok");
+      ok.textContent = opts.okLabel || "OK";
+      ok.className = opts.danger ? "btn-danger" : "btn-primary";
+      $("ui-dialog").hidden = false;
+      requestAnimationFrame(() => (opts.input ? inp : ok).focus());
+    });
+  }
+
+  function uiDialogFinish(result) {
+    const resolve = uiDialogResolve;
+    uiDialogResolve = null;
+    $("ui-dialog").hidden = true;
+    if (resolve) resolve(result);
+  }
+
+  function uiConfirm(message, opts = {}) {
+    return uiDialogOpen({ message, ...opts });
+  }
+
+  function uiPrompt(title, value, opts = {}) {
+    return uiDialogOpen({ title, value, input: true, okLabel: "Save", ...opts });
   }
 
   async function copyText(text) {
@@ -788,8 +926,6 @@
     const mode = theme.is_light ? "light" : "dark";
     root.dataset.themeMode = mode;
     root.style.colorScheme = mode;
-    const nameEl = $("composer-theme-name");
-    if (nameEl) nameEl.textContent = theme.name;
     const cyc = $("btn-cycle-theme");
     if (cyc) cyc.title = `Theme: ${theme.name} — click for next`;
   }
@@ -899,7 +1035,7 @@
     });
     grid.querySelectorAll(".th-del-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Delete custom theme '${btn.dataset.tid}'?`)) return;
+        if (!(await uiConfirm(`Delete custom theme '${btn.dataset.tid}'?`, { danger: true, okLabel: "Delete" }))) return;
         try {
           const res = await api(`/api/themes/${encodeURIComponent(btn.dataset.tid)}`, { method: "DELETE" });
           state.themes = res.themes || [];
@@ -1006,6 +1142,36 @@
 
   // ---------- Sessions & Navigation ----------
 
+  const NAV_GROUP_KEY = "colo.navGroups";
+
+  function readNavGroups() {
+    try {
+      return JSON.parse(localStorage.getItem(NAV_GROUP_KEY) || "{}") || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function initNavGroups() {
+    const saved = readNavGroups();
+    document.querySelectorAll(".nav-group").forEach((g) => {
+      const collapsed = !!saved[g.dataset.group];
+      g.classList.toggle("collapsed", collapsed);
+      const h = g.querySelector(".nav-group-hdr");
+      if (h) h.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+    document.querySelectorAll(".nav-group-hdr").forEach((h) => {
+      h.addEventListener("click", () => {
+        const g = h.closest(".nav-group");
+        const collapsed = g.classList.toggle("collapsed");
+        h.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        const st = readNavGroups();
+        st[g.dataset.group] = collapsed;
+        localStorage.setItem(NAV_GROUP_KEY, JSON.stringify(st));
+      });
+    });
+  }
+
   function applySidebarCollapsed() {
     const shell = $("app");
     if (!shell) return;
@@ -1020,6 +1186,38 @@
     if (bd) bd.hidden = !open;
   }
 
+  // ---------- Studio tabs (Packs view) ----------
+
+  function setStudioTab(name) {
+    if (!["modes", "personas", "packs", "skills"].includes(name)) name = "packs";
+    state.studioTab = name;
+    localStorage.setItem("colo.studioTab", name);
+    document.querySelectorAll("#studio-tabs .seg-btn").forEach((b) => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-studio]").forEach((el) => {
+      el.hidden = el.dataset.studio !== name;
+    });
+  }
+
+  function startDraftSession() {
+    state.draftSession = true;
+    state.activeSession = null;
+    state.streamSay = "";
+    state.streamReasoning = "";
+    state.liveTools = [];
+    state.liveThinkOpen = false;
+    $("topbar-title").textContent = "New conversation";
+    $("topbar-title").title = "New conversation";
+    updateQueueUI(0, "");
+    renderChat();
+    renderInspector();
+    switchViewNow("chat");
+    $("composer-input").focus();
+  }
+
   function switchViewNow(name) {
     state.view = name;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
@@ -1027,6 +1225,7 @@
     setSidebarOpen(false);
     if (name === "chat") $("composer-input").focus();
     if (name === "packs") {
+      setStudioTab(state.studioTab || "packs");
       loadProfile();
       loadPacks();
     }
@@ -1059,8 +1258,9 @@
     el.innerHTML = items
       .map((s) => {
         const title = s.title || `Session #${s.id}`;
+        const justAdded = state.justAddedSessionId === s.id ? " just-added" : "";
         return `
-          <div class="session-row ${s.active ? "active" : ""}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
+          <div class="session-row ${s.active ? "active" : ""}${justAdded}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
             <span class="session-rail-id">#${s.id}</span>
             <div class="session-info">
               <span class="session-title">${esc(title)}</span>
@@ -1073,6 +1273,7 @@
           </div>`;
       })
       .join("");
+    state.justAddedSessionId = null;
 
     el.querySelectorAll(".session-row").forEach((row) => {
       const sid = Number(row.dataset.sid);
@@ -1082,13 +1283,13 @@
           ev.stopPropagation();
           if (actBtn.dataset.act === "rename") {
             const cur = state.sessions.find((x) => x.id === sid);
-            const next = prompt("Rename session:", (cur && cur.title) || "");
+            const next = await uiPrompt("Rename Session", (cur && cur.title) || "", { okLabel: "Rename" });
             if (next && next.trim()) {
               await api(`/api/sessions/${sid}`, { method: "PATCH", body: { title: next.trim() } });
               await refreshAll();
             }
           } else if (actBtn.dataset.act === "delete") {
-            if (confirm(`Delete session #${sid}?`)) {
+            if (await uiConfirm(`Delete session #${sid}?`, { danger: true, okLabel: "Delete" })) {
               try {
                 await api(`/api/sessions/${sid}`, { method: "DELETE" });
                 await refreshAll();
@@ -1100,6 +1301,11 @@
           return;
         }
         confirmLeaveProviders(async () => {
+          if (state.activeSession && state.activeSession.id === sid) {
+            setSidebarOpen(false);
+            switchViewNow("chat");
+            return;
+          }
           try {
             await loadSession(sid);
             switchViewNow("chat");
@@ -1769,7 +1975,6 @@
     return `
       <details class="think" data-key="${key}"${open ? " open" : ""}>
         <summary class="think-head">
-          <span class="think-icon" aria-hidden="true">◇</span>
           <span class="think-title">${heading}</span>
           <span class="think-meta">${fmtChars(text.length)} chars</span>
           <span class="think-preview">${esc(preview)}</span>
@@ -1816,7 +2021,6 @@
       return `
         <div class="status-block static">
           <div class="sb-head">
-            <span class="sb-dot">·</span>
             <span class="sb-label">${esc(entry.label + dots)}</span>
             ${metaHtml}
           </div>
@@ -1935,7 +2139,7 @@
         const txt = sp >= 0 ? body.slice(sp + 1) : body;
         pushRailItem(`pt-${e.id}`, {
           kind: "other",
-          html: `<div class="status-block static"><div class="sb-head"><span class="sb-dot">◌</span><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`,
+          html: `<div class="status-block static"><div class="sb-head"><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`,
         });
         continue;
       }
@@ -1974,7 +2178,6 @@
           ch += `
             <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
               <summary class="think-head">
-                <span class="think-icon" aria-hidden="true">⟳</span>
                 <span class="think-title">Handover summary</span>
                 <span class="think-preview">${esc(lastNonEmptyLine(rest))}</span>
                 <span class="chev" aria-hidden="true"></span>
@@ -1991,7 +2194,6 @@
             type: "html",
             html: `
             <article class="msg-agent" data-raw="${esc(e.body)}" data-turn="${e.turn}">
-              <span class="agent-dot" aria-hidden="true">●</span>
               <div class="msg-agent-inner">
                 <div class="msg-body">${renderMarkdown(e.body)}</div>
                 <div class="msg-foot-row">
@@ -2673,18 +2875,14 @@
     const lastPrompt = st.last_prompt_tokens || 0;
     const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round((lastPrompt * 100) / effCtx)) : 0;
     const ctxTrigger = Math.floor((effCtx * 85) / 100);
-    const composerTok = $("composer-tokens");
-    if (composerTok) {
-      composerTok.textContent = lastPrompt > 0
-        ? `ctx ${ctxPct}% · ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tok`
-        : `ctx 0% · ${Math.round(effCtx / 1000)}k window`;
-      composerTok.title = `Context: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}), auto-compact at 85% (~${ctxTrigger.toLocaleString()}) · total ${totalTok.toLocaleString()} tokens`;
-    }
     if ($("topbar-context-text")) {
-      $("topbar-context-text").textContent = `ctx ${ctxPct}%`;
+      $("topbar-context-text").textContent = `ctx ${ctxPct}% · ${Math.round(effCtx / 1000)}k window`;
       $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) · auto-compact at 85%`;
     }
-    $("topbar-cache-text").textContent = `${st.cache_hit_pct || 0}% cache`;
+    const cachePct = st.cache_hit_pct || 0;
+    $("topbar-cache-text").textContent = `${cachePct}% cache`;
+    $("topbar-cache-text").hidden = !cachePct;
+    $("topbar-cache-sep").hidden = !cachePct;
     $("insp-stats").innerHTML = `
       <div class="stat-grid">
         <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div></div>
@@ -2728,16 +2926,6 @@
     const mode = prof.mode || "agent-coding";
     const isChat = !!prof.plain_chat;
     const isCoding = mode === "agent-coding";
-
-    const modeChip = $("composer-mode-chip");
-    if (modeChip) {
-      modeChip.textContent = modeDisplayLabel(mode);
-      modeChip.title = isChat
-        ? "Pure LLM Chat mode (zero &-protocol) — click to switch"
-        : `Active mode: ${modeDisplayLabel(mode)} — click to configure`;
-    }
-    const packsChip = $("composer-packs-chip");
-    if (packsChip) packsChip.hidden = isChat;
 
     const hintEl = $("active-mode-hint");
     if (hintEl) {
@@ -2960,7 +3148,7 @@
     grid.querySelectorAll(".del-persona-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const name = b.dataset.persona;
-        if (!confirm(`Delete persona '${name}' from disk?`)) return;
+        if (!(await uiConfirm(`Delete persona '${name}' from disk?`, { danger: true, okLabel: "Delete" }))) return;
         try {
           await api(`/api/personas/${encodeURIComponent(name)}`, { method: "DELETE" });
           await Promise.all([loadProfile(), loadPacks()]);
@@ -3069,12 +3257,6 @@
 
     const enabledCount = state.packs.filter((p) => p.enabled).length;
     $("badge-packs").textContent = `${enabledCount}/${state.packs.length}`;
-    $("composer-packs-chip").textContent = `Packs: ${enabledCount}/${state.packs.length}`;
-
-    // Hero pills
-    $("hero-packs-row").innerHTML = state.packs
-      .map((p) => `<span class="pack-pill ${p.builtin ? "" : "custom"} ${p.enabled ? "" : "off"}">${esc(p.name)}</span>`)
-      .join("");
 
     renderPathRows("packs-paths", [
       { label: "Global", path: state.packsMeta.packs_dir },
@@ -3220,7 +3402,7 @@
     });
     document.querySelectorAll(".del-pack-btn").forEach((b) => {
       b.addEventListener("click", async () => {
-        if (!confirm(`Delete custom pack '${b.dataset.pack}' from disk?`)) return;
+        if (!(await uiConfirm(`Delete custom pack '${b.dataset.pack}' from disk?`, { danger: true, okLabel: "Delete" }))) return;
         try {
           await api(`/api/packs/${encodeURIComponent(b.dataset.pack)}`, { method: "DELETE" });
           await Promise.all([loadProfile(), loadPacks()]);
@@ -3336,7 +3518,7 @@
       b.addEventListener("click", async () => {
         const name = b.dataset.skill;
         const scope = b.dataset.scope || "global";
-        if (!confirm(`Delete ${scope} skill '${name}' from disk?`)) return;
+        if (!(await uiConfirm(`Delete ${scope} skill '${name}' from disk?`, { danger: true, okLabel: "Delete" }))) return;
         try {
           await api(`/api/skills/${encodeURIComponent(name)}?scope=${encodeURIComponent(scope)}`, {
             method: "DELETE",
@@ -5199,7 +5381,7 @@ body = |
     });
     grid.querySelectorAll(".mcp-del-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Delete MCP server '${btn.dataset.mcp}'?`)) return;
+        if (!(await uiConfirm(`Delete MCP server '${btn.dataset.mcp}'?`, { danger: true, okLabel: "Delete" }))) return;
         try {
           await api(`/api/mcp/${encodeURIComponent(btn.dataset.mcp)}`, { method: "DELETE" });
           state.mcpToolsCache.delete(btn.dataset.mcp);
@@ -5575,6 +5757,7 @@ body = |
       renderProviderPopover();
       const sel = state.providers.find((x) => x.id === pid);
       toast(`Switched provider to ${(sel && sel.name) || pid}`);
+      await fetchModelsForActive(true);
     } catch (e) {
       toast(e.message, "err");
     }
@@ -5621,16 +5804,10 @@ body = |
       pList.innerHTML = state.providers
         .map((p) => {
           const ep = providerEndpointLabel(p);
+          const tip = `${p.name}${p.model ? ` · ${p.model}` : ""}${ep ? ` · ${ep}` : ""}`;
           return `
-            <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}">
-              <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
-              <span class="pop-prov-body">
-                <span class="pop-prov-top">
-                  <span class="pop-prov-name">${esc(p.name)}</span>
-                  <span class="pack-kind">${esc(p.kind)}</span>
-                </span>
-                <span class="pop-prov-sub">${esc(p.model || "no model")}${ep ? ` · ${esc(ep)}` : ""}</span>
-              </span>
+            <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(tip)}">
+              <span class="pop-provider-name">${esc(p.name)}</span>
             </button>`;
         })
         .join("");
@@ -5682,6 +5859,7 @@ body = |
     if (!state.providers.length) {
       try { await loadProviders(); } catch (_) {}
     }
+    closeAllUiSelects();
     $("popover-model-input").value = "";
     pop.hidden = false;
     $("topbar-model-pill").setAttribute("aria-expanded", "true");
@@ -5692,6 +5870,7 @@ body = |
     const left = Math.max(8, Math.min(pillRect.left - colRect.left, colRect.width - popW - 8));
     pop.style.left = `${left}px`;
     pop.style.width = `${popW}px`;
+    pop.style.bottom = `${Math.max(8, colRect.bottom - pillRect.top + 10)}px`;
     renderProviderPopover();
     const curPid = (state.status && state.status.provider_id) || "";
     if (curPid && state.modelsForProvider !== curPid) {
@@ -5754,7 +5933,7 @@ body = |
     list.querySelectorAll(".prov-del").forEach((b) => {
       b.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (!confirm(`Delete provider '${b.dataset.id}'?`)) return;
+        if (!(await uiConfirm(`Delete provider '${b.dataset.id}'?`, { danger: true, okLabel: "Delete" }))) return;
         await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
         await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
         toast("Provider deleted");
@@ -5989,7 +6168,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       ? "1 message queued — click it above to edit or remove before queuing another"
       : busy
       ? "Agent is running — send a message to steer mid-turn..."
-      : "Ask Colosseum anything... (Enter to send, Shift+Enter for newline)";
+      : "Ask Colosseum anything…";
   }
 
   function updateQueueUI(qlen, qtext = "") {
@@ -6040,6 +6219,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
   }
 
   async function loadSession(sid, opts = {}) {
+    state.draftSession = false;
     const seq = ++state.loadSessionSeq;
     const sseBefore = state.sseStreamSeq;
     const switched = !state.activeSession || state.activeSession.id !== sid;
@@ -6484,10 +6664,20 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         closeProviderPopover();
       }
     });
-    $("composer-mode-chip").addEventListener("click", () => switchView("packs"));
-    $("composer-packs-chip").addEventListener("click", () => switchView("packs"));
+    document.querySelectorAll("#studio-tabs .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => setStudioTab(b.dataset.tab));
+    });
+    for (const id of ["chat-messages", "live-region"]) {
+      const root = $(id);
+      if (!root) continue;
+      root.addEventListener("click", async (ev) => {
+        const code = ev.target.closest("code");
+        if (!code || code.closest("pre")) return;
+        const ok = await copyText(code.textContent || "");
+        if (ok) toast("Copied to clipboard");
+      });
+    }
     $("btn-save-profile").addEventListener("click", () => saveProfileEditor());
-    $("composer-theme-chip").addEventListener("click", () => switchView("themes"));
 
     $("btn-cycle-theme").addEventListener("click", () => {
       if (!state.themes.length) return;
@@ -6497,15 +6687,28 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("session-search").addEventListener("input", renderSessionsList);
 
     $("btn-new-session").addEventListener("click", () => {
-      confirmLeaveProviders(async () => {
-        try {
-          const s = await api("/api/sessions", { method: "POST" });
-          await loadSession(s.id);
+      confirmLeaveProviders(() => {
+        // Like metcode's startNewChat: never spawn another empty session.
+        if (state.draftSession) {
+          setSidebarOpen(false);
           switchViewNow("chat");
-          toast(`Started session #${s.id}`);
-        } catch (e) {
-          toast(e.message, "err");
+          $("composer-input").focus();
+          return;
         }
+        const cur = state.activeSession;
+        const isEmpty = cur && !cur.busy && !(cur.events && cur.events.length);
+        if (isEmpty) {
+          setSidebarOpen(false);
+          switchViewNow("chat");
+          $("composer-input").focus();
+          return;
+        }
+        if (state.status && state.status.busy) {
+          toast("Stop the active turn before starting a new chat", "err");
+          return;
+        }
+        // No session is created yet: the draft becomes a real session on first send.
+        startDraftSession();
       });
     });
 
@@ -6605,6 +6808,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
 
     // Composer auto-resize & Enter submit
+    document.querySelectorAll("select").forEach(enhanceSelect);
+    initNavGroups();
     const ta = $("composer-input");
     const syncSendState = () => syncComposerSendState();
     syncSendState();
@@ -6625,7 +6830,18 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("composer-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = ta.value.trim();
-      if (!text || !state.activeSession) return;
+      if (!text) return;
+      if (state.draftSession) {
+        try {
+          const s = await api("/api/sessions", { method: "POST" });
+          state.justAddedSessionId = s.id;
+          await loadSession(s.id);
+        } catch (err) {
+          toast(err.message, "err");
+          return;
+        }
+      }
+      if (!state.activeSession) return;
       const wasBusyBefore = !!(state.status && state.status.busy);
       if (wasBusyBefore && state.queueLen > 0) {
         toast("1 message is already queued — click it above to edit or remove first", "err");
@@ -6961,9 +7177,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     }
     if ($("btn-pi-clear")) {
-      $("btn-pi-clear").addEventListener("click", () => {
+      $("btn-pi-clear").addEventListener("click", async () => {
         const ta = $("pi-content");
-        if (ta.value.trim() && !confirm("Clear editor contents?")) return;
+        if (ta.value.trim() && !(await uiConfirm("Clear editor contents?", { okLabel: "Clear" }))) return;
         ta.value = "";
         setEditorValStatus("", "");
         syncPackEditorView();
@@ -7173,6 +7389,31 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("pack-modal").addEventListener("click", (e) => {
       if (e.target === $("pack-modal")) $("pack-modal").hidden = true;
     });
+    // In-app dialog wiring (confirm / prompt)
+    $("ui-dialog-ok").addEventListener("click", () => {
+      const inp = $("ui-dialog-input");
+      uiDialogFinish(inp.hidden ? true : inp.value);
+    });
+    $("ui-dialog-cancel").addEventListener("click", () => uiDialogFinish($("ui-dialog-input").hidden ? false : null));
+    $("ui-dialog").addEventListener("click", (e) => {
+      if (e.target === $("ui-dialog")) uiDialogFinish($("ui-dialog-input").hidden ? false : null);
+    });
+    $("ui-dialog-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("ui-dialog-ok").click();
+      }
+    });
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape" && !$("ui-dialog").hidden) {
+          e.stopPropagation();
+          uiDialogFinish($("ui-dialog-input").hidden ? false : null);
+        }
+      },
+      true
+    );
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeProviderPopover();

@@ -18,13 +18,12 @@
             <svg viewBox="0 0 500 500" width="26" height="26" fill="none">
               <defs>
                 <clipPath id="colo-sb-tile"><rect width="500" height="500" rx="84"/></clipPath>
-                <linearGradient id="colo-sb-bg" x1="250" y1="0" x2="250" y2="500" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E1E1E"/><stop offset="100%" stop-color="#121212"/></linearGradient>
               </defs>
               <g clip-path="url(#colo-sb-tile)">
-                <rect width="500" height="500" rx="84" fill="url(#colo-sb-bg)"/>
-                <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="#E6EDF3"/>
-                <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="#E6EDF3"/>
-                <rect x="8" y="8" width="484" height="484" rx="78" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="16"/>
+                <rect width="500" height="500" rx="84" fill="var(--panel)"/>
+                <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="var(--text)"/>
+                <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="var(--text)"/>
+                <rect x="8" y="8" width="484" height="484" rx="78" stroke="var(--hairline-strong)" stroke-opacity="1" stroke-width="16"/>
               </g>
             </svg>
           </div>
@@ -47,33 +46,49 @@
       </button>
 
       <nav class="nav-list" aria-label="Workspace views">
-        <button class="nav-item active" data-view="chat" title="Chat">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Chat</span>
-        </button>
-        <button class="nav-item" data-view="packs" title="Packs Studio">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>
-          <span>Packs Studio</span>
-          <span class="nav-badge" id="badge-packs">0</span>
-        </button>
-        <button class="nav-item" data-view="mcp" title="MCP Servers">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2v6m0 8v6M4.93 4.93l4.24 4.24m5.66 5.66 4.24 4.24M2 12h6m8 0h6M4.93 19.07l4.24-4.24m5.66-5.66 4.24-4.24"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>MCP Servers</span>
-          <span class="nav-badge" id="badge-mcp">0</span>
-        </button>
-        <button class="nav-item" data-view="themes" title="Themes">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor" stroke="none"/></svg>
-          <span>Themes</span>
-          <span class="nav-badge" id="badge-themes">30</span>
-        </button>
-        <button class="nav-item" data-view="providers" title="Providers &amp; Models">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1" fill="currentColor"/><circle cx="6" cy="17.5" r="1" fill="currentColor"/></svg>
-          <span>Providers &amp; Models</span>
-        </button>
-        <button class="nav-item" data-view="backend" title="Backend API">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-          <span>Backend API</span>
-        </button>
+        <div class="nav-group" data-group="workspace">
+          <button type="button" class="nav-group-hdr" aria-expanded="true">
+            <span>Workspace</span>
+            <svg class="nav-group-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="nav-group-items">
+            <button class="nav-item active" data-view="chat" title="Chat">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Chat</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-group" data-group="configure">
+          <button type="button" class="nav-group-hdr" aria-expanded="true">
+            <span>Configure</span>
+            <svg class="nav-group-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="nav-group-items">
+            <button class="nav-item" data-view="packs" title="Packs Studio">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>
+              <span>Packs Studio</span>
+              <span class="nav-badge" id="badge-packs">0</span>
+            </button>
+            <button class="nav-item" data-view="mcp" title="MCP Servers">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2v6m0 8v6M4.93 4.93l4.24 4.24m5.66 5.66 4.24 4.24M2 12h6m8 0h6M4.93 19.07l4.24-4.24m5.66-5.66 4.24-4.24"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>MCP Servers</span>
+              <span class="nav-badge" id="badge-mcp">0</span>
+            </button>
+            <button class="nav-item" data-view="themes" title="Themes">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor" stroke="none"/></svg>
+              <span>Themes</span>
+              <span class="nav-badge" id="badge-themes">30</span>
+            </button>
+            <button class="nav-item" data-view="providers" title="Providers &amp; Models">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1" fill="currentColor"/><circle cx="6" cy="17.5" r="1" fill="currentColor"/></svg>
+              <span>Providers &amp; Models</span>
+            </button>
+            <button class="nav-item" data-view="backend" title="Backend API">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              <span>Backend API</span>
+            </button>
+          </div>
+        </div>
       </nav>
 
       <div class="sidebar-section-hdr">
@@ -102,29 +117,13 @@
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
           </button>
           <h1 class="topbar-title" id="topbar-title">Session #1</h1>
-          <button type="button" class="model-pill" id="topbar-model-pill" aria-haspopup="true" aria-expanded="false" title="Switch provider or model">
-            <span class="dot" id="provider-dot"></span>
-            <span class="model-pill-label" id="topbar-model-label">Not connected</span>
-            <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
         </div>
 
         <div class="topbar-right">
-          <label class="effort-wrap" title="Reasoning effort">
-            <span>Effort</span>
-            <select id="topbar-effort">
-              <option value="off">off</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-            </select>
-          </label>
           <div class="cache-pill" id="topbar-context-pill" title="Context window usage">
-            <span id="topbar-context-text">ctx 0%</span>
-          </div>
-          <div class="cache-pill" id="topbar-cache-pill" title="Warm KV-cache hit rate">
-            <span class="cache-dot"></span>
-            <span id="topbar-cache-text">0% cache</span>
+            <span id="topbar-context-text">ctx 0% · 128k window</span>
+            <span class="cache-sep" id="topbar-cache-sep" hidden>·</span>
+            <span id="topbar-cache-text" title="Warm KV-cache hit rate" hidden>0% cache</span>
           </div>
           <button class="btn-ghost" id="btn-compact" title="Compact context into a warm handover epoch">Compact</button>
           <button class="btn-ghost" id="btn-undo" title="Undo last turn and restore files">Undo</button>
@@ -140,19 +139,19 @@
       <div class="provider-popover" id="provider-popover" hidden>
         <div class="popover-section">
           <div class="popover-hdr">
-            <span>Providers</span>
-            <button type="button" class="popover-link" id="btn-popover-manage">Manage &rarr;</button>
-          </div>
-          <div class="popover-providers" id="popover-providers"></div>
-        </div>
-        <div class="popover-divider"></div>
-        <div class="popover-section">
-          <div class="popover-hdr">
             <span>Model</span>
             <button type="button" class="popover-link" id="btn-popover-fetch">Fetch models</button>
           </div>
           <input type="search" class="field-input compact popover-search" id="popover-model-input" placeholder="Filter or enter model ID (Enter)">
           <div class="popover-models" id="popover-models"></div>
+        </div>
+        <div class="popover-divider"></div>
+        <div class="popover-section">
+          <div class="popover-hdr">
+            <span>Providers</span>
+            <button type="button" class="popover-link" id="btn-popover-manage">Manage &rarr;</button>
+          </div>
+          <div class="popover-providers" id="popover-providers"></div>
         </div>
       </div>
 
@@ -165,19 +164,17 @@
                 <svg viewBox="0 0 500 500" width="56" height="56" fill="none">
                   <defs>
                     <clipPath id="colo-hero-tile"><rect width="500" height="500" rx="84"/></clipPath>
-                    <linearGradient id="colo-hero-bg" x1="250" y1="0" x2="250" y2="500" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E1E1E"/><stop offset="100%" stop-color="#121212"/></linearGradient>
                   </defs>
                   <g clip-path="url(#colo-hero-tile)">
-                    <rect width="500" height="500" rx="84" fill="url(#colo-hero-bg)"/>
-                    <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="#E6EDF3"/>
-                    <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="#E6EDF3"/>
-                    <rect x="7" y="7" width="486" height="486" rx="78" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="14"/>
+                    <rect width="500" height="500" rx="84" fill="var(--panel)"/>
+                    <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="var(--text)"/>
+                    <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="var(--text)"/>
+                    <rect x="7" y="7" width="486" height="486" rx="78" stroke="var(--hairline-strong)" stroke-opacity="1" stroke-width="14"/>
                   </g>
                 </svg>
               </div>
               <h2>Colosseum</h2>
               <p class="hero-sub">Colosseum Harness &middot; Chat, Coding Agent, Custom Packs &amp; Autonomous Personas</p>
-              <div class="hero-packs-row" id="hero-packs-row"></div>
               <div class="starter-grid">
                 <button class="starter-card" data-prompt="Explore this repository, summarize its architecture, and point out any potential improvements.">
                   <span class="starter-title">Explore Architecture</span>
@@ -220,13 +217,23 @@
               <button type="button" class="queue-remove-btn" id="btn-queue-remove" title="Remove from queue and return to input" aria-label="Remove queued message">&times;</button>
             </div>
             <form class="composer-box" id="composer-form">
-              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything... (Enter to send, Shift+Enter for newline)"></textarea>
+              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything…" title="Enter to send, Shift+Enter for newline"></textarea>
               <div class="composer-bar">
                 <div class="composer-meta">
-                  <button type="button" class="chip-btn" id="composer-mode-chip" title="Switch mode (Agent Coding, Chat, Custom, Persona)">Agent Coding</button>
-                  <button type="button" class="chip-btn" id="composer-packs-chip" title="Manage active packs">Packs</button>
-                  <button type="button" class="chip-btn" id="composer-theme-chip" title="Change theme"><span class="chip-dot"></span><span id="composer-theme-name">Vesper</span></button>
-                  <span class="composer-tokens" id="composer-tokens">0 tokens</span>
+                  <button type="button" class="model-pill" id="topbar-model-pill" aria-haspopup="true" aria-expanded="false" title="Switch provider or model">
+                    <span class="dot" id="provider-dot"></span>
+                    <span class="model-pill-label" id="topbar-model-label">Not connected</span>
+                    <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <label class="effort-wrap" title="Reasoning effort">
+                    <span>Reasoning</span>
+                    <select id="topbar-effort">
+                      <option value="off">off</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                  </label>
                 </div>
                 <div class="composer-actions">
                   <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
@@ -270,14 +277,27 @@
               <pre class="prompt-code" id="prompt-code"></pre>
             </div>
 
-            <div class="section-row">
-              <h3 class="section-label">Built-in Modes</h3>
-              <span class="muted-text" id="active-mode-hint">Agent Coding</span>
+            <div class="seg-control studio-tabs" id="studio-tabs" role="tablist" aria-label="Studio sections">
+              <button type="button" class="seg-btn" data-tab="modes" role="tab">Modes</button>
+              <button type="button" class="seg-btn" data-tab="personas" role="tab">Personas</button>
+              <button type="button" class="seg-btn active" data-tab="packs" role="tab">Packs</button>
+              <button type="button" class="seg-btn" data-tab="skills" role="tab">Skills</button>
             </div>
-            <div class="mode-grid" id="mode-cards-grid"></div>
+
+            <div class="chat-mode-banner" id="chat-mode-banner" hidden>
+              Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt in <strong>Modes</strong>, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
+            </div>
+
+            <div data-studio="modes">
+              <div class="section-row">
+                <h3 class="section-label">Built-in Modes</h3>
+                <span class="muted-text" id="active-mode-hint">Agent Coding</span>
+              </div>
+              <div class="mode-grid" id="mode-cards-grid"></div>
+            </div>
 
             <!-- PERSONAS SECTION (SEPARATE FROM PACKS) -->
-            <div class="studio-section">
+            <div class="studio-section" data-studio="personas">
               <div class="section-row">
                 <div class="section-title-group">
                   <h3 class="section-label">Personas</h3>
@@ -298,7 +318,8 @@
               <div class="packs-grid" id="personas-grid"></div>
             </div>
 
-            <div class="card profile-editor-card" id="profile-editor-card">
+            <div data-studio="modes">
+              <div class="card profile-editor-card" id="profile-editor-card">
               <div class="card-hdr">
                 <div>
                   <h3 id="profile-editor-title">Identity &amp; System Prompt</h3>
@@ -327,12 +348,10 @@
             </div>
 
             <div class="chat-mode-banner builtin-lock-banner" id="builtin-mode-banner" hidden></div>
-
-            <div class="chat-mode-banner" id="chat-mode-banner" hidden>
-              Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt above, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
             </div>
 
             <!-- PACKS SECTION (SEPARATE FROM PERSONAS) -->
+            <div data-studio="packs">
             <div id="packs-lists-wrap" class="studio-section">
               <div class="section-row">
                 <h3 class="section-label">Built-in Packs</h3>
@@ -360,9 +379,10 @@
               </div>
               <div class="packs-grid" id="custom-packs-grid"></div>
             </div>
+            </div>
 
             <!-- SKILLS SECTION (GLOBAL & WORKSPACE, CLAUDE SKILL.MD COMPATIBLE) -->
-            <div id="skills-studio-section" class="studio-section">
+            <div id="skills-studio-section" class="studio-section" data-studio="skills">
               <div class="section-row">
                 <div class="section-title-group">
                   <h3 class="section-label">Skills</h3>
@@ -826,6 +846,23 @@
           <button type="button" class="btn-ghost" id="btn-unsaved-stay">Stay</button>
           <button type="button" class="btn-danger" id="btn-unsaved-discard">Discard &amp; Leave</button>
           <button type="button" class="btn-primary" id="btn-unsaved-save">Save &amp; Leave</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic In-App Confirm / Prompt Dialog -->
+  <div class="modal-backdrop" id="ui-dialog" hidden>
+    <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="ui-dialog-title">
+      <div class="modal-hdr">
+        <h3 id="ui-dialog-title">Confirm</h3>
+      </div>
+      <div class="modal-body form-stack">
+        <p class="modal-desc" id="ui-dialog-msg"></p>
+        <input class="field-input" id="ui-dialog-input" hidden>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="ui-dialog-cancel">Cancel</button>
+          <button type="button" class="btn-primary" id="ui-dialog-ok">OK</button>
         </div>
       </div>
     </div>
