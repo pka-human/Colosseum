@@ -2,6 +2,11 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.7.4] - 2026-12-20
+
+### Fixed
+- **WebUI select menus clipped by the composer:** custom dropdown menus (for example the composer's Reasoning effort picker) were absolutely positioned inside the composer box, which uses `overflow: hidden`, so a menu opening upward was cut off at the composer's top edge and could overlap the input. Menus are now anchored with fixed positioning relative to the viewport, flip up or down based on available space, clamp to the viewport edges, cap their height to the free space, and close on scroll/resize. This also fixes selects inside other clipped or scrollable panels.
+
 ## [1.7.3] - 2026-12-20
 
 ### Fixed

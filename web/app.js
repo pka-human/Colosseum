@@ -156,6 +156,12 @@
     const closeMenu = () => {
       menu.hidden = true;
       btn.setAttribute("aria-expanded", "false");
+      menu.classList.remove("floating");
+      menu.style.top = "";
+      menu.style.left = "";
+      menu.style.maxHeight = "";
+      menu.style.width = "";
+      menu.style.minWidth = "";
     };
     const rebuild = () => {
       menu.innerHTML = "";
@@ -176,6 +182,31 @@
         menu.appendChild(item);
       });
     };
+    const positionMenu = () => {
+      const margin = 8;
+      const gap = 6;
+      const maxH = 280;
+      const r = btn.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = window.innerHeight;
+      menu.classList.add("floating");
+      menu.style.maxHeight = "";
+      const mw = menu.offsetWidth;
+      const mh = Math.min(menu.offsetHeight, maxH);
+      const spaceAbove = r.top - gap - margin;
+      const spaceBelow = vh - r.bottom - gap - margin;
+      const openUp = spaceBelow < mh && spaceAbove > spaceBelow;
+      const avail = Math.max(48, openUp ? spaceAbove : spaceBelow);
+      menu.style.maxHeight = `${Math.min(maxH, avail)}px`;
+      const h = Math.min(mh, avail);
+      menu.style.top = openUp ? `${Math.max(margin, r.top - gap - h)}px` : `${r.bottom + gap}px`;
+      const maxW = vw - margin * 2;
+      if (mw > maxW) {
+        menu.style.width = `${maxW}px`;
+        menu.style.minWidth = "0";
+      }
+      menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - Math.min(mw, maxW)))}px`;
+    };
     uiSelectCloseFns.push(closeMenu);
     btn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -187,11 +218,15 @@
       closeAllUiSelects();
       if (typeof closeProviderPopover === "function") closeProviderPopover();
       rebuild();
-      const r = btn.getBoundingClientRect();
-      menu.classList.toggle("up", r.top > window.innerHeight * 0.55);
       menu.hidden = false;
       btn.setAttribute("aria-expanded", "true");
+      positionMenu();
     });
+    const closeOnViewportChange = () => {
+      if (!menu.hidden) closeMenu();
+    };
+    window.addEventListener("resize", closeOnViewportChange);
+    window.addEventListener("scroll", closeOnViewportChange, true);
     document.addEventListener("click", (e) => {
       if (!wrap.contains(tgt(e))) closeMenu();
     });

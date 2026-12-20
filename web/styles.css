@@ -681,7 +681,13 @@ a { color: var(--link); }
   flex-direction: column;
   gap: 1px;
 }
-.ui-select-menu.up { top: auto; bottom: calc(100% + 6px); }
+.ui-select-menu.floating {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: auto;
+  bottom: auto;
+}
 .ui-select-menu:not([hidden]), .combo-menu:not([hidden]) { animation: pop-in 0.15s var(--ease); }
 .ui-select-opt {
   text-align: left;
