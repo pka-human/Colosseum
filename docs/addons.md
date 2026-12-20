@@ -59,6 +59,8 @@ The agent itself can write and activate addons through built-in commands in the 
 - `&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]` — validate via a scratch profile, install a **non-persona** pack manifest, and refresh the system prompt.
 - `&pack_enable <name> [off]` — toggle an installed custom pack **live** (built-in packs are user-controlled and rejected).
 - `&persona_save <name> [scope=global|workspace] [format=ini|lua]` — validate and save a persona manifest **only**. Personas are never activated live by the agent; the user must explicitly select them via `/mode <name>` or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
+- `&mcp_save <name> [scope=global|workspace] [enable=true|false]` — validate a single MCP server JSON object (or standard `mcpServers` JSON), write `mcp.json`, reload, and optionally enable it live.
+- `&mcp_enable <name> [off]` — toggle an installed MCP server live. The agent can research a package/endpoint with `&web`/`&fetch` and install it without manual file editing.
 
 ---
 

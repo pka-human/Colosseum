@@ -45,3 +45,7 @@ void colo_server_free(ColoServer *srv);
 
 // Utility: open URL in OS default browser (best-effort).
 void colo_open_browser(const char *url);
+
+// Probe an already-running Colosseum server on host:port via GET /api/health.
+// Returns true and fills version/url_out when a live Colosseum instance answers.
+bool colo_server_probe_http(const char *host, int port, char **version_out, char **url_out);

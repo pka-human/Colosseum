@@ -72,12 +72,15 @@ The agent can author and update its own capabilities through `&` commands (in th
 | `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: complete non-persona pack manifest. Validates in a scratch profile, installs it, and refreshes the live prompt. |
 | `&pack_enable <name> [off]` | Enables or disables an installed custom pack **live** in the current agent profile. Built-in packs and personas are rejected. |
 | `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: complete persona manifest (`persona = true`). Validates and saves **only** — never activates it. |
+| `&mcp_save <name> [scope=global\|workspace] [enable=true\|false]` | Body: JSON for one MCP server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON. Validates, writes `mcp.json`, reloads, and optionally enables it live. |
+| `&mcp_enable <name> [off]` | Enable or disable an installed MCP server live. |
 
 **Rules:**
 - Skills saved by the agent default to `scope=global` (available in every workspace and any mode where `&skill` is enabled). `scope=workspace` writes to `<workspace>/.colosseum/skills/`.
 - Packs saved by the agent can be activated live with `enable=true` or `&pack_enable <name>`; their custom commands appear in the prompt and protocol immediately.
 - Personas are **never** activated live by the agent. Activation is always a separate, explicit user action via `/mode <name>`, `colo --mode <name>`, or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
-- The built-in **`colosseum-authoring`** skill is the detailed authoring guide (SKILL.md format, INI/Lua pack schemas, persona manifests, validation, scope, and safety rules). It is always listed and loadable with `&skill colosseum-authoring`, and the system prompt directs the agent to load it before writing skills, packs, or personas.
+- MCP servers can be installed from the agent with `&mcp_save` (research the exact package/command/URL first with `&web`/`&fetch`) and enabled/disabled live with `&mcp_enable`. Global `mcp.json` lives in the Colosseum config directory (`~/.config/colosseum/` on Linux/macOS, `%LOCALAPPDATA%\colosseum\` on Windows); workspace MCP config lives in `<workspace>/.colosseum/mcp.json`.
+- The built-in **`colosseum-authoring`** skill is the detailed authoring guide (SKILL.md format, INI/Lua pack schemas, persona manifests, MCP server JSON, validation, scope, OS config paths, and safety rules). It is always listed and loadable with `&skill colosseum-authoring`, and the system prompt directs the agent to load it before writing skills, packs, personas, or MCP servers.
 
 ## Addon-bundled skills (same Claude format)
 

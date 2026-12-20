@@ -180,15 +180,16 @@ static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "---\n"
     "name: colosseum-authoring\n"
-    "description: Author Colosseum skills, packs, and personas (SKILL.md, INI/Lua manifests, "
-    "validation, scope, live activation rules)\n"
+    "description: Author Colosseum skills, packs, personas, and MCP servers (SKILL.md, INI/Lua "
+    "manifests, mcp.json, validation, scope, live activation rules)\n"
     "---\n"
     "\n"
     "# Colosseum Authoring Skill\n"
     "\n"
     "Use this guide whenever you need to create, update, or teach yourself a new capability: a "
-    "**skill**, a **pack** (custom `&commands`, instructions, bundled skills), or a **persona** "
-    "(identity, system prompt, pack overrides).\n"
+    "**skill**, a **pack** (custom `&commands`, instructions, bundled skills), a **persona** "
+    "(identity, system prompt, pack overrides), or an **MCP server** (stdio or Streamable HTTP "
+    "tools for the model).\n"
     "\n"
     "## Quick rules\n"
     "\n"
@@ -201,9 +202,18 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "activate a persona on the fly from an agent command. Personas remain inactive until the "
     "user explicitly selects them (`/mode <name>`, `--mode <name>`, or WebUI -> Packs & "
     "Personas Studio -> Personas). `&pack_enable` rejects persona packs.\n"
+    "- **MCP servers** (`&mcp_save`, `&mcp_enable`) are stored as JSON (`mcp.json`) and can be "
+    "enabled/disabled **live** for the current workspace. Research an MCP package with `&web` / "
+    "`&fetch` when needed (exact command, args, env vars, URL, headers), then install it with "
+    "`&mcp_save`. Never invent package names or flags.\n"
     "- **Scope:** `scope=global` (default) writes to `<config>/colosseum/{skills,packs,personas}/` "
-    "and works in every workspace. `scope=workspace` writes to "
-    "`<workspace>/.colosseum/{skills,packs,personas}/` (project-local only).\n"
+    "and `mcp.json` in the global config dir; it works in every workspace. `scope=workspace` "
+    "writes to `<workspace>/.colosseum/{skills,packs,personas}/` and "
+    "`<workspace>/.colosseum/mcp.json` (project-local only).\n"
+    "- **OS config directories:** Linux/macOS: `~/.config/colosseum/` (respects "
+    "`$XDG_CONFIG_HOME`); Windows: `%LOCALAPPDATA%\\colosseum\\` (GLib's user config dir, e.g. "
+    "`C:\\Users\\<you>\\AppData\\Local\\colosseum\\`). Workspace files use forward slashes or "
+    "native separators.\n"
     "- **Names:** use lowercase slugs starting with an alphanumeric character, only "
     "`[a-zA-Z0-9_-]` (skill names also allow `.`), max 48 chars for packs/personas (64 for "
     "skills). Put the same name in the manifest `name` field and in the command header. Do not "
@@ -229,7 +239,14 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "installed custom pack live in the current profile |\n"
     "| `persona_save` | `&persona_save <name> [scope=global|workspace] [format=ini|lua]` | "
     "Complete persona manifest (`persona = true`) | Validates and saves ONLY; never activates |\n"
-    "\n"
+    "| `mcp_save` | `&mcp_save <name> [scope=global|workspace] [enable=true|false]` | JSON for "
+    "one server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON | "
+    "Validates, writes `mcp.json`, reloads; optionally enables live |\n"
+    "| `mcp_enable` | `&mcp_enable <name> [off]` | none | Enables/disables an installed MCP "
+    "server live |\n"
+    "\n";
+
+static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1B =
     "Examples (two-space indentation is intentional; do not send this guide back as a message):\n"
     "\n"
     "  &skill_save release-checklist scope=global\n"
@@ -259,6 +276,10 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "  body = true\n"
     "  handler = event\n"
     "  reply = Release note recorded.\n"
+    "  &end\n"
+    "\n"
+    "  &mcp_save filesystem scope=global enable=true\n"
+    "  {\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\".\"]}\n"
     "  &end\n"
     "\n"
     "  &persona_save docs-writer format=lua\n"
@@ -451,7 +472,43 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART4 =
     "\n";
 
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
-    "## 4. Validation, updates, and troubleshooting\n"
+    "## 4. MCP servers (`mcp.json`)\n"
+    "\n"
+    "MCP servers add external tools (browser, cloud APIs, databases, Google Colab, etc.) to the "
+    "model. `&mcp_save` accepts either a single server JSON object or a standard "
+    "`{ \"mcpServers\": { \"<name>\": { ... } } }` document.\n"
+    "\n"
+    "**stdio server:**\n"
+    "\n"
+    "  &mcp_save filesystem scope=global enable=true\n"
+    "  {\"description\":\"Local files\",\"command\":\"npx\",\"args\":[\"-y\","
+    "\"@modelcontextprotocol/server-filesystem\",\".\"]}\n"
+    "  &end\n"
+    "\n"
+    "**Streamable HTTP server (with optional headers/env):**\n"
+    "\n"
+    "  &mcp_save my-remote scope=workspace enable=true\n"
+    "  {\"url\":\"https://mcp.example.com/mcp\",\"headers\":{\"Authorization\":\"Bearer "
+    "...\"}}\n"
+    "  &end\n"
+    "\n"
+    "- Fields: `description`, `transport` (`stdio`/`http`), `enabled`, `command`, `args` (array), "
+    "`env` (object of strings), `url`, `headers` (object of strings). `serverUrl` and "
+    "`type=\"streamable-http\"` are also accepted.\n"
+    "- Global config file: `<config>/colosseum/mcp.json` (`~/.config/colosseum/mcp.json` on "
+    "Linux/macOS; `%LOCALAPPDATA%\\colosseum\\mcp.json` on Windows). Workspace file: "
+    "`<workspace>/.colosseum/mcp.json`.\n"
+    "- When the user asks to install an MCP server (e.g. \"install an MCP for Google Colab\"), "
+    "search with `&web` / `&fetch` for the current official MCP server/package/endpoint and its "
+    "exact launch command, required env vars/tokens, or URL. Do not hardcode secrets the user "
+    "has not provided: leave a placeholder or ask with `&ask`, and tell the user where to set it "
+    "(or use the environment variable name if the server supports it).\n"
+    "- Install with `&mcp_save <name> ... enable=true` (or `enable=false` and later "
+    "`&mcp_enable <name>`). Then verify with `&mcp tools <name>` (or `&mcp call <name> <tool>`) "
+    "and report the result. Use `&mcp_enable <name> off` to disable without deleting.\n"
+    "- Prefer a short lowercase slug for `<name>` and keep one clear server per name.\n"
+    "\n"
+    "## 5. Validation, updates, and troubleshooting\n"
     "\n"
     "- `pack_save` and `persona_save` validate in a temporary scratch profile before writing "
     "anything permanently. If validation fails, read the error, fix the manifest, and retry.\n"
@@ -467,22 +524,25 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
     "- After saving a skill, load it immediately with `&skill <name>` to verify the content and "
     "that it is discoverable.\n"
     "\n"
-    "## 5. Checklist before saving\n"
+    "## 6. Checklist before saving\n"
     "\n"
     "1. Correct artifact type: skill for instructions, pack for commands/instructions, persona "
-    "for identity/prompt/pack overrides.\n"
+    "for identity/prompt/pack overrides, MCP server for external tools.\n"
     "2. Name is a valid lowercase slug and matches the manifest `name` and header name.\n"
     "3. Skill has YAML frontmatter with `name:` and a clear, specific `description:`.\n"
     "4. Pack manifests do not set `persona = true`; persona manifests do.\n"
     "5. Commands have valid slugs, clear signatures/descriptions, correct `header`/`body` flags, "
     "and safe handlers (quote \"$COLO_ARG\"; use `colo.env` for secrets).\n"
-    "6. Manifest is in English and free of hardcoded secrets.\n"
-    "7. For personas, do not activate; report the user-only activation step.\n";
+    "6. MCP JSON has a valid `command`/`args` or `url` and no hardcoded secrets; verify the "
+    "server with `&mcp tools <name>` after saving.\n"
+    "7. Manifest is in English and free of hardcoded secrets.\n"
+    "8. For personas, do not activate; report the user-only activation step.\n";
 
 static char *builtin_authoring_skill_text(void) {
-    return g_strconcat(BUILTIN_COLOSSEUM_AUTHORING_PART1, BUILTIN_COLOSSEUM_AUTHORING_PART2,
-                       BUILTIN_COLOSSEUM_AUTHORING_PART3, BUILTIN_COLOSSEUM_AUTHORING_PART4,
-                       BUILTIN_COLOSSEUM_AUTHORING_PART5, NULL);
+    return g_strconcat(BUILTIN_COLOSSEUM_AUTHORING_PART1, BUILTIN_COLOSSEUM_AUTHORING_PART1B,
+                       BUILTIN_COLOSSEUM_AUTHORING_PART2, BUILTIN_COLOSSEUM_AUTHORING_PART3,
+                       BUILTIN_COLOSSEUM_AUTHORING_PART4, BUILTIN_COLOSSEUM_AUTHORING_PART5,
+                       NULL);
 }
 
 static void read_cache_free(gpointer data) {
@@ -3670,7 +3730,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->description = g_strdup(
             (bi_desc && *bi_desc)
                 ? bi_desc
-                : "Author Colosseum skills, packs, and personas (SKILL.md, INI/Lua manifests)");
+                : "Author Colosseum skills, packs, personas, and MCP servers (SKILL.md, INI/Lua, mcp.json)");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
         sk->size_bytes = strlen(authoring);

@@ -32,6 +32,7 @@ typedef enum {
     SUBAGENTS,
     GLADIUS,
     PACKS,
+    STATS,
     HELP,
     UPDATE
 } Page;
@@ -104,6 +105,15 @@ typedef struct {
     GString *bytes;
     char *text;
 } DiffJob;
+
+typedef struct {
+    char *path;
+    char *patch;
+    int added;
+    int removed;
+} DiffFileInfo;
+void diff_file_info_free(gpointer data);
+GPtrArray *diff_parse_files(const char *text);
 typedef struct TurnWork TurnWork;
 typedef struct ModelFetchJob ModelFetchJob;
 typedef struct TitleWork TitleWork;
@@ -190,6 +200,8 @@ typedef struct {
     char *pack_detail_name;     // NULL = packs list view, non-NULL = inspecting pack's commands
     gint seen_swarm_seq;
     DiffJob diff;
+    GPtrArray *diff_files; // DiffFileInfo* parsed from diff.text
+    char *diff_file;       // selected path inside the DIFF modal
     TurnWork *work;
     TitleWork *title_work;
     int auto_titled_sid;

@@ -1704,7 +1704,12 @@ static void draw_button(HDC hdc, GpGraphics *g, HitId id, RECT rc, BtnStyle styl
 
 static void draw_header(HDC hdc, GpGraphics *g, int pad, int cw, const wchar_t *title,
                         const wchar_t *badge, uint32_t badge_col, const wchar_t *subtitle) {
-    draw_colosseum_mark(g, (float)pad, (float)S(22), (float)S(34), argb(235, V_TEXT));
+    // During the intro animation the emblem is drawn only by the animated overlay.
+    // Drawing the static header emblem underneath made a duplicate appear in its final
+    // slot before the falling emblem arrived.
+    if (!g_app.intro_active) {
+        draw_colosseum_mark(g, (float)pad, (float)S(22), (float)S(34), argb(235, V_TEXT));
+    }
     RECT trc = {pad + S(44), S(20), pad + cw - S(140), S(44)};
     draw_text_rc(hdc, g_app.f_title, V_TEXT, trc, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 

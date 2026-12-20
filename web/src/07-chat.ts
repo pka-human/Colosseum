@@ -22,6 +22,69 @@
       .join("");
   }
 
+  // Parse a unified/git diff into one entry per file. The inspector shows a compact file list;
+  // clicking a file opens a modal with only that file's patch.
+  function parseUnifiedDiff(text: any) {
+    const files: any[] = [];
+    let cur: any = null;
+    const flush = () => {
+      if (cur && cur.lines.length) files.push(cur);
+      cur = null;
+    };
+    for (const ln of String(text || "").split("\n")) {
+      const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/);
+      if (dm) {
+        flush();
+        cur = { path: dm[1], lines: [], added: 0, removed: 0 };
+        cur.lines.push(ln);
+        continue;
+      }
+      if (!cur) {
+        const pm = ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
+        if (pm && pm[1] !== "/dev/null") {
+          cur = { path: pm[1], lines: [], added: 0, removed: 0 };
+        } else {
+          cur = { path: "(workspace diff)", lines: [], added: 0, removed: 0 };
+        }
+      }
+      cur.lines.push(ln);
+      if (ln.startsWith("+") && !ln.startsWith("+++")) cur.added++;
+      else if (ln.startsWith("-") && !ln.startsWith("---")) cur.removed++;
+    }
+    flush();
+    if (!files.length && String(text || "").trim()) {
+      files.push({ path: "(workspace diff)", lines: String(text || "").split("\n"), added: 0, removed: 0 });
+    }
+    return files;
+  }
+
+  function renderDiffFileList(files: any[]) {
+    if (!files.length) {
+      return `<p class="muted-text">Working tree clean (or not a git repository).</p>`;
+    }
+    return `<div class="diff-file-list">${files
+      .map(
+        (f, i) => `
+          <button type="button" class="diff-file-row" data-diff-file="${i}" title="${esc(f.path)}">
+            <span class="diff-file-path">${esc(f.path)}</span>
+            <span class="diff-file-stats"><span class="diff-plus">+${f.added}</span><span class="diff-minus">-${f.removed}</span></span>
+          </button>`
+      )
+      .join("")}</div>`;
+  }
+
+  function openDiffModal(index: number) {
+    const f = state.diffFiles[index];
+    if (!f) return;
+    $("diff-modal-title").textContent = f.path || "Workspace diff";
+    $("diff-modal-sub").textContent = `+${f.added || 0} additions · -${f.removed || 0} deletions`;
+    $("diff-modal-content").innerHTML = `<div class="diff-view diff-view-modal">${renderDiffLines(
+      f.lines.join("\n"),
+      f.path
+    )}</div>`;
+    $("diff-modal").hidden = false;
+  }
+
   function renderEditBody(body: any, filePath = "") {
     // Parse &search / &replace pairs into a clean syntax-highlighted diff preview.
     const lines = String(body || "").split("\n");

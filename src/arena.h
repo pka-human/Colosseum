@@ -47,6 +47,7 @@ typedef struct {
     int root, id, last_turn;
     bool interactive;
     char *path;
+    char *db_path; // NULL for :memory:
     char error[256];
 } Session;
 bool session_open(Session *s, const char *root, const char *database);
@@ -55,6 +56,9 @@ void session_close(Session *s);
 bool session_new(Session *s);
 bool session_resume(Session *s, int id);
 bool session_delete(Session *s, int id);
+// Wipe all sessions and restore a fresh empty session. When purge_all_workspaces is true,
+// also deletes every other workspace SQLite session file in the Colosseum state directory.
+bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t err_size);
 bool session_rename(Session *s, const char *title);
 bool session_rename_id(Session *s, int sid, const char *title);
 bool session_has_custom_title(Session *s, int sid);

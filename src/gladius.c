@@ -175,13 +175,18 @@ char *gladius_find_binary(const ColoConfig *cfg) {
 }
 
 bool gladius_is_available(const ColoConfig *cfg) {
+    // Show Gladius affordances only when the user can actually use one:
+    // either the local `gladius` binary exists, or an explicit remote Gladius
+    // server URL is configured. A stale local provider whose binary was removed
+    // must not keep the preset visible.
     if (cfg) {
-        if (config_is_gladius(cfg)) {
+        if (config_is_gladius(cfg) && cfg->base_url && *cfg->base_url) {
             return true;
         }
         for (guint i = 0; cfg->providers && i < cfg->providers->len; i++) {
             ProviderConfig *p = cfg->providers->pdata[i];
-            if (p->kind && g_ascii_strcasecmp(p->kind, "gladius") == 0) {
+            if (p->kind && g_ascii_strcasecmp(p->kind, "gladius") == 0 && p->base_url &&
+                *p->base_url) {
                 return true;
             }
         }
@@ -780,6 +785,20 @@ char *gladius_pack_initial_prompt(GPtrArray *messages) {
     return g_string_free(out, false);
 }
 
+static bool gladius_message_looks_context_overflow(const char *msg) {
+    if (!msg || !*msg) {
+        return false;
+    }
+    g_autofree char *low = g_ascii_strdown(msg, -1);
+    if (!strstr(low, "context") && !strstr(low, "prompt") && !strstr(low, "input") &&
+        !strstr(low, "token")) {
+        return false;
+    }
+    return strstr(low, "too long") || strstr(low, "too large") || strstr(low, "exceed") ||
+           strstr(low, "overflow") || strstr(low, "maximum") || strstr(low, "limit") ||
+           strstr(low, "window");
+}
+
 LlmErrorKind gladius_classify_error_code(const char *code, long http_status, bool server_retryable,
                                          bool *retryable_out) {
     LlmErrorKind kind = LLM_ERR_UNKNOWN;
@@ -1058,6 +1077,14 @@ static void handle_gladius_sse_event(GladiusSseState *st, const char *event, con
         st->resp->gladius_error_code = g_strdup(code);
         bool retryable = false;
         st->resp->error_kind = gladius_classify_error_code(code, hstat, srv_retry, &retryable);
+        // Some Arena generation failures arrive as generic upstream/invalid_request errors whose
+        // message still clearly says the context window was exceeded. Treat those as overflow so
+        // the harness can immediately create a fresh chat mechanically (no exact window is exposed).
+        if (st->resp->error_kind != LLM_ERR_CONTEXT_OVERFLOW &&
+            gladius_message_looks_context_overflow(msg)) {
+            st->resp->error_kind = LLM_ERR_CONTEXT_OVERFLOW;
+            retryable = false;
+        }
         // Never replay once Arena already accepted the turn (`got_session`).
         st->resp->retryable = retryable && !st->got_session;
         if (ra >= 0) {
@@ -1513,6 +1540,11 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                 bool retryable = false;
                 resp->error_kind =
                     gladius_classify_error_code(ecode, http_status, srv_retry, &retryable);
+                if (resp->error_kind != LLM_ERR_CONTEXT_OVERFLOW &&
+                    gladius_message_looks_context_overflow(emsg)) {
+                    resp->error_kind = LLM_ERR_CONTEXT_OVERFLOW;
+                    retryable = false;
+                }
                 resp->retryable = retryable && !st.got_session;
                 if (ra_ms >= 0) {
                     resp->retry_after_ms = ra_ms;
@@ -1524,6 +1556,11 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                 g_autofree char *emsg2 = llm_extract_error_message(st.raw_body->str);
                 resp->error_kind =
                     llm_classify_error(http_status, emsg2, st.raw_body->str, NULL, &retryable);
+                if (resp->error_kind != LLM_ERR_CONTEXT_OVERFLOW &&
+                    gladius_message_looks_context_overflow(emsg2)) {
+                    resp->error_kind = LLM_ERR_CONTEXT_OVERFLOW;
+                    retryable = false;
+                }
                 resp->retryable = retryable && !st.got_session;
                 resp->error = g_strdup_printf("Gladius HTTP %ld: %s", http_status, emsg2);
             }

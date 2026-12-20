@@ -61,6 +61,59 @@ bool session_resume(Session *s, int id) {
     s->last_turn = 0;
     return true;
 }
+static char *session_state_root(void) {
+    const char *xdg_state = g_getenv("XDG_STATE_HOME");
+    const char *state_base = (xdg_state && *xdg_state) ? xdg_state : g_get_user_state_dir();
+    return g_build_filename(state_base, "colosseum", NULL);
+}
+
+static void migrate_legacy_sqlite_files(const char *state_dir, const char *sessions_dir) {
+    GDir *d = g_dir_open(state_dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    const char *name = NULL;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (g_str_has_suffix(name, ".sqlite3") || g_str_has_suffix(name, ".sqlite3-wal") ||
+            g_str_has_suffix(name, ".sqlite3-shm")) {
+            g_ptr_array_add(names, g_strdup(name));
+        }
+    }
+    g_dir_close(d);
+    for (guint i = 0; i < names->len; i++) {
+        const char *n = names->pdata[i];
+        g_autofree char *from = g_build_filename(state_dir, n, NULL);
+        g_autofree char *to = g_build_filename(sessions_dir, n, NULL);
+        if (!g_file_test(to, G_FILE_TEST_EXISTS)) {
+            g_rename(from, to);
+        } else {
+            g_remove(from);
+        }
+    }
+    g_ptr_array_unref(names);
+}
+
+static void purge_sqlite_files_in(const char *dir) {
+    if (!dir || !*dir) {
+        return;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *name = NULL;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(name, ".sqlite3") && !g_str_has_suffix(name, ".sqlite3-wal") &&
+            !g_str_has_suffix(name, ".sqlite3-shm")) {
+            continue;
+        }
+        g_autofree char *path = g_build_filename(dir, name, NULL);
+        g_remove(path);
+    }
+    g_dir_close(d);
+}
+
 static char *canonical_root(const char *root) {
 #ifdef _WIN32
     char *abs = _fullpath(NULL, root, 0);
@@ -91,19 +144,39 @@ bool session_open(Session *s, const char *root, const char *database) {
     }
     g_autofree char *file = NULL;
     if (!database) {
-        const char *xdg_state = g_getenv("XDG_STATE_HOME");
-        const char *state_base =
-            (xdg_state && *xdg_state) ? xdg_state : g_get_user_state_dir();
-        g_autofree char *dir = g_build_filename(state_base, "colosseum", NULL);
+        g_autofree char *dir = session_state_root();
         if (g_mkdir_with_parents(dir, 0700) < 0) {
             return fail(s, g_strerror(errno));
         }
+        // Keep session databases in their own subdirectory so the config directory
+        // (skills/packs/themes/mcp.json) is not cluttered with one file per workspace.
+        g_autofree char *db_dir = g_build_filename(dir, "sessions", NULL);
+        if (g_mkdir_with_parents(db_dir, 0700) < 0) {
+            return fail(s, g_strerror(errno));
+        }
+        migrate_legacy_sqlite_files(dir, db_dir);
         g_autofree char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, s->path, -1);
-        file = g_strdup_printf("%s/%s.sqlite3", dir, hash);
+        file = g_build_filename(db_dir, hash, NULL);
+        if (!g_str_has_suffix(file, ".sqlite3")) {
+            char *with_ext = g_strconcat(file, ".sqlite3", NULL);
+            g_free(file);
+            file = with_ext;
+        }
+        // Migrate the legacy flat state-dir database on first open.
+        g_autofree char *legacy = g_strdup_printf("%s/%s.sqlite3", dir, hash);
+        if (!g_file_test(file, G_FILE_TEST_EXISTS) && g_file_test(legacy, G_FILE_TEST_EXISTS)) {
+            if (g_rename(legacy, file) != 0 && g_file_test(legacy, G_FILE_TEST_EXISTS)) {
+                g_free(file);
+                file = g_strdup(legacy);
+            }
+        }
         database = file;
     }
     if (sqlite3_open(database, &s->db) != SQLITE_OK) {
         return fail(s, sqlite3_errmsg(s->db));
+    }
+    if (!g_str_equal(database, ":memory:")) {
+        s->db_path = g_strdup(database);
     }
     sqlite3_busy_timeout(s->db, 2500);
     if (!sql(
@@ -156,6 +229,8 @@ void session_close(Session *s) {
         workspace_close_root(s->root);
     }
     free(s->path);
+    g_free(s->db_path);
+    s->db_path = NULL;
     g_mutex_clear(&s->lock);
 }
 
@@ -256,6 +331,7 @@ bool session_switch_root(Session *s, const char *new_root, char *err, size_t err
         workspace_close_root(s->root);
     }
     free(s->path);
+    g_free(s->db_path);
 
     s->db = next.db;
     s->root = next.root;
@@ -263,6 +339,8 @@ bool session_switch_root(Session *s, const char *new_root, char *err, size_t err
     s->last_turn = next.last_turn;
     s->interactive = was_interactive;
     s->path = next.path;
+    s->db_path = next.db_path;
+    next.db_path = NULL;
     s->error[0] = '\0';
     g_mutex_clear(&next.lock);
     g_mutex_unlock(&s->lock);
@@ -348,6 +426,73 @@ bool session_delete(Session *s, int id) {
     s->id = next;
     return true;
 }
+bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t err_size) {
+    if (!s || !s->db || !s->path) {
+        if (err && err_size) {
+            g_strlcpy(err, "No active session database", err_size);
+        }
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    g_autofree char *path_copy = g_strdup(s->path);
+    g_autofree char *db_copy = g_strdup(s->db_path);
+    bool was_memory = (s->db_path == NULL);
+    bool was_interactive = s->interactive;
+
+    if (s->db) {
+        sqlite3_close(s->db);
+        s->db = NULL;
+    }
+    if (s->root >= 0) {
+        workspace_close_root(s->root);
+        s->root = -1;
+    }
+    free(s->path);
+    s->path = NULL;
+    g_free(s->db_path);
+    s->db_path = NULL;
+
+    if (purge_all_workspaces) {
+        g_autofree char *state_root = session_state_root();
+        purge_sqlite_files_in(state_root);
+        g_autofree char *sessions_dir = g_build_filename(state_root, "sessions", NULL);
+        purge_sqlite_files_in(sessions_dir);
+    } else if (db_copy) {
+        g_remove(db_copy);
+        g_autofree char *wal = g_strconcat(db_copy, "-wal", NULL);
+        g_autofree char *shm = g_strconcat(db_copy, "-shm", NULL);
+        g_remove(wal);
+        g_remove(shm);
+    }
+
+    Session next;
+    if (!session_open(&next, path_copy, was_memory ? ":memory:" : NULL)) {
+        if (err && err_size) {
+            g_strlcpy(err, next.error[0] ? next.error : "Failed to recreate session database",
+                      err_size);
+        }
+        session_close(&next);
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
+    s->db = next.db;
+    s->root = next.root;
+    s->id = next.id;
+    s->last_turn = next.last_turn;
+    s->path = next.path;
+    s->db_path = next.db_path;
+    s->interactive = was_interactive;
+    s->error[0] = '\0';
+    next.db = NULL;
+    next.root = -1;
+    next.path = NULL;
+    next.db_path = NULL;
+    session_close(&next);
+    g_mutex_unlock(&s->lock);
+    (void)g_chdir(s->path);
+    return true;
+}
+
 static bool record_time(Session *s, int turn, gint64 started, gint64 elapsed) {
     // A reply closes the cycle. Start the next one at the user message (or first local turn).
     sqlite3_stmt *q = prepare(

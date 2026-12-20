@@ -23,12 +23,13 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | --- | --- |
 | `/undo` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. |
 | `/redo` | Re-apply workspace files backed up by the latest `/undo`. |
-| `/compact` | Compact the conversation into a fresh KV-cache epoch via warm `§compact` → `&handover`. |
+| `/compact [new\|fast]` | Compact into a fresh KV-cache epoch. `new` forces a separate stateless handover; `fast` skips all model calls and builds the new epoch programmatically (recommended for Gladius overflow recovery). |
 | `/thinking`, `/thoughts [on\|hidden\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/hidden` in the top bar), or toggle protocol `&thoughts`. |
 | `/copy` | Copy the latest assistant reply to the desktop clipboard (Wayland/X11 native service with OSC 52 fallback). |
 | `/export [path]` | Export the current session transcript to Markdown (default: `.colosseum/sketchpad/session-NNN.md`). |
 | `/rename <title>` | Set a custom title for the current session (overrides auto-titling). |
 | `/status` | Display active provider, model, effort, thoughts state, epoch, token counts, and KV-cache hit rate. |
+| `/stats` | Open the compact Stats table (model/runtime, context & auto-compact threshold, token totals, cache hit rate, Gladius session details). |
 | `/read <path>[:from-to]` | Inspect a file or directory directly from the composer. |
 | `/plan` | Open the agent's detailed execution plan overlay (`T` switches to `/todo`). |
 | `/todo` | Open the current task checklist overlay (`P` switches to `/plan`). |
@@ -42,6 +43,7 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/sessions` | Browse, resume (`Enter`), or delete (`D`/`Del`) persistent SQLite sessions for the current workspace. |
 | `/resume <n>` | Open session `#n` directly. |
 | `/new`, `/clear` | Start an empty session. |
+| `/reset confirm` | Full reset: wipe every workspace session and delete all Colosseum SQLite session files. Requires the literal `confirm` argument. |
 | `/theme` | Live-preview (keyboard `↑`/`↓` or mouse hover) and save one of 8 bundled themes: Aura, Catppuccin, Dracula, Nord, Gruvbox, Tokyo Night, GitHub Light, Solarized. |
 | `/motion` | Toggle UI animations (also controllable via `--no-motion` or `COLOSSEUM_REDUCED_MOTION=1`). |
 | `/help` | Show keybindings and shortcuts overlay. |

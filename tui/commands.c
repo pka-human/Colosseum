@@ -33,6 +33,7 @@ const Command commands[] = {
     {"/export", "Export session transcript to Markdown", false},
     {"/rename", "Rename the current session", true},
     {"/status", "Show provider, model, tokens & cache hit rate", false},
+    {"/stats", "Open the compact stats table (context, cache, tokens)", false},
     {"/thoughts", "Show or hide model thinking & thoughts", false},
     {"/thinking", "Show or hide model thinking & thoughts", false},
     {"/read", "Read a file or directory", true},
@@ -45,6 +46,7 @@ const Command commands[] = {
     {"/resume", "Open a session by number", true},
     {"/new", "Start an empty session", false},
     {"/clear", "Start an empty session (alias for /new)", false},
+    {"/reset", "Wipe all sessions & SQLite files (/reset confirm)", false},
     {"/motion", "Toggle UI animations", false},
     {"/update", "Check for updates, download & restart", false},
     {"/help", "Open interactive help, keys & commands modal", false},
@@ -1915,6 +1917,8 @@ static void open_page(UI *u, Page page) {
     g_clear_pointer(&u->sessions, g_ptr_array_unref);
     if (u->page == DIFF) {
         diff_close(&u->diff);
+        g_clear_pointer(&u->diff_files, g_ptr_array_unref);
+        g_clear_pointer(&u->diff_file, g_free);
     }
     u->page = page;
     u->modal_opened = page != CHAT ? g_get_monotonic_time() : 0;
@@ -2835,10 +2839,15 @@ void submit(UI *u) {
                 notice(u, "Wait for the current turn to finish before compacting.");
             } else if (!u->agent->epoch_started && (!u->events || !u->events->len)) {
                 notice(u, "Nothing to compact yet. Send a message first.");
-            } else if (arg && *arg && !g_str_equal(arg, "new")) {
-                notice(u, "Usage: /compact [new]");
+            } else if (arg && *arg && !g_str_equal(arg, "new") && !g_str_equal(arg, "fast") &&
+                       !g_str_equal(arg, "mechanical")) {
+                notice(u, "Usage: /compact [new | fast]");
             } else {
-                const char *mode = (arg && g_str_equal(arg, "new")) ? "separate" : "manual";
+                const char *mode = (arg && g_str_equal(arg, "new")) ? "separate"
+                                   : (arg && (g_str_equal(arg, "fast") ||
+                                              g_str_equal(arg, "mechanical")))
+                                       ? "mechanical"
+                                       : "manual";
                 open_page(u, CHAT);
                 start_agent_turn(u, WORK_COMPACT, mode, NULL);
             }
@@ -2876,6 +2885,8 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/status")) {
             show_status_notice(u);
+        } else if (!strcmp(copy, "/stats")) {
+            open_page(u, STATS);
         } else if (!strcmp(copy, "/ua") || !strcmp(copy, "/user-agent")) {
             ProviderConfig *ap = config_active_provider(u->config);
             if (!arg || !*arg) {
@@ -3356,6 +3367,29 @@ void submit(UI *u) {
             notice(u, u->motion ? "Motion enabled" : "Motion reduced");
         } else if (!strcmp(copy, "/sessions")) {
             open_page(u, SESSIONS);
+        } else if (!strcmp(copy, "/reset")) {
+            if (!arg || (g_ascii_strcasecmp(arg, "confirm") != 0 &&
+                         g_ascii_strcasecmp(arg, "yes") != 0)) {
+                notice(u, "This deletes ALL workspace sessions and every Colosseum SQLite session "
+                          "file in the state directory. Run /reset confirm to proceed.");
+            } else if (u->work) {
+                notice(u, "Stop the current turn before resetting sessions.");
+            } else {
+                char rerr[256] = {0};
+                if (!session_full_reset(u->session, true, rerr, sizeof rerr)) {
+                    notice(u, rerr[0] ? rerr : "Session reset failed.");
+                } else {
+                    agent_reset(u->agent);
+                    agent_queue_clear(u->agent);
+                    g_hash_table_remove_all(u->expanded_cmds);
+                    image_cache_clear(u);
+                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                    g_clear_pointer(&u->redo_prompt, g_free);
+                    open_page(u, CHAT);
+                    refresh(u);
+                    notice(u, "All sessions reset. SQLite session files were removed.");
+                }
+            }
         } else if (!strcmp(copy, "/new") || !strcmp(copy, "/clear")) {
             if (u->work) {
                 notice(u, "Stop the current turn before starting a new session.");
@@ -3569,6 +3603,8 @@ static void pick(UI *u, int index) {
         } else {
             n = (prof && prof->packs) ? (int)prof->packs->len : 0;
         }
+    } else if (u->page == DIFF && !u->diff_file) {
+        n = u->diff_files ? (int)u->diff_files->len : 0;
     }
     u->picked = CLAMP(index, 0, MAX(0, n - 1));
     if (u->page == THEMES) {
@@ -4171,6 +4207,15 @@ static void activate_picker_item(UI *u) {
         u->scroll = 0;
         g_clear_pointer(&u->rows, g_ptr_array_unref);
         u->dirty = true;
+    } else if (u->page == DIFF && u->diff_files && u->picked < (int)u->diff_files->len) {
+        const DiffFileInfo *df = u->diff_files->pdata[u->picked];
+        if (df && df->path) {
+            g_free(u->diff_file);
+            u->diff_file = g_strdup(df->path);
+            u->scroll = 0;
+            g_clear_pointer(&u->rows, g_ptr_array_unref);
+            u->dirty = true;
+        }
     } else if (u->page == SESSIONS && u->sessions && u->sessions->len) {
         SessionInfo *s = u->sessions->pdata[u->picked];
         bool switching = s->id != u->session->id;
@@ -4199,6 +4244,14 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if (e.modifiers & OT_INPUT_MOD_CTRL) {
+        return;
+    }
+    if (u->page == DIFF && u->diff_file &&
+        (code == OT_INPUT_KEY_ESCAPE || code == OT_INPUT_KEY_BACKSPACE || code == 8)) {
+        g_clear_pointer(&u->diff_file, g_free);
+        g_clear_pointer(&u->rows, g_ptr_array_unref);
+        u->scroll = 0;
+        u->dirty = true;
         return;
     }
     uint32_t lkey = ctrl_latin_key(code);
@@ -4596,6 +4649,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 u->anchor_cmd = 0;
             } else if (u->page == THEMES || u->page == SESSIONS || u->page == MODELS ||
                        u->page == EFFORT || u->page == PROVIDERS || u->page == PACKS ||
+                       (u->page == DIFF && !u->diff_file) ||
                        (u->page == SUBAGENTS && u->subagent_detail_idx < 0)) {
                 pick(u, u->picked + delta);
             } else {

@@ -19,6 +19,7 @@ verify_token
 The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
+- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&say`, `&final`, `&ask`, `&report`, and `&handover`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`.
 - **No silent thinking bloat:** Provider `reasoning_content` streams natively into the UI (hidden by default; toggleable via `/thinking`), while protocol `&thoughts` is off by default (`--with-thoughts` enables it).
 
 ---
@@ -29,11 +30,11 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 
 | Command | Summary |
 | --- | --- |
-| `&status <≤8 words>` | Live progress label shown in the chat timeline. |
+| `&status <≤8 words>` | Live progress label shown in the chat timeline. At most one per message. |
 | `&plan` | Concise working plan (English), sent at kickoff of non-trivial work and when scope changes. |
 | `&todo` | Checklist rendered in the sidebar (`[ ]`, `[~]`, `[x]` — updated as each milestone completes). |
 | `&say` | User-facing message (Markdown). |
-| `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. |
+| `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. At most one per message, and it must be the last block before `&end`. |
 | `&thoughts` | Optional protocol-level reasoning block (disabled by default). |
 | `&end` | Mandatory closing delimiter for every turn. |
 
@@ -72,6 +73,8 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: full non-persona pack manifest; validate, install, and refresh the live prompt. |
 | `&pack_enable <name> [off]` | Enable/disable an installed custom pack live in the current profile (personas and built-ins rejected). |
 | `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: full persona manifest (`persona = true`); validate and save only — never activates live. |
+| `&mcp_save <name> [scope=global\|workspace] [enable=true\|false]` | Body: JSON for one MCP server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON; validate, install, reload, optionally enable live. |
+| `&mcp_enable <name> [off]` | Enable or disable an installed MCP server live. |
 | `&handover` | Emit a structured handover during compaction (`§compact`). |
 
 ### Subagents & Critique (`subagents`)

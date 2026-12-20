@@ -125,6 +125,9 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out);
 
 // Automatic context window detection & caching (provider /models + family heuristics + overflow learning).
+// Rough provider-agnostic token estimate for prompt budgeting. ASCII bytes are ~4 per token;
+// non-ASCII code points are counted conservatively as one token each. Never treat this as exact.
+int llm_estimate_tokens(const char *text);
 int llm_infer_context_window(const char *model_id);
 int llm_lookup_model_context(const char *base_url, const char *model_id);
 void llm_remember_model_context(const char *base_url, const char *model_id, int context_window);

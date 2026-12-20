@@ -76,9 +76,11 @@ cmake --build build-server --parallel
 | `POST /api/packs/reload` | Reload `.ini` packs from global and workspace directories. |
 | `GET /api/prompt` | Return the live composed system prompt, character count, and estimated tokens. |
 | `GET /api/sessions` · `POST /api/sessions` | List or create workspace sessions (`GET/PATCH/DELETE /api/sessions/:id`). |
+| `POST /api/sessions/reset` | Full reset: wipe all workspace sessions and remove Colosseum SQLite session files (`{"purge_files": true}`). |
+| `POST /api/btw` | Streaming (`text/event-stream`) read-only side-channel Q&A. Body: `{"question": "...", "history": [...]}`. Uses the active model with session context, no tools and no protocol; never touches the main turn. Emits `btw_start`, `btw_delta`, `btw_done`, `btw_error`. |
 | `POST /api/sessions/:id/message` | Send a prompt (async via SSE, or `?wait=true` for synchronous JSON; queues mid-turn if busy). |
 | `POST /api/sessions/:id/ask` | Answer a pending `&ask` question and resume the agent loop. |
-| `POST /api/sessions/:id/cancel` · `compact` · `undo` | Abort active run, compact context, or undo last turn & restore files. |
+| `POST /api/sessions/:id/cancel` · `compact` · `undo` | Abort active run, compact context (`{"mode":"manual"\|"new"\|"fast"}`), or undo last turn & restore files. |
 | `GET /api/sessions/:id/export` · `diff` | Export Markdown transcript or read workspace `git diff`. |
 | `GET /api/events` · `/api/sessions/:id/events` | Server-Sent Events stream (`status`, `say`, `reasoning`, `plan`, `todo`, `subagents`, `tool_start`, `tool_result`, `step_done`, `external_tool_call`, `done`). |
 | `GET /api/subagents` · `POST /api/subagents/:name/stop` | Snapshot live + historical session subagents (state, role, model, turns, tokens, trace, report) or stop a running subagent. |

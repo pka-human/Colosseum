@@ -397,12 +397,33 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
         }
     }
-    int order = 0, questions = 0;
+    // Singleton user-facing/meta blocks: emitting the same one twice in a single message is a
+    // protocol violation (e.g. a model spamming &status repeatedly). Reject the whole batch and
+    // let the agent loop report a parse error; repeated violations stop the turn.
+    int order = 0;
+    GHashTable *seen_singleton = g_hash_table_new(g_str_hash, g_str_equal);
     for (guint i = 0; i < b->blocks->len; i++) {
         Block *block = b->blocks->pdata[i];
         const char *err = validate(profile, block, &order);
-        if (g_str_equal(block->name, "ask") && ++questions > 4) {
-            err = "at most four questions per turn";
+        bool singleton = g_str_equal(block->name, "thoughts") ||
+                         g_str_equal(block->name, "status") ||
+                         g_str_equal(block->name, "plan") || g_str_equal(block->name, "todo") ||
+                         g_str_equal(block->name, "say") || g_str_equal(block->name, "final") ||
+                         g_str_equal(block->name, "ask") || g_str_equal(block->name, "report") ||
+                         g_str_equal(block->name, "handover");
+        if (!err && singleton && g_hash_table_contains(seen_singleton, block->name)) {
+            g_autofree char *dup = NULL;
+            if (g_str_equal(block->name, "status")) {
+                dup = g_strdup("duplicate &status: use at most one status block per message");
+            } else if (g_str_equal(block->name, "ask")) {
+                dup = g_strdup("duplicate &ask: at most one question per message");
+            } else {
+                dup = g_strdup_printf("duplicate &%s: at most one per message", block->name);
+            }
+            err = dup;
+        }
+        if (singleton) {
+            g_hash_table_add(seen_singleton, (gpointer)block->name);
         }
         if (err) {
             diagnostic(b, "parse", block->line, err);
@@ -410,6 +431,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             break;
         }
     }
+    g_hash_table_unref(seen_singleton);
     return b;
 }
 

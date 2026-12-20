@@ -213,6 +213,13 @@
 
   // ---------- Inspector ----------
 
+  function fmtCompact(n: any): string {
+    const v = Number(n) || 0;
+    if (Math.abs(v) >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 0 : 1)}M`;
+    if (Math.abs(v) >= 1_000) return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1)}k`;
+    return String(v);
+  }
+
   function renderInspector() {
     const sess = state.activeSession;
     // Todo
@@ -277,14 +284,14 @@
     $("topbar-cache-sep").hidden = !cachePct;
     $("insp-stats").innerHTML = `
       <div class="stat-grid">
-        <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div></div>
-        <div class="stat-tile"><div class="stat-label">Epoch / Steps</div><div class="stat-val">${st.epoch || 1} / ${st.steps || 0}</div></div>
-        <div class="stat-tile"><div class="stat-label">Context ${ctxPct}% (${ctxAuto ? "auto" : "manual"})</div><div class="stat-val">${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()}</div></div>
-        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (~${ctxTrigger.toLocaleString()}) · ${st.compactions || 0}×</div></div>
-        <div class="stat-tile"><div class="stat-label">Prompt Tokens</div><div class="stat-val">${(st.total_prompt_tokens || 0).toLocaleString()}</div></div>
-        <div class="stat-tile"><div class="stat-label">Cached Tokens</div><div class="stat-val">${(st.total_cached_tokens || 0).toLocaleString()}</div></div>
-        <div class="stat-tile"><div class="stat-label">Output Tokens</div><div class="stat-val">${(st.total_completion_tokens || 0).toLocaleString()}</div></div>
-        <div class="stat-tile"><div class="stat-label">Reasoning Tok</div><div class="stat-val">${(st.total_reasoning_tokens || 0).toLocaleString()}</div></div>
+        <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div><div class="stat-sub">${fmtCompact(st.total_cached_tokens)} cached / ${fmtCompact(st.total_prompt_tokens)}</div></div>
+        <div class="stat-tile"><div class="stat-label">Epoch / Steps</div><div class="stat-val">${st.epoch || 1} / ${st.steps || 0}</div><div class="stat-sub">${st.compactions || 0} compactions</div></div>
+        <div class="stat-tile"><div class="stat-label">Context ${ctxPct}% · ${ctxAuto ? "auto" : "manual"}</div><div class="stat-val">${fmtCompact(lastPrompt)} / ${fmtCompact(effCtx)}</div><div class="stat-sub">${ctxPct}% used</div></div>
+        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">${st.compactions || 0}×</div><div class="stat-sub">85% · ~${fmtCompact(ctxTrigger)}</div></div>
+        <div class="stat-tile"><div class="stat-label">Prompt Tokens</div><div class="stat-val">${fmtCompact(st.total_prompt_tokens)}</div><div class="stat-sub">${(st.total_prompt_tokens || 0).toLocaleString()} exact</div></div>
+        <div class="stat-tile"><div class="stat-label">Cached Tokens</div><div class="stat-val">${fmtCompact(st.total_cached_tokens)}</div><div class="stat-sub">${st.cache_hit_pct || 0}% hit rate</div></div>
+        <div class="stat-tile"><div class="stat-label">Output Tokens</div><div class="stat-val">${fmtCompact(st.total_completion_tokens)}</div><div class="stat-sub">${(st.total_completion_tokens || 0).toLocaleString()} exact</div></div>
+        <div class="stat-tile"><div class="stat-label">Reasoning Tokens</div><div class="stat-val">${fmtCompact(st.total_reasoning_tokens)}</div><div class="stat-sub">${(st.total_reasoning_tokens || 0).toLocaleString()} exact</div></div>
       </div>`;
   }
 
@@ -294,10 +301,12 @@
       const res = await api(`/api/sessions/${state.activeSession.id}/diff`);
       const el = $("diff-content");
       if (!res.diff && !res.status) {
+        state.diffFiles = [];
         el.innerHTML = `<p class="muted-text">Working tree clean (or not a git repository).</p>`;
         return;
       }
-      el.innerHTML = `<div class="diff-view">${renderDiffLines(res.diff || res.status || "")}</div>`;
+      state.diffFiles = parseUnifiedDiff(res.diff || res.status || "");
+      el.innerHTML = renderDiffFileList(state.diffFiles);
     } catch (e: any) {
       $("diff-content").innerHTML = `<p class="muted-text">${esc(e.message)}</p>`;
     }

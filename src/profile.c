@@ -25,7 +25,7 @@ static const BuiltinPackDef builtin_packs[] = {
      PACK_SUBAGENTS},
     {"skills",
      "Reusable skills, self-authoring commands, log digestion & compaction handover (&skill, "
-     "&skill_save, &pack_save, &persona_save, &digest, &handover)",
+     "&skill_save, &pack_save, &persona_save, &mcp_save, &mcp_enable, &digest, &handover)",
      PACK_SKILLS},
     {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
      PACK_MCP},
@@ -46,8 +46,8 @@ static const BuiltinCmd builtins[] = {
     {"thoughts", "&thoughts", "Brief private reasoning (English, max 100 words).",
      CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true},
     {"status", "&status <at most 8 words>",
-     "Live progress indicator shown to the user. Skip in final report.", CMD_GROUP_STATUS,
-     PACK_CORE, "core", true, false},
+     "Live progress indicator shown to the user (at most one per message; skip in final report).",
+     CMD_GROUP_STATUS, PACK_CORE, "core", true, false},
     {"plan", "&plan",
      "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial "
      "tasks and update when scope changes.",
@@ -152,6 +152,14 @@ static const BuiltinCmd builtins[] = {
      "Body: complete persona manifest (.ini or .lua with persona=true). Validates and saves ONLY; "
      "personas are never activated live by the agent. Load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+    {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
+     "Body: JSON for one MCP server (stdio command/args/env or http url/headers), or a standard "
+     "mcpServers JSON object. Validates, installs, reloads, and optionally enables it live. Load "
+     "colosseum-authoring first.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+    {"mcp_enable", "&mcp_enable <name> [off]",
+     "Enable (or disable with off) an installed MCP server live in the current workspace.",
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"handover", "&handover", "Compact handover summary when requested by §compact.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", false, true},
     {"mcp",
@@ -161,8 +169,8 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
-     "selecting multiple options. User may pick option(s) or reply with free text. Must be the "
-     "last command before &end.",
+     "selecting multiple options. User may pick option(s) or reply with free text. At most one "
+     "&ask per message; it must be the last command before &end.",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true},
     {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
      "Body: self-contained English brief. Spawns async subagent and returns immediately (collect "

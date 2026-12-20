@@ -28,6 +28,94 @@ static void stop_job(DiffJob *d) {
     g_spawn_close_pid(d->pid);
     d->pid = (GPid)0;
 }
+void diff_file_info_free(gpointer data) {
+    DiffFileInfo *f = data;
+    if (!f) {
+        return;
+    }
+    g_free(f->path);
+    g_free(f->patch);
+    g_free(f);
+}
+
+static void diff_flush_file(GPtrArray *out, GString **patch, char **path, int *added,
+                            int *removed) {
+    if (!*patch || (*patch)->len == 0) {
+        return;
+    }
+    DiffFileInfo *f = g_new0(DiffFileInfo, 1);
+    f->path = g_strdup((*path && **path) ? *path : "(workspace diff)");
+    f->patch = g_string_free(*patch, false);
+    f->added = *added;
+    f->removed = *removed;
+    g_ptr_array_add(out, f);
+    *patch = NULL;
+    g_clear_pointer(path, g_free);
+    *added = 0;
+    *removed = 0;
+}
+
+GPtrArray *diff_parse_files(const char *text) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(diff_file_info_free);
+    if (!text || !*text) {
+        return out;
+    }
+    GString *patch = g_string_new(NULL);
+    char *path = NULL;
+    int added = 0, removed = 0;
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    for (char **lp = lines; lp && *lp; lp++) {
+        const char *line = *lp;
+        size_t llen = strlen(line);
+        g_autofree char *line_clean = NULL;
+        if (llen > 0 && line[llen - 1] == '\r') {
+            line_clean = g_strndup(line, llen - 1);
+            line = line_clean;
+        }
+        const char *dm = NULL;
+        if (g_str_has_prefix(line, "diff --git a/") && (dm = strstr(line, " b/"))) {
+            diff_flush_file(out, &patch, &path, &added, &removed);
+            patch = g_string_new(NULL);
+            g_free(path);
+            path = g_strdup(dm + 3);
+        } else if (g_str_has_prefix(line, "+++ ") && !path) {
+            const char *p = line + 4;
+            if (g_str_has_prefix(p, "b/")) {
+                p += 2;
+            }
+            path = g_strdup(p);
+        }
+        if (!patch) {
+            patch = g_string_new(NULL);
+        }
+        g_string_append_printf(patch, "%s\n", line);
+        if (line[0] == '+' && !g_str_has_prefix(line, "+++")) {
+            added++;
+        } else if (line[0] == '-' && !g_str_has_prefix(line, "---")) {
+            removed++;
+        }
+    }
+    diff_flush_file(out, &patch, &path, &added, &removed);
+    if (patch) {
+        g_string_free(patch, true);
+    }
+    g_free(path);
+    if (out->len == 0) {
+        DiffFileInfo *f = g_new0(DiffFileInfo, 1);
+        f->path = g_strdup("(workspace diff)");
+        f->patch = g_strdup(text);
+        for (const char *p = text; *p; p++) {
+            if (*p == '\n' && p[1] == '+' && p[2] != '+') {
+                f->added++;
+            } else if (*p == '\n' && p[1] == '-' && p[2] != '-') {
+                f->removed++;
+            }
+        }
+        g_ptr_array_add(out, f);
+    }
+    return out;
+}
+
 void diff_close(DiffJob *d) {
     stop_job(d);
     if (d->bytes) {

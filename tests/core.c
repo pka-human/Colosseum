@@ -76,6 +76,9 @@ static void grammar(void) {
                              "&plan initial\n&write file\ntext",
                              "&todo\n[~] a\n[~] b",
                              "&status one\ntwo",
+                             "&status one\n&status two",
+                             "&ask First?\nA | a\nB | b\n&ask Second?\nC | c\nD | d",
+                             "&plan one\n&plan two",
                              "&end",
                              "&read x n=12",
                              "intro\n&say hi",
@@ -293,15 +296,15 @@ static void ask_and_timing(void) {
     g_assert_cmpint(
         sqlite3_exec(s.db, "UPDATE timing SET started=started-2000000", NULL, NULL, NULL), ==,
         SQLITE_OK);
-    const char *raw = "&status Inspecting\n&status Comparing\n&say **Two choices**\n&ask "
+    const char *raw = "&status Inspecting & comparing\n&say **Two choices**\n&ask "
                       "Framework?\nFastAPI | async\nFlask | sync";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_true(accepted);
     g_autoptr(GPtrArray) chat = session_chat(&s, 1);
-    g_assert_cmpuint(chat->len, ==, 4);
-    Event *question = chat->pdata[3];
+    g_assert_cmpuint(chat->len, ==, 3);
+    Event *question = chat->pdata[2];
     g_assert_cmpint(question->cycle_us, >=, 2000000);
-    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM status_time WHERE elapsed>0"), ==, 2);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM status_time WHERE elapsed>0"), ==, 1);
     g_assert_null(question->answer);
     g_assert_true(session_new(&s));
     g_assert_false(session_answer(&s, question->id, "Wrong session"));
@@ -309,7 +312,7 @@ static void ask_and_timing(void) {
     g_assert_true(session_answer(&s, question->id, "Flask"));
     g_assert_false(session_answer(&s, question->id, "Duplicate"));
     g_autoptr(GPtrArray) saved = session_chat(&s, 1);
-    g_assert_cmpstr(((Event *)saved->pdata[3])->answer, ==, "Flask");
+    g_assert_cmpstr(((Event *)saved->pdata[2])->answer, ==, "Flask");
     s.interactive = false;
     raw = "&ask Storage?\nSQLite | local\nFiles";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
@@ -1754,13 +1757,37 @@ static gpointer mock_gladius_thread(gpointer data) {
         if (cfd == TEST_INVALID_SOCK) {
             continue;
         }
-        char buf[16384];
-        ssize_t n = test_sock_read(cfd, buf, sizeof buf - 1);
-        if (n <= 0) {
+        GString *request = g_string_new(NULL);
+        char tmp[4096];
+        size_t content_len = 0, header_end = 0;
+        for (;;) {
+            ssize_t n = test_sock_read(cfd, tmp, sizeof tmp);
+            if (n <= 0) {
+                break;
+            }
+            g_string_append_len(request, tmp, n);
+            if (!header_end) {
+                char *sep = strstr(request->str, "\r\n\r\n");
+                if (sep) {
+                    header_end = (size_t)(sep - request->str) + 4;
+                    g_autofree char *hdr = g_ascii_strdown(request->str, (gssize)header_end);
+                    char *cl = strstr(hdr, "content-length:");
+                    content_len = cl ? (size_t)strtoull(cl + 15, NULL, 10) : 0;
+                }
+            }
+            if (header_end && request->len >= header_end + content_len) {
+                break;
+            }
+            if (!header_end && request->len > 256 * 1024) {
+                break;
+            }
+        }
+        if (request->len == 0) {
+            g_string_free(request, true);
             test_sock_close(cfd);
             continue;
         }
-        buf[n] = '\0';
+        const char *buf = request->str;
         const char *eol = strstr(buf, "\r\n");
         g_autofree char *req_line = eol ? g_strndup(buf, (size_t)(eol - buf)) : g_strdup(buf);
 
@@ -1950,6 +1977,7 @@ static gpointer mock_gladius_thread(gpointer data) {
         ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
         (void)wr;
         test_sock_close(cfd);
+        g_string_free(request, true);
     }
     return NULL;
 }

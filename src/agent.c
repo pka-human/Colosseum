@@ -3,6 +3,7 @@
 #include "mcp.h"
 #include "snapshot.h"
 #include <ctype.h>
+#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -388,6 +389,8 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_command_enabled(p, "pack_save", false);
     profile_set_command_enabled(p, "pack_enable", false);
     profile_set_command_enabled(p, "persona_save", false);
+    profile_set_command_enabled(p, "mcp_save", false);
+    profile_set_command_enabled(p, "mcp_enable", false);
     if (profile_has_pack_enabled(p, PACK_FS)) {
         profile_set_command_enabled(p, "patch", true);
     }
@@ -1700,7 +1703,8 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
     if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
         g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
         g_str_equal(cmd, "skill_delete") || g_str_equal(cmd, "pack_save") ||
-        g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "persona_save")) {
+        g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "persona_save") ||
+        g_str_equal(cmd, "mcp_save") || g_str_equal(cmd, "mcp_enable")) {
         return CMD_EFF_MUTATE;
     }
     if (g_str_equal(cmd, "bash")) {
@@ -3553,6 +3557,151 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
         a->profile->active_mode ? a->profile->active_mode : "", installed_name);
 }
 
+static char *do_selfmod_mcp_save(Agent *a, const char *arg, const char *body,
+                                 const char **kind) {
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+        return selfmod_err(kind,
+                           "mcp_save: missing or invalid server name (start alphanumeric; use "
+                           "[a-zA-Z0-9_-], max 48 chars)");
+    }
+    const char *name = toks->pdata[0];
+    bool ws = false;
+    bool has_enable = false;
+    bool enable_val = true;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "scope=")) {
+            const char *v = t + strlen("scope=");
+            if (g_ascii_strcasecmp(v, "global") == 0) {
+                ws = false;
+            } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
+                ws = true;
+            } else {
+                return selfmod_err(kind, "mcp_save: scope must be global or workspace");
+            }
+        } else if (g_str_has_prefix(t, "enable=")) {
+            if (!selfmod_parse_bool(t + strlen("enable="), &enable_val)) {
+                return selfmod_err(kind, "mcp_save: enable must be true/false or on/off");
+            }
+            has_enable = true;
+        } else {
+            return selfmod_err(kind,
+                               "mcp_save: unknown option (use scope=global|workspace and "
+                               "enable=true|false)");
+        }
+    }
+    g_autofree char *trimmed = g_strstrip(g_strdup(body ? body : ""));
+    if (!*trimmed) {
+        return selfmod_err(kind,
+                           "mcp_save: body is empty; provide a JSON object for the MCP server "
+                           "(command/args/env or url/headers) or standard mcpServers JSON");
+    }
+    const char *ws_root = ws ? selfmod_workspace_root(a) : NULL;
+    if (ws && !ws_root) {
+        return selfmod_err(kind, "mcp_save: workspace root is unavailable");
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(GError) gerr = NULL;
+    if (!json_parser_load_from_data(parser, trimmed, -1, &gerr)) {
+        g_autofree char *msg = g_strdup_printf(
+            "mcp_save: invalid JSON: %s", gerr ? gerr->message : "parse error");
+        return selfmod_err(kind, msg);
+    }
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        return selfmod_err(kind, "mcp_save: JSON root must be an object");
+    }
+    JsonObject *obj = json_node_get_object(root);
+    bool wrapped = json_object_has_member(obj, "mcpServers") ||
+                   json_object_has_member(obj, "servers");
+    bool single = !wrapped &&
+                  (json_object_has_member(obj, "command") || json_object_has_member(obj, "url") ||
+                   json_object_has_member(obj, "serverUrl") ||
+                   json_object_has_member(obj, "transport") ||
+                   json_object_has_member(obj, "type"));
+    g_autofree char *payload =
+        single ? g_strdup_printf("{\"mcpServers\":{\"%s\":%s}}", name, trimmed)
+               : g_strdup(trimmed);
+    char errbuf[512] = {0};
+    int imported = mcp_import_json(payload, ws_root, errbuf, sizeof errbuf);
+    if (imported < 0) {
+        *kind = "err";
+        return g_strdup_printf("mcp_save: %s",
+                               errbuf[0] ? errbuf : "failed to install MCP server");
+    }
+    if (has_enable) {
+        if (!mcp_set_enabled(name, enable_val, errbuf, sizeof errbuf)) {
+            *kind = "err";
+            return g_strdup_printf("mcp_save: %s",
+                                   errbuf[0] ? errbuf : "failed to update MCP server enabled flag");
+        }
+    }
+    g_autoptr(GPtrArray) servers = mcp_snapshot_servers();
+    const McpServerInfo *found = NULL;
+    for (guint i = 0; servers && i < servers->len; i++) {
+        const McpServerInfo *s = servers->pdata[i];
+        if (s->name && g_ascii_strcasecmp(s->name, name) == 0) {
+            found = s;
+            break;
+        }
+    }
+    if (!found) {
+        *kind = "err";
+        return g_strdup_printf(
+            "mcp_save: imported %d server definition(s), but '%s' was not among them", imported,
+            name);
+    }
+    agent_refresh_system_prompt(a);
+    g_autofree char *path = ws ? mcp_workspace_config_path(ws_root) : mcp_user_config_path();
+    *kind = "out";
+    return g_strdup_printf(
+        "mcp %s saved (%s scope): %s\nlive: %s. Verify with `&mcp tools %s`; %s", name,
+        ws ? "workspace" : "global", path ? path : "",
+        found->enabled ? "enabled" : "disabled (activate with &mcp_enable)",
+        name, found->enabled ? "tools are available now." : "enable it to expose its tools.");
+}
+
+static char *do_selfmod_mcp_enable(Agent *a, const char *arg, const char **kind) {
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
+    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+        return selfmod_err(kind, "mcp_enable: missing or invalid MCP server name");
+    }
+    const char *name = toks->pdata[0];
+    bool enable = true;
+    for (guint i = 1; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "enable=")) {
+            if (!selfmod_parse_bool(t + strlen("enable="), &enable)) {
+                return selfmod_err(kind, "mcp_enable: enable must be true/false or on/off");
+            }
+        } else if (g_ascii_strcasecmp(t, "off") == 0 ||
+                   g_ascii_strcasecmp(t, "disable") == 0 ||
+                   g_ascii_strcasecmp(t, "false") == 0) {
+            enable = false;
+        } else if (g_ascii_strcasecmp(t, "on") == 0 ||
+                   g_ascii_strcasecmp(t, "enable") == 0 ||
+                   g_ascii_strcasecmp(t, "true") == 0) {
+            enable = true;
+        } else {
+            return selfmod_err(kind, "mcp_enable: unknown option (use on|off or enable=...)");
+        }
+    }
+    char errbuf[512] = {0};
+    if (!mcp_set_enabled(name, enable, errbuf, sizeof errbuf)) {
+        *kind = "err";
+        return g_strdup_printf("mcp_enable: %s",
+                               errbuf[0] ? errbuf : "failed to update MCP server");
+    }
+    if (a) {
+        agent_refresh_system_prompt(a);
+    }
+    *kind = "out";
+    return g_strdup_printf(
+        "mcp %s %s (live). %s", name, enable ? "enabled" : "disabled",
+        enable ? "Its tools are now available through &mcp." : "Its tools are hidden until re-enabled.");
+}
+
 char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallbacks *cb,
                                  const char **kind) {
     const char *n = blk->name;
@@ -3587,6 +3736,12 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
     }
     if (g_str_equal(n, "persona_save")) {
         return do_selfmod_persona_save(a, arg, body, kind);
+    }
+    if (g_str_equal(n, "mcp_save")) {
+        return do_selfmod_mcp_save(a, arg, body, kind);
+    }
+    if (g_str_equal(n, "mcp_enable")) {
+        return do_selfmod_mcp_enable(a, arg, kind);
     }
     return tool_execute_with_profile(a->tools, a->profile, blk, kind);
 }
@@ -4427,13 +4582,24 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     if (g_str_equal(why, "manual")) {
         g_atomic_int_set(&a->cancel, 0);
     }
-    bool skip_phase1 = (a->profile && a->profile->plain_chat) ||
+    // "mechanical"/"fast" and Gladius auto/overflow compactions are programmatic: skip every
+    // neural handover pass and immediately build the new epoch from the local transcript. Arena
+    // exposes no exact context window, and a stateful Gladius chat cannot be compacted in-place
+    // after a context_too_long error, so speed and reliability matter more than a written summary.
+    bool mechanical_only = g_str_equal(why, "mechanical") || g_str_equal(why, "fast") ||
+                           g_str_equal(why, "programmatic");
+    if (!mechanical_only && config_is_gladius(a->config) &&
+        (g_str_equal(why, "overflow") || g_str_equal(why, "payload") ||
+         g_str_equal(why, "threshold"))) {
+        mechanical_only = true;
+    }
+    bool skip_phase1 = mechanical_only || (a->profile && a->profile->plain_chat) ||
                        g_str_equal(why, "overflow") || g_str_equal(why, "payload") ||
                        g_str_equal(why, "separate") || g_str_equal(why, "new") ||
                        !a->epoch_started || a->history->len <= prefix_end;
 
     g_autofree char *model_handover = NULL;
-    const char *compact_mode = "mechanical";
+    const char *compact_mode = mechanical_only ? "mechanical (programmatic)" : "mechanical";
     bool cancelled = false;
 
     // Phase 1: Warm-cache §compact -> &handover (Spec §8.5 & §10.7).
@@ -4559,7 +4725,8 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     }
 
     // Phase 1.5 (§8.10): Separate stateless compaction if Phase 1 was skipped or did not yield one.
-    if (!model_handover && config_is_connected(a->config)) {
+    // Programmatic/fast compactions deliberately avoid the extra model call.
+    if (!mechanical_only && !model_handover && config_is_connected(a->config)) {
         if (cb && cb->on_status) {
             cb->on_status("Compacting context (separate handover)", cb->userdata);
         }
@@ -4626,6 +4793,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         agent_clear_gladius_session(a);
         if (was_prepared) {
             config_set_model(a->config, "frontier");
+            a->gladius_config_dirty = true;
         }
     }
     tool_context_reset_epoch(a->tools);

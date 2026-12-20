@@ -587,6 +587,8 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_clear_pointer(&u.prepare_log, g_ptr_array_unref);
     g_ptr_array_unref(u.events);
     diff_close(&u.diff);
+    g_clear_pointer(&u.diff_files, g_ptr_array_unref);
+    g_free(u.diff_file);
     g_array_unref(u.hits);
     g_array_unref(u.select_lines);
     g_array_unref(u.visible_images);

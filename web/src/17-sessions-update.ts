@@ -21,6 +21,7 @@
   async function refreshStatus() {
     const st = await api("/api/status");
     state.status = st;
+    syncGladiusAvailability();
     if (!state.bootId && st.boot_id) state.bootId = st.boot_id;
     const verBtn = $("brand-ver");
     if (verBtn && !verBtn.classList.contains("has-update")) {

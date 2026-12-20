@@ -93,6 +93,13 @@ static char *builder_to_json(JsonBuilder *b) {
     return json_generator_to_data(gen, NULL);
 }
 
+static void persist_gladius_rollover(ColoConfig *cfg, Agent *agent) {
+    if (cfg && agent && agent->gladius_config_dirty) {
+        agent->gladius_config_dirty = false;
+        config_save(cfg, NULL);
+    }
+}
+
 static void headless_on_status(const char *st, void *ud) {
     bool verbose = *(bool *)ud;
     if (verbose && st && *st) {
@@ -113,6 +120,7 @@ static int run_headless(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtr
         const char *prompt = prompts->pdata[i];
         session_note(s, prompt);
         AgentOutcome out = agent_run_user(agent, prompt, &cb);
+        persist_gladius_rollover(cfg, agent);
         last_out = out;
         g_free(last_say);
         last_say = session_latest(s, "say");
@@ -143,6 +151,7 @@ static int run_headless(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtr
         if (compact_between && i + 1 < prompts->len) {
             g_autofree char *csum = NULL;
             bool ok = agent_compact(agent, "manual", &cb, &csum);
+            persist_gladius_rollover(cfg, agent);
             fprintf(stderr, "[compact] ok=%d %s\n", ok ? 1 : 0, csum ? csum : "");
         }
     }
@@ -399,6 +408,7 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
         } else if (g_str_equal(type, "compact")) {
             g_autofree char *csum = NULL;
             bool ok = agent_compact(agent, "manual", &cb, &csum);
+            persist_gladius_rollover(cfg, agent);
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "type");
@@ -416,6 +426,7 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
             gint64 t0 = g_get_monotonic_time();
             session_note(s, prompt);
             AgentOutcome out = agent_run_user(agent, prompt, &cb);
+            persist_gladius_rollover(cfg, agent);
             gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
             g_autofree char *say = session_latest(s, "say");
             const AgentStats *st = &agent->stats;
@@ -679,6 +690,7 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
             agent_queue_clear(agent);
             session_note(s, user_line);
             AgentOutcome out = agent_run_user(agent, user_line, &cb);
+            persist_gladius_rollover(cfg, agent);
             g_autofree char *say = session_latest(s, "say");
             g_autofree char *ts = daemon_timestamp();
             if (say && *say) {
@@ -1860,12 +1872,48 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
         };
+        // `colo web` / `serve --open` is a single-instance launcher: if a Colosseum server
+        // already answers on this host:port, just open it instead of racing for the bind.
+        if (open_browser && !api_only) {
+            g_autofree char *pv = NULL;
+            g_autofree char *pu = NULL;
+            if (colo_server_probe_http(srv_host, srv_port, &pv, &pu)) {
+                fprintf(stderr, "Colosseum %s is already running at %s; opening it.\n",
+                        pv ? pv : "", pu ? pu : "");
+                colo_open_browser(pu);
+                profile_free(prof);
+                config_free(cfg);
+                session_close(&s);
+                mcp_shutdown_all();
+                return 0;
+            }
+        }
         char serr[256] = {0};
         ColoServer *srv = colo_server_new(&s, cfg, prof, &sopts, serr, sizeof serr);
         if (!srv) {
-            fprintf(stderr, "colo serve: %s\n", serr);
-            profile_free(prof);
-            code = 1;
+            g_autofree char *pv = NULL;
+            g_autofree char *pu = NULL;
+            bool already = false;
+            if (open_browser && !api_only) {
+                for (int attempt = 0; attempt < 12 && !already; attempt++) {
+                    if (colo_server_probe_http(srv_host, srv_port, &pv, &pu)) {
+                        already = true;
+                        break;
+                    }
+                    g_usleep(100000);
+                }
+            }
+            if (already) {
+                fprintf(stderr, "Colosseum %s is already running at %s; opening it.\n",
+                        pv ? pv : "", pu ? pu : "");
+                colo_open_browser(pu);
+                profile_free(prof);
+                code = 0;
+            } else {
+                fprintf(stderr, "colo serve: %s\n", serr);
+                profile_free(prof);
+                code = 1;
+            }
         } else {
             code = colo_server_run(srv);
             colo_server_free(srv);

@@ -24,6 +24,8 @@
 
   function initEvents() {
     initChatInteractions();
+    initSlashCommands();
+    initBtwModal();
     qsa(".nav-item").forEach((b: any) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
@@ -141,6 +143,27 @@
 
     $("session-search").addEventListener("input", renderSessionsList);
 
+    if ($("btn-reset-sessions")) {
+      $("btn-reset-sessions").addEventListener("click", async () => {
+        const ok = await uiConfirm(
+          "Reset ALL workspace sessions? This deletes every saved transcript and every Colosseum SQLite session file in the state directory. Current chats cannot be recovered.",
+          { title: "Reset all sessions", danger: true, okLabel: "Reset everything" }
+        );
+        if (!ok) return;
+        try {
+          await api("/api/sessions/reset", { method: "POST", body: { purge_files: true } });
+          state.draftSession = false;
+          state.activeSession = null;
+          state.activityCache.clear();
+          state.openKeys.clear();
+          await refreshAll();
+          toast("All sessions reset and SQLite files removed");
+        } catch (e: any) {
+          toast(e.message, "err");
+        }
+      });
+    }
+
     $("btn-new-session").addEventListener("click", () => {
       confirmLeaveProviders(() => {
         // Like metcode's startNewChat: never spawn another empty session.
@@ -250,6 +273,18 @@
       });
     }
     $("btn-refresh-diff").addEventListener("click", refreshDiff);
+    if ($("diff-content")) {
+      $("diff-content").addEventListener("click", (ev: any) => {
+        const row = tgt(ev).closest("[data-diff-file]");
+        if (row) openDiffModal(Number(row.dataset.diffFile));
+      });
+    }
+    if ($("diff-modal-close")) $("diff-modal-close").addEventListener("click", () => ($("diff-modal").hidden = true));
+    if ($("diff-modal")) {
+      $("diff-modal").addEventListener("click", (e: any) => {
+        if (tgt(e) === $("diff-modal")) $("diff-modal").hidden = true;
+      });
+    }
 
     // Starter prompts
     qsa(".starter-card").forEach((c) => {
@@ -282,9 +317,11 @@
     ta.addEventListener("input", () => {
       syncComposerHeight();
       syncSendState();
+      updateSlashMenu();
       updateColosseumArt();
     });
     ta.addEventListener("keydown", (e: any) => {
+      if (handleSlashMenuKey(e)) return;
       // Enter submits only in the compact composer; fullscreen is for writing
       // long prompts, so Enter inserts a newline and Send submits explicitly.
       if (e.key === "Enter" && !e.shiftKey && !state.composerFullscreen) {
@@ -297,6 +334,15 @@
       e.preventDefault();
       const text = ta.value.trim();
       if (!text) return;
+      if (text.startsWith("/")) {
+        ta.value = "";
+        hideSlashMenu();
+        syncComposerHeight();
+        syncSendState();
+        if (state.composerFullscreen) setComposerFullscreen(false);
+        runSlashCommand(text);
+        return;
+      }
       if (state.draftSession) {
         try {
           const s = await api("/api/sessions", { method: "POST" });
@@ -902,12 +948,18 @@
           "mcp-modal",
           "mcp-import-modal",
           "theme-modal",
+          "diff-modal",
+          "btw-modal",
         ]) {
           const el = $(mid);
           if (el && !el.hidden) {
             if (mid === "pack-install-modal") stopAiBuilderRun();
             if (mid === "skill-editor-modal") stopSkillAiRun();
-            el.hidden = true;
+            if (mid === "btw-modal") {
+              closeBtw();
+            } else {
+              el.hidden = true;
+            }
           }
         }
         if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
@@ -1383,15 +1435,3 @@
       }
     });
   }
-
-  // Boot
-  initEvents();
-  refreshAll()
-    .then(() => {
-      connectSSE();
-      loadUpdateStatus(false);
-    })
-    .catch((e: any) => {
-      $("conn-dot").classList.add("offline");
-      toast(`Failed to load workspace: ${e.message}`, "err");
-    });

@@ -2385,6 +2385,30 @@ int llm_lookup_model_context(const char *base_url, const char *model_id) {
     return found;
 }
 
+int llm_estimate_tokens(const char *text) {
+    if (!text || !*text) {
+        return 0;
+    }
+    gint64 ascii = 0, non_ascii = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p;) {
+        if (*p < 0x80) {
+            ascii++;
+            p++;
+        } else {
+            gunichar c = g_utf8_get_char_validated((const char *)p, -1);
+            if (c == (gunichar)-1 || c == (gunichar)-2) {
+                non_ascii++;
+                p++;
+            } else {
+                non_ascii++;
+                p = (const unsigned char *)g_utf8_next_char((const char *)p);
+            }
+        }
+    }
+    // ASCII code/prose averages ~4 bytes/token; non-ASCII is deliberately counted 1:1.
+    return (int)((ascii + 3) / 4 + non_ascii + 1);
+}
+
 int llm_infer_context_window(const char *model_id) {
     if (!model_id || !*model_id) {
         return 128000;

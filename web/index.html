@@ -94,6 +94,9 @@
       <div class="sidebar-section-hdr">
         <span>Sessions</span>
         <input type="search" id="session-search" class="mini-search" placeholder="Filter..." aria-label="Filter sessions">
+        <button type="button" class="tiny-btn danger" id="btn-reset-sessions" title="Reset all sessions and delete SQLite session files">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/></svg>
+        </button>
       </div>
       <div class="session-list" id="session-list"></div>
 
@@ -216,6 +219,7 @@
               </button>
               <button type="button" class="queue-remove-btn" id="btn-queue-remove" title="Remove from queue and return to input" aria-label="Remove queued message">&times;</button>
             </div>
+            <div class="slash-menu" id="slash-menu" hidden></div>
             <form class="composer-box" id="composer-form">
               <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything…" title="Enter to send, Shift+Enter for newline"></textarea>
               <div class="composer-bar">
@@ -856,6 +860,47 @@
           <button type="button" class="btn-primary" id="btn-unsaved-save">Save &amp; Leave</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Per-file Diff Modal -->
+  <div class="modal-backdrop" id="diff-modal" hidden>
+    <div class="modal modal-diff">
+      <div class="modal-hdr">
+        <div class="diff-modal-title-wrap">
+          <h3 id="diff-modal-title">Workspace diff</h3>
+          <span class="muted-text" id="diff-modal-sub"></span>
+        </div>
+        <button type="button" class="icon-btn" id="diff-modal-close">&times;</button>
+      </div>
+      <div class="modal-body diff-modal-body" id="diff-modal-content"></div>
+    </div>
+  </div>
+
+  <!-- /btw side-channel chat modal -->
+  <div class="modal-backdrop" id="btw-modal" hidden>
+    <div class="modal btw-modal">
+      <div class="modal-hdr">
+        <div>
+          <h3>BTW · Ask without interrupting</h3>
+          <p class="muted-text btw-sub">Same model, full session context, no tools and no Colosseum protocol. This temporary chat is cleared when you close it.</p>
+        </div>
+        <button type="button" class="icon-btn" id="btw-close">&times;</button>
+      </div>
+      <div class="btw-messages" id="btw-messages">
+        <div class="btw-empty" id="btw-empty">
+          <p>Ask a quick question about the current work. The main agent keeps running and its context is not touched.</p>
+          <div class="btw-suggestions">
+            <button type="button" class="chip-btn" data-btw-q="What is the main agent doing right now?">What is happening?</button>
+            <button type="button" class="chip-btn" data-btw-q="Summarize the decisions made so far in one paragraph.">Summarize decisions</button>
+            <button type="button" class="chip-btn" data-btw-q="What risks or edge cases should I watch next?">Risks / edge cases</button>
+          </div>
+        </div>
+      </div>
+      <form class="btw-form" id="btw-form">
+        <textarea id="btw-input" rows="2" placeholder="Ask a side-channel question… (Enter to send, Shift+Enter for newline)"></textarea>
+        <button type="submit" class="btn-primary" id="btw-send">Ask</button>
+      </form>
     </div>
   </div>
 

@@ -91,6 +91,13 @@
     sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
     studioTab: localStorage.getItem("colo.studioTab") || "packs",
     composerFullscreen: false,
+    slashIndex: 0,
+    slashMatches: [] as string[],
+    diffFiles: [] as any[],
+    btwOpen: false,
+    btwBusy: false,
+    btwHistory: [] as Array<{ role: string; content: string }>,
+    btwAbort: null as AbortController | null,
   };
 
   // DOM boundary: the legacy UI fetches elements by id and pokes at whatever
@@ -248,6 +255,7 @@
     version?: string;
     busy?: boolean;
     connected?: boolean;
+    gladius_available?: boolean;
     model?: string;
     provider_id?: string;
     effort?: string;

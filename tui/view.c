@@ -2,6 +2,10 @@
 #include <math.h>
 #include <string.h>
 
+#ifndef COLOSSEUM_VERSION
+#define COLOSSEUM_VERSION "1.6.10"
+#endif
+
 typedef struct {
     const char *mark;
     char mark_buf[24];
@@ -1978,7 +1982,9 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/sessions  ·  /new", "Switch, delete, or start a new session", width);
     help_item(rows, "/rename <title>", "Rename the active session", width);
     help_item(rows, "/undo  ·  /redo", "Roll back or restore workspace file edits", width);
-    help_item(rows, "/compact [new]", "Compact conversation into a warm KV-cache epoch", width);
+    help_item(rows, "/compact [new|fast]", "Compact into a warm epoch (fast = no LLM handover)", width);
+    help_item(rows, "/stats  ·  /status", "Open the compact stats table or quick status notice", width);
+    help_item(rows, "/reset confirm", "Delete all sessions & every SQLite session file", width);
     help_item(rows, "/thinking", "Toggle visibility of model reasoning & thoughts", width);
     help_item(rows, "/theme", "Live-preview & switch built-in or custom themes", width);
     help_item(rows, "/copy  ·  /export", "Copy last reply or export session to Markdown", width);
@@ -2048,6 +2054,99 @@ static void update_modal_rows(UI *u, GPtrArray *rows, int width) {
     wrap(rows, "Press R to check GitHub Releases for updates.", width, (Style){.color = MUTED});
 }
 
+static char *compact_token_count(gint64 n) {
+    if (n >= 1000000) {
+        return g_strdup_printf("%.1fM", (double)n / 1000000.0);
+    }
+    if (n >= 1000) {
+        return g_strdup_printf("%.1fk", (double)n / 1000.0);
+    }
+    return g_strdup_printf("%" G_GINT64_FORMAT, n);
+}
+
+static void stats_modal_rows(UI *u, GPtrArray *rows, int width) {
+    const AgentStats *st = u->agent ? &u->agent->stats : NULL;
+    if (!st) {
+        wrap(rows, "No active agent stats.", width, (Style){.color = MUTED});
+        return;
+    }
+    ProviderConfig *prov = config_active_provider(u->config);
+    bool cw_auto = true;
+    int eff_cw = llm_effective_context_window(u->config, &cw_auto);
+    int trigger = (int)((gint64)eff_cw * 85 / 100);
+    int ctx_pct = (eff_cw > 0 && st->last_prompt_tokens > 0)
+                      ? (int)MIN(100, ((gint64)st->last_prompt_tokens * 100) / eff_cw)
+                      : 0;
+    int hit_pct = st->total_prompt_tokens > 0
+                      ? (int)((st->total_cached_tokens * 100) / MAX(1, st->total_prompt_tokens))
+                      : 0;
+    help_section(rows, "Model & Runtime", width);
+    g_autofree char *prov_line = g_strdup_printf(
+        "%s · %s", prov && prov->name ? prov->name : "(none)",
+        u->config->provider_kind ? u->config->provider_kind : "openai");
+    help_item(rows, "Provider", prov_line, width);
+    help_item(rows, "Model", (u->config->model && *u->config->model) ? u->config->model : "(not set)",
+              width);
+    g_autofree char *mode_line = g_strdup_printf(
+        "%s · effort %s", u->config->agent_mode ? u->config->agent_mode : "agent-coding",
+        u->config->effort ? u->config->effort : "off");
+    help_item(rows, "Mode", mode_line, width);
+    g_autofree char *epoch_line =
+        g_strdup_printf("%d · %d steps · %d compactions", st->epoch, st->steps, st->compactions);
+    help_item(rows, "Epoch", epoch_line, width);
+
+    help_section(rows, "Context & Compaction", width);
+    g_autofree char *win_line = g_strdup_printf("%d tokens (%s)", eff_cw,
+                                                cw_auto ? "auto-detected" : "manual override");
+    help_item(rows, "Window", win_line, width);
+    g_autofree char *usage_line =
+        g_strdup_printf("%d / %d (%d%%)", st->last_prompt_tokens, eff_cw, ctx_pct);
+    help_item(rows, "Last prompt", usage_line, width);
+    g_autofree char *trig_line = g_strdup_printf("85%% · ~%d tokens", trigger);
+    help_item(rows, "Auto-compact", trig_line, width);
+
+    help_section(rows, "Tokens", width);
+    g_autofree char *p = compact_token_count(st->total_prompt_tokens);
+    g_autofree char *c = compact_token_count(st->total_cached_tokens);
+    g_autofree char *o = compact_token_count(st->total_completion_tokens);
+    g_autofree char *r = compact_token_count(st->total_reasoning_tokens);
+    g_autofree char *prompt_line =
+        g_strdup_printf("%s total · %s cached (%d%% hit)", p, c, hit_pct);
+    help_item(rows, "Prompt", prompt_line, width);
+    g_autofree char *output_line = g_strdup_printf("%s output · %s reasoning", o, r);
+    help_item(rows, "Completion", output_line, width);
+
+    if (config_is_gladius(u->config) && u->agent && u->agent->gladius_session_id &&
+        *u->agent->gladius_session_id) {
+        help_section(rows, "Gladius / Arena", width);
+        help_item(rows, "Arena session", u->agent->gladius_session_id, width);
+        g_autofree char *acct_line =
+            g_strdup_printf("%s · %s%s%s",
+                            u->agent->gladius_account_id ? u->agent->gladius_account_id : "auto",
+                            u->agent->gladius_mode ? u->agent->gladius_mode : "direct",
+                            u->agent->gladius_channel ? " · channel " : "",
+                            u->agent->gladius_channel ? u->agent->gladius_channel : "");
+        help_item(rows, "Account", acct_line, width);
+        if (u->agent->gladius_zebench_score >= 0.0 || u->agent->gladius_quota_pct >= 0.0) {
+            GString *gs = g_string_new(NULL);
+            if (u->agent->gladius_zebench_score >= 0.0) {
+                g_string_append_printf(gs, "ZeBench %.2f", u->agent->gladius_zebench_score);
+            }
+            if (u->agent->gladius_quota_pct >= 0.0) {
+                g_string_append_printf(gs, "%squota %.0f%%", gs->len ? " · " : "",
+                                       u->agent->gladius_quota_pct);
+            }
+            help_item(rows, "Frontier", gs->str, width);
+            g_string_free(gs, true);
+        }
+    }
+
+    help_section(rows, "Workspace", width);
+    help_item(rows, "Directory", u->session->path ? u->session->path : ".", width);
+    g_autofree char *qline = g_strdup_printf("%u queued", agent_queue_len(u->agent));
+    help_item(rows, "Queue", qline, width);
+}
+
 static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
     static const struct {
@@ -2071,13 +2170,21 @@ static void modal(UI *u, gint64 now) {
                                  ? 92
                                  : (u->page == PACKS || u->page == UPDATE
                                         ? 86
-                                        : (u->page == MODELS || u->page == PROVIDERS ? 82 : 74)))));
+                                        : (u->page == MODELS || u->page == PROVIDERS ||
+                                                   u->page == STATS
+                                               ? 82
+                                               : 74)))));
     int w = MIN(u->chat_area.w, max_w);
     int body = w - 6;
     bool sub_detail = u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx >= 0 &&
                       u->subagent_detail_idx < (int)u->subagents->len;
+    if (u->page == DIFF && u->diff.text && !u->diff_files) {
+        u->diff_files = diff_parse_files(u->diff.text);
+    }
+    bool diff_list = u->page == DIFF && !u->diff_file;
     bool picker = u->page == SESSIONS || u->page == THEMES || u->page == EFFORT ||
-                  u->page == PROVIDERS || (u->page == SUBAGENTS && !sub_detail);
+                  u->page == PROVIDERS || diff_list ||
+                  (u->page == SUBAGENTS && !sub_detail);
     int count = 0;
     const char *hint = "↑↓ scroll", *title = NULL;
     g_autofree char *heading = NULL;
@@ -2154,6 +2261,11 @@ static void modal(UI *u, gint64 now) {
             count = u->sessions ? (int)u->sessions->len : 0;
             title = "Workspace sessions";
             hint = "Click/Enter open   D/Del delete   Esc close";
+        } else if (u->page == DIFF) {
+            count = u->diff_files ? (int)u->diff_files->len : 0;
+            title = "Workspace changes";
+            hint = count ? "Click/Enter file   ↑↓ select   Esc close"
+                         : "No workspace diff   Esc close";
         } else if (u->page == SUBAGENTS) {
             count = u->subagents ? (int)u->subagents->len : 0;
             heading = g_strdup_printf("Subagents (%d)", count);
@@ -2191,14 +2303,29 @@ static void modal(UI *u, gint64 now) {
             if (u->page == UPDATE) {
                 update_modal_rows(u, u->rows, body);
             }
+            if (u->page == STATS) {
+                stats_modal_rows(u, u->rows, body);
+            }
             if (u->page == SUBAGENTS && sub_detail) {
                 subagent_detail_rows(u, u->subagents->pdata[u->subagent_detail_idx], u->rows, body,
                                      now);
             }
-            if (u->page == DIFF && u->diff.text) {
-                patch_rows(u->rows, u->diff.text, body, false);
-            }
-            if (u->page == DIFF && !u->diff.text) {
+            if (u->page == DIFF && u->diff_file) {
+                const DiffFileInfo *df = NULL;
+                for (guint di = 0; u->diff_files && di < u->diff_files->len; di++) {
+                    const DiffFileInfo *cand = u->diff_files->pdata[di];
+                    if (cand->path && g_str_equal(cand->path, u->diff_file)) {
+                        df = cand;
+                        break;
+                    }
+                }
+                if (df) {
+                    patch_rows(u->rows, df->patch, body, false);
+                } else {
+                    wrap(u->rows, "This file is no longer in the diff.", body,
+                         (Style){.color = MUTED});
+                }
+            } else if (u->page == DIFF && !u->diff.text) {
                 wrap(u->rows, "Loading workspace diff…", body, (Style){.color = MUTED});
             }
         }
@@ -2212,6 +2339,22 @@ static void modal(UI *u, gint64 now) {
         } else if (u->page == HELP) {
             heading = g_strdup("Help · Controls, Shortcuts & Commands");
             hint = "↑↓/PgUp/PgDn scroll   Home/End jump   Esc close";
+        } else if (u->page == STATS) {
+            heading = g_strdup("Stats · Context, Cache & Tokens");
+            hint = "↑↓/PgUp/PgDn scroll   Home/End jump   Esc close";
+        } else if (u->page == DIFF && u->diff_file) {
+            const DiffFileInfo *df = NULL;
+            for (guint di = 0; u->diff_files && di < u->diff_files->len; di++) {
+                const DiffFileInfo *cand = u->diff_files->pdata[di];
+                if (cand->path && g_str_equal(cand->path, u->diff_file)) {
+                    df = cand;
+                    break;
+                }
+            }
+            heading = df ? g_strdup_printf("Diff · %s  +%d -%d", df->path, df->added,
+                                           df->removed)
+                         : g_strdup("Diff");
+            hint = "↑↓/PgUp/PgDn scroll   Backspace/Esc back";
         } else if (u->page == UPDATE) {
             if (u->update_status.state == UPDATE_AVAILABLE) {
                 heading = g_strdup_printf("New Version Available · v%s",
@@ -2958,6 +3101,22 @@ static void modal(UI *u, gint64 now) {
                           effort_items[i].id);
                     label_marquee(u, x + 13, line, MAX(0, body - 10), MUTED, false,
                                   effort_items[i].desc, rhov || selected, now);
+                } else if (u->page == DIFF) {
+                    const DiffFileInfo *df =
+                        u->diff_files && i < (int)u->diff_files->len ? u->diff_files->pdata[i]
+                                                                    : NULL;
+                    if (df) {
+                        g_autofree char *plus = g_strdup_printf("+%d", df->added);
+                        g_autofree char *minus = g_strdup_printf("-%d", df->removed);
+                        int pw = (int)strlen(plus);
+                        int mw = (int)strlen(minus);
+                        int stats_w = pw + 1 + mw + 2;
+                        label_marquee(u, x + 4, line, MAX(8, body - stats_w - 3), TEXT,
+                                      selected, df->path, rhov || selected, now);
+                        int sx = x + w - 3 - stats_w;
+                        label(c, sx, line, pw, ADDED, false, plus);
+                        label(c, sx + pw + 1, line, mw, REMOVED, false, minus);
+                    }
                 } else if (u->page == SUBAGENTS) {
                     const SubAgentSnapshot *sub = u->subagents->pdata[i];
                     const char *icon = "·", *st_lbl = "idle";
@@ -3246,7 +3405,16 @@ void view(UI *u, gint64 now) {
         return;
     }
     int dx = 1, width = w - 2 * dx;
-    label(c, dx, 0, 15, TEXT, true, "◒  Colosseum");
+    label(c, dx, 0, 13, TEXT, true, "◒  Colosseum");
+    g_autofree char *ver_lbl = g_strdup_printf("v%s", COLOSSEUM_VERSION);
+    int ver_w = (int)strlen(ver_lbl);
+    int ver_x = dx + 13;
+    bool show_ver = width >= 44;
+    if (show_ver) {
+        add_hit(u, ver_x, 0, ver_w, HIT_OPEN_PAGE, UPDATE, NULL, true, false);
+        label(c, ver_x, 0, ver_w, MUTED, false, ver_lbl);
+    }
+    int brand_end = show_ver ? ver_x + ver_w : dx + 13;
 
     // Clickable header pills: [Provider/Model]  [effort]  [#002 / Epoch N · #002]
     ProviderConfig *prov = config_active_provider(u->config);
@@ -3360,11 +3528,12 @@ void view(UI *u, gint64 now) {
     label_marquee(u, model_x, 0, mw, config_is_connected(u->config) ? ACCENT : MUTED, false,
                   mod_lbl, hovered(u, model_x, 0, mw), now);
 
-    if (model_x - dx >= 22) {
-        int proj_w = model_x - dx - 19;
-        label(c, dx + 14, 0, 1, BORDER, false, "/");
-        label_marquee(u, dx + 17, 0, proj_w, MUTED, false, u->project,
-                      hovered(u, dx + 17, 0, proj_w), now);
+    if (model_x - brand_end >= 9) {
+        int proj_x = brand_end + 2;
+        int proj_w = model_x - proj_x - 1;
+        label(c, brand_end + 1, 0, 1, BORDER, false, "/");
+        label_marquee(u, proj_x, 0, proj_w, MUTED, false, u->project,
+                      hovered(u, proj_x, 0, proj_w), now);
     }
 
     int top = 2;

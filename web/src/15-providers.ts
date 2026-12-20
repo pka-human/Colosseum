@@ -384,6 +384,7 @@
   async function loadProviders() {
     const res = await api("/api/providers");
     state.providers = res.providers || [];
+    syncGladiusAvailability();
     const list = $("providers-list");
     list.innerHTML = !state.providers.length
       ? `<p class="muted-text">No providers configured yet. Click <strong>+ Add Provider</strong> above.</p>`

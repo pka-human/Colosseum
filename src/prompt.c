@@ -227,7 +227,28 @@ char *prompt_build(const ProtocolProfile *p) {
         "continue. Header options are `key=value`; quote values with spaces.\n"
         "- On `§err parse`, nothing ran: fix the named line and resend. On `§err truncated`, "
         "earlier commands in the batch already succeeded (see `§out`) — do not re-check them; "
-        "resend only the named dropped command in a smaller batch.\n\n");
+        "resend only the named dropped command in a smaller batch.\n");
+    {
+        static const char *const singleton_cmds[] = {
+            "thoughts", "status", "plan", "todo", "say", "final", "ask", "report", "handover"};
+        GString *sing = g_string_new(NULL);
+        for (size_t i = 0; i < G_N_ELEMENTS(singleton_cmds); i++) {
+            if (profile_has_command(p, singleton_cmds[i])) {
+                g_string_append_printf(sing, "%s`&%s`", sing->len ? ", " : "", singleton_cmds[i]);
+            }
+        }
+        if (sing->len > 0) {
+            g_string_append_printf(
+                out,
+                "- **Single-instance blocks:** every message may contain at most ONE of each of "
+                "%s. Repeating any of them is a protocol error and the whole message is rejected. "
+                "To show progress across a multi-step batch, batch multiple ACTION commands (e.g. "
+                "several `&read`/`&grep`/`&edit`) instead of emitting repeated `&status` lines.\n",
+                sing->str);
+        }
+        g_string_free(sing, true);
+    }
+    g_string_append(out, "\n");
 
     // # Final report
     if (p->enable_say && p->require_final_say) {
@@ -357,9 +378,10 @@ char *prompt_build(const ProtocolProfile *p) {
             if (profile_has_command(p, "skill_save")) {
                 g_string_append(
                     out,
-                    "- **Self-authoring:** To create or update your own skills, packs, or personas, "
-                    "load `&skill colosseum-authoring` first (documents `&skill_save`, "
-                    "`&pack_save`, `&pack_enable`, `&persona_save`). Packs can be activated live; "
+                    "- **Self-authoring:** To create or update your own skills, packs, personas, or MCP "
+                    "servers, load `&skill colosseum-authoring` first (documents `&skill_save`, "
+                    "`&pack_save`, `&pack_enable`, `&persona_save`, `&mcp_save`, `&mcp_enable`, "
+                    "formats, and OS config paths). Packs and MCP servers can be enabled live; "
                     "personas are saved only and must be activated by the user (`/mode`).\n");
             }
         }
