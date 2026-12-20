@@ -1,0 +1,313 @@
+  // ---------- Status & SSE ----------
+
+  function updateBusyUI(busy: any, statusText = "") {
+    if (state.status) state.status.busy = busy;
+    if (busy && !state.busySince) {
+      state.busySince = Date.now();
+      clearInterval(state.busyTimer!);
+      state.busyTimer = setInterval(tickBusyTimer, 1000);
+    } else if (!busy) {
+      state.busySince = 0;
+      clearInterval(state.busyTimer!);
+      state.busyTimer = null;
+    }
+    tickBusyTimer();
+    $("status-strip").hidden = !busy;
+    $("btn-stop").hidden = !busy;
+    if (statusText) $("status-strip-text").textContent = statusText;
+    syncComposerSendState();
+  }
+
+  async function refreshStatus() {
+    const st = await api("/api/status");
+    state.status = st;
+    if (!state.bootId && st.boot_id) state.bootId = st.boot_id;
+    const verBtn = $("brand-ver");
+    if (verBtn && !verBtn.classList.contains("has-update")) {
+      verBtn.textContent = `v${st.version}`;
+    }
+    $("workspace-path").textContent = shortPath(st.root || ".", 26);
+    $("workspace-pill").title = st.root || ".";
+    $("topbar-effort").value = st.effort || "low";
+    $("provider-dot").className = `dot ${st.connected ? "" : "warn"}`;
+    $("topbar-model-label").textContent = st.connected
+      ? `${st.provider_name || st.provider_kind} · ${st.model}`
+      : "Connect provider...";
+    if (st.theme) {
+      state.activeThemeIdx = st.theme.index;
+      applyTheme(st.theme);
+    }
+    if (st.profile) {
+      state.profile = st.profile;
+      renderProfileStudio();
+    }
+    updateBusyUI(!!st.busy, st.live_status || "Working...");
+    updateQueueUI(st.queue_len || 0, st.queued_text || "");
+    refreshAiBuilderModelBadge();
+  }
+
+  function syncComposerSendState() {
+    const ta = $("composer-input");
+    const btn = $("btn-send");
+    if (!ta || !btn) return;
+    const busy = !!(state.status && state.status.busy);
+    const blockedByQueue = busy && state.queueLen > 0;
+    btn.disabled = !ta.value.trim() || blockedByQueue;
+    btn.title = blockedByQueue
+      ? "1 message already queued — click the queued bar above to edit or remove it"
+      : "";
+    ta.placeholder = blockedByQueue
+      ? "1 message queued — click it above to edit or remove before queuing another"
+      : busy
+      ? "Agent is running — send a message to steer mid-turn..."
+      : "Ask Colosseum anything…";
+  }
+
+  function updateQueueUI(qlen: any, qtext = "") {
+    state.queueLen = Math.max(0, Number(qlen) || 0);
+    state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
+    const bar = $("queue-bar");
+    const prev = $("queue-preview");
+    if (bar) {
+      bar.hidden = state.queueLen <= 0;
+    }
+    if (prev) {
+      const flat = state.queuedText.replace(/\s+/g, " ").trim();
+      prev.textContent = flat || "Queued steering message";
+    }
+    syncComposerSendState();
+  }
+
+  async function popQueuedToInput() {
+    if (!state.activeSession) return;
+    try {
+      const res = await api(`/api/sessions/${state.activeSession.id}/queue`, { method: "DELETE" });
+      updateQueueUI(res.queue_len || 0, "");
+      const text = (res.text || "").trim();
+      if (text) {
+        const ta = $("composer-input");
+        if (ta) {
+          const cur = ta.value.trim();
+          ta.value = cur ? `${text}\n${cur}` : text;
+          ta.style.height = "auto";
+          ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+        syncComposerSendState();
+        toast("Returned queued message to input");
+      }
+    } catch (e: any) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function loadSessions() {
+    try {
+      const sl = await api("/api/sessions");
+      state.sessions = sl.sessions || [];
+      renderSessionsList();
+    } catch (_: any) {}
+  }
+
+  async function loadSession(sid: number, opts: LoadSessionOptions = {}) {
+    const wasDraft = state.draftSession;
+    state.draftSession = false;
+    const seq = ++state.loadSessionSeq;
+    const sseBefore = state.sseStreamSeq;
+    const switched = !state.activeSession || state.activeSession.id !== sid;
+    const s = await api(`/api/sessions/${sid}`);
+    if (seq !== state.loadSessionSeq) return;
+    state.activeSession = s;
+    if (wasDraft) renderSessionsList();
+    // Atomic swap on step_done (or session switch / idle): never clobber newer SSE chunks that arrived in flight.
+    if (switched || !s.busy) {
+      state.streamSay = "";
+      state.streamReasoning = "";
+      state.liveTools = [];
+      if (switched) {
+        state.liveThinkOpen = false;
+        state.stick = true;
+      }
+    } else if (state.sseStreamSeq === sseBefore) {
+      state.streamSay = s.stream_say || "";
+      state.streamReasoning = s.stream_reasoning || "";
+      if (opts.fromStepDone) {
+        state.liveTools = [];
+      }
+    }
+    if (state.status) {
+      state.status.live_status = s.live_status || "";
+    }
+    updateBusyUI(!!s.busy, s.live_status || "Working...");
+    if (typeof s.queue_len === "number") {
+      updateQueueUI(s.queue_len, s.queued_text || "");
+    }
+    $("topbar-title").textContent = s.title || `Session #${s.id}`;
+    $("topbar-title").title = s.title || `Session #${s.id}`;
+    renderChat();
+    renderInspector();
+    if (switched || opts.forceScroll) scrollChatBottom(true);
+    else scrollChatBottom();
+    // Refresh sidebar session list asynchronously so it never delays rendering committed chat turns.
+    loadSessions();
+  }
+
+  async function refreshAll() {
+    await refreshStatus();
+    const [themesRes, sessRes] = await Promise.all([api("/api/themes"), api("/api/sessions")]);
+    state.themes = themesRes.themes || [];
+    state.themesMeta = {
+      themes_dir: themesRes.themes_dir || "",
+      workspace_themes_dir: themesRes.workspace_themes_dir || "",
+    };
+    state.activeThemeIdx = themesRes.active || 0;
+    $("badge-themes").textContent = String(state.themes.length);
+    if (state.themes[state.activeThemeIdx]) applyTheme(state.themes[state.activeThemeIdx]);
+    state.sessions = sessRes.sessions || [];
+    await Promise.all([loadProfile(), loadPacks(), loadMcpServers(), loadProviders()]);
+    await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
+  }
+
+  // ---------- Auto-Update & Seamless Page Reload ----------
+
+  function waitForServerRestartAndReload(prevBootId: any, prevVersion: any) {
+    if (state.restartingForUpdate) return;
+    state.restartingForUpdate = true;
+    const fill = $("update-progress-fill");
+    const txt = $("update-progress-text");
+    if (fill) fill.style.width = "100%";
+    if (txt) txt.textContent = "Restarting Colosseum… Page will reload automatically.";
+
+    let attempts = 0;
+    const poll = async () => {
+      attempts++;
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (
+            (data.boot_id && prevBootId && data.boot_id !== prevBootId) ||
+            (data.version && prevVersion && data.version !== prevVersion)
+          ) {
+            if (txt) txt.textContent = `Updated to v${data.version} — reloading…`;
+            setTimeout(() => window.location.reload(), 250);
+            return;
+          }
+        }
+      } catch (_: any) {
+        // Expected while old process exits and new binary binds the port.
+      }
+      if (attempts < 120) {
+        setTimeout(poll, 500);
+      } else {
+        state.restartingForUpdate = false;
+        if (txt) txt.textContent = "Server is taking longer than expected — click reload manually.";
+      }
+    };
+    setTimeout(poll, 800);
+  }
+
+  function renderUpdateUI(u: any, forceOpen = false) {
+    if (!u) return;
+    state.updateInfo = u;
+    const verBtn = $("brand-ver");
+    if (verBtn) {
+      if (u.state === "available" && u.latest_version) {
+        verBtn.classList.add("has-update");
+        verBtn.textContent = `↑ v${u.latest_version}`;
+        verBtn.title = `Update available: v${u.latest_version} — click to update`;
+      } else {
+        verBtn.classList.remove("has-update");
+        verBtn.textContent = `v${u.current_version || (state.status && state.status.version) || ""}`;
+        verBtn.title = "Check for updates";
+      }
+    }
+
+    const modal = $("update-modal");
+    if (!modal) return;
+    const inProgress = ["downloading", "verifying", "installing", "restarting"].includes(u.state);
+    if (forceOpen || (u.state === "available" && !u.dismissed && !state.updateModalShown)) {
+      state.updateModalShown = true;
+      modal.hidden = false;
+    }
+
+    const titleEl = $("update-modal-title");
+    const verBar = $("update-version-bar");
+    const curEl = $("update-ver-cur");
+    const newEl = $("update-ver-new");
+    const linkEl = $("update-release-link");
+    const progWrap = $("update-progress-wrap");
+    const progFill = $("update-progress-fill");
+    const progText = $("update-progress-text");
+    const notesEl = $("update-notes");
+    const btnApply = $("btn-update-apply");
+    const btnLater = $("btn-update-later");
+    const btnCheck = $("btn-update-check");
+
+    if (curEl) curEl.textContent = `v${u.current_version || ""}`;
+    if (newEl) newEl.textContent = u.latest_version ? `v${u.latest_version}` : "latest";
+    if (linkEl) {
+      linkEl.href = u.release_url || "https://github.com/pka-human/Colosseum/releases";
+      linkEl.hidden = !u.release_url;
+    }
+
+    if (u.state === "available" || inProgress) {
+      titleEl.textContent = inProgress ? "Updating Colosseum…" : "New Version Available";
+      verBar.hidden = false;
+      progWrap.hidden = !inProgress;
+      if (inProgress) {
+        progFill.style.width = `${Math.max(5, Math.min(100, u.progress_pct || 0))}%`;
+        progText.textContent = u.message || "Updating…";
+      }
+      notesEl.innerHTML = u.release_notes
+        ? renderMarkdown(u.release_notes)
+        : `<p class="muted-text">Colosseum v${esc(u.latest_version || "")} is ready to download and install.</p>`;
+      btnApply.hidden = false;
+      btnApply.disabled = inProgress || !u.can_auto_update;
+      btnApply.textContent = inProgress ? "Updating…" : "Update & Restart";
+      btnLater.hidden = inProgress;
+      btnLater.textContent = "Not now";
+      btnCheck.hidden = true;
+      if (u.state === "restarting") {
+        waitForServerRestartAndReload(state.bootId, u.current_version);
+      }
+    } else if (u.state === "checking") {
+      titleEl.textContent = "Checking for Updates…";
+      verBar.hidden = true;
+      progWrap.hidden = false;
+      progFill.style.width = "35%";
+      progText.textContent = "Querying GitHub Releases…";
+      notesEl.innerHTML = `<p class="muted-text">Checking for newer releases of Colosseum.</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = true;
+    } else if (u.state === "up_to_date") {
+      titleEl.textContent = "Colosseum is Up to Date";
+      verBar.hidden = true;
+      progWrap.hidden = true;
+      notesEl.innerHTML = `<p>You are running the latest version (<strong>v${esc(u.current_version || "")}</strong>).</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = false;
+    } else if (u.state === "error") {
+      titleEl.textContent = "Update Check Failed";
+      verBar.hidden = true;
+      progWrap.hidden = true;
+      notesEl.innerHTML = `<p style="color:var(--removed)">${esc(u.message || "Could not check for updates.")}</p>`;
+      btnApply.hidden = true;
+      btnLater.hidden = false;
+      btnLater.textContent = "Close";
+      btnCheck.hidden = false;
+    }
+  }
+
+  async function loadUpdateStatus(forceOpen = false) {
+    try {
+      const u = await api("/api/update");
+      renderUpdateUI(u, forceOpen);
+    } catch (_: any) {}
+  }
+

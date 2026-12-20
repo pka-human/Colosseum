@@ -1,11 +1,12 @@
+"use strict";
 (() => {
   "use strict";
-
   const state = {
     status: null,
     profile: null,
     sessions: [],
     activeSession: null,
+    draftSession: false,
     themes: [],
     themesMeta: { themes_dir: "", workspace_themes_dir: "" },
     activeThemeIdx: 0,
@@ -42,7 +43,7 @@
     aiBuilderPendingAsk: null,
     mcpServers: [],
     mcpMeta: { user_path: "", workspace_path: "" },
-    mcpToolsCache: new Map(),
+    mcpToolsCache: /* @__PURE__ */ new Map(),
     providers: [],
     models: [],
     recentModels: [],
@@ -65,15 +66,17 @@
     loadSessionSeq: 0,
     sseStreamSeq: 0,
     view: "chat",
+    builtinLocked: false,
+    justAddedSessionId: null,
     sse: null,
     snippetTab: "curl",
     editingPackName: null,
     editingMcpName: null,
     editingThemeId: null,
-    openKeys: new Set(),
-    activityCache: new Map(),
-    activityLoading: new Set(),
-    statusEntries: new Map(),
+    openKeys: /* @__PURE__ */ new Set(),
+    activityCache: /* @__PURE__ */ new Map(),
+    activityLoading: /* @__PURE__ */ new Set(),
+    statusEntries: /* @__PURE__ */ new Map(),
     liveStepOpen: false,
     liveThinkOpen: false,
     stick: true,
@@ -88,32 +91,151 @@
     updateModalShown: false,
     restartingForUpdate: false,
     sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
+    studioTab: localStorage.getItem("colo.studioTab") || "packs"
   };
-
   const $ = (id) => document.getElementById(id);
-  const esc = (s) =>
-    String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-
+  const qs = (sel, root = document) => root.querySelector(sel);
+  const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const tgt = (e) => e.target;
+  const qsel = (root, sel) => root.querySelector(sel);
+  const qselAll = (root, sel) => Array.from(root.querySelectorAll(sel));
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   function toast(msg, kind = "ok") {
     const stack = $("toast-stack");
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = msg;
+    el.title = "Click to dismiss";
+    el.addEventListener("click", () => el.remove());
     stack.appendChild(el);
     setTimeout(() => el.remove(), 3400);
   }
-
+  const uiSelectCloseFns = [];
+  function closeAllUiSelects() {
+    uiSelectCloseFns.forEach((fn) => fn());
+  }
+  function enhanceSelect(sel) {
+    if (!sel || sel.dataset.uiSelect) return;
+    sel.dataset.uiSelect = "1";
+    const wrap = document.createElement("div");
+    wrap.className = "ui-select";
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.classList.add("ui-select-native");
+    sel.setAttribute("tabindex", "-1");
+    wrap.insertAdjacentHTML(
+      "beforeend",
+      `<button type="button" class="ui-select-btn" aria-haspopup="listbox" aria-expanded="false">
+         <span class="ui-select-label"></span>
+         <svg class="ui-select-caret" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+       </button>
+       <div class="ui-select-menu" role="listbox" hidden></div>`
+    );
+    const btn = qsel(wrap, ".ui-select-btn");
+    const menu = qsel(wrap, ".ui-select-menu");
+    const label = qsel(wrap, ".ui-select-label");
+    const syncLabel = () => {
+      const opt = sel.selectedOptions && sel.selectedOptions[0];
+      label.textContent = opt ? opt.textContent : "";
+      btn.disabled = sel.disabled;
+    };
+    const closeMenu = () => {
+      menu.hidden = true;
+      btn.setAttribute("aria-expanded", "false");
+    };
+    const rebuild = () => {
+      menu.innerHTML = "";
+      Array.from(sel.options).forEach((opt) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "ui-select-opt" + (opt.selected ? " active" : "");
+        item.setAttribute("role", "option");
+        item.textContent = opt.textContent;
+        item.disabled = opt.disabled;
+        item.addEventListener("click", () => {
+          sel.value = opt.value;
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+          sel.dispatchEvent(new Event("input", { bubbles: true }));
+          syncLabel();
+          closeMenu();
+        });
+        menu.appendChild(item);
+      });
+    };
+    uiSelectCloseFns.push(closeMenu);
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!menu.hidden) {
+        closeMenu();
+        return;
+      }
+      closeAllUiSelects();
+      if (typeof closeProviderPopover === "function") closeProviderPopover();
+      rebuild();
+      const r = btn.getBoundingClientRect();
+      menu.classList.toggle("up", r.top > window.innerHeight * 0.55);
+      menu.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+    });
+    document.addEventListener("click", (e) => {
+      if (!wrap.contains(tgt(e))) closeMenu();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !menu.hidden) closeMenu();
+    });
+    sel.addEventListener("change", syncLabel);
+    new MutationObserver(syncLabel).observe(sel, { childList: true, subtree: true, attributes: true });
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      get() {
+        return desc.get.call(sel);
+      },
+      set(v) {
+        desc.set.call(sel, v);
+        syncLabel();
+      }
+    });
+    syncLabel();
+  }
+  let uiDialogResolve = null;
+  function uiDialogOpen(opts = {}) {
+    return new Promise((resolve) => {
+      uiDialogResolve = resolve;
+      $("ui-dialog-title").textContent = opts.title || (opts.input ? "Edit" : "Confirm");
+      $("ui-dialog-msg").textContent = opts.message || "";
+      const inp = $("ui-dialog-input");
+      inp.hidden = !opts.input;
+      inp.value = opts.value || "";
+      inp.placeholder = opts.placeholder || "";
+      const ok = $("ui-dialog-ok");
+      ok.textContent = opts.okLabel || "OK";
+      ok.className = opts.danger ? "btn-danger" : "btn-primary";
+      $("ui-dialog").hidden = false;
+      requestAnimationFrame(() => (opts.input ? inp : ok).focus());
+    });
+  }
+  function uiDialogFinish(result) {
+    const resolve = uiDialogResolve;
+    uiDialogResolve = null;
+    $("ui-dialog").hidden = true;
+    if (resolve) resolve(result);
+  }
+  function uiConfirm(message, opts = {}) {
+    return uiDialogOpen({ message, ...opts });
+  }
+  function uiPrompt(title, value, opts = {}) {
+    return uiDialogOpen({ title, value, input: true, okLabel: "Save", ...opts });
+  }
   async function copyText(text) {
     const str = String(text ?? "");
     if (navigator.clipboard && window.isSecureContext) {
       try {
         await navigator.clipboard.writeText(str);
         return true;
-      } catch (_) {}
+      } catch (_) {
+      }
     }
     try {
       const ta = document.createElement("textarea");
@@ -130,7 +252,6 @@
       return false;
     }
   }
-
   async function api(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     if (opts.body && !headers["Content-Type"]) {
@@ -139,25 +260,20 @@
     const res = await fetch(path, {
       method: opts.method || "GET",
       headers,
-      body: opts.body ? (typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body)) : undefined,
+      body: opts.body ? typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body) : void 0
     });
     const ct = res.headers.get("content-type") || "";
     const data = ct.includes("application/json") ? await res.json() : await res.text();
     if (!res.ok) {
-      const msg = (data && data.error) || (typeof data === "string" && data) || `HTTP ${res.status}`;
+      const msg = data && data.error || typeof data === "string" && data || `HTTP ${res.status}`;
       throw new Error(msg);
     }
     return data;
   }
-
-  // ---------- Theme-Synced Syntax Highlighter (Matches TUI rich.c) ----------
-
   function detectCodeLang(langOrPath) {
     if (!langOrPath) return "code";
     let s = String(langOrPath).trim().toLowerCase();
-    // Strip optional line range suffix like `src/main.c:10-40`
     s = s.replace(/:\d+(?:-\d+)?$/, "");
-    // Extract basename / extension if path-like
     const base = s.split(/[\\/]/).pop();
     if (base === "dockerfile") return "sh";
     if (base === "makefile" || base === "cmakelists.txt") return "sh";
@@ -180,7 +296,6 @@
     if (["txt", "text", "plain", "log", "out"].includes(key)) return "plain";
     return "code";
   }
-
   function highlightHtmlXml(code) {
     const re = /(<!--[\s\S]*?-->)|(<\/?[A-Za-z_][\w:-]*)|(\/?>)|(\s[A-Za-z_:][\w:.-]*(?=\s*=))|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
     let out = "";
@@ -197,7 +312,6 @@
     if (last < code.length) out += esc(code.slice(last));
     return out;
   }
-
   function highlightJson(code) {
     const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"(?=\s*:))|("(?:\\.|[^"\\])*")|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
     let out = "";
@@ -215,7 +329,6 @@
     if (last < code.length) out += esc(code.slice(last));
     return out;
   }
-
   function highlightCss(code) {
     const re = /(\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(@[A-Za-z-]+)|(--[A-Za-z0-9_-]+)|([A-Za-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg|fr)?\b)/g;
     let out = "";
@@ -234,35 +347,28 @@
     if (last < code.length) out += esc(code.slice(last));
     return out;
   }
-
   function highlightIniYaml(code) {
-    return code
-      .split("\n")
-      .map((ln) => {
-        if (/^\s*[#;]/.test(ln)) return `<span class="tok-com">${esc(ln)}</span>`;
-        if (/^\s*\[[^\]]+\]\s*$/.test(ln)) return `<span class="tok-typ">${esc(ln)}</span>`;
-        const kv = ln.match(/^(\s*[\w.-]+)(\s*[:=]\s*)(.*)$/);
-        if (kv) {
-          const val = kv[3];
-          let vHtml = esc(val);
-          if (/^(true|false|yes|no|null|on|off)$/i.test(val.trim())) {
-            vHtml = `<span class="tok-kw">${esc(val)}</span>`;
-          } else if (/^-?\d+(?:\.\d+)?$/.test(val.trim())) {
-            vHtml = `<span class="tok-num">${esc(val)}</span>`;
-          } else if (val.trim()) {
-            vHtml = `<span class="tok-str">${esc(val)}</span>`;
-          }
-          return `<span class="tok-fn">${esc(kv[1])}</span>${esc(kv[2])}${vHtml}`;
+    return code.split("\n").map((ln) => {
+      if (/^\s*[#;]/.test(ln)) return `<span class="tok-com">${esc(ln)}</span>`;
+      if (/^\s*\[[^\]]+\]\s*$/.test(ln)) return `<span class="tok-typ">${esc(ln)}</span>`;
+      const kv = ln.match(/^(\s*[\w.-]+)(\s*[:=]\s*)(.*)$/);
+      if (kv) {
+        const val = kv[3];
+        let vHtml = esc(val);
+        if (/^(true|false|yes|no|null|on|off)$/i.test(val.trim())) {
+          vHtml = `<span class="tok-kw">${esc(val)}</span>`;
+        } else if (/^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+          vHtml = `<span class="tok-num">${esc(val)}</span>`;
+        } else if (val.trim()) {
+          vHtml = `<span class="tok-str">${esc(val)}</span>`;
         }
-        return esc(ln);
-      })
-      .join("\n");
+        return `<span class="tok-fn">${esc(kv[1])}</span>${esc(kv[2])}${vHtml}`;
+      }
+      return esc(ln);
+    }).join("\n");
   }
-
   function highlightMdInline(text) {
-    // Strictly color-only tokens (no font-weight/size changes) so overlay caret stays 1:1 aligned.
-    const re =
-      /(`[^`\n]+`)|(\[[^\]\n]+\]\([^)\n]+\))|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(\*[^*\n]+\*)|((?:^|\s)&[a-z_][a-z0-9_-]*)/g;
+    const re = /(`[^`\n]+`)|(\[[^\]\n]+\]\([^)\n]+\))|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(\*[^*\n]+\*)|((?:^|\s)&[a-z_][a-z0-9_-]*)/g;
     let out = "";
     let last = 0;
     let m;
@@ -292,7 +398,6 @@
     if (last < text.length) out += esc(text.slice(last));
     return out;
   }
-
   function highlightMarkdown(code) {
     const lines = String(code ?? "").split("\n");
     const out = [];
@@ -300,7 +405,6 @@
     let inFence = false;
     let fenceLang = "";
     let fenceBuf = [];
-
     const flushFence = () => {
       if (!fenceBuf.length) return;
       const body = fenceBuf.join("\n");
@@ -308,11 +412,8 @@
       out.push(...splitHighlightedLines(hl));
       fenceBuf = [];
     };
-
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i];
-
-      // YAML frontmatter at top of SKILL.md
       if (i === 0 && /^---\s*$/.test(ln)) {
         inFrontmatter = true;
         out.push(`<span class="tok-kw">${esc(ln)}</span>`);
@@ -345,8 +446,6 @@
         }
         continue;
       }
-
-      // Fenced code blocks
       const fm = ln.match(/^(\s*```+|~~~+)(.*)$/);
       if (fm) {
         if (!inFence) {
@@ -366,25 +465,20 @@
         fenceBuf.push(ln);
         continue;
       }
-
-      // Headings
       const hm = ln.match(/^(\s*#{1,6})(\s+.*)$/);
       if (hm) {
         out.push(`<span class="tok-kw">${esc(hm[1])}</span><span class="tok-typ">${esc(hm[2])}</span>`);
         continue;
       }
-      // Horizontal rule
       if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(ln)) {
         out.push(`<span class="tok-com">${esc(ln)}</span>`);
         continue;
       }
-      // Blockquote
       const qm = ln.match(/^(\s*>\s?)(.*)$/);
       if (qm) {
         out.push(`<span class="tok-kw">${esc(qm[1])}</span><span class="tok-com">${highlightMdInline(qm[2])}</span>`);
         continue;
       }
-      // List item / task list
       const lm = ln.match(/^(\s*(?:[-*+]|\d+\.)\s+)(\[[ xX~]\]\s+)?(.*)$/);
       if (lm) {
         const chk = lm[2] ? `<span class="tok-num">${esc(lm[2])}</span>` : "";
@@ -396,7 +490,6 @@
     if (inFence) flushFence();
     return out.join("\n");
   }
-
   function highlightCode(code, langOrPath) {
     const src = String(code ?? "");
     if (!src) return "";
@@ -408,39 +501,19 @@
     if (lang === "ini") return highlightIniYaml(src);
     if (lang === "md") return highlightMarkdown(src);
     if (lang === "diff") {
-      return src
-        .split("\n")
-        .map((ln) => {
-          if (ln.startsWith("+") && !ln.startsWith("+++")) return `<span class="tok-str">${esc(ln)}</span>`;
-          if (ln.startsWith("-") && !ln.startsWith("---")) return `<span class="tok-err">${esc(ln)}</span>`;
-          if (ln.startsWith("@@") || ln.startsWith("diff ")) return `<span class="tok-typ">${esc(ln)}</span>`;
-          return esc(ln);
-        })
-        .join("\n");
+      return src.split("\n").map((ln) => {
+        if (ln.startsWith("+") && !ln.startsWith("+++")) return `<span class="tok-str">${esc(ln)}</span>`;
+        if (ln.startsWith("-") && !ln.startsWith("---")) return `<span class="tok-err">${esc(ln)}</span>`;
+        if (ln.startsWith("@@") || ln.startsWith("diff ")) return `<span class="tok-typ">${esc(ln)}</span>`;
+        return esc(ln);
+      }).join("\n");
     }
-
-    const commentRe =
-      lang === "lua"
-        ? "--\\[\\[[\\s\\S]*?\\]\\]|--[^\\n]*"
-        : lang === "sql"
-        ? "--[^\\n]*|/\\*[\\s\\S]*?\\*/"
-        : lang === "py" || lang === "sh"
-        ? "#[^\\n]*"
-        : lang === "c"
-        ? "//[^\\n]*|/\\*[\\s\\S]*?\\*/"
-        : "//[^\\n]*|#[^\\n]*|/\\*[\\s\\S]*?\\*/";
+    const commentRe = lang === "lua" ? "--\\[\\[[\\s\\S]*?\\]\\]|--[^\\n]*" : lang === "sql" ? "--[^\\n]*|/\\*[\\s\\S]*?\\*/" : lang === "py" || lang === "sh" ? "#[^\\n]*" : lang === "c" ? "//[^\\n]*|/\\*[\\s\\S]*?\\*/" : "//[^\\n]*|#[^\\n]*|/\\*[\\s\\S]*?\\*/";
     const prepRe = lang === "c" ? "|(^\\s*#[a-z]+\\b)" : "|(^&[a-z]+\\b)";
     const re = new RegExp(
-      `(${commentRe})` +
-        `|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)` +
-        `${prepRe}` +
-        `|(\\b(?:async|await|def|class|import|from|if|else|elseif|elif|elsif|for|while|loop|repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|unsigned|signed|double|float|bool|char|const|constexpr|void|static|extern|inline|typedef|struct|enum|union|sizeof|typeof|auto|let|var|function|export|default|new|delete|this|self|super|fn|pub|mod|use|impl|trait|match|where|case|switch|break|continue|do|then|fi|esac|done|end|local|select|from|join|left|right|inner|outer|on|group|order|by|having|limit|insert|into|values|update|set|create|table|drop|alter|distinct|package|chan|go|defer|range|interface|map|True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b)` +
-        `|(\\b(?:0x[0-9a-fA-F]+|0b[01]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b)` +
-        `|(\\b[A-Za-z_]\\w*(?=\\s*\\())` +
-        `|(\\b[A-Z][A-Za-z_0-9]*\\b)`,
+      `(${commentRe})|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)${prepRe}|(\\b(?:async|await|def|class|import|from|if|else|elseif|elif|elsif|for|while|loop|repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|unsigned|signed|double|float|bool|char|const|constexpr|void|static|extern|inline|typedef|struct|enum|union|sizeof|typeof|auto|let|var|function|export|default|new|delete|this|self|super|fn|pub|mod|use|impl|trait|match|where|case|switch|break|continue|do|then|fi|esac|done|end|local|select|from|join|left|right|inner|outer|on|group|order|by|having|limit|insert|into|values|update|set|create|table|drop|alter|distinct|package|chan|go|defer|range|interface|map|True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b)|(\\b(?:0x[0-9a-fA-F]+|0b[01]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b)|(\\b[A-Za-z_]\\w*(?=\\s*\\())|(\\b[A-Z][A-Za-z_0-9]*\\b)`,
       "gm"
     );
-
     let out = "";
     let last = 0;
     let m;
@@ -461,8 +534,6 @@
     if (last < src.length) out += esc(src.slice(last));
     return out;
   }
-
-  // Split flat-span highlighted HTML into per-line HTML strings, safely reopening multiline tokens.
   function splitHighlightedLines(highlightedHtml) {
     const rawLines = highlightedHtml.split("\n");
     const out = [];
@@ -481,29 +552,24 @@
     }
     return out;
   }
-
   function renderCodeViewer(code, langOrPath, opts = {}) {
     const lines = String(code ?? "").split("\n");
     if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
     const startNum = opts.startLine || 1;
-    const nums = opts.lineNumbers || null; // optional array of explicit line number strings
+    const nums = opts.lineNumbers || null;
     const showNums = opts.numbered !== false;
     const htmlLines = splitHighlightedLines(highlightCode(lines.join("\n"), langOrPath));
     if (!showNums) {
       return `<pre class="act-code${opts.cls ? ` ${opts.cls}` : ""}">${htmlLines.join("\n")}</pre>`;
     }
-    const rows = htmlLines
-      .map((hl, idx) => {
-        const lnNum = nums ? nums[idx] ?? "" : String(startNum + idx);
-        return `<div class="code-row"><span class="code-ln">${esc(lnNum)}</span><span class="code-tx">${hl || " "}</span></div>`;
-      })
-      .join("");
+    const rows = htmlLines.map((hl, idx) => {
+      const lnNum = nums ? nums[idx] ?? "" : String(startNum + idx);
+      return `<div class="code-row"><span class="code-ln">${esc(lnNum)}</span><span class="code-tx">${hl || " "}</span></div>`;
+    }).join("");
     return `<div class="act-code code-numbered${opts.cls ? ` ${opts.cls}` : ""}">${rows}</div>`;
   }
-
   function renderReadOutput(text, filePath) {
     const lines = String(text || "").split("\n");
-    // Detect `&read` numbered lines (`12\tcode...`) vs directory listing (`dir/` / `file`).
     const numberedCount = lines.filter((l) => /^\d+\t/.test(l)).length;
     if (numberedCount >= Math.max(1, Math.floor(lines.length * 0.5))) {
       const nums = [];
@@ -522,21 +588,16 @@
     }
     return `<pre class="act-code">${esc(text)}</pre>`;
   }
-
-  // ---------- Full GFM Markdown Renderer (Zero-Dependency, Safe) ----------
-
   function sanitizeHref(url) {
     const u = String(url || "").trim();
     if (/^(https?:\/\/|mailto:|#|\/)/i.test(u)) return u;
     return "";
   }
-
   function sanitizeImgSrc(url) {
     const u = String(url || "").trim();
     if (/^(https?:\/\/|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,|\/)/i.test(u)) return u;
     return "";
   }
-
   function splitTableRowCells(row) {
     let s = row.trim();
     if (s.startsWith("|")) s = s.slice(1);
@@ -562,20 +623,16 @@
     out.push(cur.trim());
     return out;
   }
-
   function renderInline(text) {
     const slots = [];
     const stash = (html) => {
       slots.push(html);
-      return `\u0000${slots.length - 1}\u0000`;
+      return `\0${slots.length - 1}\0`;
     };
     let s = String(text ?? "");
-    // 1. Protect double-backtick and single-backtick inline code spans first
     s = s.replace(/``([\s\S]+?)``/g, (_, c) => stash(`<code>${esc(c.trim())}</code>`));
     s = s.replace(/`([^`\n]+)`/g, (_, c) => stash(`<code>${esc(c)}</code>`));
-    // 2. Protect backslash-escaped markdown punctuation
     s = s.replace(/\\([\\`*_{}[\]()#+\-.!|~>])/g, (_, ch) => stash(esc(ch)));
-    // 3. Images ![alt](url)
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, alt, url, title) => {
       const safe = sanitizeImgSrc(url);
       if (!safe) return esc(alt || url);
@@ -583,7 +640,6 @@
         `<img class="md-img" src="${esc(safe)}" alt="${esc(alt)}"${title ? ` title="${esc(title)}"` : ""} loading="lazy">`
       );
     });
-    // 4. Links [label](url) supporting balanced parens in URLs
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, label, url, title) => {
       const safe = sanitizeHref(url);
       if (!safe) return esc(label);
@@ -592,13 +648,11 @@
         `<a href="${esc(safe)}"${ext}${title ? ` title="${esc(title)}"` : ""}>${renderInline(label)}</a>`
       );
     });
-    // 5. Autolinks <https://...>
-    s = s.replace(/<(https?:\/\/[^\s<>]+)>/g, (_, url) =>
-      stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
+    s = s.replace(
+      /<(https?:\/\/[^\s<>]+)>/g,
+      (_, url) => stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
     );
-
     s = esc(s);
-    // 6. Bold + Italic, Bold (** and __), Italic (* and _), Strikethrough (~~)
     s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
     s = s.replace(/(^|[^\w])___([^_\n]+)___(?!\w)/g, "$1<strong><em>$2</em></strong>");
     s = s.replace(/\*\*([^*\n]+(?:\*(?!\*)[^*\n]*)*)\*\*/g, "<strong>$1</strong>");
@@ -606,13 +660,10 @@
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>");
     s = s.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
     s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-    // 7. Bare http(s) URLs
     s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-    // 8. Restore stashed HTML tokens
     s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
     return s;
   }
-
   function renderTable(rows) {
     const head = splitTableRowCells(rows[0]);
     const sep = splitTableRowCells(rows[1]);
@@ -625,28 +676,19 @@
       return "left";
     });
     const body = rows.slice(2).map(splitTableRowCells);
-    const thHtml = head
-      .map((h, i) => `<th style="text-align:${aligns[i] || "left"}">${renderInline(h)}</th>`)
-      .join("");
-    const tbHtml = body
-      .map(
-        (r) =>
-          `<tr>${head
-            .map((_, i) => `<td style="text-align:${aligns[i] || "left"}">${renderInline(r[i] ?? "")}</td>`)
-            .join("")}</tr>`
-      )
-      .join("");
+    const thHtml = head.map((h, i) => `<th style="text-align:${aligns[i] || "left"}">${renderInline(h)}</th>`).join("");
+    const tbHtml = body.map(
+      (r) => `<tr>${head.map((_, i) => `<td style="text-align:${aligns[i] || "left"}">${renderInline(r[i] ?? "")}</td>`).join("")}</tr>`
+    ).join("");
     return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`;
   }
-
   function renderMarkdown(md) {
     if (!md) return "";
     const src = String(md).replace(/\r\n/g, "\n");
     const lines = src.split("\n");
     let html = "";
-    const listStack = []; // [{ tag: "ul"|"ol", indent: number }]
+    const listStack = [];
     let para = [];
-
     const closePara = () => {
       if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
       para = [];
@@ -656,11 +698,8 @@
         html += `</${listStack.pop().tag}>`;
       }
     };
-
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-
-      // Fenced code blocks (``` or ~~~)
       const fenceOpen = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
       if (fenceOpen) {
         closePara();
@@ -680,14 +719,7 @@
         html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${hiCode}</code></pre></div>`;
         continue;
       }
-
-      // GFM Pipe tables
-      if (
-        line.includes("|") &&
-        i + 1 < lines.length &&
-        /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1]) &&
-        lines[i + 1].includes("|")
-      ) {
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes("|")) {
         closePara();
         closeListsTo(-1);
         const rows = [line, lines[i + 1]];
@@ -697,8 +729,6 @@
         html += renderTable(rows);
         continue;
       }
-
-      // Headings (# through ######)
       const h = line.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/);
       if (h) {
         closePara();
@@ -707,16 +737,12 @@
         html += `<h${lvl}>${renderInline(h[2])}</h${lvl}>`;
         continue;
       }
-
-      // Horizontal rules
       if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
         closePara();
         closeListsTo(-1);
         html += "<hr>";
         continue;
       }
-
-      // Multi-line / nested blockquotes (recursive Markdown!)
       if (/^\s{0,3}>\s?/.test(line)) {
         closePara();
         closeListsTo(-1);
@@ -728,8 +754,6 @@
         html += `<blockquote>${renderMarkdown(bqLines.join("\n"))}</blockquote>`;
         continue;
       }
-
-      // Nested unordered / ordered / task lists
       const lm = line.match(/^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/);
       if (lm) {
         closePara();
@@ -738,11 +762,7 @@
         while (listStack.length && listStack[listStack.length - 1].indent > indent) {
           html += `</${listStack.pop().tag}>`;
         }
-        if (
-          !listStack.length ||
-          listStack[listStack.length - 1].indent < indent ||
-          listStack[listStack.length - 1].tag !== want
-        ) {
+        if (!listStack.length || listStack[listStack.length - 1].indent < indent || listStack[listStack.length - 1].tag !== want) {
           if (listStack.length && listStack[listStack.length - 1].indent === indent) {
             html += `</${listStack.pop().tag}>`;
           }
@@ -755,14 +775,13 @@
         if (task) {
           const ch = task[1];
           const cls = ch === " " ? "" : ch === "~" ? "wip" : "done";
-          const sym = ch === " " ? "○" : ch === "~" ? "◐" : "✓";
+          const sym = ch === " " ? "\u25CB" : ch === "~" ? "\u25D0" : "\u2713";
           html += `<li class="task"><span class="md-task ${cls}">${sym}</span> ${renderInline(task[2])}</li>`;
         } else {
           html += `<li>${renderInline(itemRaw)}</li>`;
         }
         continue;
       }
-
       if (!line.trim()) {
         closePara();
         closeListsTo(-1);
@@ -771,14 +790,10 @@
       closeListsTo(-1);
       para.push(line);
     }
-
     closePara();
     closeListsTo(-1);
     return html;
   }
-
-  // ---------- Themes ----------
-
   function applyTheme(theme) {
     if (!theme || !theme.colors) return;
     const root = document.documentElement;
@@ -788,12 +803,11 @@
     const mode = theme.is_light ? "light" : "dark";
     root.dataset.themeMode = mode;
     root.style.colorScheme = mode;
-    const nameEl = $("composer-theme-name");
-    if (nameEl) nameEl.textContent = theme.name;
+    readColoArtColors();
+    if (coloArt.canvas && coloArt.reduced) coloArtRender();
     const cyc = $("btn-cycle-theme");
-    if (cyc) cyc.title = `Theme: ${theme.name} — click for next`;
+    if (cyc) cyc.title = `Theme: ${theme.name} \u2014 click for next`;
   }
-
   const THEME_COLOR_KEYS = [
     ["ink", "Background"],
     ["panel", "Panel"],
@@ -813,16 +827,15 @@
     ["heading", "Heading"],
     ["link", "Link"],
     ["code", "Code"],
-    ["emphasis", "Emphasis"],
+    ["emphasis", "Emphasis"]
   ];
-
   function renderThemesGallery() {
     const grid = $("themes-grid");
     const pathsEl = $("themes-paths");
     if (pathsEl && state.themesMeta) {
       renderPathRows("themes-paths", [
         { label: "Global", path: state.themesMeta.themes_dir },
-        { label: "Workspace", path: state.themesMeta.workspace_themes_dir },
+        { label: "Workspace", path: state.themesMeta.workspace_themes_dir }
       ]);
     }
     const q = state.themeQuery.trim().toLowerCase();
@@ -833,27 +846,20 @@
       if (q && !t.name.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) return false;
       return true;
     });
-
     if (!list.length) {
-      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">${
-        state.themeFilter === "custom"
-          ? "No custom themes yet. Click <strong>+ Custom Theme</strong> or <strong>Import JSON</strong> to create one (works in both Web UI and TUI)."
-          : `No themes match "${esc(state.themeQuery)}".`
-      }</p></div>`;
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">${state.themeFilter === "custom" ? "No custom themes yet. Click <strong>+ Custom Theme</strong> or <strong>Import JSON</strong> to create one (works in both Web UI and TUI)." : `No themes match "${esc(state.themeQuery)}".`}</p></div>`;
       return;
     }
-
-    grid.innerHTML = list
-      .map((t) => {
-        const c = t.colors;
-        const active = t.index === state.activeThemeIdx;
-        return `
+    grid.innerHTML = list.map((t) => {
+      const c = t.colors;
+      const active = t.index === state.activeThemeIdx;
+      return `
           <div class="theme-card-wrap">
             <button type="button" class="theme-card ${active ? "active" : ""}" data-theme-idx="${t.index}">
               <div class="theme-preview" style="background:${c.ink};color:${c.text}">
                 <div class="tp-lines">
                   <div><span style="color:${c.keyword}">&amp;read</span> <span style="color:${c.string}">src/agent.c</span></div>
-                  <div style="color:${c.muted}">§out 128 lines &middot; 92% cache</div>
+                  <div style="color:${c.muted}">\xA7out 128 lines &middot; 92% cache</div>
                 </div>
                 <div class="tp-swatches">
                   <span class="tp-swatch" style="background:${c.panel}"></span>
@@ -874,32 +880,30 @@
               ${t.custom ? `<button type="button" class="chip-btn th-del-btn" data-tid="${esc(t.id)}" style="color:var(--removed)">Delete</button>` : ""}
             </div>
           </div>`;
-      })
-      .join("");
-
-    grid.querySelectorAll(".theme-card").forEach((btn) => {
+    }).join("");
+    qselAll(grid, ".theme-card").forEach((btn) => {
       btn.addEventListener("click", () => selectTheme(Number(btn.dataset.themeIdx)));
     });
-    grid.querySelectorAll(".th-edit-btn").forEach((btn) => {
+    qselAll(grid, ".th-edit-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const th = state.themes.find((x) => x.id === btn.dataset.tid);
         if (th) openThemeModal(th, false);
       });
     });
-    grid.querySelectorAll(".th-clone-btn").forEach((btn) => {
+    qselAll(grid, ".th-clone-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const th = state.themes.find((x) => x.id === btn.dataset.tid);
         if (th) openThemeModal(th, true);
       });
     });
-    grid.querySelectorAll(".th-export-btn").forEach((btn) => {
+    qselAll(grid, ".th-export-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         window.open(`/api/themes/${encodeURIComponent(btn.dataset.tid)}/export`, "_blank");
       });
     });
-    grid.querySelectorAll(".th-del-btn").forEach((btn) => {
+    qselAll(grid, ".th-del-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Delete custom theme '${btn.dataset.tid}'?`)) return;
+        if (!await uiConfirm(`Delete custom theme '${btn.dataset.tid}'?`, { danger: true, okLabel: "Delete" })) return;
         try {
           const res = await api(`/api/themes/${encodeURIComponent(btn.dataset.tid)}`, { method: "DELETE" });
           state.themes = res.themes || [];
@@ -914,13 +918,12 @@
       });
     });
   }
-
   function updateThemeEditorPreview() {
     const prev = $("th-live-preview");
     if (!prev) return;
     const vals = {};
-    document.querySelectorAll("#th-color-grid .color-field").forEach((f) => {
-      vals[f.dataset.key] = f.querySelector(".color-field-hex").value.trim() || "#000000";
+    qsa("#th-color-grid .color-field").forEach((f) => {
+      vals[f.dataset.key] = qsel(f, ".color-field-hex").value.trim() || "#000000";
     });
     prev.style.background = vals.ink || "#101010";
     prev.style.color = vals.text || "#ffffff";
@@ -928,7 +931,7 @@
     prev.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:4px;background:${esc(vals.panel)}">
         <span style="color:${esc(vals.heading)};font-weight:600">Colosseum</span>
-        <span style="color:${esc(vals.accent)}">active · 94% cache</span>
+        <span style="color:${esc(vals.accent)}">active \xB7 94% cache</span>
       </div>
       <div style="padding:6px 8px;border-radius:4px;background:${esc(vals.raised)}">
         <span style="color:${esc(vals.keyword)}">&amp;edit</span> <span style="color:${esc(vals.string)}">src/themes.c</span>
@@ -937,11 +940,10 @@
         <div style="color:${esc(vals.muted)}">/* Works in both Web UI &amp; native TUI */</div>
       </div>`;
   }
-
   function fillThemeEditorColors(colors) {
     const grid = $("th-color-grid");
     grid.innerHTML = THEME_COLOR_KEYS.map(([key, label]) => {
-      const hex = (colors && colors[key]) || "#101010";
+      const hex = colors && colors[key] || "#101010";
       return `
         <div class="color-field" data-key="${key}">
           <input type="color" value="${esc(hex)}" aria-label="${esc(label)}">
@@ -951,9 +953,9 @@
           </div>
         </div>`;
     }).join("");
-    grid.querySelectorAll(".color-field").forEach((f) => {
-      const picker = f.querySelector('input[type="color"]');
-      const hexInp = f.querySelector(".color-field-hex");
+    qselAll(grid, ".color-field").forEach((f) => {
+      const picker = qsel(f, 'input[type="color"]');
+      const hexInp = qsel(f, ".color-field-hex");
       picker.addEventListener("input", () => {
         hexInp.value = picker.value;
         updateThemeEditorPreview();
@@ -966,32 +968,19 @@
     });
     updateThemeEditorPreview();
   }
-
   function openThemeModal(baseTheme = null, asClone = false) {
     const baseSel = $("th-base");
-    baseSel.innerHTML = state.themes
-      .map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.custom ? " (custom)" : ""}</option>`)
-      .join("");
+    baseSel.innerHTML = state.themes.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.custom ? " (custom)" : ""}</option>`).join("");
     const src = baseTheme || state.themes[state.activeThemeIdx] || state.themes[0];
     state.editingThemeId = baseTheme && baseTheme.custom && !asClone ? baseTheme.id : null;
-    $("theme-modal-title").textContent = state.editingThemeId
-      ? `Edit Custom Theme: ${baseTheme.name}`
-      : "Create Custom Theme";
-    $("th-name").value = state.editingThemeId
-      ? baseTheme.name
-      : asClone && baseTheme
-      ? `${baseTheme.name} Custom`
-      : "";
+    $("theme-modal-title").textContent = state.editingThemeId ? `Edit Custom Theme: ${baseTheme.name}` : "Create Custom Theme";
+    $("th-name").value = state.editingThemeId ? baseTheme.name : asClone && baseTheme ? `${baseTheme.name} Custom` : "";
     $("th-light").checked = !!(src && src.is_light);
-    $("th-scope").value =
-      baseTheme && baseTheme.source_path && baseTheme.source_path.includes(".colosseum")
-        ? "workspace"
-        : "global";
+    $("th-scope").value = baseTheme && baseTheme.source_path && baseTheme.source_path.includes(".colosseum") ? "workspace" : "global";
     if (src) baseSel.value = src.id;
-    fillThemeEditorColors((src && src.colors) || {});
+    fillThemeEditorColors(src && src.colors || {});
     $("theme-modal").hidden = false;
   }
-
   async function selectTheme(idx) {
     try {
       const res = await api("/api/theme", { method: "POST", body: { index: idx } });
@@ -1003,9 +992,318 @@
       toast(e.message, "err");
     }
   }
-
-  // ---------- Sessions & Navigation ----------
-
+  const coloArt = {
+    canvas: null,
+    ctx: null,
+    colors: { accent: "#ffc799", mint: "#99ffe4" },
+    yaw: 0.24,
+    raf: 0,
+    lastFrame: 0,
+    dpr: 1,
+    vpW: 0,
+    vpH: 0,
+    plateW: 0,
+    plateH: 0,
+    pixels: new Uint8Array(0),
+    step: 4,
+    fullPlateW: 0,
+    mode: "draft",
+    bays: Array.from({ length: 32 }, () => ({ index: 0, depth: 0 })),
+    reduced: false
+  };
+  const COLO_ART_SPEED = 0.095;
+  const COLO_ART_FRAME_MS = 33;
+  function readColoArtColors() {
+    const cs = getComputedStyle(document.documentElement);
+    coloArt.colors.accent = (cs.getPropertyValue("--accent") || "#ffc799").trim();
+    coloArt.colors.mint = (cs.getPropertyValue("--added") || "#99ffe4").trim();
+  }
+  function coloArtResize() {
+    const c = coloArt.canvas;
+    if (!c) return;
+    const cw = c.clientWidth;
+    const ch = c.clientHeight;
+    if (!cw || !ch) return;
+    coloArt.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    coloArt.vpW = cw;
+    coloArt.vpH = ch;
+    c.width = Math.floor(cw * coloArt.dpr);
+    c.height = Math.floor(ch * coloArt.dpr);
+    coloArt.step = coloArt.mode === "composer" ? 3 : cw < 260 ? 3 : cw < 420 ? 4 : 5;
+    coloArt.plateW = Math.max(24, Math.floor(cw / coloArt.step));
+    coloArt.plateH = Math.max(18, Math.floor(ch / coloArt.step));
+    const parentW = c.parentElement ? c.parentElement.clientWidth : cw;
+    coloArt.fullPlateW = Math.max(coloArt.plateW, Math.floor(parentW / coloArt.step));
+    coloArt.pixels = new Uint8Array(coloArt.plateW * coloArt.plateH);
+    coloArtRender();
+  }
+  function coloArtProject(p, angle, height, radius) {
+    const x = Math.cos(angle) * radius;
+    const z = Math.sin(angle) * radius;
+    return {
+      x: p.cx + p.rx * (x * p.cosine - z * p.sine),
+      y: p.cy + p.ry * (x * p.sine + z * p.cosine) - height * p.tier
+    };
+  }
+  function coloArtStroke(p, a, b, ink) {
+    const n = Math.ceil(Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y)));
+    const pw = p.w;
+    const ph = p.h;
+    const buf = p.pixels;
+    if (n === 0) {
+      const x = Math.round(a.x);
+      const y = Math.round(a.y);
+      if (x >= 0 && x < pw && y >= 0 && y < ph) buf[y * pw + x] = ink;
+      return;
+    }
+    const dx = (b.x - a.x) / n;
+    const dy = (b.y - a.y) / n;
+    for (let i = 0; i <= n; i++) {
+      const x = Math.round(a.x + dx * i);
+      const y = Math.round(a.y + dy * i);
+      if (x >= 0 && x < pw && y >= 0 && y < ph) buf[y * pw + x] = ink;
+    }
+  }
+  function coloArtArc(p, a, b, z, r, ink, segs) {
+    const steps = segs || 9;
+    let prev = coloArtProject(p, a, z, r);
+    for (let i = 1; i <= steps; i++) {
+      const next = coloArtProject(p, a + (b - a) * (i / steps), z, r);
+      coloArtStroke(p, prev, next, ink);
+      prev = next;
+    }
+  }
+  function coloArtDrawBay(p, index, tiers, pen) {
+    const a = index * Math.PI / 16;
+    const b = (index + 1) * Math.PI / 16;
+    const maskCols = Math.max(32, Math.ceil(p.rx * (b - a) * 1.45));
+    for (let i = 0; i <= maskCols; i++) {
+      const t = a + (b - a) * (i / maskCols);
+      coloArtStroke(p, coloArtProject(p, t, 0, 1), coloArtProject(p, t, tiers, 1), 0);
+    }
+    for (let floor = 0; floor < tiers; floor++) {
+      coloArtArc(p, a, b, floor, 1, pen, 9);
+      let prev = coloArtProject(p, a + (b - a) * 0.18, floor + 0.08, 1);
+      for (let i = 0; i <= 12; i++) {
+        const t = Math.PI * i / 12;
+        const next = coloArtProject(
+          p,
+          a + (b - a) * (0.5 - 0.32 * Math.cos(t)),
+          floor + 0.47 + 0.33 * Math.sin(t),
+          1
+        );
+        coloArtStroke(p, prev, next, pen);
+        prev = next;
+      }
+      coloArtStroke(p, prev, coloArtProject(p, a + (b - a) * 0.82, floor + 0.08, 1), pen);
+      coloArtStroke(p, coloArtProject(p, a, floor, 1), coloArtProject(p, a, floor + 0.86, 1), pen === 3 ? 2 : pen);
+    }
+    coloArtArc(p, a, b, tiers, 1, 3, 9);
+    coloArtArc(p, a, b, tiers, 0.94, pen, 9);
+    coloArtStroke(p, coloArtProject(p, a, tiers, 1), coloArtProject(p, a, tiers, 0.94), 3);
+  }
+  function coloArtRender() {
+    const { plateW, plateH, pixels, ctx } = coloArt;
+    if (!plateW || !plateH || !ctx) return;
+    pixels.fill(0);
+    const mini = coloArt.mode === "composer";
+    const angle = coloArt.yaw + (mini ? 0.62 : 0);
+    const cosine = Math.cos(angle);
+    const sine = Math.sin(angle);
+    const kRy = 0.2;
+    const kTier = 0.24426;
+    const maxRx = (plateW - 4) * (mini ? 0.5 : 0.46);
+    const maxRy = (plateH - 4) / (2 * kRy + 3 * kTier);
+    const r = 0.94 * Math.min(maxRx, maxRy) * (mini ? 2 : 1);
+    const p = {
+      w: plateW,
+      h: plateH,
+      pixels,
+      cx: mini ? plateW - 1 - r : (plateW - 1) * 0.5,
+      rx: r,
+      ry: r * kRy,
+      tier: r * kTier,
+      cy: mini ? (plateH - 1) * 0.25 + 3 * (r * kTier) : (plateH - 1) * 0.54 + 1.45 * (r * kTier),
+      cosine,
+      sine
+    };
+    for (let i = 0; i < 32; i++) {
+      const a = (i + 0.5) * Math.PI / 16;
+      coloArt.bays[i].index = i;
+      coloArt.bays[i].depth = Math.cos(a) * sine + Math.sin(a) * cosine;
+    }
+    coloArt.bays.sort((l, r2) => l.depth - r2.depth);
+    coloArtArc(p, 0, Math.PI, 0.16, 0.5, 4, 24);
+    coloArtArc(p, Math.PI, 2 * Math.PI, 0.16, 0.5, 4, 24);
+    for (let rr = 6; rr <= 8; rr++) {
+      coloArtArc(p, 0, Math.PI, 0.16, rr * 0.1, 1, 24);
+      coloArtArc(p, Math.PI, 2 * Math.PI, 0.16, rr * 0.1, 1, 24);
+    }
+    for (let i = 0; i < 32; i++) {
+      const n = coloArt.bays[i].index;
+      const tiers = n < 10 || n >= 28 ? 1 : n < 13 || n >= 25 ? 2 : 3;
+      coloArtDrawBay(p, n, tiers, coloArt.bays[i].depth < 0 ? 1 : 2);
+    }
+    ctx.setTransform(coloArt.dpr, 0, 0, coloArt.dpr, 0, 0);
+    ctx.clearRect(0, 0, coloArt.vpW, coloArt.vpH);
+    const step = coloArt.step;
+    const dotSize = step <= 3 ? 1.5 : step <= 4 ? 1.8 : 2.2;
+    const offset = (step - dotSize) * 0.5;
+    const haloSize = dotSize + 2.4;
+    const haloOffset = (step - haloSize) * 0.5;
+    const { accent, mint } = coloArt.colors;
+    const paint = (ink, color, alpha, size, off) => {
+      ctx.fillStyle = color;
+      ctx.globalAlpha = alpha;
+      for (let y = 0; y < plateH; y++) {
+        const row = y * plateW;
+        const py = y * step + off;
+        for (let x = 0; x < plateW; x++) {
+          if (pixels[row + x] === ink) ctx.fillRect(x * step + off, py, size, size);
+        }
+      }
+    };
+    paint(1, accent, 0.26, dotSize, offset);
+    paint(4, mint, 0.24, dotSize, offset);
+    paint(2, accent, 0.52, dotSize, offset);
+    paint(3, accent, 0.12, haloSize, haloOffset);
+    paint(3, accent, 0.9, dotSize, offset);
+    ctx.globalAlpha = 1;
+  }
+  function coloArtTick(now) {
+    coloArt.raf = 0;
+    const c = coloArt.canvas;
+    if (!c || document.hidden || c.classList.contains("hidden-art")) return;
+    if (!coloArt.lastFrame) coloArt.lastFrame = now;
+    const elapsed = now - coloArt.lastFrame;
+    if (elapsed >= COLO_ART_FRAME_MS) {
+      const dt = Math.min(0.08, elapsed / 1e3);
+      coloArt.lastFrame = now;
+      coloArt.yaw += COLO_ART_SPEED * dt;
+      coloArtRender();
+    }
+    coloArt.raf = requestAnimationFrame(coloArtTick);
+  }
+  function coloArtStart() {
+    if (coloArt.raf || coloArt.reduced || document.hidden) return;
+    coloArt.lastFrame = performance.now();
+    coloArt.raf = requestAnimationFrame(coloArtTick);
+  }
+  function coloArtStop() {
+    if (coloArt.raf) cancelAnimationFrame(coloArt.raf);
+    coloArt.raf = 0;
+  }
+  function layoutColoArt() {
+    const c = coloArt.canvas;
+    if (!c) return;
+    if (coloArt.mode !== "composer") {
+      c.style.left = "";
+      c.style.width = "";
+      return;
+    }
+    const box = $("composer-form");
+    const send = $("btn-send");
+    const effort = qs(".composer-meta .effort-wrap");
+    if (!box || !send || !effort) return;
+    const br = box.getBoundingClientRect();
+    const sr = send.getBoundingClientRect();
+    const er = effort.getBoundingClientRect();
+    const gap = 6;
+    const avail = sr.left - er.right - gap * 2;
+    if (avail < 48) {
+      c.style.display = "none";
+      return;
+    }
+    c.style.display = "";
+    const width = Math.max(48, Math.min(380, avail));
+    const rightEdge = sr.left - br.left - gap;
+    c.style.left = `${Math.max(8, rightEdge - width)}px`;
+    c.style.width = `${width}px`;
+  }
+  function updateColosseumArt() {
+    const c = coloArt.canvas;
+    if (!c) return;
+    const inChat = state.view === "chat";
+    const hasContent = !!(state.activeSession && state.activeSession.events && state.activeSession.events.length || state.streamSay || state.streamReasoning || state.liveTools.length);
+    const target = hasContent ? $("composer-form") : $("view-chat");
+    if (target && c.parentElement !== target) {
+      if (hasContent) target.prepend(c);
+      else target.insertBefore(c, $("chat-scroll"));
+      coloArtResize();
+    }
+    const typing = hasContent && !!($("composer-input").value || "").trim();
+    const mode = hasContent ? "composer" : "draft";
+    if (mode !== coloArt.mode) {
+      coloArt.mode = mode;
+      layoutColoArt();
+      coloArtResize();
+    } else {
+      layoutColoArt();
+    }
+    c.classList.toggle("mode-draft", !hasContent);
+    c.classList.toggle("mode-composer", hasContent);
+    c.classList.toggle("typing", typing);
+    c.classList.toggle("hidden-art", !inChat);
+    if (inChat) coloArtStart();
+    else coloArtStop();
+  }
+  function initColosseumArt() {
+    const c = $("colosseum-art");
+    if (!c) return;
+    coloArt.canvas = c;
+    coloArt.ctx = c.getContext("2d", { alpha: true });
+    if (!coloArt.ctx) return;
+    coloArt.reduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    readColoArtColors();
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
+        coloArtResize();
+        if (coloArt.reduced) coloArtRender();
+      }).observe(c);
+      const box = $("composer-form");
+      if (box) new ResizeObserver(() => layoutColoArt()).observe(box);
+      const effort = qs(".composer-meta .effort-wrap");
+      if (effort) new ResizeObserver(() => layoutColoArt()).observe(effort);
+    }
+    window.addEventListener("resize", () => {
+      layoutColoArt();
+      coloArtResize();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) coloArtStop();
+      else if (!c.classList.contains("hidden-art")) coloArtStart();
+    });
+    coloArtResize();
+    if (coloArt.reduced) coloArtRender();
+    updateColosseumArt();
+  }
+  const NAV_GROUP_KEY = "colo.navGroups";
+  function readNavGroups() {
+    try {
+      return JSON.parse(localStorage.getItem(NAV_GROUP_KEY) || "{}") || {};
+    } catch (_) {
+      return {};
+    }
+  }
+  function initNavGroups() {
+    const saved = readNavGroups();
+    qsa(".nav-group").forEach((g) => {
+      const collapsed = !!saved[g.dataset.group];
+      g.classList.toggle("collapsed", collapsed);
+      const h = qsel(g, ".nav-group-hdr");
+      if (h) h.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+    qsa(".nav-group-hdr").forEach((h) => {
+      h.addEventListener("click", () => {
+        const g = h.closest(".nav-group");
+        const collapsed = g.classList.toggle("collapsed");
+        h.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        const st = readNavGroups();
+        st[g.dataset.group] = collapsed;
+        localStorage.setItem(NAV_GROUP_KEY, JSON.stringify(st));
+      });
+    });
+  }
   function applySidebarCollapsed() {
     const shell = $("app");
     if (!shell) return;
@@ -1013,20 +1311,48 @@
     const btn = $("btn-sidebar-collapse");
     if (btn) btn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
   }
-
   function setSidebarOpen(open) {
     $("sidebar").classList.toggle("open", open);
     const bd = $("sidebar-backdrop");
     if (bd) bd.hidden = !open;
   }
-
+  function setStudioTab(name) {
+    if (!["modes", "personas", "packs", "skills"].includes(name)) name = "packs";
+    state.studioTab = name;
+    localStorage.setItem("colo.studioTab", name);
+    qsa("#studio-tabs .seg-btn").forEach((b) => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    qsa("[data-studio]").forEach((el) => {
+      el.hidden = el.dataset.studio !== name;
+    });
+  }
+  function startDraftSession() {
+    state.draftSession = true;
+    state.activeSession = null;
+    state.streamSay = "";
+    state.streamReasoning = "";
+    state.liveTools = [];
+    state.liveThinkOpen = false;
+    $("topbar-title").textContent = "New conversation";
+    $("topbar-title").title = "New conversation";
+    updateQueueUI(0, "");
+    renderSessionsList();
+    renderChat();
+    renderInspector();
+    switchViewNow("chat");
+    $("composer-input").focus();
+  }
   function switchViewNow(name) {
     state.view = name;
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+    qsa(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+    qsa(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
     setSidebarOpen(false);
     if (name === "chat") $("composer-input").focus();
     if (name === "packs") {
+      setStudioTab(state.studioTab || "packs");
       loadProfile();
       loadPacks();
     }
@@ -1034,8 +1360,8 @@
     if (name === "themes") renderThemesGallery();
     if (name === "providers") loadProviders();
     if (name === "backend") renderBackendView();
+    updateColosseumArt();
   }
-
   function switchView(name, opts = {}) {
     if (name === state.view) {
       setSidebarOpen(false);
@@ -1047,7 +1373,6 @@
     }
     switchViewNow(name);
   }
-
   function renderSessionsList() {
     const q = $("session-search").value.trim().toLowerCase();
     const el = $("session-list");
@@ -1056,11 +1381,12 @@
       el.innerHTML = `<div class="session-empty">${q ? "No matching sessions" : "No sessions yet"}</div>`;
       return;
     }
-    el.innerHTML = items
-      .map((s) => {
-        const title = s.title || `Session #${s.id}`;
-        return `
-          <div class="session-row ${s.active ? "active" : ""}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
+    el.innerHTML = items.map((s) => {
+      const title = s.title || `Session #${s.id}`;
+      const justAdded = state.justAddedSessionId === s.id ? " just-added" : "";
+      const isActive = s.active && !state.draftSession;
+      return `
+          <div class="session-row ${isActive ? "active" : ""}${justAdded}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
             <span class="session-rail-id">#${s.id}</span>
             <div class="session-info">
               <span class="session-title">${esc(title)}</span>
@@ -1071,24 +1397,23 @@
               <button type="button" class="tiny-btn danger" data-act="delete" title="Delete"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
             </div>
           </div>`;
-      })
-      .join("");
-
-    el.querySelectorAll(".session-row").forEach((row) => {
+    }).join("");
+    state.justAddedSessionId = null;
+    qselAll(el, ".session-row").forEach((row) => {
       const sid = Number(row.dataset.sid);
       row.addEventListener("click", async (ev) => {
-        const actBtn = ev.target.closest("[data-act]");
+        const actBtn = tgt(ev).closest("[data-act]");
         if (actBtn) {
           ev.stopPropagation();
           if (actBtn.dataset.act === "rename") {
             const cur = state.sessions.find((x) => x.id === sid);
-            const next = prompt("Rename session:", (cur && cur.title) || "");
+            const next = await uiPrompt("Rename Session", cur && cur.title || "", { okLabel: "Rename" });
             if (next && next.trim()) {
               await api(`/api/sessions/${sid}`, { method: "PATCH", body: { title: next.trim() } });
               await refreshAll();
             }
           } else if (actBtn.dataset.act === "delete") {
-            if (confirm(`Delete session #${sid}?`)) {
+            if (await uiConfirm(`Delete session #${sid}?`, { danger: true, okLabel: "Delete" })) {
               try {
                 await api(`/api/sessions/${sid}`, { method: "DELETE" });
                 await refreshAll();
@@ -1100,6 +1425,11 @@
           return;
         }
         confirmLeaveProviders(async () => {
+          if (state.activeSession && state.activeSession.id === sid) {
+            setSidebarOpen(false);
+            switchViewNow("chat");
+            return;
+          }
           try {
             await loadSession(sid);
             switchViewNow("chat");
@@ -1110,28 +1440,22 @@
       });
     });
   }
-
-  // ---------- Chat Rendering (Terminal-Grade Status Blocks & Thoughts) ----------
-
   function countLines(s) {
     if (!s) return 0;
     const t = String(s).replace(/\n+$/, "");
     return t ? t.split("\n").length : 0;
   }
-
   function fmtChars(n) {
-    return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+    return n >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k` : String(n);
   }
-
   function fmtDuration(ms) {
     if (!ms || ms < 1) return "";
-    if (ms < 1000) return `${Math.round(ms)}ms`;
-    const s = ms / 1000;
+    if (ms < 1e3) return `${Math.round(ms)}ms`;
+    const s = ms / 1e3;
     if (s < 10) return `${s.toFixed(1)}s`;
     if (s < 60) return `${Math.round(s)}s`;
     return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
   }
-
   function shortPath(p, maxLen = 40) {
     if (!p) return "";
     const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "");
@@ -1139,17 +1463,14 @@
     const parts = norm.split("/").filter(Boolean);
     return parts.length >= 2 ? parts.slice(-2).join("/") : norm.slice(-maxLen);
   }
-
   function lastNonEmptyLine(text) {
     const lines = String(text || "").split("\n").map((l) => l.trim()).filter(Boolean);
     return lines.length ? lines[lines.length - 1] : "";
   }
-
   function isProtocolErrorBody(body) {
     if (!body) return false;
     return /^(parse|cut|truncated|trailing):/.test(body);
   }
-
   function extractTokenAfter(s, prefix) {
     if (!s || !s.startsWith(prefix)) return "";
     let rest = s.slice(prefix.length).trimStart();
@@ -1159,13 +1480,11 @@
     const tok = (cut >= 0 ? rest.slice(0, cut) : rest).trim();
     return tok ? shortPath(tok, 38) : "";
   }
-
-  // Exact port of tui/chat.c derive_single_label()
   function deriveSingleLabel(ev) {
     const b = ev.body || "";
     if (ev.kind === "err") {
       if (b.startsWith("parse:")) return "Protocol parse error";
-      if (b.startsWith("cut:")) return "Cut error (forged §)";
+      if (b.startsWith("cut:")) return "Cut error (forged \xA7)";
       if (b.startsWith("truncated:")) return "Truncated output";
       if (b.startsWith("wait cancelled")) return "Wait cancelled";
       const snip = b.split(/\r?\n/)[0].slice(0, 52);
@@ -1211,8 +1530,8 @@
       return name ? `Messaged subagent ${name}` : "Messaged subagent";
     }
     if (b.startsWith("subfree:")) return "Freed subagent";
-    if (b.startsWith("wait:") || b.startsWith("wait ") || b.startsWith("§from ")) {
-      const idx = b.startsWith("§from ") ? 0 : b.indexOf("§from ");
+    if (b.startsWith("wait:") || b.startsWith("wait ") || b.startsWith("\xA7from ")) {
+      const idx = b.startsWith("\xA7from ") ? 0 : b.indexOf("\xA7from ");
       if (idx >= 0) {
         const fr = b.slice(idx + 6);
         const name = (fr.match(/^(\S+)/) || [])[1];
@@ -1221,7 +1540,7 @@
         const turns = (fr.match(/turns=(\S+)/) || [])[1];
         if (name) {
           const badge = verdict || (status && status !== "done" ? status : "");
-          if (badge && turns) return `Subagent ${name} finished (${badge} · ${turns} turns)`;
+          if (badge && turns) return `Subagent ${name} finished (${badge} \xB7 ${turns} turns)`;
           if (badge) return `Subagent ${name} finished (${badge})`;
           if (turns) return `Subagent ${name} finished (${turns} turns)`;
           return `Subagent ${name} finished`;
@@ -1249,8 +1568,6 @@
     }
     return "Tool action";
   }
-
-  // Exact port of tui/chat.c derive_activity_label()
   function deriveActivityLabel(evs) {
     let nAll = 0, nReads = 0, nWrites = 0, nBash = 0, nLook = 0, nSub = 0, nWait = 0, nErr = 0;
     let onlyEv = null, waitEv = null;
@@ -1265,7 +1582,10 @@
       else if (/^(bash|bg) /.test(b)) nBash++;
       else if (b.startsWith("look ")) nLook++;
       else if (/^(sub |submsg |subfree:)/.test(b)) nSub++;
-      else if (/^(wait:|wait |§from )/.test(b)) { nWait++; waitEv = e; }
+      else if (/^(wait:|wait |§from )/.test(b)) {
+        nWait++;
+        waitEv = e;
+      }
     }
     const hasError = nErr > 0;
     if (nAll === 1 && onlyEv) return { label: deriveSingleLabel(onlyEv), hasError };
@@ -1284,13 +1604,9 @@
     if (nWrites) parts.push("edit");
     if (nBash) parts.push("shell");
     if (nLook) parts.push("inspect");
-    const label = parts.length
-      ? parts.join(" & ").replace(/^./, (c) => c.toUpperCase())
-      : "Tool actions";
+    const label = parts.length ? parts.join(" & ").replace(/^./, (c) => c.toUpperCase()) : "Tool actions";
     return { label, hasError };
   }
-
-  // Exact port of src/session.c activity_summary(..., true)
   function activitySummary(evs) {
     let edits = 0, tools = 0, errors = 0;
     for (const e of evs) {
@@ -1308,18 +1624,14 @@
     if (errors) out.push(`${errors} error${errors === 1 ? "" : "s"}`);
     return out.join(", ");
   }
-
-  // Groups raw session events into messages + terminal status blocks, nesting thoughts under statuses.
   function projectChat(events) {
     const entries = [];
     let group = null;
-
     for (let first = 0; first < events.length; ) {
       const head = events[first];
       let end = first;
       let hasWorkInTurn = false;
       let hasSayInTurn = false;
-
       while (end < events.length && events[end].turn === head.turn) {
         const e = events[end];
         if (e.kind === "status" || e.kind === "out" || e.kind === "err") {
@@ -1329,9 +1641,6 @@
         }
         end++;
       }
-
-      // Preserve exact chronological order inside each turn so &say is never reordered or wrapped,
-      // and thoughts before &say stay before &say instead of teleporting beneath it.
       const pendingThoughts = [];
       let timedTurn = 0;
       const attachPendingThoughtsToGroup = (g, turn) => {
@@ -1350,7 +1659,6 @@
         }
         pendingThoughts.length = 0;
       };
-
       for (let i = first; i < end; i++) {
         const e = events[i];
         if (e.kind === "thoughts" || e.kind === "reasoning") {
@@ -1364,13 +1672,7 @@
           }
           continue;
         }
-        if (
-          e.kind === "say" ||
-          e.kind === "user" ||
-          e.kind === "partial" ||
-          e.kind === "compact" ||
-          e.kind === "ask"
-        ) {
+        if (e.kind === "say" || e.kind === "user" || e.kind === "partial" || e.kind === "compact" || e.kind === "ask") {
           flushPendingThoughtsAsMessages();
           entries.push({ type: "message", event: e });
           group = null;
@@ -1378,9 +1680,8 @@
         }
         const isStatus = e.kind === "status";
         if (!isStatus && e.kind !== "out" && e.kind !== "err") continue;
-
         const protoErr = e.kind === "err" && isProtocolErrorBody(e.body);
-        if (!group || protoErr || (isStatus && group.status !== e.body)) {
+        if (!group || protoErr || isStatus && group.status !== e.body) {
           group = {
             type: "status",
             key: `sb-${e.turn}-${e.id}`,
@@ -1388,13 +1689,13 @@
             explicitStatus: isStatus,
             events: [],
             thoughts: [],
-            turnThoughts: new Map(),
+            turnThoughts: /* @__PURE__ */ new Map(),
             allTurns: [],
             turns: [],
             elapsedMs: 0,
             actionCount: 0,
             errorCount: 0,
-            hasError: false,
+            hasError: false
           };
           entries.push(group);
         }
@@ -1419,7 +1720,6 @@
       flushPendingThoughtsAsMessages();
       first = end;
     }
-
     for (const entry of entries) {
       if (entry.type !== "status") continue;
       const derived = deriveActivityLabel(entry.events);
@@ -1434,33 +1734,27 @@
     }
     return entries;
   }
-
   function renderDiffLines(text, defaultPath = "") {
     let curPath = defaultPath;
-    return String(text || "")
-      .split("\n")
-      .map((ln) => {
-        const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
-        if (dm) curPath = dm[1];
-        const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
-        const isDel = ln.startsWith("-") && !ln.startsWith("---");
-        const isHunk = ln.startsWith("@@") || ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
-        const cls = isAdd ? "diff-add" : isDel ? "diff-del" : isHunk ? "diff-hunk" : "";
-        if (isAdd || isDel) {
-          const sign = ln[0];
-          const codeHtml = highlightCode(ln.slice(1), curPath);
-          return `<div class="diff-line ${cls}"><span class="diff-sign">${sign}</span>${codeHtml}</div>`;
-        }
-        if (isHunk) {
-          return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
-        }
-        return `<div class="diff-line">${ln.startsWith(" ") ? " " + highlightCode(ln.slice(1), curPath) : highlightCode(ln, curPath)}</div>`;
-      })
-      .join("");
+    return String(text || "").split("\n").map((ln) => {
+      const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
+      if (dm) curPath = dm[1];
+      const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
+      const isDel = ln.startsWith("-") && !ln.startsWith("---");
+      const isHunk = ln.startsWith("@@") || ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
+      const cls = isAdd ? "diff-add" : isDel ? "diff-del" : isHunk ? "diff-hunk" : "";
+      if (isAdd || isDel) {
+        const sign = ln[0];
+        const codeHtml = highlightCode(ln.slice(1), curPath);
+        return `<div class="diff-line ${cls}"><span class="diff-sign">${sign}</span>${codeHtml}</div>`;
+      }
+      if (isHunk) {
+        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+      }
+      return `<div class="diff-line">${ln.startsWith(" ") ? " " + highlightCode(ln.slice(1), curPath) : highlightCode(ln, curPath)}</div>`;
+    }).join("");
   }
-
   function renderEditBody(body, filePath = "") {
-    // Parse &search / &replace pairs into a clean syntax-highlighted diff preview.
     const lines = String(body || "").split("\n");
     let mode = "";
     const out = [];
@@ -1480,34 +1774,26 @@
     }
     return `<div class="act-diff">${out.join("")}</div>`;
   }
-
   function renderActivityDetails(sid, entry) {
-    const orderedTurns =
-      entry && entry.allTurns && entry.allTurns.length
-        ? entry.allTurns
-        : entry && entry.turns
-        ? entry.turns
-        : [];
-    const fallbackEvents = (entry && entry.events) || [];
+    const orderedTurns = entry && entry.allTurns && entry.allTurns.length ? entry.allTurns : entry && entry.turns ? entry.turns : [];
+    const fallbackEvents = entry && entry.events || [];
     const html = [];
-
     for (const turn of orderedTurns) {
       const stepParts = [];
-      const thList = (entry && entry.turnThoughts && entry.turnThoughts.get(turn)) || [];
+      const thList = entry && entry.turnThoughts && entry.turnThoughts.get(turn) || [];
       for (const th of thList) {
         stepParts.push(renderThoughtRow(th));
       }
-
       const hasActionTurn = entry && entry.turns && entry.turns.includes(turn);
       if (hasActionTurn) {
         if (!state.activityCache.has(`${sid}:${turn}`)) {
           if (state.activityLoading.has(`${sid}:${turn}`)) {
             stepParts.push(
-              `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`
+              `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details\u2026</span></div>`
             );
           } else {
             for (const fe of fallbackEvents) {
-              if (fe.turn !== turn || (fe.kind !== "out" && fe.kind !== "err")) continue;
+              if (fe.turn !== turn || fe.kind !== "out" && fe.kind !== "err") continue;
               const head = (fe.body || "").split("\n")[0];
               stepParts.push(
                 `<div class="act-cmd"><div class="act-cmd-head"><span class="step-dot ${fe.kind === "err" ? "err" : "ok"}"></span><span class="act-cmd-arg">${esc(head)}</span></div></div>`
@@ -1527,8 +1813,6 @@
               const sp = head.indexOf(" ");
               const cmdName = sp >= 0 ? head.slice(0, sp) : head;
               const cmdArg = sp >= 0 ? head.slice(sp + 1).trim() : "";
-
-              // Pair following out/err result if present
               let resEv = null;
               if (i + 1 < evs.length && (evs[i + 1].kind === "out" || evs[i + 1].kind === "err")) {
                 resEv = evs[++i];
@@ -1537,7 +1821,6 @@
               if (i + 1 < evs.length && evs[i + 1].kind === "diff") {
                 diffEv = evs[++i];
               }
-
               const isErr = resEv && resEv.kind === "err";
               const resBody = resEv ? resEv.body || "" : "";
               const rnl = resBody.indexOf("\n");
@@ -1545,21 +1828,19 @@
               const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
               const cmdKey = `cmd-${sid}-${turn}-${i}`;
               const rawCallLines = countLines(rawCall);
-              const cmdOpen = state.openKeys.has(cmdKey) || (cmdTotal === 1 && !state.openKeys.has(`closed:${cmdKey}`));
-
-              // Build subtle right-side result pill
+              const cmdOpen = state.openKeys.has(cmdKey) || cmdTotal === 1 && !state.openKeys.has(`closed:${cmdKey}`);
               let badge = "";
               if (isErr) {
                 badge = `<span class="step-meta err">error</span>`;
               } else if (cmdName === "&fetch") {
                 const hm = resHead.match(/HTTP\s+(\d+)/);
-                const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
+                const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " \xB7 raw" : " \xB7 aux reader";
                 badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
               } else if (cmdName === "&bash" || cmdName === "&bg") {
                 const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
                 if (em) {
                   const bad = em[1] !== "0";
-                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` · ${esc(em[2])}` : ""}</span>`;
+                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` \xB7 ${esc(em[2])}` : ""}</span>`;
                 }
               } else if (resRest) {
                 const lc = countLines(resRest);
@@ -1568,9 +1849,7 @@
                 const lc = countLines(cmdBody);
                 badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
               }
-
-              // Always expose the exact literal tool call text sent by the agent (matching TUI).
-              const rawSnippet = rawCall.length > 16000 ? rawCall.slice(0, 16000) + "\n… (truncated)" : rawCall;
+              const rawSnippet = rawCall.length > 16e3 ? rawCall.slice(0, 16e3) + "\n\u2026 (truncated)" : rawCall;
               const rawCallBox = `
                 <div class="act-call-box" data-raw-call="${esc(rawCall)}">
                   <div class="act-call-hdr">
@@ -1586,8 +1865,6 @@
               } else {
                 inner += rawCallBox;
               }
-
-              // Assemble formatted result / diff view below the literal tool call
               const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
               if (cmdName === "&edit" && cmdBody) {
                 inner += renderEditBody(cmdBody, filePathArg);
@@ -1595,7 +1872,7 @@
                 inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
               } else if (cmdName === "&bash" || cmdName === "&bg") {
                 if (resRest) {
-                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+                  const trimmed = resRest.length > 16e3 ? resRest.slice(0, 16e3) + "\n\u2026 (truncated)" : resRest;
                   inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
                 } else if (isErr && resHead) {
                   inner += `<pre class="act-code is-err">${esc(resHead)}</pre>`;
@@ -1603,7 +1880,7 @@
               } else if (cmdName === "&write" || cmdName === "&append") {
                 if (cmdBody) {
                   const lc = countLines(cmdBody);
-                  const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
+                  const trimmed = cmdBody.length > 2e4 ? cmdBody.slice(0, 2e4) + "\n\u2026 (truncated)" : cmdBody;
                   const codeHtml = renderCodeViewer(trimmed, filePathArg, { numbered: true });
                   if (lc > 10) {
                     const openCode = state.openKeys.has(`${cmdKey}-code`);
@@ -1616,11 +1893,9 @@
               } else if (cmdName === "&read") {
                 if (resRest) {
                   const lc = countLines(resRest);
-                  const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
+                  const trimmed = resRest.length > 2e4 ? resRest.slice(0, 2e4) + "\n\u2026 (truncated)" : resRest;
                   const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
-                  const bodyHtml = isDiff
-                    ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
-                    : renderReadOutput(trimmed, filePathArg);
+                  const bodyHtml = isDiff ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>` : renderReadOutput(trimmed, filePathArg);
                   if (lc > 10) {
                     const openCode = state.openKeys.has(`${cmdKey}-out`);
                     inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
@@ -1632,21 +1907,16 @@
                 }
               } else if (cmdName === "&fetch" || cmdName === "&digest") {
                 if (cmdBody && cmdBody.trim()) {
-                  const qLbl =
-                    cmdName === "&fetch"
-                      ? "Extract prompt → auxiliary reader LLM (keeps main context compact)"
-                      : "Digest question → auxiliary reader LLM";
-                  inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`;
+                  const qLbl = cmdName === "&fetch" ? "Extract prompt \u2192 auxiliary reader LLM (keeps main context compact)" : "Digest question \u2192 auxiliary reader LLM";
+                  inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4e3))}</div>`;
                 }
                 if (isErr && resBody) {
                   inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
                 } else if (resRest) {
                   const lc = countLines(resRest);
-                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
+                  const trimmed = resRest.length > 16e3 ? resRest.slice(0, 16e3) + "\n\u2026 (truncated)" : resRest;
                   const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
-                  const outEl = looksRaw
-                    ? `<pre class="act-code">${esc(trimmed)}</pre>`
-                    : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
+                  const outEl = looksRaw ? `<pre class="act-code">${esc(trimmed)}</pre>` : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
                   if (lc > 10) {
                     const openCode = state.openKeys.has(`${cmdKey}-out`);
                     inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(looksRaw ? "Raw response" : "Extracted response")}</span><span class="muted-text">${lc} lines</span></summary>${outEl}</details>`;
@@ -1658,7 +1928,7 @@
                 }
               } else if (resBody) {
                 const lc = countLines(resBody);
-                const trimmed = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
+                const trimmed = resBody.length > 16e3 ? resBody.slice(0, 16e3) + "\n\u2026 (truncated)" : resBody;
                 if (lc > 10) {
                   const openCode = state.openKeys.has(`${cmdKey}-out`);
                   inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre></details>`;
@@ -1669,7 +1939,6 @@
               if (diffEv && diffEv.body) {
                 inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
               }
-
               stepParts.push(`
                 <details class="act-cmd" data-key="${cmdKey}"${cmdOpen ? " open" : ""}>
                   <summary class="act-cmd-head" title="Click to inspect exact tool call &amp; output">
@@ -1691,10 +1960,7 @@
               const nl = body.indexOf("\n");
               const head = nl >= 0 ? body.slice(0, nl) : body;
               const rest = nl >= 0 ? body.slice(nl + 1) : "";
-              const fallbackBodyHtml =
-                !isErr && head.startsWith("read ") && rest
-                  ? renderReadOutput(rest.slice(0, 12000), extractTokenAfter(head, "read "))
-                  : `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12000))}</pre>`;
+              const fallbackBodyHtml = !isErr && head.startsWith("read ") && rest ? renderReadOutput(rest.slice(0, 12e3), extractTokenAfter(head, "read ")) : `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rest.slice(0, 12e3))}</pre>`;
               stepParts.push(`
                 <div class="act-cmd">
                   <div class="act-cmd-head">
@@ -1707,18 +1973,15 @@
           }
         }
       }
-
       if (stepParts.length) {
         html.push(`<div class="sb-turn-step">${stepParts.join("")}</div>`);
       }
     }
     return html.length ? html.join("") : `<div class="act-note">No detailed command log for this block.</div>`;
   }
-
   async function ensureTurnsLoaded(sid, turns, blockEl) {
     const entry = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : null;
-    const detailEl =
-      blockEl && (blockEl.querySelector(".sb-details") || blockEl.querySelector(".sb-body"));
+    const detailEl = blockEl && (qsel(blockEl, ".sb-details") || qsel(blockEl, ".sb-body"));
     const missing = turns.filter(
       (t) => !state.activityCache.has(`${sid}:${t}`) && !state.activityLoading.has(`${sid}:${t}`)
     );
@@ -1732,14 +1995,13 @@
     if (detailEl && entry) {
       detailEl.innerHTML = renderActivityDetails(sid, entry);
     } else if (detailEl) {
-      detailEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`;
+      detailEl.innerHTML = `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details\u2026</span></div>`;
     }
     try {
       const res = await api(`/api/sessions/${sid}/activity?turns=${missing.join(",")}`);
       for (const t of res.turns || []) {
         state.activityCache.set(`${sid}:${t.turn}`, t.events || []);
       }
-      // Mark any missing turn IDs empty so we don't re-fetch endlessly
       for (const mt of missing) {
         if (!state.activityCache.has(`${sid}:${mt}`)) {
           state.activityCache.set(`${sid}:${mt}`, []);
@@ -1755,11 +2017,10 @@
       const fresh = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : entry;
       detailEl.innerHTML = renderActivityDetails(
         sid,
-        fresh || { turns, allTurns: turns, events: [], turnThoughts: new Map() }
+        fresh || { turns, allTurns: turns, events: [], turnThoughts: /* @__PURE__ */ new Map() }
       );
     }
   }
-
   function renderThoughtRow(ev) {
     const key = `th-${ev.id}`;
     const open = state.openKeys.has(key);
@@ -1769,7 +2030,6 @@
     return `
       <details class="think" data-key="${key}"${open ? " open" : ""}>
         <summary class="think-head">
-          <span class="think-icon" aria-hidden="true">◇</span>
           <span class="think-title">${heading}</span>
           <span class="think-meta">${fmtChars(text.length)} chars</span>
           <span class="think-preview">${esc(preview)}</span>
@@ -1781,15 +2041,12 @@
         </div>
       </details>`;
   }
-
   function formatMetaCounts(text) {
     return esc(text).replace(/\b(\d+\s+errors?)\b/g, '<span class="meta-err">$1</span>');
   }
-
   function renderStatusBlock(sid, entry, compactLive = false) {
     const open = state.openKeys.has(entry.key);
-    const dots =
-      entry.explicitStatus && !/(\.\.\.|…)$/.test(entry.label) ? "..." : "";
+    const dots = entry.explicitStatus && !/(\.\.\.|…)$/.test(entry.label) ? "..." : "";
     const dur = fmtDuration(entry.elapsedMs);
     const metaParts = [];
     if (compactLive) {
@@ -1807,16 +2064,13 @@
       }
       if (dur) metaParts.push(esc(dur));
     }
-    const metaHtml = metaParts.length
-      ? `<span class="sb-meta">${metaParts.join(" · ")}</span>`
-      : "";
+    const metaHtml = metaParts.length ? `<span class="sb-meta">${metaParts.join(" \xB7 ")}</span>` : "";
     const hasTurns = entry.turns.length > 0;
     const hasThoughts = entry.thoughts && entry.thoughts.length > 0;
     if (!hasTurns && !hasThoughts) {
       return `
         <div class="status-block static">
           <div class="sb-head">
-            <span class="sb-dot">·</span>
             <span class="sb-label">${esc(entry.label + dots)}</span>
             ${metaHtml}
           </div>
@@ -1833,26 +2087,18 @@
         <div class="sb-body"><div class="sb-details">${detailsHtml}</div></div>
       </details>`;
   }
-
   function renderWorkSegment(sid, seg, isLiveTail) {
     if (!seg.items.length) return "";
-    // During active execution, show concise statuses with action counts directly (thoughts hidden under statuses).
     if (isLiveTail) {
-      const inner = seg.items
-        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, true) : it.html))
-        .join("");
-      return `<div class="work-rail live">${inner}</div>`;
+      const inner2 = seg.items.map((it) => it.kind === "status" ? renderStatusBlock(sid, it.entry, true) : it.html).join("");
+      return `<div class="work-rail live">${inner2}</div>`;
     }
-    // Avoid double-nested duplicate <details> when there is 0 or 1 status block.
     const statusItems = seg.items.filter((it) => it.kind === "status");
     const stepCount = statusItems.length;
     if (stepCount <= 1) {
-      const inner = seg.items
-        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
-        .join("");
-      return `<div class="work-rail">${inner}</div>`;
+      const inner2 = seg.items.map((it) => it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html).join("");
+      return `<div class="work-rail">${inner2}</div>`;
     }
-    // Completed multi-step work sequence -> collapse behind a single clean step-list toggle.
     let totalActions = 0;
     let totalErrors = 0;
     let totalMs = 0;
@@ -1863,45 +2109,34 @@
     }
     const summaryKey = `ws-${seg.firstKey}`;
     const open = state.openKeys.has(summaryKey);
-    const title =
-      stepCount > 1
-        ? `${stepCount} steps`
-        : stepCount === 1
-        ? statusItems[0].entry.label
-        : `${seg.items.length} activity items`;
+    const title = stepCount > 1 ? `${stepCount} steps` : stepCount === 1 ? statusItems[0].entry.label : `${seg.items.length} activity items`;
     const metaParts = [];
     if (totalActions > 0) metaParts.push(esc(`${totalActions} action${totalActions === 1 ? "" : "s"}`));
     if (totalErrors > 0) metaParts.push(`<span class="meta-err">${totalErrors} error${totalErrors === 1 ? "" : "s"}</span>`);
     const dur = fmtDuration(totalMs);
     if (dur) metaParts.push(esc(dur));
-    const inner = seg.items
-      .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
-      .join("");
+    const inner = seg.items.map((it) => it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html).join("");
     return `
       <details class="work-summary${totalErrors > 0 ? " has-err" : ""}" data-key="${summaryKey}"${open ? " open" : ""}>
         <summary class="work-summary-head">
           <span class="sb-chev" aria-hidden="true"></span>
           <span class="work-summary-title">${esc(title)}</span>
-          ${metaParts.length ? `<span class="work-summary-meta">${metaParts.join(" · ")}</span>` : ""}
+          ${metaParts.length ? `<span class="work-summary-meta">${metaParts.join(" \xB7 ")}</span>` : ""}
         </summary>
         <div class="work-summary-body">${inner}</div>
       </details>`;
   }
-
   function renderChat() {
     const sess = state.activeSession;
     const sid = sess ? sess.id : 0;
-    const events = (sess && sess.events) || [];
+    const events = sess && sess.events || [];
     const hero = $("welcome-hero");
     const box = $("chat-messages");
     const busy = !!(state.status && state.status.busy);
-
-    const hasContent =
-      events.length > 0 || state.streamSay || state.streamReasoning || state.liveTools.length > 0;
+    const hasContent = events.length > 0 || state.streamSay || state.streamReasoning || state.liveTools.length > 0;
     hero.hidden = hasContent;
-
     const entries = projectChat(events);
-    state.statusEntries = new Map();
+    state.statusEntries = /* @__PURE__ */ new Map();
     const blocks = [];
     let curSeg = null;
     let lastUserTurn = 0;
@@ -1915,7 +2150,6 @@
       if (!curSeg) curSeg = { firstKey: key, items: [] };
       curSeg.items.push(item);
     };
-
     for (const entry of entries) {
       if (entry.type === "status") {
         state.statusEntries.set(entry.key, entry);
@@ -1935,7 +2169,7 @@
         const txt = sp >= 0 ? body.slice(sp + 1) : body;
         pushRailItem(`pt-${e.id}`, {
           kind: "other",
-          html: `<div class="status-block static"><div class="sb-head"><span class="sb-dot">◌</span><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`,
+          html: `<div class="status-block static"><div class="sb-head"><span class="sb-label">${esc(txt)} <span class="muted-text">(incomplete)</span></span></div></div>`
         });
         continue;
       }
@@ -1944,11 +2178,10 @@
         const q = (nl >= 0 ? e.body.slice(0, nl) : e.body || "").replace(/ \[multi\]$/, "");
         pushRailItem(`ask-${e.id}`, {
           kind: "other",
-          html: `<div class="ask-line"><span class="ask-q">? ${esc(q)}</span>${e.answer ? `<span class="ask-a">↳ ${esc(e.answer)}</span>` : ""}</div>`,
+          html: `<div class="ask-line"><span class="ask-q">? ${esc(q)}</span>${e.answer ? `<span class="ask-a">\u21B3 ${esc(e.answer)}</span>` : ""}</div>`
         });
         continue;
       }
-
       flushSeg();
       if (e.kind === "user") {
         lastUserTurn = e.turn;
@@ -1962,7 +2195,7 @@
               ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)">Undo</button>` : ""}
               <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
             </div>
-          </article>`,
+          </article>`
         });
       } else if (e.kind === "compact") {
         const nl = (e.body || "").indexOf("\n");
@@ -1974,7 +2207,6 @@
           ch += `
             <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
               <summary class="think-head">
-                <span class="think-icon" aria-hidden="true">⟳</span>
                 <span class="think-title">Handover summary</span>
                 <span class="think-preview">${esc(lastNonEmptyLine(rest))}</span>
                 <span class="chev" aria-hidden="true"></span>
@@ -1985,13 +2217,12 @@
         blocks.push({ type: "html", html: ch });
       } else if (e.kind === "say") {
         if (e.body && e.body.trim()) {
-          const cycle = e.cycle_ms ? `Cycle · ${fmtDuration(e.cycle_ms)}` : e.elapsed_ms ? fmtDuration(e.elapsed_ms) : "";
+          const cycle = e.cycle_ms ? `Cycle \xB7 ${fmtDuration(e.cycle_ms)}` : e.elapsed_ms ? fmtDuration(e.elapsed_ms) : "";
           const undoTurn = lastUserTurn || e.turn;
           blocks.push({
             type: "html",
             html: `
             <article class="msg-agent" data-raw="${esc(e.body)}" data-turn="${e.turn}">
-              <span class="agent-dot" aria-hidden="true">●</span>
               <div class="msg-agent-inner">
                 <div class="msg-body">${renderMarkdown(e.body)}</div>
                 <div class="msg-foot-row">
@@ -2002,47 +2233,33 @@
                   </div>
                 </div>
               </div>
-            </article>`,
+            </article>`
           });
         }
       }
     }
     flushSeg();
-
-    const html = blocks
-      .map((blk, i) => {
-        if (blk.type === "html") return blk.html;
-        const isLiveTail = busy && i === blocks.length - 1;
-        return renderWorkSegment(sid, blk.seg, isLiveTail);
-      })
-      .join("");
-
+    const html = blocks.map((blk, i) => {
+      if (blk.type === "html") return blk.html;
+      const isLiveTail = busy && i === blocks.length - 1;
+      return renderWorkSegment(sid, blk.seg, isLiveTail);
+    }).join("");
     box.innerHTML = html;
-
-    // Trigger lazy detail load for any status block that was kept open across re-render
-    box.querySelectorAll("details.status-block[open]").forEach((d) => {
+    qselAll(box, "details.status-block[open]").forEach((d) => {
       const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
       if (turns.length && sid) ensureTurnsLoaded(sid, turns, d);
     });
-
     renderLiveRegion();
     renderAskBanner();
+    updateColosseumArt();
   }
-
   function liveToolRowHtml(t, idx) {
     const key = `live-${idx}`;
     const open = state.openKeys.has(key);
     const out = t.output ? String(t.output).replace(/^[^\n]*\n?/, "") : "";
     const lines = countLines(out);
     const st = !t.kind ? "run" : t.kind === "err" ? "err" : "ok";
-    const meta =
-      st === "run"
-        ? `<span class="step-meta running">running</span>`
-        : st === "err"
-        ? `<span class="step-meta err">error</span>`
-        : lines
-        ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
-        : "";
+    const meta = st === "run" ? `<span class="step-meta running">running</span>` : st === "err" ? `<span class="step-meta err">error</span>` : lines ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>` : "";
     const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${t.argument ? `<span class="act-cmd-arg" title="${esc(t.argument)}">${esc(t.argument)}</span>` : ""}${meta}`;
     const rawLiveCall = `&${t.name}${t.argument ? " " + t.argument : ""}${t.body ? "\n" + t.body : ""}`;
     const rawLiveBox = `
@@ -2051,39 +2268,25 @@
           <span>Tool call</span>
           <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
         </div>
-        <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8000))}</pre>
+        <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8e3))}</pre>
       </div>`;
     const isAuxReader = t.name === "fetch" || t.name === "digest";
-    const bodyNote =
-      isAuxReader && t.body && t.body.trim()
-        ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt → auxiliary reader LLM" : "Digest question → auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1000))}</div>`
-        : "";
-    const outHtml = out
-      ? t.name === "read" && st !== "err"
-        ? renderReadOutput(out.slice(0, 12000), (t.argument || "").split(/\s+/)[0])
-        : isAuxReader && st !== "err"
-        ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12000))}</div>`
-        : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre>`
-      : "";
+    const bodyNote = isAuxReader && t.body && t.body.trim() ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt \u2192 auxiliary reader LLM" : "Digest question \u2192 auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1e3))}</div>` : "";
+    const outHtml = out ? t.name === "read" && st !== "err" ? renderReadOutput(out.slice(0, 12e3), (t.argument || "").split(/\s+/)[0]) : isAuxReader && st !== "err" ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12e3))}</div>` : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12e3))}</pre>` : "";
     return `
       <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
         <summary class="act-cmd-head" title="Click to inspect tool call">${head}<span class="chev" aria-hidden="true"></span></summary>
         <div class="act-cmd-body">${rawLiveBox}${bodyNote}${outHtml}</div>
       </details>`;
   }
-
   function liveToolsSignature() {
-    return state.liveTools
-      .map((t, i) => `${i}|${t.name}|${t.argument}|${t.kind}|${(t.output || "").length}|${state.openKeys.has(`live-${i}`) ? 1 : 0}`)
-      .join(";");
+    return state.liveTools.map((t, i) => `${i}|${t.name}|${t.argument}|${t.kind}|${(t.output || "").length}|${state.openKeys.has(`live-${i}`) ? 1 : 0}`).join(";");
   }
-
   function ensureLiveRegionShell(el) {
-    if (el.querySelector("[data-live-rail]")) return;
-    // Render streamed &say BEFORE live work-rail so live layout matches committed chat order (TUI parity).
+    if (qsel(el, "[data-live-rail]")) return;
     el.innerHTML = `
       <article class="msg-agent streaming" data-live-say hidden>
-        <span class="agent-dot live" aria-hidden="true">●</span>
+        <span class="agent-dot live" aria-hidden="true">\u25CF</span>
         <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
       </article>
       <div class="work-rail live" data-live-rail hidden>
@@ -2111,15 +2314,13 @@
         <div class="live-subagents" data-live-subagents hidden></div>
       </div>`;
   }
-
   function fmtSubElapsed(ms) {
     if (!ms || ms < 100) return "";
-    if (ms < 1000) return `${ms}ms`;
-    const s = ms / 1000;
+    if (ms < 1e3) return `${ms}ms`;
+    const s = ms / 1e3;
     if (s < 60) return `${s.toFixed(1)}s`;
     return `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
   }
-
   function subagentCardHtml(s, opts = {}) {
     const compact = !!opts.compact;
     const key = `sub:${compact ? "live:" : "insp:"}${s.name}:${s.review_round || 0}`;
@@ -2128,9 +2329,7 @@
     const isAborted = s.state === "aborted";
     const isIdle = s.state === "idle";
     const stateCls = isWork ? "working" : isAborted ? "aborted" : isIdle ? "idle" : "freed";
-    const statusDot = isWork
-      ? `<span class="spinner accent" aria-hidden="true"></span>`
-      : `<span class="sub-dot ${stateCls}" aria-hidden="true"></span>`;
+    const statusDot = isWork ? `<span class="spinner accent" aria-hidden="true"></span>` : `<span class="sub-dot ${stateCls}" aria-hidden="true"></span>`;
     const metaBits = [];
     if (s.model) metaBits.push(s.model);
     if (s.turns) metaBits.push(`${s.turns} turn${s.turns === 1 ? "" : "s"}`);
@@ -2158,53 +2357,31 @@
             ${isWork ? `<button type="button" class="chip-btn sub-stop-btn" data-sub-stop="${esc(s.name)}" title="Stop subagent">Stop</button>` : ""}
           </div>
         </div>
-        ${metaBits.length ? `<div class="sub-meta">${esc(metaBits.join(" · "))}</div>` : ""}
+        ${metaBits.length ? `<div class="sub-meta">${esc(metaBits.join(" \xB7 "))}</div>` : ""}
         ${s.live_status ? `<div class="sub-live-line${isWork ? " active" : ""}">${esc(s.live_status)}</div>` : ""}
         ${!isOpen && lastTrace && lastTrace !== s.live_status ? `<div class="sub-trace-peek">${esc(lastTrace)}</div>` : ""}
-        ${
-          isOpen && hasDetails
-            ? `<div class="sub-details">
+        ${isOpen && hasDetails ? `<div class="sub-details">
                 ${s.owns ? `<div class="sub-det-row"><span class="muted-text">Owns:</span> <code>${esc(s.owns)}</code></div>` : ""}
                 ${s.brief ? `<div class="sub-det-sec"><div class="sub-det-lbl">Brief</div><pre class="sub-det-pre">${esc(s.brief)}</pre></div>` : ""}
-                ${
-                  trace.length
-                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Activity (${trace.length})</div><div class="sub-trace-list">${trace
-                        .map((t) => `<div class="sub-trace-item">${esc(t)}</div>`)
-                        .join("")}</div></div>`
-                    : ""
-                }
-                ${
-                  files.length
-                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Changed Files</div><div class="sub-files">${files
-                        .map((f) => `<code>${esc(f)}</code>`)
-                        .join(" ")}</div></div>`
-                    : ""
-                }
-                ${
-                  s.report_body
-                    ? `<div class="sub-det-sec"><div class="sub-det-lbl">Report${s.report_status ? ` (${esc(s.report_status)})` : ""}</div><pre class="sub-det-pre">${esc(s.report_body)}</pre></div>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
+                ${trace.length ? `<div class="sub-det-sec"><div class="sub-det-lbl">Activity (${trace.length})</div><div class="sub-trace-list">${trace.map((t) => `<div class="sub-trace-item">${esc(t)}</div>`).join("")}</div></div>` : ""}
+                ${files.length ? `<div class="sub-det-sec"><div class="sub-det-lbl">Changed Files</div><div class="sub-files">${files.map((f) => `<code>${esc(f)}</code>`).join(" ")}</div></div>` : ""}
+                ${s.report_body ? `<div class="sub-det-sec"><div class="sub-det-lbl">Report${s.report_status ? ` (${esc(s.report_status)})` : ""}</div><pre class="sub-det-pre">${esc(s.report_body)}</pre></div>` : ""}
+              </div>` : ""}
       </div>`;
   }
-
   function openAgentsInspector() {
     const insp = $("inspector");
     if (insp) {
       insp.classList.remove("collapsed");
       insp.classList.add("open");
     }
-    document.querySelectorAll(".insp-tab").forEach((b) => {
+    qsa(".insp-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === "agents");
     });
-    document.querySelectorAll(".insp-pane").forEach((p) => {
+    qsa(".insp-pane").forEach((p) => {
       p.classList.toggle("active", p.id === "insp-agents");
     });
   }
-
   async function stopSubagentByName(name) {
     if (!name) return;
     try {
@@ -2219,12 +2396,11 @@
       toast(e.message, "err");
     }
   }
-
   function renderLiveRegion() {
     const el = $("live-region");
     const busy = !!(state.status && state.status.busy);
-    const allSubs = (state.activeSession && state.activeSession.subagents) || [];
-    const activeSubs = allSubs.filter((s) => s.state === "working" || (busy && s.state === "idle"));
+    const allSubs = state.activeSession && state.activeSession.subagents || [];
+    const activeSubs = allSubs.filter((s) => s.state === "working" || busy && s.state === "idle");
     if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length && !activeSubs.length) {
       el.hidden = true;
       el.innerHTML = "";
@@ -2235,48 +2411,38 @@
     }
     el.hidden = false;
     ensureLiveRegionShell(el);
-
     const actCount = state.liveTools.length;
-    const lbl = (state.status && state.status.live_status) || (state.streamReasoning ? "Thinking" : "Working");
+    const lbl = state.status && state.status.live_status || (state.streamReasoning ? "Thinking" : "Working");
     const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
     const fullLabel = lbl + dots;
-    const metaLabel =
-      actCount > 0
-        ? `${actCount} action${actCount === 1 ? "" : "s"}`
-        : state.streamReasoning
-        ? `${fmtChars(state.streamReasoning.length)} chars`
-        : "";
+    const metaLabel = actCount > 0 ? `${actCount} action${actCount === 1 ? "" : "s"}` : state.streamReasoning ? `${fmtChars(state.streamReasoning.length)} chars` : "";
     const canExpand = !!(state.streamReasoning || actCount > 0);
     const showRail = busy || canExpand || activeSubs.length > 0;
-
-    // Update persistent live rail in place so .spinner and .shimmer animations NEVER reset/twitch.
-    const rail = el.querySelector("[data-live-rail]");
+    const rail = qsel(el, "[data-live-rail]");
     rail.hidden = !showRail;
     if (showRail) {
-      const wrap = el.querySelector("[data-live-step-wrap]");
-      const toggle = el.querySelector("[data-live-step]");
-      const labelEl = el.querySelector("[data-live-label]");
-      const metaEl = el.querySelector(".live-step-meta");
-      const chevEl = el.querySelector("[data-live-chev]");
-      const bodyEl = el.querySelector("[data-live-body]");
-
+      const wrap = qsel(el, "[data-live-step-wrap]");
+      const toggle = qsel(el, "[data-live-step]");
+      const labelEl = qsel(el, "[data-live-label]");
+      const metaEl = qsel(el, ".live-step-meta");
+      const chevEl = qsel(el, "[data-live-chev]");
+      const bodyEl = qsel(el, "[data-live-body]");
       wrap.classList.toggle("open", state.liveStepOpen && canExpand);
       toggle.disabled = !canExpand;
       if (labelEl.textContent !== fullLabel) labelEl.textContent = fullLabel;
       if (metaEl.textContent !== metaLabel) metaEl.textContent = metaLabel;
       chevEl.hidden = !canExpand;
-
       const showBody = state.liveStepOpen && canExpand;
       bodyEl.hidden = !showBody;
       if (showBody) {
-        const thinkBox = el.querySelector("[data-live-think-box]");
+        const thinkBox = qsel(el, "[data-live-think-box]");
         const hasThink = !!state.streamReasoning;
         thinkBox.hidden = !hasThink;
         if (hasThink) {
           thinkBox.classList.toggle("open", state.liveThinkOpen);
-          const tMeta = el.querySelector("[data-live-think-meta]");
-          const tHint = el.querySelector("[data-live-think-hint]");
-          const tWin = el.querySelector("[data-live-think-win]");
+          const tMeta = qsel(el, "[data-live-think-meta]");
+          const tHint = qsel(el, "[data-live-think-hint]");
+          const tWin = qsel(el, "[data-live-think-win]");
           const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
           const hintStr = state.liveThinkOpen ? "fold" : "expand";
           if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
@@ -2284,8 +2450,7 @@
           if (tWin.textContent !== state.streamReasoning) tWin.textContent = state.streamReasoning;
           if (!state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
         }
-
-        const toolsEl = el.querySelector("[data-live-tools]");
+        const toolsEl = qsel(el, "[data-live-tools]");
         toolsEl.hidden = actCount === 0;
         const toolsSig = liveToolsSignature();
         if (el.dataset.toolsSig !== toolsSig) {
@@ -2293,45 +2458,34 @@
           toolsEl.innerHTML = actCount ? state.liveTools.map(liveToolRowHtml).join("") : "";
         }
       }
-
-      const subBox = el.querySelector("[data-live-subagents]");
+      const subBox = qsel(el, "[data-live-subagents]");
       if (subBox) {
         subBox.hidden = activeSubs.length === 0;
-        const subsSig = activeSubs
-          .map(
-            (s) =>
-              `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${(s.trace && s.trace.length) || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
-          )
-          .join(";");
+        const subsSig = activeSubs.map(
+          (s) => `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${s.trace && s.trace.length || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
+        ).join(";");
         if (el.dataset.subsSig !== subsSig) {
           el.dataset.subsSig = subsSig;
-          subBox.innerHTML = activeSubs.length
-            ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
-                .map((s) => subagentCardHtml(s, { compact: true }))
-                .join("")}`
-            : "";
+          subBox.innerHTML = activeSubs.length ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs.map((s) => subagentCardHtml(s, { compact: true })).join("")}` : "";
         }
       }
     }
-
-    const sayBox = el.querySelector("[data-live-say]");
+    const sayBox = qsel(el, "[data-live-say]");
     sayBox.hidden = !state.streamSay;
     if (state.streamSay) {
       const saySig = `${state.streamSay.length}:${state.streamSay.slice(-16)}`;
       if (el.dataset.sayLen !== saySig) {
         el.dataset.sayLen = saySig;
-        el.querySelector("[data-live-say-body]").innerHTML = renderMarkdown(state.streamSay);
+        qsel(el, "[data-live-say-body]").innerHTML = renderMarkdown(state.streamSay);
       }
     } else {
       el.dataset.sayLen = "";
     }
-
     scrollChatBottom();
   }
-
   function renderAskBanner() {
     const banner = $("ask-banner");
-    const ask = (state.activeSession && state.activeSession.pending_ask) || (state.status && state.status.pending_ask);
+    const ask = state.activeSession && state.activeSession.pending_ask || state.status && state.status.pending_ask;
     if (!ask || !ask.question) {
       banner.hidden = true;
       return;
@@ -2339,34 +2493,28 @@
     banner.hidden = false;
     const isMulti = /\s\[multi\]\s*$/i.test(ask.question) || /\smulti\s*$/i.test(ask.question);
     const cleanQ = ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
-    const opts = (ask.body || "")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const selected = new Set();
+    const opts = (ask.body || "").split("\n").map((l) => l.trim()).filter(Boolean);
+    const selected = /* @__PURE__ */ new Set();
     banner.innerHTML = `
       <div class="ask-hdr-row">
         <strong>Agent Question:</strong> ${esc(cleanQ)}
         ${isMulti ? `<span class="muted-text"> (select one or more)</span>` : ""}
       </div>
       <div class="ask-options">
-        ${opts
-          .map((line) => {
-            const [lbl, desc] = line.split("|").map((x) => x.trim());
-            return `<button type="button" class="ask-opt-btn" data-ans="${esc(lbl)}">${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
-          })
-          .join("")}
+        ${opts.map((line) => {
+      const [lbl, desc] = line.split("|").map((x) => x.trim());
+      return `<button type="button" class="ask-opt-btn" data-ans="${esc(lbl)}">${isMulti ? `<span class="ask-chk" aria-hidden="true">\u25CB</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">\u2014 ${esc(desc)}</span>` : ""}</button>`;
+    }).join("")}
       </div>
       <div class="ask-foot-row">
         <span class="muted-text">You can also reply with custom text in the composer below.</span>
         ${isMulti ? `<button type="button" class="btn-primary ask-submit-multi" disabled>Submit selection</button>` : ""}
       </div>`;
-
     const submitAnswer = async (ans) => {
       try {
         await api(`/api/sessions/${state.activeSession.id}/ask`, {
           method: "POST",
-          body: { answer: ans },
+          body: { answer: ans }
         });
         banner.hidden = true;
         updateBusyUI(true, "Resuming after answer...");
@@ -2374,9 +2522,8 @@
         toast(e.message, "err");
       }
     };
-
-    const submitMultiBtn = banner.querySelector(".ask-submit-multi");
-    banner.querySelectorAll(".ask-opt-btn").forEach((b) => {
+    const submitMultiBtn = qsel(banner, ".ask-submit-multi");
+    qselAll(banner, ".ask-opt-btn").forEach((b) => {
       b.addEventListener("click", () => {
         const val = b.dataset.ans;
         if (!isMulti) {
@@ -2386,13 +2533,13 @@
         if (selected.has(val)) {
           selected.delete(val);
           b.classList.remove("selected");
-          const chk = b.querySelector(".ask-chk");
-          if (chk) chk.textContent = "○";
+          const chk = qsel(b, ".ask-chk");
+          if (chk) chk.textContent = "\u25CB";
         } else {
           selected.add(val);
           b.classList.add("selected");
-          const chk = b.querySelector(".ask-chk");
-          if (chk) chk.textContent = "✓";
+          const chk = qsel(b, ".ask-chk");
+          if (chk) chk.textContent = "\u2713";
         }
         if (submitMultiBtn) submitMultiBtn.disabled = selected.size === 0;
       });
@@ -2403,14 +2550,12 @@
       });
     }
   }
-
   function scrollChatBottom(force = false) {
     const sc = $("chat-scroll");
     if (force) state.stick = true;
     if (!state.stick) return;
     sc.scrollTop = sc.scrollHeight;
   }
-
   function initChatInteractions() {
     const sc = $("chat-scroll");
     const jump = $("btn-jump-bottom");
@@ -2418,17 +2563,16 @@
       const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
       state.stick = gap < 80;
       jump.hidden = state.stick;
+      updateColosseumArt();
     });
     jump.addEventListener("click", () => {
       scrollChatBottom(true);
       jump.hidden = true;
     });
-
-    // Remember which blocks the user expanded, and lazy-load full turn commands on status-block open.
     sc.addEventListener(
       "toggle",
       (ev) => {
-        const d = ev.target;
+        const d = tgt(ev);
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         if (d.open) {
           state.openKeys.add(d.dataset.key);
@@ -2436,7 +2580,7 @@
           if (d.classList.contains("status-block") && state.activeSession) {
             const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
             const entry = state.statusEntries.get(d.dataset.key);
-            const detailEl = d.querySelector(".sb-details");
+            const detailEl = qsel(d, ".sb-details");
             if (detailEl && entry) {
               detailEl.innerHTML = renderActivityDetails(state.activeSession.id, entry);
             }
@@ -2451,58 +2595,57 @@
       },
       true
     );
-
     sc.addEventListener("click", (ev) => {
-      const copyCode = ev.target.closest(".copy-code-btn");
+      const copyCode = tgt(ev).closest(".copy-code-btn");
       if (copyCode) {
         const code = copyCode.closest(".code-block-wrap").querySelector("code");
         copyText(code ? code.textContent : "");
         copyCode.textContent = "Copied";
-        setTimeout(() => (copyCode.textContent = "Copy"), 1400);
+        setTimeout(() => copyCode.textContent = "Copy", 1400);
         return;
       }
-      const copyCall = ev.target.closest("[data-copy-call]");
+      const copyCall = tgt(ev).closest("[data-copy-call]");
       if (copyCall) {
         ev.stopPropagation();
         const box = copyCall.closest("[data-raw-call]");
-        copyText((box && box.dataset.rawCall) || "");
+        copyText(box && box.dataset.rawCall || "");
         copyCall.textContent = "Copied";
-        setTimeout(() => (copyCall.textContent = "Copy"), 1400);
+        setTimeout(() => copyCall.textContent = "Copy", 1400);
         return;
       }
-      const copyMsg = ev.target.closest("[data-copy-msg]");
+      const copyMsg = tgt(ev).closest("[data-copy-msg]");
       if (copyMsg) {
         const card = copyMsg.closest("[data-raw]");
-        copyText((card && card.dataset.raw) || "");
+        copyText(card && card.dataset.raw || "");
         copyMsg.textContent = "Copied";
-        setTimeout(() => (copyMsg.textContent = "Copy"), 1400);
+        setTimeout(() => copyMsg.textContent = "Copy", 1400);
         return;
       }
-      const undoMsg = ev.target.closest("[data-undo-turn]");
+      const undoMsg = tgt(ev).closest("[data-undo-turn]");
       if (undoMsg) {
         const turn = Number(undoMsg.dataset.undoTurn || 0);
         undoSessionTurn(turn);
         return;
       }
-      const copyThink = ev.target.closest("[data-copy-think]");
+      const copyThink = tgt(ev).closest("[data-copy-think]");
       if (copyThink) {
         const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
         copyText(body ? body.textContent : "");
         copyThink.textContent = "Copied";
-        setTimeout(() => (copyThink.textContent = "Copy"), 1400);
+        setTimeout(() => copyThink.textContent = "Copy", 1400);
         return;
       }
-      if (ev.target.closest("[data-live-step]")) {
+      if (tgt(ev).closest("[data-live-step]")) {
         state.liveStepOpen = !state.liveStepOpen;
         renderLiveRegion();
         return;
       }
-      if (ev.target.closest("[data-live-think]")) {
+      if (tgt(ev).closest("[data-live-think]")) {
         state.liveThinkOpen = !state.liveThinkOpen;
         renderLiveRegion();
         return;
       }
-      const subTog = ev.target.closest("[data-sub-toggle]");
+      const subTog = tgt(ev).closest("[data-sub-toggle]");
       if (subTog) {
         const k = subTog.dataset.subToggle;
         if (state.openKeys.has(k)) state.openKeys.delete(k);
@@ -2511,18 +2654,17 @@
         renderInspector();
         return;
       }
-      const subStop = ev.target.closest("[data-sub-stop]");
+      const subStop = tgt(ev).closest("[data-sub-stop]");
       if (subStop) {
         stopSubagentByName(subStop.dataset.subStop);
         return;
       }
-      if (ev.target.closest("[data-sub-inspect]")) {
+      if (tgt(ev).closest("[data-sub-inspect]")) {
         openAgentsInspector();
         return;
       }
     });
   }
-
   async function undoSessionTurn(turn = 0) {
     if (!state.activeSession) return;
     if (state.status && state.status.busy) {
@@ -2532,7 +2674,7 @@
     try {
       const res = await api(`/api/sessions/${state.activeSession.id}/undo`, {
         method: "POST",
-        body: turn > 0 ? { turn } : {},
+        body: turn > 0 ? { turn } : {}
       });
       await loadSession(state.activeSession.id);
       refreshDiff();
@@ -2548,11 +2690,10 @@
       toast(e.message, "err");
     }
   }
-
   async function reconcileBusyState(force = false) {
     if (state.reconciling || !state.status || !state.status.busy) return;
     const now = Date.now();
-    if (!force && (now - state.lastSseAt < 4000 || now - state.lastReconcileAt < 3500)) return;
+    if (!force && (now - state.lastSseAt < 4e3 || now - state.lastReconcileAt < 3500)) return;
     state.reconciling = true;
     state.lastReconcileAt = now;
     try {
@@ -2573,7 +2714,6 @@
         if (st.live_status) {
           updateBusyUI(true, st.live_status);
         }
-        // Sync streaming text if SSE missed updates while tab was throttled
         if (state.activeSession) {
           const s = await api(`/api/sessions/${state.activeSession.id}`);
           if (!s.busy) {
@@ -2602,26 +2742,21 @@
       state.reconciling = false;
     }
   }
-
   function tickBusyTimer() {
     const el = $("status-elapsed");
     if (!state.busySince) {
       el.textContent = "";
       return;
     }
-    const s = Math.floor((Date.now() - state.busySince) / 1000);
+    const s = Math.floor((Date.now() - state.busySince) / 1e3);
     el.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
     if (Date.now() - state.lastSseAt >= 4500) {
       reconcileBusyState(false);
     }
   }
-
-  // ---------- Inspector ----------
-
   function renderInspector() {
     const sess = state.activeSession;
-    // Todo
-    const todoRaw = (sess && sess.todo) || "";
+    const todoRaw = sess && sess.todo || "";
     const todoEl = $("insp-todo");
     const todoLines = todoRaw.split("\n").map((l) => l.trim()).filter(Boolean);
     const todoCnt = $("tab-cnt-todo");
@@ -2630,74 +2765,56 @@
       todoEl.innerHTML = `<p class="muted-text">No active checklist yet. Multi-step tasks appear here automatically via <code>&amp;todo</code>.</p>`;
     } else {
       const done = todoLines.filter((l) => l.startsWith("[x]")).length;
-      const pct = Math.round((done * 100) / todoLines.length);
+      const pct = Math.round(done * 100 / todoLines.length);
       if (todoCnt) todoCnt.textContent = `${done}/${todoLines.length}`;
       todoEl.innerHTML = `
         <div class="section-row"><strong>Progress</strong><span class="muted-text">${done}/${todoLines.length} (${pct}%)</span></div>
         <div class="todo-progress"><div class="todo-progress-fill" style="width:${pct}%"></div></div>
-        ${todoLines
-          .map((l) => {
-            const isDone = l.startsWith("[x]");
-            const isAct = l.startsWith("[~]");
-            const mark = isDone ? "✓" : isAct ? "▶" : "○";
-            const txt = l.replace(/^\[[ x~]\]\s*/, "");
-            return `<div class="todo-row ${isDone ? "done" : isAct ? "active" : ""}"><span class="todo-mark">${mark}</span><span>${esc(txt)}</span></div>`;
-          })
-          .join("")}`;
+        ${todoLines.map((l) => {
+        const isDone = l.startsWith("[x]");
+        const isAct = l.startsWith("[~]");
+        const mark = isDone ? "\u2713" : isAct ? "\u25B6" : "\u25CB";
+        const txt = l.replace(/^\[[ x~]\]\s*/, "");
+        return `<div class="todo-row ${isDone ? "done" : isAct ? "active" : ""}"><span class="todo-mark">${mark}</span><span>${esc(txt)}</span></div>`;
+      }).join("")}`;
     }
-
-    // Plan
-    const planRaw = (sess && sess.plan) || "";
-    $("insp-plan").innerHTML = planRaw
-      ? `<div class="msg-body">${renderMarkdown(planRaw)}</div>`
-      : `<p class="muted-text">No active plan yet. Non-trivial tasks record their technical blueprint here via <code>&amp;plan</code>.</p>`;
-
-    // Subagents
-    const subs = (sess && sess.subagents) || [];
+    const planRaw = sess && sess.plan || "";
+    $("insp-plan").innerHTML = planRaw ? `<div class="msg-body">${renderMarkdown(planRaw)}</div>` : `<p class="muted-text">No active plan yet. Non-trivial tasks record their technical blueprint here via <code>&amp;plan</code>.</p>`;
+    const subs = sess && sess.subagents || [];
     const workingCount = subs.filter((s) => s.state === "working").length;
     const agCnt = $("tab-cnt-agents");
     if (agCnt) {
-      agCnt.textContent = subs.length ? (workingCount ? `${workingCount}/${subs.length}` : String(subs.length)) : "";
+      agCnt.textContent = subs.length ? workingCount ? `${workingCount}/${subs.length}` : String(subs.length) : "";
       agCnt.classList.toggle("working", workingCount > 0);
     }
     const agPane = $("insp-agents");
-    agPane.innerHTML = !subs.length
-      ? `<p class="muted-text">No subagents spawned in this session.</p>`
-      : subs.map((s) => subagentCardHtml(s, { compact: false })).join("");
-
-    // Stats
-    const st = (sess && sess.stats) || (state.status && state.status.stats) || {};
-    const totalTok = (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0);
-    const effCtx = (state.status && state.status.effective_context_window) || 128000;
+    agPane.innerHTML = !subs.length ? `<p class="muted-text">No subagents spawned in this session.</p>` : subs.map((s) => subagentCardHtml(s, { compact: false })).join("");
+    const st = sess && sess.stats || !state.draftSession && state.status && state.status.stats || {};
+    const effCtx = state.status && state.status.effective_context_window || 128e3;
     const ctxAuto = !state.status || state.status.context_window_auto !== false;
     const lastPrompt = st.last_prompt_tokens || 0;
-    const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round((lastPrompt * 100) / effCtx)) : 0;
-    const ctxTrigger = Math.floor((effCtx * 85) / 100);
-    const composerTok = $("composer-tokens");
-    if (composerTok) {
-      composerTok.textContent = lastPrompt > 0
-        ? `ctx ${ctxPct}% · ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tok`
-        : `ctx 0% · ${Math.round(effCtx / 1000)}k window`;
-      composerTok.title = `Context: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}), auto-compact at 85% (~${ctxTrigger.toLocaleString()}) · total ${totalTok.toLocaleString()} tokens`;
-    }
+    const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round(lastPrompt * 100 / effCtx)) : 0;
+    const ctxTrigger = Math.floor(effCtx * 85 / 100);
     if ($("topbar-context-text")) {
-      $("topbar-context-text").textContent = `ctx ${ctxPct}%`;
-      $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) · auto-compact at 85%`;
+      $("topbar-context-text").textContent = `ctx ${ctxPct}% \xB7 ${Math.round(effCtx / 1e3)}k window`;
+      $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) \xB7 auto-compact at 85%`;
     }
-    $("topbar-cache-text").textContent = `${st.cache_hit_pct || 0}% cache`;
+    const cachePct = st.cache_hit_pct || 0;
+    $("topbar-cache-text").textContent = `${cachePct}% cache`;
+    $("topbar-cache-text").hidden = !cachePct;
+    $("topbar-cache-sep").hidden = !cachePct;
     $("insp-stats").innerHTML = `
       <div class="stat-grid">
         <div class="stat-tile"><div class="stat-label">KV Cache Hit</div><div class="stat-val">${st.cache_hit_pct || 0}%</div></div>
         <div class="stat-tile"><div class="stat-label">Epoch / Steps</div><div class="stat-val">${st.epoch || 1} / ${st.steps || 0}</div></div>
         <div class="stat-tile"><div class="stat-label">Context ${ctxPct}% (${ctxAuto ? "auto" : "manual"})</div><div class="stat-val">${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()}</div></div>
-        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (~${ctxTrigger.toLocaleString()}) · ${st.compactions || 0}×</div></div>
+        <div class="stat-tile"><div class="stat-label">Auto-Compact</div><div class="stat-val">85% (~${ctxTrigger.toLocaleString()}) \xB7 ${st.compactions || 0}\xD7</div></div>
         <div class="stat-tile"><div class="stat-label">Prompt Tokens</div><div class="stat-val">${(st.total_prompt_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Cached Tokens</div><div class="stat-val">${(st.total_cached_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Output Tokens</div><div class="stat-val">${(st.total_completion_tokens || 0).toLocaleString()}</div></div>
         <div class="stat-tile"><div class="stat-label">Reasoning Tok</div><div class="stat-val">${(st.total_reasoning_tokens || 0).toLocaleString()}</div></div>
       </div>`;
   }
-
   async function refreshDiff() {
     if (!state.activeSession) return;
     try {
@@ -2712,45 +2829,22 @@
       $("diff-content").innerHTML = `<p class="muted-text">${esc(e.message)}</p>`;
     }
   }
-
-  // ---------- Agent Mode, Profile & Packs Studio ----------
-
   function modeDisplayLabel(mode) {
     if (!mode || mode === "agent-coding") return "Agent Coding";
     if (mode === "chat") return "Chat";
     if (mode === "custom") return "Custom";
     return mode;
   }
-
   function renderProfileStudio() {
     const prof = state.profile;
     if (!prof) return;
     const mode = prof.mode || "agent-coding";
     const isChat = !!prof.plain_chat;
     const isCoding = mode === "agent-coding";
-
-    const modeChip = $("composer-mode-chip");
-    if (modeChip) {
-      modeChip.textContent = modeDisplayLabel(mode);
-      modeChip.title = isChat
-        ? "Pure LLM Chat mode (zero &-protocol) — click to switch"
-        : `Active mode: ${modeDisplayLabel(mode)} — click to configure`;
-    }
-    const packsChip = $("composer-packs-chip");
-    if (packsChip) packsChip.hidden = isChat;
-
     const hintEl = $("active-mode-hint");
     if (hintEl) {
-      hintEl.textContent = isChat
-        ? "Pure LLM Chat (no &-protocol, no packs)"
-        : isCoding
-        ? "Agent Coding (default coding harness)"
-        : mode === "custom"
-        ? "Custom (full manual control)"
-        : `Persona: ${mode}`;
+      hintEl.textContent = isChat ? "Pure LLM Chat (no &-protocol, no packs)" : isCoding ? "Agent Coding (default coding harness)" : mode === "custom" ? "Custom (full manual control)" : `Persona: ${mode}`;
     }
-
-    // Build ONLY built-in mode cards here — Personas live in their own separated section below.
     const grid = $("mode-cards-grid");
     if (grid) {
       const cards = [
@@ -2758,24 +2852,23 @@
           id: "agent-coding",
           name: "Agent Coding",
           badge: "default",
-          desc: "Standard coding agent with & protocol, filesystem, shell, web, vision, subagents & MCP.",
+          desc: "Standard coding agent with & protocol, filesystem, shell, web, vision, subagents & MCP."
         },
         {
           id: "chat",
           name: "Chat",
           badge: "plain LLM",
-          desc: "Pure conversation with any system prompt — zero packs and zero &-protocol overhead.",
+          desc: "Pure conversation with any system prompt \u2014 zero packs and zero &-protocol overhead."
         },
         {
           id: "custom",
           name: "Custom",
           badge: "manual",
-          desc: "Unlock full manual control over packs, individual commands, identity & system prompt.",
-        },
+          desc: "Unlock full manual control over packs, individual commands, identity & system prompt."
+        }
       ];
-      grid.innerHTML = cards
-        .map(
-          (c) => `
+      grid.innerHTML = cards.map(
+        (c) => `
           <button type="button" class="mode-card ${mode === c.id ? "active" : ""}" data-mode="${esc(c.id)}">
             <div class="mode-card-top">
               <span class="mode-card-name">${esc(c.name)}</span>
@@ -2783,14 +2876,11 @@
             </div>
             <div class="mode-card-desc">${esc(c.desc)}</div>
           </button>`
-        )
-        .join("");
-      grid.querySelectorAll(".mode-card").forEach((btn) => {
+      ).join("");
+      qselAll(grid, ".mode-card").forEach((btn) => {
         btn.addEventListener("click", () => switchAgentMode(btn.dataset.mode));
       });
     }
-
-    // Populate Identity & System Prompt editor
     const idRow = $("prof-identity-row");
     const protoOpts = $("prof-protocol-opts");
     const chatBanner = $("chat-mode-banner");
@@ -2804,113 +2894,88 @@
     if (lockBanner) {
       lockBanner.hidden = isCustom || isChat;
       if (!isCustom && !isChat) {
-        const msg = isPersonaMode
-          ? `Persona <strong>${esc(modeDisplayLabel(mode))}</strong> is active — it sets agent identity, prompt &amp; own skills, and locks only the packs it forces ON/OFF. Non-forced packs remain freely toggleable below.`
-          : `<strong>Agent Coding</strong> is a built-in preset — built-in packs are fixed while custom packs can be toggled freely. Switch to <strong>Custom</strong> to edit everything.`;
+        const msg = isPersonaMode ? `Persona <strong>${esc(modeDisplayLabel(mode))}</strong> is active \u2014 it sets agent identity, prompt &amp; own skills, and locks only the packs it forces ON/OFF. Non-forced packs remain freely toggleable below.` : `<strong>Agent Coding</strong> is a built-in preset \u2014 built-in packs are fixed while custom packs can be toggled freely. Switch to <strong>Custom</strong> to edit everything.`;
         lockBanner.innerHTML = `<div class="banner-text">${msg}</div><button type="button" class="btn-ghost btn-sm" id="btn-switch-custom">Switch to Custom</button>`;
-        const swBtn = lockBanner.querySelector("#btn-switch-custom");
+        const swBtn = qsel(lockBanner, "#btn-switch-custom");
         if (swBtn) swBtn.addEventListener("click", () => switchAgentMode("custom"));
       }
     }
     const builtinHint = $("builtin-packs-hint");
     if (builtinHint) {
-      builtinHint.textContent = isCoding
-        ? "Managed by Agent Coding (read-only)"
-        : isPersonaMode
-        ? `Packs forced by ${modeDisplayLabel(mode)} are locked; others can be toggled freely`
-        : "Toggle any pack or individual &command below";
+      builtinHint.textContent = isCoding ? "Managed by Agent Coding (read-only)" : isPersonaMode ? `Packs forced by ${modeDisplayLabel(mode)} are locked; others can be toggled freely` : "Toggle any pack or individual &command below";
     }
     if (idRow) idRow.hidden = isChat;
     if (protoOpts) protoOpts.hidden = isChat;
     if (chatBanner) chatBanner.hidden = !isChat;
     if (packsWrap) packsWrap.hidden = isChat;
-
     const pTitle = $("profile-editor-title");
     const pSub = $("profile-editor-sub");
     const pLbl = $("prof-prompt-label");
     if (pTitle) pTitle.textContent = isChat ? "Chat System Prompt" : "Identity & System Prompt";
     if (pSub) {
-      pSub.textContent = isChat
-        ? "Sent directly as the model's system message (leave empty for no system prompt)."
-        : "Full control over agent identity, custom system prompt, and core protocol commands.";
+      pSub.textContent = isChat ? "Sent directly as the model's system message (leave empty for no system prompt)." : "Full control over agent identity, custom system prompt, and core protocol commands.";
     }
     if (pLbl) pLbl.textContent = isChat ? "System Prompt (sent verbatim)" : "Custom System Prompt";
-
     if ($("prof-agent-name")) $("prof-agent-name").value = prof.agent_name || "";
     if ($("prof-agent-role")) $("prof-agent-role").value = prof.role_description || "";
     if ($("prof-system-prompt")) $("prof-system-prompt").value = prof.system_prompt || "";
     if ($("prof-replace-prompt")) $("prof-replace-prompt").checked = !!prof.replace_system_prompt;
-
     if (prof.personas) {
       state.personas = prof.personas;
       renderPersonasGrid();
     }
   }
-
   function renderPathRows(containerId, rows) {
     const box = $(containerId);
     if (!box) return;
-    box.innerHTML = rows
-      .filter((r) => r.path)
-      .map(
-        (r) =>
-          `<div class="path-row"><span class="path-key">${esc(r.label)}</span><code class="path-val" title="Click to copy" data-copy-path="${esc(r.path)}">${esc(r.path)}</code></div>`
-      )
-      .join("");
-    box.querySelectorAll("[data-copy-path]").forEach((el) => {
+    box.innerHTML = rows.filter((r) => r.path).map(
+      (r) => `<div class="path-row"><span class="path-key">${esc(r.label)}</span><code class="path-val" title="Click to copy" data-copy-path="${esc(r.path)}">${esc(r.path)}</code></div>`
+    ).join("");
+    qselAll(box, "[data-copy-path]").forEach((el) => {
       el.addEventListener("click", async () => {
         const ok = await copyText(el.dataset.copyPath || "");
         toast(ok ? "Path copied" : "Failed to copy path", ok ? "ok" : "err");
       });
     });
   }
-
   function splitCsvNames(s) {
-    return String(s || "")
-      .split(",")
-      .map((x) => x.trim())
-      .filter(Boolean);
+    return String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
   }
-
   function renderPersonasGrid() {
     const grid = $("personas-grid");
     if (!grid) return;
     const personas = state.personas || [];
-    const activeMode = (state.profile && state.profile.mode) || "agent-coding";
+    const activeMode = state.profile && state.profile.mode || "agent-coding";
     const cnt = $("personas-count");
     if (cnt) cnt.textContent = `${personas.length} persona${personas.length === 1 ? "" : "s"}`;
-
     renderPathRows("personas-paths", [
       { label: "Global", path: state.personasMeta.personas_dir },
-      { label: "Workspace", path: state.personasMeta.workspace_personas_dir },
+      { label: "Workspace", path: state.personasMeta.workspace_personas_dir }
     ]);
-
     if (!personas.length) {
-      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No custom personas yet. Drop a <code>.lua</code> / <code>.ini</code> persona file above, click <strong>Upload File…</strong>, or use <strong>AI Build Persona</strong> to create one with custom identity, skills, and forced pack rules.</p></div>`;
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No custom personas yet. Drop a <code>.lua</code> / <code>.ini</code> persona file above, click <strong>Upload File\u2026</strong>, or use <strong>AI Build Persona</strong> to create one with custom identity, skills, and forced pack rules.</p></div>`;
       return;
     }
-
-    grid.innerHTML = personas
-      .map((ps) => {
-        const isActive = activeMode.toLowerCase() === (ps.name || "").toLowerCase();
-        const forcedOn = [...new Set([...splitCsvNames(ps.force_enable_packs), ...splitCsvNames(ps.preset_packs).filter((x) => x !== "none")])];
-        const forcedOff = splitCsvNames(ps.force_disable_packs);
-        const skills = ps.skills || [];
-        const cmds = ps.commands || [];
-        const rulesHtml = [
-          ...forcedOn.map((n) => `<span class="rule-chip on" title="Forced ON when persona is active">+${esc(n)}</span>`),
-          ...forcedOff.map((n) => `<span class="rule-chip off" title="Forced OFF when persona is active">-${esc(n)}</span>`),
-          ...skills.map((s) => `<span class="rule-chip skill" title="${esc(s.summary || "Persona skill")}">skill:${esc(s.name)}</span>`),
-          ...cmds.map((c) => `<span class="rule-chip" title="${esc(c.description || c.signature)}">&amp;${esc(c.name)}</span>`),
-        ].join("");
-        return `
+    grid.innerHTML = personas.map((ps) => {
+      const isActive = activeMode.toLowerCase() === (ps.name || "").toLowerCase();
+      const forcedOn = [.../* @__PURE__ */ new Set([...splitCsvNames(ps.force_enable_packs), ...splitCsvNames(ps.preset_packs).filter((x) => x !== "none")])];
+      const forcedOff = splitCsvNames(ps.force_disable_packs);
+      const skills = ps.skills || [];
+      const cmds = ps.commands || [];
+      const rulesHtml = [
+        ...forcedOn.map((n) => `<span class="rule-chip on" title="Forced ON when persona is active">+${esc(n)}</span>`),
+        ...forcedOff.map((n) => `<span class="rule-chip off" title="Forced OFF when persona is active">-${esc(n)}</span>`),
+        ...skills.map((s) => `<span class="rule-chip skill" title="${esc(s.summary || "Persona skill")}">skill:${esc(s.name)}</span>`),
+        ...cmds.map((c) => `<span class="rule-chip" title="${esc(c.description || c.signature)}">&amp;${esc(c.name)}</span>`)
+      ].join("");
+      return `
           <div class="pack-card persona-card ${isActive ? "active enabled" : ""}">
             <div class="pack-card-hdr">
               <div class="pack-title-row">
                 <span class="pack-name">${esc(ps.agent_name || ps.name)}</span>
                 <span class="pack-kind custom">${isActive ? "active" : "persona"}</span>
                 ${ps.agent_name && ps.agent_name !== ps.name ? `<span class="pack-kind">${esc(ps.name)}</span>` : ""}
-                ${ps.has_watcher ? `<span class="pack-kind">watch · ${ps.watch_interval_sec || 30}s</span>` : ""}
+                ${ps.has_watcher ? `<span class="pack-kind">watch \xB7 ${ps.watch_interval_sec || 30}s</span>` : ""}
               </div>
               <button type="button" class="${isActive ? "btn-ghost btn-sm" : "btn-primary btn-sm"} persona-activate-btn" data-persona="${esc(ps.name)}">${isActive ? "Active" : "Activate"}</button>
             </div>
@@ -2924,13 +2989,11 @@
               </div>
             </div>
           </div>`;
-      })
-      .join("");
-
-    grid.querySelectorAll(".persona-activate-btn").forEach((b) => {
+    }).join("");
+    qselAll(grid, ".persona-activate-btn").forEach((b) => {
       b.addEventListener("click", () => {
         const name = b.dataset.persona;
-        const cur = (state.profile && state.profile.mode) || "agent-coding";
+        const cur = state.profile && state.profile.mode || "agent-coding";
         if (cur.toLowerCase() === name.toLowerCase()) {
           switchAgentMode("agent-coding");
         } else {
@@ -2938,29 +3001,29 @@
         }
       });
     });
-    grid.querySelectorAll(".edit-persona-btn").forEach((b) => {
+    qselAll(grid, ".edit-persona-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const ps = (state.personas || []).find((x) => x.name === b.dataset.persona);
         if (!ps) return;
         try {
           const src = await api(`/api/personas/${encodeURIComponent(ps.name)}/source`);
-          const isLua = !!src.is_lua || (ps.source_path && ps.source_path.endsWith(".lua"));
+          const isLua = !!src.is_lua || ps.source_path && ps.source_path.endsWith(".lua");
           openPackInstallModal({
             title: `Edit Persona: ${ps.name}`,
             kind: "persona",
             filename: `${ps.name}.${isLua ? "lua" : "ini"}`,
             content: src.content || "",
-            scope: ps.source_path && ps.source_path.includes(".colosseum") ? "workspace" : "global",
+            scope: ps.source_path && ps.source_path.includes(".colosseum") ? "workspace" : "global"
           });
         } catch (e) {
           toast(e.message, "err");
         }
       });
     });
-    grid.querySelectorAll(".del-persona-btn").forEach((b) => {
+    qselAll(grid, ".del-persona-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const name = b.dataset.persona;
-        if (!confirm(`Delete persona '${name}' from disk?`)) return;
+        if (!await uiConfirm(`Delete persona '${name}' from disk?`, { danger: true, okLabel: "Delete" })) return;
         try {
           await api(`/api/personas/${encodeURIComponent(name)}`, { method: "DELETE" });
           await Promise.all([loadProfile(), loadPacks()]);
@@ -2972,7 +3035,6 @@
       });
     });
   }
-
   async function uploadAddonFiles(fileList, kind = "pack") {
     const files = Array.from(fileList || []).filter((f) => /\.(lua|ini)$/i.test(f.name));
     if (!files.length) {
@@ -2987,7 +3049,7 @@
         const content = await file.text();
         const res = await api(endpoint, {
           method: "POST",
-          body: { filename: file.name, content, scope: "global" },
+          body: { filename: file.name, content, scope: "global" }
         });
         installed.push(res.name || file.name);
       } catch (err) {
@@ -3000,19 +3062,18 @@
       toast(`Installed ${kind}${installed.length > 1 ? "s" : ""}: ${installed.join(", ")}`);
     }
     if (errors.length) {
-      toast(errors.join(" · "), "err");
+      toast(errors.join(" \xB7 "), "err");
     }
   }
-
   async function loadProfile() {
     try {
       const res = await api("/api/profile");
       state.profile = res.profile || null;
       renderProfileStudio();
       if (state.packs && state.packs.length) await loadPacks();
-    } catch (_) {}
+    } catch (_) {
+    }
   }
-
   async function switchAgentMode(mode) {
     try {
       const res = await api("/api/profile", { method: "PATCH", body: { mode } });
@@ -3025,13 +3086,11 @@
       toast(e.message, "err");
     }
   }
-
   async function saveProfileEditor() {
     if (!state.profile) return;
     const isChat = !!state.profile.plain_chat;
-    const isCoding = (state.profile.mode || "agent-coding") === "agent-coding";
     const body = {
-      system_prompt: $("prof-system-prompt").value,
+      system_prompt: $("prof-system-prompt").value
     };
     if (!isChat) {
       body.agent_name = $("prof-agent-name").value.trim();
@@ -3049,55 +3108,37 @@
       toast(e.message, "err");
     }
   }
-
   async function loadPacks() {
     const res = await api("/api/packs");
     state.packs = (res.packs || []).filter((p) => !p.is_persona);
     state.packsMeta = {
       packs_dir: res.packs_dir || "",
-      workspace_packs_dir: res.workspace_packs_dir || "",
+      workspace_packs_dir: res.workspace_packs_dir || ""
     };
     state.personas = res.personas || state.personas || [];
     state.personasMeta = {
       personas_dir: res.personas_dir || state.personasMeta.personas_dir || "",
-      workspace_personas_dir: res.workspace_personas_dir || state.personasMeta.workspace_personas_dir || "",
+      workspace_personas_dir: res.workspace_personas_dir || state.personasMeta.workspace_personas_dir || ""
     };
     if (res.profile) {
       state.profile = res.profile;
     }
     renderPersonasGrid();
-
     const enabledCount = state.packs.filter((p) => p.enabled).length;
     $("badge-packs").textContent = `${enabledCount}/${state.packs.length}`;
-    $("composer-packs-chip").textContent = `Packs: ${enabledCount}/${state.packs.length}`;
-
-    // Hero pills
-    $("hero-packs-row").innerHTML = state.packs
-      .map((p) => `<span class="pack-pill ${p.builtin ? "" : "custom"} ${p.enabled ? "" : "off"}">${esc(p.name)}</span>`)
-      .join("");
-
     renderPathRows("packs-paths", [
       { label: "Global", path: state.packsMeta.packs_dir },
-      { label: "Workspace", path: state.packsMeta.workspace_packs_dir },
+      { label: "Workspace", path: state.packsMeta.workspace_packs_dir }
     ]);
-
     const builtins = state.packs.filter((p) => p.builtin);
     const customs = state.packs.filter((p) => !p.builtin);
     $("custom-packs-count").textContent = `${customs.length} custom pack${customs.length === 1 ? "" : "s"}`;
-
     const activeLabel = modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding");
     const renderCard = (pk) => {
       const forced = pk.forced || "";
       const isForced = forced === "on" || forced === "off";
-      const forcedBadge =
-        forced === "on"
-          ? `<span class="forced-badge on" title="Forced ON by ${esc(activeLabel)}">forced on</span>`
-          : forced === "off"
-          ? `<span class="forced-badge off" title="Forced OFF by ${esc(activeLabel)}">forced off</span>`
-          : "";
-      const lockTip = isForced
-        ? `Forced ${forced.toUpperCase()} by ${activeLabel}`
-        : `Toggle ${pk.name} pack`;
+      const forcedBadge = forced === "on" ? `<span class="forced-badge on" title="Forced ON by ${esc(activeLabel)}">forced on</span>` : forced === "off" ? `<span class="forced-badge off" title="Forced OFF by ${esc(activeLabel)}">forced off</span>` : "";
+      const lockTip = isForced ? `Forced ${forced.toUpperCase()} by ${activeLabel}` : `Toggle ${pk.name} pack`;
       return `
       <div class="pack-card ${pk.enabled ? "enabled" : "disabled"}">
         <div class="pack-card-hdr">
@@ -3105,8 +3146,8 @@
             <span class="pack-name">${esc(pk.name)}</span>
             <span class="pack-kind ${pk.builtin ? "" : "custom"}">${pk.builtin ? "built-in" : "custom"}</span>
             ${forcedBadge}
-            ${pk.has_watcher ? `<span class="pack-kind">watch · ${pk.watch_interval_sec || 30}s</span>` : ""}
-            ${(pk.skills && pk.skills.length) ? `<span class="pack-kind">${pk.skills.length} skill${pk.skills.length === 1 ? "" : "s"}</span>` : ""}
+            ${pk.has_watcher ? `<span class="pack-kind">watch \xB7 ${pk.watch_interval_sec || 30}s</span>` : ""}
+            ${pk.skills && pk.skills.length ? `<span class="pack-kind">${pk.skills.length} skill${pk.skills.length === 1 ? "" : "s"}</span>` : ""}
           </div>
           <label class="switch ${isForced ? "locked" : ""}" title="${esc(lockTip)}">
             <input type="checkbox" class="pack-toggle" data-pack="${esc(pk.name)}" ${pk.enabled ? "checked" : ""} ${isForced ? "disabled" : ""}>
@@ -3115,47 +3156,33 @@
         </div>
         <p class="pack-desc">${esc(pk.description || "No description")}</p>
         <div class="cmd-chips">
-          ${(pk.commands || [])
-            .map((c) => {
-              const isSubOnly = !!c.subagent_only;
-              const isLocked = isForced;
-              const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}${isLocked ? " locked" : ""}`;
-              const tip = isLocked
-                ? `${c.signature} — Forced ${forced.toUpperCase()} by ${activeLabel}`
-                : isSubOnly
-                ? `${c.signature} — Always enabled for subagents (depth ≥ 1); main agent replies with &say.`
-                : `${c.signature} — ${c.description}${c.custom ? ` [${c.handler}]` : ""}`;
-              const suffix = isSubOnly ? "·subagents" : c.custom ? `·${c.handler}` : "";
-              return `<button type="button" class="${cls}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" ${isSubOnly ? 'data-subagent-only="1"' : ""} ${isLocked ? "disabled" : ""} title="${esc(tip)}">&amp;${esc(c.name)}${esc(suffix)}</button>`;
-            })
-            .join("")}
+          ${(pk.commands || []).map((c) => {
+        const isSubOnly = !!c.subagent_only;
+        const isLocked = isForced;
+        const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}${isLocked ? " locked" : ""}`;
+        const tip = isLocked ? `${c.signature} \u2014 Forced ${forced.toUpperCase()} by ${activeLabel}` : isSubOnly ? `${c.signature} \u2014 Always enabled for subagents (depth \u2265 1); main agent replies with &say.` : `${c.signature} \u2014 ${c.description}${c.custom ? ` [${c.handler}]` : ""}`;
+        const suffix = isSubOnly ? "\xB7subagents" : c.custom ? `\xB7${c.handler}` : "";
+        return `<button type="button" class="${cls}" data-pack="${esc(pk.name)}" data-cmd="${esc(c.name)}" ${isSubOnly ? 'data-subagent-only="1"' : ""} ${isLocked ? "disabled" : ""} title="${esc(tip)}">&amp;${esc(c.name)}${esc(suffix)}</button>`;
+      }).join("")}
         </div>
-        ${
-          !pk.builtin
-            ? `<div class="pack-card-foot">
+        ${!pk.builtin ? `<div class="pack-card-foot">
                 <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${esc(pk.source_path || "")}">${esc(pk.source_path || "in-memory")}</span>
                 <div style="display:flex;gap:6px;flex-shrink:0">
                   ${pk.source_path ? `<button type="button" class="chip-btn edit-code-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path.endsWith(".lua") ? "Edit Lua" : "Edit INI"}</button>` : ""}
                   ${!pk.source_path || !pk.source_path.endsWith(".lua") ? `<button type="button" class="chip-btn edit-pack-btn" style="white-space:nowrap" data-pack="${esc(pk.name)}">${pk.source_path ? "Form" : "Edit"}</button>` : ""}
                   <button type="button" class="chip-btn del-pack-btn" data-pack="${esc(pk.name)}" style="color:var(--removed);white-space:nowrap">Delete</button>
                 </div>
-              </div>`
-            : ""
-        }
+              </div>` : ""}
       </div>`;
     };
-
     $("builtin-packs-grid").innerHTML = builtins.map(renderCard).join("");
-    $("custom-packs-grid").innerHTML = customs.length
-      ? customs.map(renderCard).join("")
-      : `<div class="card"><p class="muted-text" style="margin:0">No custom packs yet. Drop a <code>.lua</code> / <code>.ini</code> pack file above, click <strong>Upload File…</strong>, or use <strong>AI Build Pack</strong> to generate one.</p></div>`;
-
-    document.querySelectorAll(".pack-toggle").forEach((inp) => {
+    $("custom-packs-grid").innerHTML = customs.length ? customs.map(renderCard).join("") : `<div class="card"><p class="muted-text" style="margin:0">No custom packs yet. Drop a <code>.lua</code> / <code>.ini</code> pack file above, click <strong>Upload File\u2026</strong>, or use <strong>AI Build Pack</strong> to generate one.</p></div>`;
+    qsa(".pack-toggle").forEach((inp) => {
       inp.addEventListener("change", async () => {
         try {
           await api(`/api/packs/${encodeURIComponent(inp.dataset.pack)}`, {
             method: "PATCH",
-            body: { enabled: inp.checked },
+            body: { enabled: inp.checked }
           });
           await loadPacks();
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
@@ -3166,8 +3193,7 @@
         }
       });
     });
-
-    document.querySelectorAll(".cmd-chip").forEach((btn) => {
+    qsa(".cmd-chip").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pk = state.packs.find((p) => p.name === btn.dataset.pack);
         if (pk && pk.forced) {
@@ -3175,14 +3201,14 @@
           return;
         }
         if (btn.dataset.subagentOnly === "1") {
-          toast("&report is always enabled for subagents (depth ≥ 1); the main agent uses &say.");
+          toast("&report is always enabled for subagents (depth \u2265 1); the main agent uses &say.");
           return;
         }
         const nextEn = btn.classList.contains("off");
         try {
           await api(`/api/packs/${encodeURIComponent(btn.dataset.pack)}`, {
             method: "PATCH",
-            body: { command: btn.dataset.cmd, enabled: nextEn },
+            body: { command: btn.dataset.cmd, enabled: nextEn }
           });
           await loadPacks();
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
@@ -3191,36 +3217,35 @@
         }
       });
     });
-
-    document.querySelectorAll(".edit-code-btn").forEach((b) => {
+    qsa(".edit-code-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const pk = state.packs.find((x) => x.name === b.dataset.pack);
         if (!pk) return;
         try {
           const src = await api(`/api/packs/${encodeURIComponent(pk.name)}/source`);
-          const isLua = !!src.is_lua || (pk.source_path && pk.source_path.endsWith(".lua"));
+          const isLua = !!src.is_lua || pk.source_path && pk.source_path.endsWith(".lua");
           openPackInstallModal({
             title: `Edit ${isLua ? "LuaJIT" : "INI"} Pack: ${pk.name}`,
             kind: "pack",
             filename: `${pk.name}.${isLua ? "lua" : "ini"}`,
             content: src.content || "",
-            scope: pk.source_path && pk.source_path.includes(".colosseum") ? "workspace" : "global",
+            scope: pk.source_path && pk.source_path.includes(".colosseum") ? "workspace" : "global"
           });
         } catch (e) {
           toast(e.message, "err");
         }
       });
     });
-    document.querySelectorAll(".edit-pack-btn").forEach((b) => {
+    qsa(".edit-pack-btn").forEach((b) => {
       b.addEventListener("click", () => {
         const pk = state.packs.find((x) => x.name === b.dataset.pack);
         if (!pk) return;
         openPackModal(pk);
       });
     });
-    document.querySelectorAll(".del-pack-btn").forEach((b) => {
+    qsa(".del-pack-btn").forEach((b) => {
       b.addEventListener("click", async () => {
-        if (!confirm(`Delete custom pack '${b.dataset.pack}' from disk?`)) return;
+        if (!await uiConfirm(`Delete custom pack '${b.dataset.pack}' from disk?`, { danger: true, okLabel: "Delete" })) return;
         try {
           await api(`/api/packs/${encodeURIComponent(b.dataset.pack)}`, { method: "DELETE" });
           await Promise.all([loadProfile(), loadPacks()]);
@@ -3231,56 +3256,45 @@
         }
       });
     });
-
     renderPlaygroundPacks();
-    loadSkills().catch(() => {});
+    loadSkills().catch(() => {
+    });
   }
-
   function fmtBytes(n) {
     const b = Number(n || 0);
     if (b < 1024) return `${b} B`;
     if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
     return `${(b / (1024 * 1024)).toFixed(1)} MB`;
   }
-
   async function loadSkills() {
     const res = await api("/api/skills");
     state.skills = res.skills || [];
     state.skillsMeta = {
       skills_dir: res.skills_dir || "",
-      workspace_skills_dir: res.workspace_skills_dir || "",
+      workspace_skills_dir: res.workspace_skills_dir || ""
     };
     renderSkillsGrid();
   }
-
   function renderSkillsGrid() {
     const grid = $("skills-grid");
     if (!grid) return;
     renderPathRows("skills-paths", [
       { label: "Global", path: state.skillsMeta.skills_dir },
-      { label: "Workspace", path: state.skillsMeta.workspace_skills_dir },
+      { label: "Workspace", path: state.skillsMeta.workspace_skills_dir }
     ]);
     const list = state.skills || [];
     const cnt = $("skills-count");
     if (cnt) cnt.textContent = `${list.length} skill${list.length === 1 ? "" : "s"}`;
     if (!list.length) {
-      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No skills found yet. Drop a <code>.md</code> or Claude <code>SKILL.md</code> file above, click <strong>Upload .md…</strong>, or create one with <strong>+ New Skill</strong>.</p></div>`;
+      grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No skills found yet. Drop a <code>.md</code> or Claude <code>SKILL.md</code> file above, click <strong>Upload .md\u2026</strong>, or create one with <strong>+ New Skill</strong>.</p></div>`;
       return;
     }
-    grid.innerHTML = list
-      .map((sk) => {
-        const isDisk = sk.source === "global" || sk.source === "workspace";
-        const srcBadge =
-          sk.source === "global"
-            ? `<span class="pack-kind custom">global</span>`
-            : sk.source === "workspace"
-            ? `<span class="pack-kind">workspace</span>`
-            : sk.source === "addon"
-            ? `<span class="pack-kind">addon · ${esc(sk.pack_name || "")}</span>`
-            : `<span class="pack-kind">built-in</span>`;
-        const folderBadge = sk.is_folder ? `<span class="pack-kind">SKILL.md folder</span>` : "";
-        const szBadge = sk.size_bytes ? `<span class="muted-text" style="font-size:11px;margin-left:auto">${esc(fmtBytes(sk.size_bytes))}</span>` : "";
-        return `
+    grid.innerHTML = list.map((sk) => {
+      const isDisk = sk.source === "global" || sk.source === "workspace";
+      const srcBadge = sk.source === "global" ? `<span class="pack-kind custom">global</span>` : sk.source === "workspace" ? `<span class="pack-kind">workspace</span>` : sk.source === "addon" ? `<span class="pack-kind">addon \xB7 ${esc(sk.pack_name || "")}</span>` : `<span class="pack-kind">built-in</span>`;
+      const folderBadge = sk.is_folder ? `<span class="pack-kind">SKILL.md folder</span>` : "";
+      const szBadge = sk.size_bytes ? `<span class="muted-text" style="font-size:11px;margin-left:auto">${esc(fmtBytes(sk.size_bytes))}</span>` : "";
+      return `
         <div class="pack-card enabled skill-card">
           <div class="pack-card-hdr">
             <div class="pack-title-row" style="width:100%">
@@ -3294,28 +3308,22 @@
           <div class="cmd-chips">
             <button type="button" class="cmd-chip copy-skill-invoke" data-skill="${esc(sk.name)}" title="Click to copy &amp;skill ${esc(sk.name)}">&amp;skill ${esc(sk.name)}</button>
           </div>
-          ${
-            isDisk
-              ? `<div class="pack-card-foot">
+          ${isDisk ? `<div class="pack-card-foot">
                   <span class="muted-text" style="font-size:11px;font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0" title="${esc(sk.path || "")}">${esc(sk.path || "")}</span>
                   <div style="display:flex;gap:6px;flex-shrink:0">
                     <button type="button" class="chip-btn edit-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="white-space:nowrap">Edit</button>
                     <button type="button" class="chip-btn del-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="color:var(--removed);white-space:nowrap">Delete</button>
                   </div>
-                </div>`
-              : ""
-          }
+                </div>` : ""}
         </div>`;
-      })
-      .join("");
-
-    grid.querySelectorAll(".copy-skill-invoke").forEach((b) => {
+    }).join("");
+    qselAll(grid, ".copy-skill-invoke").forEach((b) => {
       b.addEventListener("click", async () => {
         const ok = await copyText(`&skill ${b.dataset.skill}`);
         toast(ok ? `Copied "&skill ${b.dataset.skill}"` : "Failed to copy", ok ? "ok" : "err");
       });
     });
-    grid.querySelectorAll(".edit-skill-btn").forEach((b) => {
+    qselAll(grid, ".edit-skill-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const name = b.dataset.skill;
         const scope = b.dataset.scope || "global";
@@ -3325,21 +3333,21 @@
             title: `Edit ${scope === "workspace" ? "Workspace" : "Global"} Skill: ${name}`,
             filename: `${name}.md`,
             scope: src.source || scope,
-            content: src.content || "",
+            content: src.content || ""
           });
         } catch (e) {
           toast(e.message, "err");
         }
       });
     });
-    grid.querySelectorAll(".del-skill-btn").forEach((b) => {
+    qselAll(grid, ".del-skill-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const name = b.dataset.skill;
         const scope = b.dataset.scope || "global";
-        if (!confirm(`Delete ${scope} skill '${name}' from disk?`)) return;
+        if (!await uiConfirm(`Delete ${scope} skill '${name}' from disk?`, { danger: true, okLabel: "Delete" })) return;
         try {
           await api(`/api/skills/${encodeURIComponent(name)}?scope=${encodeURIComponent(scope)}`, {
-            method: "DELETE",
+            method: "DELETE"
           });
           await loadSkills();
           toast(`Deleted skill '${name}'`);
@@ -3349,7 +3357,6 @@
       });
     });
   }
-
   function setSkillEditorFullscreen(on) {
     state.skillEditorFullscreen = !!on;
     const dlg = $("skill-editor-dialog");
@@ -3359,11 +3366,10 @@
     if (bd) bd.classList.toggle("editor-fullscreen", state.skillEditorFullscreen);
     if (btn) {
       btn.classList.toggle("active", state.skillEditorFullscreen);
-      btn.textContent = state.skillEditorFullscreen ? "⤡ Exit Fullscreen" : "⛶ Fullscreen";
+      btn.textContent = state.skillEditorFullscreen ? "\u2921 Exit Fullscreen" : "\u26F6 Fullscreen";
     }
     requestAnimationFrame(syncSkillEditorView);
   }
-
   function syncSkillEditorView() {
     const ta = $("sk-content");
     const hi = $("sk-highlight");
@@ -3371,31 +3377,25 @@
     const gutter = $("sk-gutter");
     if (!ta || !hi) return;
     const text = ta.value || "";
-
     const rendered = highlightCode(text, "md");
     hi.innerHTML = text.endsWith("\n") ? rendered + " " : rendered || " ";
-
     const lines = text.split("\n");
     const nums = [];
     for (let i = 1; i <= Math.max(1, lines.length); i++) nums.push(String(i));
     if (gutter) gutter.textContent = nums.join("\n");
-
     if (pre) {
       pre.scrollTop = ta.scrollTop;
       pre.scrollLeft = ta.scrollLeft;
     }
     if (gutter) gutter.scrollTop = ta.scrollTop;
-
     const pos = ta.selectionStart || 0;
     const before = text.slice(0, pos);
     const ln = before.split("\n").length;
     const col = pos - before.lastIndexOf("\n");
     const stat = $("sk-stat");
     if (stat) {
-      stat.textContent = `Ln ${ln}, Col ${col} · ${lines.length} line${lines.length === 1 ? "" : "s"} · MD`;
+      stat.textContent = `Ln ${ln}, Col ${col} \xB7 ${lines.length} line${lines.length === 1 ? "" : "s"} \xB7 MD`;
     }
-
-    // Live Claude SKILL.md YAML frontmatter status badge
     const valEl = $("sk-val-status");
     if (valEl) {
       const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
@@ -3408,7 +3408,7 @@
         if (sname && dm) {
           valEl.hidden = false;
           valEl.className = "editor-val-badge ok";
-          valEl.textContent = `✓ SKILL.md '${sname}'`;
+          valEl.textContent = `\u2713 SKILL.md '${sname}'`;
         } else {
           valEl.hidden = false;
           valEl.className = "editor-val-badge err";
@@ -3421,7 +3421,6 @@
       }
     }
   }
-
   function setSkillAiOpen(on) {
     state.skillAiOpen = !!on;
     const pane = $("sk-ai-pane");
@@ -3433,7 +3432,6 @@
       requestAnimationFrame(() => $("sk-ai-prompt").focus());
     }
   }
-
   function renderSkillAiLog() {
     const log = $("sk-ai-log");
     const empty = $("sk-ai-empty");
@@ -3442,12 +3440,12 @@
     const hasLive = !!state.skillAiLive;
     if (!items.length && !hasLive) {
       if (empty) empty.hidden = false;
-      log.querySelectorAll(".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
+      qselAll(log, ".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
       return;
     }
     if (empty) empty.hidden = true;
-    const liveEl = log.querySelector(".editor-ai-live");
-    log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+    const liveEl = qsel(log, ".editor-ai-live");
+    qselAll(log, ".editor-ai-msg").forEach((n) => n.remove());
     for (let idx = 0; idx < items.length; idx++) {
       const m = items[idx];
       const div = document.createElement("div");
@@ -3469,49 +3467,39 @@
         div.appendChild(body);
       }
       if (m.ask && m.ask.question) {
-        const isActiveAsk =
-          !m.askAnswered &&
-          state.skillAiPendingAsk &&
-          state.skillAiPendingAsk === m.ask &&
-          !state.skillAiBusy;
-        const isMulti =
-          /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
+        const isActiveAsk = !m.askAnswered && state.skillAiPendingAsk && state.skillAiPendingAsk === m.ask && !state.skillAiBusy;
+        const isMulti = /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
         const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
-        const opts = (m.ask.body || "")
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean);
+        const opts = (m.ask.body || "").split("\n").map((l) => l.trim()).filter(Boolean);
         const askWrap = document.createElement("div");
         askWrap.className = "editor-ai-ask";
         askWrap.innerHTML = `
           <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
           <div class="editor-ai-ask-opts">
-            ${opts
-              .map((line) => {
-                const [lbl, desc] = line.split("|").map((x) => x.trim());
-                return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-sk-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
-              })
-              .join("")}
+            ${opts.map((line) => {
+          const [lbl, desc] = line.split("|").map((x) => x.trim());
+          return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-sk-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">\u25CB</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">\u2014 ${esc(desc)}</span>` : ""}</button>`;
+        }).join("")}
           </div>
           ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-sk-ai-ask-submit disabled>Submit selection</button></div>` : ""}
           ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
         if (isActiveAsk) {
-          const selected = new Set();
-          const submitMulti = askWrap.querySelector("[data-sk-ai-ask-submit]");
-          askWrap.querySelectorAll("[data-sk-ai-ans]").forEach((b) => {
+          const selected = /* @__PURE__ */ new Set();
+          const submitMulti = qsel(askWrap, "[data-sk-ai-ask-submit]");
+          qselAll(askWrap, "[data-sk-ai-ans]").forEach((b) => {
             b.addEventListener("click", () => {
               const ans = b.dataset.skAiAns || "";
               if (isMulti) {
                 if (selected.has(ans)) {
                   selected.delete(ans);
                   b.classList.remove("selected");
-                  const chk = b.querySelector(".ask-chk");
-                  if (chk) chk.textContent = "○";
+                  const chk = qsel(b, ".ask-chk");
+                  if (chk) chk.textContent = "\u25CB";
                 } else {
                   selected.add(ans);
                   b.classList.add("selected");
-                  const chk = b.querySelector(".ask-chk");
-                  if (chk) chk.textContent = "✓";
+                  const chk = qsel(b, ".ask-chk");
+                  if (chk) chk.textContent = "\u2713";
                 }
                 if (submitMulti) submitMulti.disabled = selected.size === 0;
               } else {
@@ -3541,12 +3529,11 @@
     renderSkillAiLiveCard();
     log.scrollTop = log.scrollHeight;
   }
-
   function renderSkillAiLiveCard() {
     const log = $("sk-ai-log");
     if (!log) return;
     const live = state.skillAiLive;
-    let card = log.querySelector(".editor-ai-live");
+    let card = qsel(log, ".editor-ai-live");
     if (!live) {
       if (card) card.remove();
       return;
@@ -3574,7 +3561,7 @@
         </div>
         <div class="editor-ai-tools" data-sk-live-tools hidden></div>
         <div class="editor-ai-live-say msg-body" data-sk-live-say hidden></div>`;
-      const tgl = card.querySelector("[data-sk-think-toggle]");
+      const tgl = qsel(card, "[data-sk-think-toggle]");
       if (tgl) {
         tgl.addEventListener("click", () => {
           state.skillAiThinkOpen = !state.skillAiThinkOpen;
@@ -3583,35 +3570,31 @@
       }
       log.appendChild(card);
     }
-
-    const stEl = card.querySelector("[data-sk-live-status]");
-    const metaEl = card.querySelector("[data-sk-live-meta]");
+    const stEl = qsel(card, "[data-sk-live-status]");
+    const metaEl = qsel(card, "[data-sk-live-meta]");
     const lbl = live.status || (live.reasoning ? "Thinking" : "Building");
-    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}…`;
+    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}\u2026`;
     if (stEl && stEl.textContent !== fullLbl) stEl.textContent = fullLbl;
-
-    const secs = ((Date.now() - live.startedAt) / 1000).toFixed(1);
+    const secs = ((Date.now() - live.startedAt) / 1e3).toFixed(1);
     const metaParts = [];
     if (live.step > 0) metaParts.push(`step ${live.step}`);
     metaParts.push(`${secs}s`);
-    const metaStr = metaParts.join(" · ");
+    const metaStr = metaParts.join(" \xB7 ");
     if (metaEl && metaEl.textContent !== metaStr) metaEl.textContent = metaStr;
-
     const footerSt = $("sk-ai-status");
     if (footerSt) {
       const fTxt = `${fullLbl} (${metaStr})`;
       if (footerSt.textContent !== fTxt) footerSt.textContent = fTxt;
     }
-
-    const thinkBox = card.querySelector("[data-sk-live-think]");
+    const thinkBox = qsel(card, "[data-sk-live-think]");
     const hasThink = !!(live.reasoning && live.reasoning.trim());
     if (thinkBox) {
       thinkBox.hidden = !hasThink;
       if (hasThink) {
         thinkBox.classList.toggle("open", !!state.skillAiThinkOpen);
-        const tMeta = card.querySelector("[data-sk-think-meta]");
-        const tHint = card.querySelector("[data-sk-think-hint]");
-        const tWin = card.querySelector("[data-sk-think-win]");
+        const tMeta = qsel(card, "[data-sk-think-meta]");
+        const tHint = qsel(card, "[data-sk-think-hint]");
+        const tWin = qsel(card, "[data-sk-think-win]");
         const cm = `${fmtChars(live.reasoning.length)} chars`;
         const hi = state.skillAiThinkOpen ? "fold" : "expand";
         if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
@@ -3622,30 +3605,21 @@
         }
       }
     }
-
-    const toolsEl = card.querySelector("[data-sk-live-tools]");
+    const toolsEl = qsel(card, "[data-sk-live-tools]");
     if (toolsEl) {
       const tools = live.tools || [];
       toolsEl.hidden = !tools.length;
       const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
       if (toolsEl.dataset.sig !== sig) {
         toolsEl.dataset.sig = sig;
-        toolsEl.innerHTML = tools
-          .map((t) => {
-            const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
-            const icon =
-              t.state === "ok"
-                ? "✓"
-                : t.state === "err"
-                ? "✗"
-                : `<span class="spinner accent" aria-hidden="true"></span>`;
-            return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
-          })
-          .join("");
+        toolsEl.innerHTML = tools.map((t) => {
+          const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
+          const icon = t.state === "ok" ? "\u2713" : t.state === "err" ? "\u2717" : `<span class="spinner accent" aria-hidden="true"></span>`;
+          return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
+        }).join("");
       }
     }
-
-    const sayEl = card.querySelector("[data-sk-live-say]");
+    const sayEl = qsel(card, "[data-sk-live-say]");
     if (sayEl) {
       const hasSay = !!(live.say && live.say.trim());
       sayEl.hidden = !hasSay;
@@ -3657,29 +3631,24 @@
         }
       }
     }
-
     log.scrollTop = log.scrollHeight;
   }
-
   function stopSkillAiRun() {
     if (state.skillAiAbort) {
       try {
         state.skillAiAbort.abort();
-      } catch (_) {}
+      } catch (_) {
+      }
       state.skillAiAbort = null;
     }
   }
-
   async function runSkillAiBuilder(overridePrompt = null) {
     if (state.skillAiBusy) {
       stopSkillAiRun();
       return;
     }
     const promptEl = $("sk-ai-prompt");
-    const rawPrompt =
-      typeof overridePrompt === "string"
-        ? overridePrompt.trim()
-        : (promptEl && promptEl.value.trim()) || "";
+    const rawPrompt = typeof overridePrompt === "string" ? overridePrompt.trim() : promptEl && promptEl.value.trim() || "";
     const prompt = rawPrompt;
     if (!prompt) {
       toast("Describe the skill you want to build", "err");
@@ -3690,14 +3659,12 @@
       toast("Connect a provider & model first in Providers & Models", "err");
       return;
     }
-
     if (state.skillAiPendingAsk) {
       state.skillAiHistory.forEach((h) => {
         if (h.ask === state.skillAiPendingAsk) h.askAnswered = true;
       });
       state.skillAiPendingAsk = null;
     }
-
     state.skillAiBusy = true;
     const controller = new AbortController();
     state.skillAiAbort = controller;
@@ -3708,15 +3675,10 @@
       sendBtn.textContent = "Stop";
       sendBtn.classList.add("danger-stop");
     }
-
-    const priorHistory = state.skillAiHistory
-      .filter((x) => !x.isErr)
-      .map((x) => ({
-        role: x.role,
-        text: x.ask
-          ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
-          : x.text,
-      }));
+    const priorHistory = state.skillAiHistory.filter((x) => !x.isErr).map((x) => ({
+      role: x.role,
+      text: x.ask ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}` : x.text
+    }));
     state.skillAiHistory.push({ role: "user", text: prompt });
     state.skillAiLive = {
       startedAt: Date.now(),
@@ -3724,16 +3686,14 @@
       status: "Connecting to sandboxed agent",
       reasoning: "",
       say: "",
-      tools: [],
+      tools: []
     };
     renderSkillAiLog();
     if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
-
     if (state.skillAiTimer) clearInterval(state.skillAiTimer);
     state.skillAiTimer = setInterval(() => {
       if (state.skillAiLive) renderSkillAiLiveCard();
     }, 250);
-
     const prevCode = $("sk-content").value;
     const prevFn = $("sk-filename").value;
     let savedUndo = false;
@@ -3750,13 +3710,12 @@
       $("sk-content").scrollTop = 0;
       syncSkillEditorView();
     };
-
     try {
       const resp = await fetch("/api/skills/ai-build?stream=1", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Accept: "text/event-stream",
+          Accept: "text/event-stream"
         },
         body: JSON.stringify({
           prompt,
@@ -3765,24 +3724,20 @@
           filename: prevFn.trim(),
           current_code: prevCode,
           history: priorHistory,
-          stream: true,
+          stream: true
         }),
-        signal: controller.signal,
+        signal: controller.signal
       });
-
       const ctype = (resp.headers.get("content-type") || "").toLowerCase();
       let res = null;
-
       if (!resp.ok && !ctype.includes("text/event-stream")) {
         const errJson = await resp.json().catch(() => ({}));
         throw new Error(errJson.error || `HTTP ${resp.status}`);
       }
-
       if (ctype.includes("text/event-stream") && resp.body) {
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
-
         const handleSseBlock = (block) => {
           if (!block.trim()) return;
           let evName = "message";
@@ -3817,30 +3772,19 @@
             live.status = "Writing summary";
             renderSkillAiLiveCard();
           } else if (evName === "tool_start") {
-            const label =
-              payload.name === "set_draft"
-                ? `Validating ${payload.argument || "SKILL.md"}`
-                : payload.name === "web"
-                ? `Searching web`
-                : payload.name === "fetch"
-                ? `Fetching docs`
-                : `Running &${payload.name}`;
+            const label = payload.name === "set_draft" ? `Validating ${payload.argument || "SKILL.md"}` : payload.name === "web" ? `Searching web` : payload.name === "fetch" ? `Fetching docs` : `Running &${payload.name}`;
             live.status = label;
             live.tools.push({
               name: payload.name || "tool",
               arg: payload.argument || "",
               state: "run",
-              note: "running…",
+              note: "running\u2026"
             });
             renderSkillAiLiveCard();
           } else if (evName === "tool_result") {
             const last = live.tools[live.tools.length - 1];
             const ok = payload.kind !== "err";
-            const note = ok
-              ? payload.name === "set_draft"
-                ? "valid"
-                : "ok"
-              : (payload.output || "error").slice(0, 72);
+            const note = ok ? payload.name === "set_draft" ? "valid" : "ok" : (payload.output || "error").slice(0, 72);
             if (last && last.name === payload.name && last.state === "run") {
               last.state = ok ? "ok" : "err";
               last.note = note;
@@ -3849,17 +3793,10 @@
                 name: payload.name || "tool",
                 arg: payload.argument || "",
                 state: ok ? "ok" : "err",
-                note,
+                note
               });
             }
-            live.status =
-              payload.name === "set_draft"
-                ? ok
-                  ? "Draft validated"
-                  : "Fixing frontmatter"
-                : payload.name === "web" || payload.name === "fetch"
-                ? "Analyzing web results"
-                : "Working";
+            live.status = payload.name === "set_draft" ? ok ? "Draft validated" : "Fixing frontmatter" : payload.name === "web" || payload.name === "fetch" ? "Analyzing web results" : "Working";
             renderSkillAiLiveCard();
           } else if (evName === "draft") {
             if (payload.valid && payload.code) {
@@ -3872,7 +3809,6 @@
             res = payload;
           }
         };
-
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
@@ -3889,18 +3825,14 @@
       } else {
         res = await resp.json();
       }
-
       if (!res) {
         throw new Error("AI skill builder stream ended without a final response");
       }
-
       if (res.has_draft && res.code) {
         applyDraftToSkillEditor(res);
       }
       if (res.outcome === "ask" && res.ask && res.ask.question) {
-        const timing = res.elapsed_ms
-          ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>`
-          : "";
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1e3).toFixed(1)}s</span>` : "";
         state.skillAiLive = null;
         state.skillAiPendingAsk = res.ask;
         state.skillAiHistory.push({
@@ -3909,23 +3841,19 @@
           ask: res.ask,
           askAnswered: false,
           meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
-          isErr: false,
+          isErr: false
         });
         renderSkillAiLog();
         if (promptEl) promptEl.focus();
       } else {
-        const badgeHtml = res.valid
-          ? `<span class="editor-val-badge ok">✓ Valid SKILL.md${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
-          : res.has_draft
-          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
-          : `<span class="editor-val-badge err">No draft emitted</span>`;
-        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
+        const badgeHtml = res.valid ? `<span class="editor-val-badge ok">\u2713 Valid SKILL.md${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>` : res.has_draft ? `<span class="editor-val-badge err">\u2717 ${esc(res.validation_error || "Validation error")}</span>` : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1e3).toFixed(1)}s</span>` : "";
         state.skillAiLive = null;
         state.skillAiHistory.push({
           role: "assistant",
           text: res.message || (res.valid ? "Generated and validated SKILL.md draft in editor." : res.error || "Failed to generate skill."),
           meta: `${badgeHtml} ${timing}`,
-          isErr: !res.has_draft && !res.ok,
+          isErr: !res.has_draft && !res.ok
         });
         renderSkillAiLog();
         if (res.valid) {
@@ -3962,15 +3890,21 @@
       renderSkillAiLiveCard();
     }
   }
-
   function openSkillEditorModal(opts = {}) {
     const modal = $("skill-editor-modal");
     if (!modal) return;
-    const defaultSkillMd = `---\nname: my-skill\ndescription: Describe when the agent should load this skill\n---\n\n# My Skill\n\n`;
+    const defaultSkillMd = `---
+name: my-skill
+description: Describe when the agent should load this skill
+---
+
+# My Skill
+
+`;
     $("skill-modal-title").textContent = opts.title || "New Global Skill";
     $("sk-filename").value = opts.filename || "";
     $("sk-scope").value = opts.scope || "global";
-    $("sk-content").value = opts.content !== undefined ? opts.content : opts.openAI ? "" : defaultSkillMd;
+    $("sk-content").value = opts.content !== void 0 ? opts.content : opts.openAI ? "" : defaultSkillMd;
     $("sk-content").scrollTop = 0;
     state.skillAiHistory = [];
     state.skillAiPendingAsk = null;
@@ -3987,7 +3921,6 @@
       else $("sk-content").focus();
     });
   }
-
   async function uploadSkillFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
@@ -4002,7 +3935,7 @@
         const text = await f.text();
         const res = await api("/api/skills/install", {
           method: "POST",
-          body: { filename: f.name, content: text, scope: "global" },
+          body: { filename: f.name, content: text, scope: "global" }
         });
         okCount++;
         names.push(res.installed || f.name);
@@ -4015,7 +3948,6 @@
       toast(`Installed ${okCount} global skill${okCount === 1 ? "" : "s"}: ${names.join(", ")}`);
     }
   }
-
   function syncPromptPreviewBtn() {
     const card = $("prompt-preview-card");
     const btn = $("btn-packs-prompt");
@@ -4024,15 +3956,13 @@
     btn.classList.toggle("active", visible);
     btn.textContent = visible ? "Hide Prompt" : "Preview Prompt";
   }
-
   async function loadPromptPreview() {
     const res = await api("/api/prompt");
     $("prompt-preview-card").hidden = false;
     $("prompt-code").textContent = res.prompt || "";
-    $("prompt-meta").textContent = `${(res.chars || 0).toLocaleString()} chars · ~${(res.approx_tokens || 0).toLocaleString()} tokens`;
+    $("prompt-meta").textContent = `${(res.chars || 0).toLocaleString()} chars \xB7 ~${(res.approx_tokens || 0).toLocaleString()} tokens`;
     syncPromptPreviewBtn();
   }
-
   async function togglePromptPreview() {
     const card = $("prompt-preview-card");
     if (!card.hidden) {
@@ -4046,7 +3976,6 @@
       toast(e.message, "err");
     }
   }
-
   const LUA_ADDON_TEMPLATE = `-- Colosseum Harness LuaJIT Addon / Persona
 -- Available globals:
 --   ctx  = { command, pack, arg, body, root }
@@ -4109,11 +4038,10 @@ return {
   }
 }
 `;
-
   const ADDON_TEMPLATES = {
     "lua-tool": {
       filename: "mytools.lua",
-      content: LUA_ADDON_TEMPLATE,
+      content: LUA_ADDON_TEMPLATE
     },
     "lua-vision": {
       filename: "chart-vision.lua",
@@ -4143,7 +4071,7 @@ return {
     }
   }
 }
-`,
+`
     },
     "lua-persona": {
       filename: "security-auditor.lua",
@@ -4176,7 +4104,7 @@ description: OWASP Top 10 & injection/auth review checklist
 ]]
   }
 }
-`,
+`
     },
     "ini-pack": {
       filename: "ops-kit.ini",
@@ -4222,20 +4150,18 @@ body = |
   1. Verify HTTP status codes and response payloads before escalating.
   2. Check recent deploys and error logs first.
   3. Keep incident updates concise, timestamped, and actionable.
-`,
-    },
+`
+    }
   };
-
   function getPackEditorLang() {
     const fn = ($("pi-filename").value || "").trim().toLowerCase();
     return fn.endsWith(".ini") || fn.endsWith(".cfg") || fn.endsWith(".conf") ? "ini" : "lua";
   }
-
   function setEditorKind(kind) {
     state.editorKind = kind === "persona" ? "persona" : "pack";
     const kb = $("pi-kind-badge");
     if (kb) kb.textContent = state.editorKind === "persona" ? "PERSONA" : "PACK";
-    document.querySelectorAll("#pi-kind-toggle .seg-btn").forEach((b) => {
+    qsa("#pi-kind-toggle .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.kind === state.editorKind);
     });
     const saveBtn = $("btn-pi-save");
@@ -4243,7 +4169,6 @@ body = |
       saveBtn.textContent = state.editorKind === "persona" ? "Save Persona" : "Save & Enable Pack";
     }
   }
-
   function setEditorFullscreen(on) {
     state.editorFullscreen = !!on;
     const dlg = $("pack-editor-dialog");
@@ -4253,23 +4178,18 @@ body = |
     if (bd) bd.classList.toggle("editor-fullscreen", state.editorFullscreen);
     if (btn) {
       btn.classList.toggle("active", state.editorFullscreen);
-      btn.textContent = state.editorFullscreen ? "⤡ Exit Fullscreen" : "⛶ Fullscreen";
+      btn.textContent = state.editorFullscreen ? "\u2921 Exit Fullscreen" : "\u26F6 Fullscreen";
     }
     requestAnimationFrame(syncPackEditorView);
   }
-
   function refreshAiBuilderModelBadge() {
     const st = state.status;
-    const text =
-      st && st.connected && st.model
-        ? `${st.provider_name || st.provider_kind || "provider"} · ${st.model}`
-        : "Not connected — configure a provider first";
+    const text = st && st.connected && st.model ? `${st.provider_name || st.provider_kind || "provider"} \xB7 ${st.model}` : "Not connected \u2014 configure a provider first";
     for (const id of ["pi-ai-model-badge", "sk-ai-model-badge"]) {
       const el = $(id);
       if (el) el.textContent = text;
     }
   }
-
   function setAiBuilderOpen(on) {
     state.aiBuilderOpen = !!on;
     const pane = $("pi-ai-pane");
@@ -4281,7 +4201,6 @@ body = |
       requestAnimationFrame(() => $("pi-ai-prompt").focus());
     }
   }
-
   function setEditorValStatus(kind, msg) {
     const el = $("pi-val-status");
     if (!el) return;
@@ -4295,7 +4214,6 @@ body = |
     el.className = `editor-val-badge ${kind}`;
     el.textContent = msg;
   }
-
   function renderAiBuilderLog() {
     const log = $("pi-ai-log");
     const empty = $("pi-ai-empty");
@@ -4304,12 +4222,12 @@ body = |
     const hasLive = !!state.aiBuilderLive;
     if (!items.length && !hasLive) {
       if (empty) empty.hidden = false;
-      log.querySelectorAll(".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
+      qselAll(log, ".editor-ai-msg, .editor-ai-live").forEach((n) => n.remove());
       return;
     }
     if (empty) empty.hidden = true;
-    const liveEl = log.querySelector(".editor-ai-live");
-    log.querySelectorAll(".editor-ai-msg").forEach((n) => n.remove());
+    const liveEl = qsel(log, ".editor-ai-live");
+    qselAll(log, ".editor-ai-msg").forEach((n) => n.remove());
     for (let idx = 0; idx < items.length; idx++) {
       const m = items[idx];
       const div = document.createElement("div");
@@ -4331,49 +4249,39 @@ body = |
         div.appendChild(body);
       }
       if (m.ask && m.ask.question) {
-        const isActiveAsk =
-          !m.askAnswered &&
-          state.aiBuilderPendingAsk &&
-          state.aiBuilderPendingAsk === m.ask &&
-          !state.aiBuilderBusy;
-        const isMulti =
-          /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
+        const isActiveAsk = !m.askAnswered && state.aiBuilderPendingAsk && state.aiBuilderPendingAsk === m.ask && !state.aiBuilderBusy;
+        const isMulti = /\s\[multi\]\s*$/i.test(m.ask.question) || /\smulti\s*$/i.test(m.ask.question);
         const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
-        const opts = (m.ask.body || "")
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean);
+        const opts = (m.ask.body || "").split("\n").map((l) => l.trim()).filter(Boolean);
         const askWrap = document.createElement("div");
         askWrap.className = "editor-ai-ask";
         askWrap.innerHTML = `
           <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
           <div class="editor-ai-ask-opts">
-            ${opts
-              .map((line) => {
-                const [lbl, desc] = line.split("|").map((x) => x.trim());
-                return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
-              })
-              .join("")}
+            ${opts.map((line) => {
+          const [lbl, desc] = line.split("|").map((x) => x.trim());
+          return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">\u25CB</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">\u2014 ${esc(desc)}</span>` : ""}</button>`;
+        }).join("")}
           </div>
           ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-ai-ask-submit disabled>Submit selection</button></div>` : ""}
           ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
         if (isActiveAsk) {
-          const selected = new Set();
-          const submitMulti = askWrap.querySelector("[data-ai-ask-submit]");
-          askWrap.querySelectorAll("[data-ai-ans]").forEach((b) => {
+          const selected = /* @__PURE__ */ new Set();
+          const submitMulti = qsel(askWrap, "[data-ai-ask-submit]");
+          qselAll(askWrap, "[data-ai-ans]").forEach((b) => {
             b.addEventListener("click", () => {
               const ans = b.dataset.aiAns || "";
               if (isMulti) {
                 if (selected.has(ans)) {
                   selected.delete(ans);
                   b.classList.remove("selected");
-                  const chk = b.querySelector(".ask-chk");
-                  if (chk) chk.textContent = "○";
+                  const chk = qsel(b, ".ask-chk");
+                  if (chk) chk.textContent = "\u25CB";
                 } else {
                   selected.add(ans);
                   b.classList.add("selected");
-                  const chk = b.querySelector(".ask-chk");
-                  if (chk) chk.textContent = "✓";
+                  const chk = qsel(b, ".ask-chk");
+                  if (chk) chk.textContent = "\u2713";
                 }
                 if (submitMulti) submitMulti.disabled = selected.size === 0;
               } else {
@@ -4403,12 +4311,11 @@ body = |
     renderAiBuilderLiveCard();
     log.scrollTop = log.scrollHeight;
   }
-
   function renderAiBuilderLiveCard() {
     const log = $("pi-ai-log");
     if (!log) return;
     const live = state.aiBuilderLive;
-    let card = log.querySelector(".editor-ai-live");
+    let card = qsel(log, ".editor-ai-live");
     if (!live) {
       if (card) card.remove();
       return;
@@ -4436,7 +4343,7 @@ body = |
         </div>
         <div class="editor-ai-tools" data-ai-live-tools hidden></div>
         <div class="editor-ai-live-say msg-body" data-ai-live-say hidden></div>`;
-      const tgl = card.querySelector("[data-ai-think-toggle]");
+      const tgl = qsel(card, "[data-ai-think-toggle]");
       if (tgl) {
         tgl.addEventListener("click", () => {
           state.aiBuilderThinkOpen = !state.aiBuilderThinkOpen;
@@ -4445,35 +4352,31 @@ body = |
       }
       log.appendChild(card);
     }
-
-    const stEl = card.querySelector("[data-ai-live-status]");
-    const metaEl = card.querySelector("[data-ai-live-meta]");
+    const stEl = qsel(card, "[data-ai-live-status]");
+    const metaEl = qsel(card, "[data-ai-live-meta]");
     const lbl = live.status || (live.reasoning ? "Thinking" : "Building");
-    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}…`;
+    const fullLbl = /(\.\.\.|…)$/.test(lbl) ? lbl : `${lbl}\u2026`;
     if (stEl && stEl.textContent !== fullLbl) stEl.textContent = fullLbl;
-
-    const secs = ((Date.now() - live.startedAt) / 1000).toFixed(1);
+    const secs = ((Date.now() - live.startedAt) / 1e3).toFixed(1);
     const metaParts = [];
     if (live.step > 0) metaParts.push(`step ${live.step}`);
     metaParts.push(`${secs}s`);
-    const metaStr = metaParts.join(" · ");
+    const metaStr = metaParts.join(" \xB7 ");
     if (metaEl && metaEl.textContent !== metaStr) metaEl.textContent = metaStr;
-
     const footerSt = $("pi-ai-status");
     if (footerSt) {
       const fTxt = `${fullLbl} (${metaStr})`;
       if (footerSt.textContent !== fTxt) footerSt.textContent = fTxt;
     }
-
-    const thinkBox = card.querySelector("[data-ai-live-think]");
+    const thinkBox = qsel(card, "[data-ai-live-think]");
     const hasThink = !!(live.reasoning && live.reasoning.trim());
     if (thinkBox) {
       thinkBox.hidden = !hasThink;
       if (hasThink) {
         thinkBox.classList.toggle("open", !!state.aiBuilderThinkOpen);
-        const tMeta = card.querySelector("[data-ai-think-meta]");
-        const tHint = card.querySelector("[data-ai-think-hint]");
-        const tWin = card.querySelector("[data-ai-think-win]");
+        const tMeta = qsel(card, "[data-ai-think-meta]");
+        const tHint = qsel(card, "[data-ai-think-hint]");
+        const tWin = qsel(card, "[data-ai-think-win]");
         const cm = `${fmtChars(live.reasoning.length)} chars`;
         const hi = state.aiBuilderThinkOpen ? "fold" : "expand";
         if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
@@ -4484,30 +4387,21 @@ body = |
         }
       }
     }
-
-    const toolsEl = card.querySelector("[data-ai-live-tools]");
+    const toolsEl = qsel(card, "[data-ai-live-tools]");
     if (toolsEl) {
       const tools = live.tools || [];
       toolsEl.hidden = !tools.length;
       const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
       if (toolsEl.dataset.sig !== sig) {
         toolsEl.dataset.sig = sig;
-        toolsEl.innerHTML = tools
-          .map((t) => {
-            const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
-            const icon =
-              t.state === "ok"
-                ? "✓"
-                : t.state === "err"
-                ? "✗"
-                : `<span class="spinner accent" aria-hidden="true"></span>`;
-            return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
-          })
-          .join("");
+        toolsEl.innerHTML = tools.map((t) => {
+          const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
+          const icon = t.state === "ok" ? "\u2713" : t.state === "err" ? "\u2717" : `<span class="spinner accent" aria-hidden="true"></span>`;
+          return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
+        }).join("");
       }
     }
-
-    const sayEl = card.querySelector("[data-ai-live-say]");
+    const sayEl = qsel(card, "[data-ai-live-say]");
     if (sayEl) {
       const hasSay = !!(live.say && live.say.trim());
       sayEl.hidden = !hasSay;
@@ -4519,19 +4413,17 @@ body = |
         }
       }
     }
-
     log.scrollTop = log.scrollHeight;
   }
-
   function stopAiBuilderRun() {
     if (state.aiBuilderAbort) {
       try {
         state.aiBuilderAbort.abort();
-      } catch (_) {}
+      } catch (_) {
+      }
       state.aiBuilderAbort = null;
     }
   }
-
   async function validatePackEditor() {
     const content = $("pi-content").value;
     const filename = $("pi-filename").value.trim() || "addon.lua";
@@ -4539,11 +4431,11 @@ body = |
       setEditorValStatus("err", "Editor is empty");
       return false;
     }
-    setEditorValStatus("", "Validating…");
+    setEditorValStatus("", "Validating\u2026");
     try {
       const res = await api("/api/packs/validate", {
         method: "POST",
-        body: { filename, content, kind: state.editorKind },
+        body: { filename, content, kind: state.editorKind }
       });
       if (res.valid) {
         const cmds = (res.commands || []).length;
@@ -4551,28 +4443,24 @@ body = |
         const kindTag = res.is_persona ? "persona" : "pack";
         setEditorValStatus(
           "ok",
-          `✓ Valid ${kindTag} '${res.name}' (${cmds} cmd${cmds === 1 ? "" : "s"}${sks ? `, ${sks} skill${sks === 1 ? "" : "s"}` : ""})`
+          `\u2713 Valid ${kindTag} '${res.name}' (${cmds} cmd${cmds === 1 ? "" : "s"}${sks ? `, ${sks} skill${sks === 1 ? "" : "s"}` : ""})`
         );
         return true;
       }
-      setEditorValStatus("err", `✗ ${res.error || "Invalid"}`);
+      setEditorValStatus("err", `\u2717 ${res.error || "Invalid"}`);
       return false;
     } catch (e) {
-      setEditorValStatus("err", `✗ ${e.message}`);
+      setEditorValStatus("err", `\u2717 ${e.message}`);
       return false;
     }
   }
-
   async function runAiPackBuilder(overridePrompt = null) {
     if (state.aiBuilderBusy) {
       stopAiBuilderRun();
       return;
     }
     const promptEl = $("pi-ai-prompt");
-    const rawPrompt =
-      typeof overridePrompt === "string"
-        ? overridePrompt.trim()
-        : (promptEl && promptEl.value.trim()) || "";
+    const rawPrompt = typeof overridePrompt === "string" ? overridePrompt.trim() : promptEl && promptEl.value.trim() || "";
     const prompt = rawPrompt;
     if (!prompt) {
       toast("Describe the Lua pack or persona you want to build", "err");
@@ -4583,15 +4471,12 @@ body = |
       toast("Connect a provider & model first in Providers & Models", "err");
       return;
     }
-
-    // Clear any pending ask when the user replies via text box or option button
     if (state.aiBuilderPendingAsk) {
       state.aiBuilderHistory.forEach((h) => {
         if (h.ask === state.aiBuilderPendingAsk) h.askAnswered = true;
       });
       state.aiBuilderPendingAsk = null;
     }
-
     state.aiBuilderBusy = true;
     const controller = new AbortController();
     state.aiBuilderAbort = controller;
@@ -4602,15 +4487,10 @@ body = |
       sendBtn.textContent = "Stop";
       sendBtn.classList.add("danger-stop");
     }
-
-    const priorHistory = state.aiBuilderHistory
-      .filter((x) => !x.isErr)
-      .map((x) => ({
-        role: x.role,
-        text: x.ask
-          ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
-          : x.text,
-      }));
+    const priorHistory = state.aiBuilderHistory.filter((x) => !x.isErr).map((x) => ({
+      role: x.role,
+      text: x.ask ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}` : x.text
+    }));
     state.aiBuilderHistory.push({ role: "user", text: prompt });
     state.aiBuilderLive = {
       startedAt: Date.now(),
@@ -4618,16 +4498,14 @@ body = |
       status: "Connecting to sandboxed agent",
       reasoning: "",
       say: "",
-      tools: [],
+      tools: []
     };
     renderAiBuilderLog();
     if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
-
     if (state.aiBuilderTimer) clearInterval(state.aiBuilderTimer);
     state.aiBuilderTimer = setInterval(() => {
       if (state.aiBuilderLive) renderAiBuilderLiveCard();
     }, 250);
-
     const prevCode = $("pi-content").value;
     const prevFn = $("pi-filename").value;
     let savedUndo = false;
@@ -4649,19 +4527,18 @@ body = |
       if (draft.valid) {
         setEditorValStatus(
           "ok",
-          `✓ Valid ${draft.is_persona ? "persona" : "pack"} '${draft.pack_name || ""}'`
+          `\u2713 Valid ${draft.is_persona ? "persona" : "pack"} '${draft.pack_name || ""}'`
         );
       } else if (draft.validation_error) {
-        setEditorValStatus("err", `✗ ${draft.validation_error}`);
+        setEditorValStatus("err", `\u2717 ${draft.validation_error}`);
       }
     };
-
     try {
       const resp = await fetch("/api/packs/ai-build?stream=1", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Accept: "text/event-stream",
+          Accept: "text/event-stream"
         },
         body: JSON.stringify({
           prompt,
@@ -4670,24 +4547,20 @@ body = |
           filename: prevFn.trim(),
           current_code: prevCode,
           history: priorHistory,
-          stream: true,
+          stream: true
         }),
-        signal: controller.signal,
+        signal: controller.signal
       });
-
       const ctype = (resp.headers.get("content-type") || "").toLowerCase();
       let res = null;
-
       if (!resp.ok && !ctype.includes("text/event-stream")) {
         const errJson = await resp.json().catch(() => ({}));
         throw new Error(errJson.error || `HTTP ${resp.status}`);
       }
-
       if (ctype.includes("text/event-stream") && resp.body) {
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
-
         const handleSseBlock = (block) => {
           if (!block.trim()) return;
           let evName = "message";
@@ -4722,30 +4595,19 @@ body = |
             live.status = "Writing summary";
             renderAiBuilderLiveCard();
           } else if (evName === "tool_start") {
-            const label =
-              payload.name === "set_draft"
-                ? `Validating ${payload.argument || "draft"}`
-                : payload.name === "web"
-                ? `Searching web`
-                : payload.name === "fetch"
-                ? `Fetching docs`
-                : `Running &${payload.name}`;
+            const label = payload.name === "set_draft" ? `Validating ${payload.argument || "draft"}` : payload.name === "web" ? `Searching web` : payload.name === "fetch" ? `Fetching docs` : `Running &${payload.name}`;
             live.status = label;
             live.tools.push({
               name: payload.name || "tool",
               arg: payload.argument || "",
               state: "run",
-              note: "running…",
+              note: "running\u2026"
             });
             renderAiBuilderLiveCard();
           } else if (evName === "tool_result") {
             const last = live.tools[live.tools.length - 1];
             const ok = payload.kind !== "err";
-            const note = ok
-              ? payload.name === "set_draft"
-                ? "valid"
-                : "ok"
-              : (payload.output || "error").slice(0, 72);
+            const note = ok ? payload.name === "set_draft" ? "valid" : "ok" : (payload.output || "error").slice(0, 72);
             if (last && last.name === payload.name && last.state === "run") {
               last.state = ok ? "ok" : "err";
               last.note = note;
@@ -4754,17 +4616,10 @@ body = |
                 name: payload.name || "tool",
                 arg: payload.argument || "",
                 state: ok ? "ok" : "err",
-                note,
+                note
               });
             }
-            live.status =
-              payload.name === "set_draft"
-                ? ok
-                  ? "Draft validated"
-                  : "Fixing validation error"
-                : payload.name === "web" || payload.name === "fetch"
-                ? "Analyzing web results"
-                : "Working";
+            live.status = payload.name === "set_draft" ? ok ? "Draft validated" : "Fixing validation error" : payload.name === "web" || payload.name === "fetch" ? "Analyzing web results" : "Working";
             renderAiBuilderLiveCard();
           } else if (evName === "draft") {
             if (payload.valid && payload.code) {
@@ -4779,7 +4634,6 @@ body = |
             res = payload;
           }
         };
-
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
@@ -4796,18 +4650,14 @@ body = |
       } else {
         res = await resp.json();
       }
-
       if (!res) {
         throw new Error("AI builder stream ended without a final response");
       }
-
       if (res.has_draft && res.code) {
         applyDraftToEditor(res);
       }
       if (res.outcome === "ask" && res.ask && res.ask.question) {
-        const timing = res.elapsed_ms
-          ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>`
-          : "";
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1e3).toFixed(1)}s</span>` : "";
         state.aiBuilderLive = null;
         state.aiBuilderPendingAsk = res.ask;
         state.aiBuilderHistory.push({
@@ -4816,30 +4666,24 @@ body = |
           ask: res.ask,
           askAnswered: false,
           meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
-          isErr: false,
+          isErr: false
         });
         renderAiBuilderLog();
         if (promptEl) promptEl.focus();
       } else {
-        const badgeHtml = res.valid
-          ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
-          : res.has_draft
-          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
-          : `<span class="editor-val-badge err">No draft emitted</span>`;
-        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
+        const badgeHtml = res.valid ? `<span class="editor-val-badge ok">\u2713 Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>` : res.has_draft ? `<span class="editor-val-badge err">\u2717 ${esc(res.validation_error || "Validation error")}</span>` : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1e3).toFixed(1)}s</span>` : "";
         const cmds = (res.commands || []).map((c) => `<code>&amp;${esc(c)}</code>`).join(" ");
         setEditorValStatus(
           res.valid ? "ok" : "err",
-          res.valid
-            ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
-            : `✗ ${res.validation_error || res.error || "Check code"}`
+          res.valid ? `\u2713 Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'` : `\u2717 ${res.validation_error || res.error || "Check code"}`
         );
         state.aiBuilderLive = null;
         state.aiBuilderHistory.push({
           role: "assistant",
           text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
           meta: `${badgeHtml} ${cmds} ${timing}`,
-          isErr: !res.has_draft && !res.ok,
+          isErr: !res.has_draft && !res.ok
         });
         renderAiBuilderLog();
         if (res.valid) {
@@ -4876,7 +4720,6 @@ body = |
       renderAiBuilderLiveCard();
     }
   }
-
   function syncPackEditorView() {
     const ta = $("pi-content");
     const hi = $("pi-highlight");
@@ -4885,60 +4728,46 @@ body = |
     if (!ta || !hi) return;
     const text = ta.value || "";
     const lang = getPackEditorLang();
-
-    // Show starter/template buttons ONLY while the editor is empty so clicking one never wipes user code!
     const tplWrap = $("pi-templates-wrap");
     if (tplWrap) tplWrap.hidden = text.trim().length > 0;
-
     const badge = $("pi-lang-badge");
     if (badge) badge.textContent = lang.toUpperCase();
-    document.querySelectorAll("#pi-fmt-toggle .seg-btn").forEach((b) => {
+    qsa("#pi-fmt-toggle .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.fmt === lang);
     });
     const ref = $("pi-ref");
     if (ref) {
-      ref.textContent =
-        lang === "ini"
-          ? "[pack]/[persona] · enable_packs / disable_packs · [command.<name>] · [skill.<name>]"
-          : "ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec";
+      ref.textContent = lang === "ini" ? "[pack]/[persona] \xB7 enable_packs / disable_packs \xB7 [command.<name>] \xB7 [skill.<name>]" : "ctx: arg, body, root \xB7 colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec";
     }
-
-    // Trailing space/newline keeps scroll height identical when the file ends with a newline.
     const rendered = highlightCode(text, lang);
     hi.innerHTML = text.endsWith("\n") ? rendered + " " : rendered || " ";
-
     const lines = text.split("\n");
     const nums = [];
     for (let i = 1; i <= Math.max(1, lines.length); i++) nums.push(String(i));
     if (gutter) gutter.textContent = nums.join("\n");
-
     if (pre) {
       pre.scrollTop = ta.scrollTop;
       pre.scrollLeft = ta.scrollLeft;
     }
     if (gutter) gutter.scrollTop = ta.scrollTop;
-
     const pos = ta.selectionStart || 0;
     const before = text.slice(0, pos);
     const ln = before.split("\n").length;
     const col = pos - before.lastIndexOf("\n");
     const stat = $("pi-stat");
     if (stat) {
-      stat.textContent = `Ln ${ln}, Col ${col} · ${lines.length} line${lines.length === 1 ? "" : "s"} · ${lang.toUpperCase()}`;
+      stat.textContent = `Ln ${ln}, Col ${col} \xB7 ${lines.length} line${lines.length === 1 ? "" : "s"} \xB7 ${lang.toUpperCase()}`;
     }
   }
-
   function openPackInstallModal(opts = {}) {
     const kind = opts.kind === "persona" ? "persona" : "pack";
     setEditorKind(kind);
-    $("pack-install-title").textContent =
-      opts.title || (kind === "persona" ? "Persona Code Editor" : "LuaJIT / INI Pack Editor");
+    $("pack-install-title").textContent = opts.title || (kind === "persona" ? "Persona Code Editor" : "LuaJIT / INI Pack Editor");
     $("pi-filename").value = opts.filename || (kind === "persona" ? "my-persona.lua" : "mytools.lua");
     $("pi-scope").value = opts.scope || "global";
     $("pi-source").value = "";
     if ($("pi-source-wrap")) $("pi-source-wrap").hidden = true;
-    // Start EMPTY for new packs/personas so template buttons appear safely and never overwrite code!
-    $("pi-content").value = opts.content !== undefined ? opts.content : "";
+    $("pi-content").value = opts.content !== void 0 ? opts.content : "";
     state.aiBuilderHistory = [];
     state.aiBuilderPendingAsk = null;
     state.aiBuilderPrevCode = null;
@@ -4955,7 +4784,6 @@ body = |
       else $("pi-content").focus();
     });
   }
-
   function addCmdEditorRow(cmd = {}) {
     const row = document.createElement("div");
     row.className = "cmd-editor-row";
@@ -4971,7 +4799,7 @@ body = |
         <label>Handler Type
           <select class="field-input cmd-handler">
             <option value="lua" ${h === "lua" ? "selected" : ""}>lua (LuaJIT script)</option>
-            <option value="event" ${h === "event" ? "selected" : ""}>event (no script — declarative log/reply)</option>
+            <option value="event" ${h === "event" ? "selected" : ""}>event (no script \u2014 declarative log/reply)</option>
             <option value="webhook" ${h === "webhook" ? "selected" : ""}>webhook (HTTP POST JSON)</option>
             <option value="exec" ${h === "exec" ? "selected" : ""}>exec (shell command)</option>
             <option value="external" ${h === "external" ? "selected" : ""}>external (SSE + /api/tool-calls)</option>
@@ -4980,7 +4808,7 @@ body = |
         <label>Timeout (sec)<input type="number" class="field-input cmd-timeout" value="${esc(cmd.timeout || 30)}" min="1" max="600"></label>
       </div>
       <label><span class="cmd-target-lbl">${isLua ? "LuaJIT Script (receives global ctx &amp; colo)" : h === "event" ? "Optional static confirmation reply (leave blank for default ok)" : "Target (shell command or URL)"}</span>
-        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : h === "event" ? 'Recorded in journal.' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook'}">${esc(cmd.target || "")}</textarea>
+        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : h === "event" ? "Recorded in journal." : "echo $COLO_ARG  OR  http://127.0.0.1:9000/hook"}">${esc(cmd.target || "")}</textarea>
       </label>
       <div class="lua-test-out" hidden></div>
       <div class="section-row">
@@ -4993,31 +4821,23 @@ body = |
           <button type="button" class="chip-btn rm-cmd-row" style="color:var(--removed)">Remove</button>
         </div>
       </div>`;
-    const hSel = row.querySelector(".cmd-handler");
-    const tArea = row.querySelector(".cmd-target");
-    const tLbl = row.querySelector(".cmd-target-lbl");
-    const testBtn = row.querySelector(".test-lua-btn");
-    const testOut = row.querySelector(".lua-test-out");
+    const hSel = qsel(row, ".cmd-handler");
+    const tArea = qsel(row, ".cmd-target");
+    const tLbl = qsel(row, ".cmd-target-lbl");
+    const testBtn = qsel(row, ".test-lua-btn");
+    const testOut = qsel(row, ".lua-test-out");
     hSel.addEventListener("change", () => {
       const luaNow = hSel.value === "lua";
       const evNow = hSel.value === "event";
-      tLbl.textContent = luaNow
-        ? "LuaJIT Script (receives global ctx & colo)"
-        : evNow
-        ? "Optional static confirmation reply (leave blank for default ok)"
-        : "Target (shell command or URL)";
+      tLbl.textContent = luaNow ? "LuaJIT Script (receives global ctx & colo)" : evNow ? "Optional static confirmation reply (leave blank for default ok)" : "Target (shell command or URL)";
       tArea.rows = luaNow ? 4 : 1;
-      tArea.placeholder = luaNow
-        ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)'
-        : evNow
-        ? "Recorded in journal."
-        : "echo $COLO_ARG  OR  http://127.0.0.1:9000/hook";
+      tArea.placeholder = luaNow ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : evNow ? "Recorded in journal." : "echo $COLO_ARG  OR  http://127.0.0.1:9000/hook";
       testBtn.hidden = !luaNow;
       if (!luaNow) testOut.hidden = true;
     });
     testBtn.addEventListener("click", async () => {
       const code = tArea.value.trim();
-      const cname = row.querySelector(".cmd-name").value.trim() || "test";
+      const cname = qsel(row, ".cmd-name").value.trim() || "test";
       if (!code) return toast("Enter LuaJIT code first", "err");
       testBtn.disabled = true;
       testOut.hidden = false;
@@ -5026,10 +4846,10 @@ body = |
       try {
         const res = await api("/api/packs/test", {
           method: "POST",
-          body: { command: cname, lua_code: code, argument: "sample", body: "" },
+          body: { command: cname, lua_code: code, argument: "sample", body: "" }
         });
         testOut.className = `lua-test-out ${res.ok ? "" : "err"}`;
-        testOut.textContent = `[§${res.kind}] ${res.output}`;
+        testOut.textContent = `[\xA7${res.kind}] ${res.output}`;
       } catch (e) {
         testOut.className = "lua-test-out err";
         testOut.textContent = e.message;
@@ -5037,10 +4857,9 @@ body = |
         testBtn.disabled = false;
       }
     });
-    row.querySelector(".rm-cmd-row").addEventListener("click", () => row.remove());
+    qsel(row, ".rm-cmd-row").addEventListener("click", () => row.remove());
     $("pk-commands-list").appendChild(row);
   }
-
   function openPackModal(existing = null) {
     state.editingPackName = existing ? existing.name : null;
     $("pack-modal-title").textContent = existing ? `Edit Pack: ${existing.name}` : "Create Custom Pack";
@@ -5051,7 +4870,7 @@ body = |
     $("pk-enabled").checked = existing ? !!existing.enabled : true;
     $("pk-scope").value = existing && existing.source_path && existing.source_path.includes(".colosseum") ? "workspace" : "global";
     $("pk-commands-list").innerHTML = "";
-    const cmds = (existing && existing.commands) || [];
+    const cmds = existing && existing.commands || [];
     if (cmds.length) {
       cmds.forEach(addCmdEditorRow);
     } else {
@@ -5062,14 +4881,11 @@ body = |
         handler: "lua",
         target: 'if ctx.arg == "" then return colo.err("missing name") end\nreturn colo.ok("Hello, " .. ctx.arg .. " from " .. ctx.root)',
         takes_header: true,
-        takes_body: false,
+        takes_body: false
       });
     }
     $("pack-modal").hidden = false;
   }
-
-  // ---------- MCP Servers ----------
-
   async function loadMcpServers() {
     try {
       const res = await api("/api/mcp");
@@ -5080,14 +4896,13 @@ body = |
       if (badge) badge.textContent = `${enabledN}/${state.mcpServers.length}`;
       renderPathRows("mcp-paths", [
         { label: "Global", path: state.mcpMeta.user_path },
-        { label: "Workspace", path: state.mcpMeta.workspace_path },
+        { label: "Workspace", path: state.mcpMeta.workspace_path }
       ]);
       renderMcpServers();
     } catch (e) {
       toast(e.message, "err");
     }
   }
-
   function renderMcpServers() {
     const grid = $("mcp-servers-grid");
     if (!grid) return;
@@ -5095,24 +4910,17 @@ body = |
       grid.innerHTML = `<div class="card"><p class="muted-text" style="margin:0">No MCP servers configured yet. Click <strong>+ Add MCP Server</strong> or <strong>Import JSON</strong> to connect any <code>stdio</code> or <code>Streamable HTTP</code> MCP server. The agent invokes them via <code>&amp;mcp</code>.</p></div>`;
       return;
     }
-    grid.innerHTML = state.mcpServers
-      .map((s) => {
-        const endpoint =
-          s.transport === "http"
-            ? s.url
-            : `${s.command}${s.args && s.args.length ? " " + s.args.join(" ") : ""}`;
-        const cached = state.mcpToolsCache.get(s.name);
-        let toolsHtml = "";
-        if (cached) {
-          if (cached.error) {
-            toolsHtml = `<div class="lua-test-out err">${esc(cached.error)}</div>`;
-          } else {
-            const tlist = cached.tools || [];
-            toolsHtml = `<div class="mcp-tools-box">${
-              tlist.length
-                ? tlist
-                    .map(
-                      (t) => `
+    grid.innerHTML = state.mcpServers.map((s) => {
+      const endpoint = s.transport === "http" ? s.url : `${s.command}${s.args && s.args.length ? " " + s.args.join(" ") : ""}`;
+      const cached = state.mcpToolsCache.get(s.name);
+      let toolsHtml = "";
+      if (cached) {
+        if (cached.error) {
+          toolsHtml = `<div class="lua-test-out err">${esc(cached.error)}</div>`;
+        } else {
+          const tlist = cached.tools || [];
+          toolsHtml = `<div class="mcp-tools-box">${tlist.length ? tlist.map(
+            (t) => `
                   <div class="mcp-tool-item">
                     <div class="mcp-tool-head">
                       <span class="mcp-tool-name">${esc(t.name)}</span>
@@ -5120,13 +4928,10 @@ body = |
                     </div>
                     ${t.description ? `<div class="mcp-tool-desc">${esc(t.description)}</div>` : ""}
                   </div>`
-                    )
-                    .join("")
-                : `<span class="muted-text">Connected — server exposes 0 tools.</span>`
-            }</div>`;
-          }
+          ).join("") : `<span class="muted-text">Connected \u2014 server exposes 0 tools.</span>`}</div>`;
         }
-        return `
+      }
+      return `
           <div class="pack-card ${s.enabled ? "enabled" : "disabled"}">
             <div class="pack-card-hdr">
               <div class="pack-title-row">
@@ -5151,15 +4956,13 @@ body = |
               </div>
             </div>
           </div>`;
-      })
-      .join("");
-
-    grid.querySelectorAll(".mcp-toggle").forEach((inp) => {
+    }).join("");
+    qselAll(grid, ".mcp-toggle").forEach((inp) => {
       inp.addEventListener("change", async () => {
         try {
           await api(`/api/mcp/${encodeURIComponent(inp.dataset.mcp)}`, {
             method: "PATCH",
-            body: { enabled: inp.checked },
+            body: { enabled: inp.checked }
           });
           await loadMcpServers();
           toast(`MCP server '${inp.dataset.mcp}' ${inp.checked ? "enabled" : "disabled"}`);
@@ -5169,7 +4972,7 @@ body = |
         }
       });
     });
-    grid.querySelectorAll(".mcp-test-btn").forEach((btn) => {
+    qselAll(grid, ".mcp-test-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const name = btn.dataset.mcp;
         btn.disabled = true;
@@ -5191,15 +4994,15 @@ body = |
         }
       });
     });
-    grid.querySelectorAll(".mcp-edit-btn").forEach((btn) => {
+    qselAll(grid, ".mcp-edit-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const s = state.mcpServers.find((x) => x.name === btn.dataset.mcp);
         if (s) openMcpModal(s);
       });
     });
-    grid.querySelectorAll(".mcp-del-btn").forEach((btn) => {
+    qselAll(grid, ".mcp-del-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Delete MCP server '${btn.dataset.mcp}'?`)) return;
+        if (!await uiConfirm(`Delete MCP server '${btn.dataset.mcp}'?`, { danger: true, okLabel: "Delete" })) return;
         try {
           await api(`/api/mcp/${encodeURIComponent(btn.dataset.mcp)}`, { method: "DELETE" });
           state.mcpToolsCache.delete(btn.dataset.mcp);
@@ -5211,13 +5014,11 @@ body = |
       });
     });
   }
-
   function syncMcpTransportFields() {
     const isHttp = $("mcp-transport").value === "http";
     $("mcp-stdio-fields").hidden = isHttp;
     $("mcp-http-fields").hidden = !isHttp;
   }
-
   function openMcpModal(existing = null) {
     state.editingMcpName = existing ? existing.name : null;
     $("mcp-modal-title").textContent = existing ? `Edit MCP Server: ${existing.name}` : "Add MCP Server";
@@ -5228,26 +5029,13 @@ body = |
     $("mcp-scope").value = existing ? existing.scope || "global" : "global";
     $("mcp-cmd").value = existing ? existing.command || "" : "";
     $("mcp-args").value = existing && existing.args ? existing.args.join("\n") : "";
-    $("mcp-env").value =
-      existing && existing.env
-        ? Object.entries(existing.env)
-            .map(([k, v]) => `${k}=${v}`)
-            .join("\n")
-        : "";
+    $("mcp-env").value = existing && existing.env ? Object.entries(existing.env).map(([k, v]) => `${k}=${v}`).join("\n") : "";
     $("mcp-url").value = existing ? existing.url || "" : "";
-    $("mcp-headers").value =
-      existing && existing.headers
-        ? Object.entries(existing.headers)
-            .map(([k, v]) => `${k}: ${v}`)
-            .join("\n")
-        : "";
+    $("mcp-headers").value = existing && existing.headers ? Object.entries(existing.headers).map(([k, v]) => `${k}: ${v}`).join("\n") : "";
     $("mcp-enabled").checked = existing ? !!existing.enabled : true;
     syncMcpTransportFields();
     $("mcp-modal").hidden = false;
   }
-
-  // ---------- Workspace Directory Picker ----------
-
   async function browseWorkspaceDir(path = "") {
     const listEl = $("ws-dir-list");
     listEl.innerHTML = `<div class="session-empty">Loading directories...</div>`;
@@ -5261,29 +5049,23 @@ body = |
       $("ws-selected-label").textContent = state.wsBrowsePath;
       $("ws-selected-label").title = state.wsBrowsePath;
       $("btn-ws-up").disabled = !state.wsBrowseParent;
-
       const drivesEl = $("ws-drives");
-      drivesEl.innerHTML = (res.drives || [])
-        .map((d) => `<button type="button" class="chip-btn ws-drv-btn" data-path="${esc(d)}">${esc(d)}</button>`)
-        .join("");
-      drivesEl.querySelectorAll(".ws-drv-btn").forEach((b) => {
+      drivesEl.innerHTML = (res.drives || []).map((d) => `<button type="button" class="chip-btn ws-drv-btn" data-path="${esc(d)}">${esc(d)}</button>`).join("");
+      qselAll(drivesEl, ".ws-drv-btn").forEach((b) => {
         b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
       });
-
       const dirs = res.dirs || [];
       if (!dirs.length) {
-        listEl.innerHTML = `<div class="session-empty">No subdirectories here — click Select Directory to use this folder.</div>`;
+        listEl.innerHTML = `<div class="session-empty">No subdirectories here \u2014 click Select Directory to use this folder.</div>`;
       } else {
-        listEl.innerHTML = dirs
-          .map(
-            (d) => `
+        listEl.innerHTML = dirs.map(
+          (d) => `
             <button type="button" class="ws-dir-row" data-path="${esc(d.path)}">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>${esc(d.name)}</span>
             </button>`
-          )
-          .join("");
-        listEl.querySelectorAll(".ws-dir-row").forEach((b) => {
+        ).join("");
+        qselAll(listEl, ".ws-dir-row").forEach((b) => {
           b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
         });
       }
@@ -5291,12 +5073,10 @@ body = |
       listEl.innerHTML = `<div class="session-empty" style="color:var(--removed)">${esc(e.message)}</div>`;
     }
   }
-
   function openWorkspaceModal() {
     $("workspace-modal").hidden = false;
-    browseWorkspaceDir((state.status && state.status.root) || "");
+    browseWorkspaceDir(state.status && state.status.root || "");
   }
-
   async function applyWorkspaceSwitch(targetPath) {
     const clean = String(targetPath || "").trim();
     if (!clean) return;
@@ -5313,15 +5093,11 @@ body = |
       toast(e.message, "err");
     }
   }
-
-  // ---------- Providers & Models ----------
-
   function providerEndpointLabel(p) {
     if (!p) return "";
     if (p.kind === "gladius" && !p.base_url) return "managed local gladius";
     return (p.base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
   }
-
   function captureProviderFormState() {
     return JSON.stringify({
       id: $("prov-id").value.trim(),
@@ -5330,10 +5106,9 @@ body = |
       url: $("prov-url").value.trim(),
       key: $("prov-key").value.trim(),
       user_agent: $("prov-user-agent") ? $("prov-user-agent").value.trim() : "",
-      model: $("prov-model").value.trim(),
+      model: $("prov-model").value.trim()
     });
   }
-
   function captureRoutingFormState() {
     return JSON.stringify({
       main: $("slot-main").value.trim(),
@@ -5346,23 +5121,19 @@ body = |
       user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
       show_thoughts: $("cfg-show-thoughts").checked,
       thoughts_proto: $("cfg-thoughts-proto").checked,
-      auto_title: $("cfg-auto-title").checked,
+      auto_title: $("cfg-auto-title").checked
     });
   }
-
   function getProvidersDirtyInfo() {
     const modalOpen = $("provider-modal") && !$("provider-modal").hidden;
     const provDirty = modalOpen && state.provSnapshot !== null && captureProviderFormState() !== state.provSnapshot;
-    const routingDirty =
-      state.routingSnapshot !== null && captureRoutingFormState() !== state.routingSnapshot;
+    const routingDirty = state.routingSnapshot !== null && captureRoutingFormState() !== state.routingSnapshot;
     return { provDirty, routingDirty, any: provDirty || routingDirty };
   }
-
   function syncProvidersUnsavedUI() {
     const badge = $("providers-unsaved-badge");
     if (badge) badge.hidden = !getProvidersDirtyInfo().any;
   }
-
   function confirmLeaveProviders(proceedFn) {
     if (state.view !== "providers" || !getProvidersDirtyInfo().any) {
       proceedFn();
@@ -5376,7 +5147,6 @@ body = |
     state.pendingLeaveAction = proceedFn;
     $("unsaved-modal").hidden = false;
   }
-
   function renderProvModelMenu() {
     const menu = $("prov-model-menu");
     if (!menu) return;
@@ -5388,22 +5158,16 @@ body = |
       return;
     }
     if (!filtered.length) {
-      const msg = state.provModelsError
-        ? `Could not fetch models: ${esc(state.provModelsError)}`
-        : "Enter your API key (and Base URL) to load models, or type any model ID.";
+      const msg = state.provModelsError ? `Could not fetch models: ${esc(state.provModelsError)}` : "Enter your API key (and Base URL) to load models, or type any model ID.";
       menu.innerHTML = `<div class="popover-empty">${msg}</div>`;
       return;
     }
     const cur = $("prov-model").value.trim();
-    menu.innerHTML = filtered
-      .map(
-        (id) =>
-          `<button type="button" class="pop-model ${id === cur ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === cur ? `<span class="pop-model-check">✓</span>` : ""}</button>`
-      )
-      .join("");
-    menu.querySelectorAll(".pop-model").forEach((btn) => {
+    menu.innerHTML = filtered.map(
+      (id) => `<button type="button" class="pop-model ${id === cur ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === cur ? `<span class="pop-model-check">\u2713</span>` : ""}</button>`
+    ).join("");
+    qselAll(menu, ".pop-model").forEach((btn) => {
       btn.addEventListener("mousedown", (e) => {
-        // Use mousedown so blur doesn't close menu before click fires
         e.preventDefault();
         $("prov-model").value = btn.dataset.mid;
         $("prov-model-menu").hidden = true;
@@ -5411,7 +5175,6 @@ body = |
       });
     });
   }
-
   function canAutoFetchProvModels() {
     const kind = $("prov-kind").value;
     if (kind === "gladius") return true;
@@ -5425,7 +5188,6 @@ body = |
     if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(url)) return true;
     return false;
   }
-
   async function fetchModelsForProviderForm(silent = false) {
     const kind = $("prov-kind").value;
     const url = $("prov-url").value.trim();
@@ -5444,12 +5206,12 @@ body = |
       const res = await api("/api/models", {
         method: "POST",
         body: {
-          id: id || undefined,
+          id: id || void 0,
           kind,
           base_url: url,
-          api_key: key || undefined,
-          user_agent: ($("prov-user-agent") && $("prov-user-agent").value.trim()) || undefined,
-        },
+          api_key: key || void 0,
+          user_agent: $("prov-user-agent") && $("prov-user-agent").value.trim() || void 0
+        }
       });
       if (!res.ok) {
         state.provFormModels = [];
@@ -5461,14 +5223,11 @@ body = |
         state.provFormModels = [...new Set(ids)];
         state.provModelsError = "";
         if (st) {
-          st.textContent = state.provFormModels.length
-            ? `${state.provFormModels.length} model${state.provFormModels.length === 1 ? "" : "s"}`
-            : "0 models";
+          st.textContent = state.provFormModels.length ? `${state.provFormModels.length} model${state.provFormModels.length === 1 ? "" : "s"}` : "0 models";
         }
-        // Also refresh routing datalist when helpful
         const dl = $("models-datalist");
         if (dl && state.provFormModels.length) {
-          const merged = [...new Set([...state.provFormModels, ...state.models, ...state.recentModels])];
+          const merged = [.../* @__PURE__ */ new Set([...state.provFormModels, ...state.models, ...state.recentModels])];
           dl.innerHTML = merged.map((mid) => `<option value="${esc(mid)}"></option>`).join("");
         }
         if (!silent) toast(`Loaded ${state.provFormModels.length} models`);
@@ -5482,7 +5241,6 @@ body = |
       renderProvModelMenu();
     }
   }
-
   function scheduleProvModelFetch() {
     clearTimeout(state.provModelFetchTimer);
     if (!canAutoFetchProvModels()) return;
@@ -5490,7 +5248,6 @@ body = |
       fetchModelsForProviderForm(true);
     }, 500);
   }
-
   function openProviderModal(p = null) {
     if (p) {
       editProviderInForm(p);
@@ -5500,13 +5257,11 @@ body = |
     $("provider-modal").hidden = false;
     $("prov-name").focus();
   }
-
   function closeProviderModal() {
     $("provider-modal").hidden = true;
     if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
     resetProviderForm();
   }
-
   function resetProviderForm() {
     $("prov-id").value = "";
     $("prov-name").value = "";
@@ -5525,26 +5280,12 @@ body = |
     state.provSnapshot = captureProviderFormState();
     syncProvidersUnsavedUI();
   }
-
   function syncProviderKindPlaceholder() {
     const kind = $("prov-kind").value;
     const isGladius = kind === "gladius";
-    $("prov-url").placeholder = isGladius
-      ? "Optional — blank uses managed local gladius serve"
-      : kind === "anthropic"
-      ? "https://api.anthropic.com/v1"
-      : kind === "google"
-      ? "https://generativelanguage.googleapis.com/v1beta"
-      : "https://api.openai.com/v1";
-    $("prov-model").placeholder = isGladius
-      ? "e.g. frontier"
-      : kind === "anthropic"
-      ? "e.g. claude-opus-5.5"
-      : kind === "google"
-      ? "e.g. gemini-3.5-pro"
-      : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
+    $("prov-url").placeholder = isGladius ? "Optional \u2014 blank uses managed local gladius serve" : kind === "anthropic" ? "https://api.anthropic.com/v1" : kind === "google" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1";
+    $("prov-model").placeholder = isGladius ? "e.g. frontier" : kind === "anthropic" ? "e.g. claude-opus-5.5" : kind === "google" ? "e.g. gemini-3.5-pro" : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
   }
-
   function editProviderInForm(p) {
     if (!p) return;
     $("prov-id").value = p.id || "";
@@ -5565,7 +5306,6 @@ body = |
       fetchModelsForProviderForm(true);
     }
   }
-
   async function selectProviderById(pid) {
     try {
       await api(`/api/providers/${encodeURIComponent(pid)}/select`, { method: "POST" });
@@ -5574,12 +5314,12 @@ body = |
       await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
       renderProviderPopover();
       const sel = state.providers.find((x) => x.id === pid);
-      toast(`Switched provider to ${(sel && sel.name) || pid}`);
+      toast(`Switched provider to ${sel && sel.name || pid}`);
+      await fetchModelsForActive(true);
     } catch (e) {
       toast(e.message, "err");
     }
   }
-
   async function selectModelById(modelId) {
     const clean = String(modelId || "").trim();
     if (!clean) return;
@@ -5592,15 +5332,14 @@ body = |
       toast(e.message, "err");
     }
   }
-
   async function fetchModelsForActive(silent = false) {
     try {
       const res = await api("/api/models");
       const fetched = (res.models || []).map((m) => m.id).filter(Boolean);
       const recent = (res.recent || []).filter(Boolean);
-      state.models = [...new Set([...fetched, ...recent])];
+      state.models = [.../* @__PURE__ */ new Set([...fetched, ...recent])];
       state.recentModels = recent;
-      state.modelsForProvider = (state.status && state.status.provider_id) || "";
+      state.modelsForProvider = state.status && state.status.provider_id || "";
       const dl = $("models-datalist");
       if (dl) dl.innerHTML = state.models.map((id) => `<option value="${esc(id)}"></option>`).join("");
       renderProviderPopover();
@@ -5609,69 +5348,51 @@ body = |
       if (!silent) toast(err.message, "err");
     }
   }
-
   function renderProviderPopover() {
     const pop = $("provider-popover");
     if (!pop || pop.hidden) return;
-
     const pList = $("popover-providers");
     if (!state.providers.length) {
       pList.innerHTML = `<div class="popover-empty">No providers configured yet. Click <strong>Manage &rarr;</strong> to connect one.</div>`;
     } else {
-      pList.innerHTML = state.providers
-        .map((p) => {
-          const ep = providerEndpointLabel(p);
-          return `
-            <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}">
-              <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
-              <span class="pop-prov-body">
-                <span class="pop-prov-top">
-                  <span class="pop-prov-name">${esc(p.name)}</span>
-                  <span class="pack-kind">${esc(p.kind)}</span>
-                </span>
-                <span class="pop-prov-sub">${esc(p.model || "no model")}${ep ? ` · ${esc(ep)}` : ""}</span>
-              </span>
+      pList.innerHTML = state.providers.map((p) => {
+        const ep = providerEndpointLabel(p);
+        const tip = `${p.name}${p.model ? ` \xB7 ${p.model}` : ""}${ep ? ` \xB7 ${ep}` : ""}`;
+        return `
+            <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(tip)}">
+              <span class="pop-provider-name">${esc(p.name)}</span>
             </button>`;
-        })
-        .join("");
-      pList.querySelectorAll(".pop-provider").forEach((btn) => {
+      }).join("");
+      qselAll(pList, ".pop-provider").forEach((btn) => {
         btn.addEventListener("click", () => selectProviderById(btn.dataset.pid));
       });
     }
-
     const mBox = $("popover-models");
     const q = ($("popover-model-input").value || "").trim().toLowerCase();
-    const curModel = (state.status && state.status.model) || "";
+    const curModel = state.status && state.status.model || "";
     const curProv = state.providers.find((x) => x.active);
     const pool = [...new Set([curModel, curProv && curProv.model, ...state.models, ...state.recentModels].filter(Boolean))];
     const filtered = pool.filter((id) => !q || id.toLowerCase().includes(q)).slice(0, 40);
     if (!filtered.length) {
-      mBox.innerHTML = q
-        ? `<button type="button" class="pop-model" data-mid="${esc($("popover-model-input").value.trim())}">Use "${esc($("popover-model-input").value.trim())}"</button>`
-        : `<div class="popover-empty">Click <strong>Fetch models</strong> or type a model ID above.</div>`;
+      mBox.innerHTML = q ? `<button type="button" class="pop-model" data-mid="${esc($("popover-model-input").value.trim())}">Use "${esc($("popover-model-input").value.trim())}"</button>` : `<div class="popover-empty">Click <strong>Fetch models</strong> or type a model ID above.</div>`;
     } else {
-      mBox.innerHTML = filtered
-        .map(
-          (id) =>
-            `<button type="button" class="pop-model ${id === curModel ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === curModel ? `<span class="pop-model-check">✓</span>` : ""}</button>`
-        )
-        .join("");
+      mBox.innerHTML = filtered.map(
+        (id) => `<button type="button" class="pop-model ${id === curModel ? "active" : ""}" data-mid="${esc(id)}"><span class="pop-model-id">${esc(id)}</span>${id === curModel ? `<span class="pop-model-check">\u2713</span>` : ""}</button>`
+      ).join("");
     }
-    mBox.querySelectorAll(".pop-model").forEach((btn) => {
+    qselAll(mBox, ".pop-model").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await selectModelById(btn.dataset.mid);
         closeProviderPopover();
       });
     });
   }
-
   function closeProviderPopover() {
     const pop = $("provider-popover");
     if (!pop || pop.hidden) return;
     pop.hidden = true;
     $("topbar-model-pill").setAttribute("aria-expanded", "false");
   }
-
   async function toggleProviderPopover() {
     const pop = $("provider-popover");
     if (!pop) return;
@@ -5680,38 +5401,38 @@ body = |
       return;
     }
     if (!state.providers.length) {
-      try { await loadProviders(); } catch (_) {}
+      try {
+        await loadProviders();
+      } catch (_) {
+      }
     }
+    closeAllUiSelects();
     $("popover-model-input").value = "";
     pop.hidden = false;
     $("topbar-model-pill").setAttribute("aria-expanded", "true");
-    // Position under the model pill, clamped inside main-column
     const pillRect = $("topbar-model-pill").getBoundingClientRect();
-    const colRect = document.querySelector(".main-column").getBoundingClientRect();
+    const colRect = qs(".main-column").getBoundingClientRect();
     const popW = Math.min(340, colRect.width - 16);
     const left = Math.max(8, Math.min(pillRect.left - colRect.left, colRect.width - popW - 8));
     pop.style.left = `${left}px`;
     pop.style.width = `${popW}px`;
+    pop.style.bottom = `${Math.max(8, colRect.bottom - pillRect.top + 10)}px`;
     renderProviderPopover();
-    const curPid = (state.status && state.status.provider_id) || "";
+    const curPid = state.status && state.status.provider_id || "";
     if (curPid && state.modelsForProvider !== curPid) {
       fetchModelsForActive(true);
     }
   }
-
   async function loadProviders() {
     const res = await api("/api/providers");
     state.providers = res.providers || [];
     const list = $("providers-list");
-    list.innerHTML = !state.providers.length
-      ? `<p class="muted-text">No providers configured yet. Click <strong>+ Add Provider</strong> above.</p>`
-      : state.providers
-          .map((p) => {
-            const ep = providerEndpointLabel(p);
-            const keyTag = p.has_key ? "key set" : p.kind === "gladius" ? "local" : "no key";
-            return `
+    list.innerHTML = !state.providers.length ? `<p class="muted-text">No providers configured yet. Click <strong>+ Add Provider</strong> above.</p>` : state.providers.map((p) => {
+      const ep = providerEndpointLabel(p);
+      const keyTag = p.has_key ? "key set" : p.kind === "gladius" ? "local" : "no key";
+      return `
               <div class="provider-item selectable ${p.active ? "active" : ""}" data-id="${esc(p.id)}" role="button" tabindex="0">
-                <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
+                <span class="pop-radio" aria-hidden="true">${p.active ? "\u2713" : ""}</span>
                 <div class="provider-meta">
                   <div class="provider-title">
                     <span>${esc(p.name)}</span>
@@ -5726,16 +5447,14 @@ body = |
                   <button type="button" class="chip-btn prov-del" data-id="${esc(p.id)}" style="color:var(--removed)">Delete</button>
                 </div>
               </div>`;
-          })
-          .join("");
-
-    list.querySelectorAll(".provider-item").forEach((card) => {
+    }).join("");
+    qselAll(list, ".provider-item").forEach((card) => {
       const pid = card.dataset.id;
       const activate = () => {
         if (!card.classList.contains("active")) selectProviderById(pid);
       };
       card.addEventListener("click", (ev) => {
-        if (ev.target.closest(".provider-acts")) return;
+        if (tgt(ev).closest(".provider-acts")) return;
         activate();
       });
       card.addEventListener("keydown", (ev) => {
@@ -5745,22 +5464,21 @@ body = |
         }
       });
     });
-    list.querySelectorAll(".prov-edit").forEach((b) => {
+    qselAll(list, ".prov-edit").forEach((b) => {
       b.addEventListener("click", (ev) => {
         ev.stopPropagation();
         editProviderInForm(state.providers.find((x) => x.id === b.dataset.id));
       });
     });
-    list.querySelectorAll(".prov-del").forEach((b) => {
+    qselAll(list, ".prov-del").forEach((b) => {
       b.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (!confirm(`Delete provider '${b.dataset.id}'?`)) return;
+        if (!await uiConfirm(`Delete provider '${b.dataset.id}'?`, { danger: true, okLabel: "Delete" })) return;
         await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
         await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
         toast("Provider deleted");
       });
     });
-
     if (state.status) {
       $("slot-main").value = state.status.model || "";
       $("slot-explore").value = state.status.model_explore || "";
@@ -5769,17 +5487,12 @@ body = |
       $("slot-title").value = state.status.model_title || "";
       $("cfg-effort").value = state.status.effort || "low";
       if ($("cfg-context-window")) {
-        $("cfg-context-window").value =
-          state.status.context_window && !state.status.context_window_auto
-            ? String(state.status.context_window)
-            : "";
+        $("cfg-context-window").value = state.status.context_window && !state.status.context_window_auto ? String(state.status.context_window) : "";
       }
       if ($("cfg-context-hint")) {
-        const eff = state.status.effective_context_window || 128000;
-        const trig = Math.floor((eff * 85) / 100);
-        $("cfg-context-hint").textContent = state.status.context_window_auto
-          ? `Auto-detected: ${eff.toLocaleString()} tokens for ${state.status.model || "active model"} (auto-compacts at ~${trig.toLocaleString()} / 85%)`
-          : `Manual override: ${eff.toLocaleString()} tokens (auto-compacts at ~${trig.toLocaleString()} / 85%). Clear to restore Auto.`;
+        const eff = state.status.effective_context_window || 128e3;
+        const trig = Math.floor(eff * 85 / 100);
+        $("cfg-context-hint").textContent = state.status.context_window_auto ? `Auto-detected: ${eff.toLocaleString()} tokens for ${state.status.model || "active model"} (auto-compacts at ~${trig.toLocaleString()} / 85%)` : `Manual override: ${eff.toLocaleString()} tokens (auto-compacts at ~${trig.toLocaleString()} / 85%). Clear to restore Auto.`;
       }
       if ($("cfg-user-agent")) {
         $("cfg-user-agent").value = state.status.user_agent || "";
@@ -5793,15 +5506,11 @@ body = |
     }
     state.routingSnapshot = captureRoutingFormState();
     syncProvidersUnsavedUI();
-    // Auto-fetch models for the active provider when entering Providers view if key is set!
     const activeProv = state.providers.find((x) => x.active);
     if (activeProv && (activeProv.has_key || activeProv.kind === "gladius") && state.modelsForProvider !== activeProv.id) {
       fetchModelsForActive(true);
     }
   }
-
-  // ---------- Backend Hub ----------
-
   function renderBackendView() {
     const base = window.location.origin;
     $("api-base-badge").textContent = base;
@@ -5825,7 +5534,6 @@ curl -sS -X POST ${base}/api/event \\
 curl -sS ${base}/api/run \\
   -H "Content-Type: application/json" \\
   -d '{"prompt":"Summarize README.md","packs":["core","fs"]}'`,
-
       python: `import requests
 
 BASE = "${base}"
@@ -5852,7 +5560,6 @@ res = requests.post(f"{BASE}/api/run", json={
     "packs": ["core", "crm"],
 }).json()
 print(res["say"], res["stats"])`,
-
       js: `// Stream live events via SSE + send a message
 const base = "${base}";
 const es = new EventSource(\`\${base}/api/events\`);
@@ -5874,7 +5581,6 @@ const r = await fetch(\`\${base}/api/run\`, {
   body: JSON.stringify({ prompt: "List files", packs: ["core", "fs"] }),
 }).then((x) => x.json());
 console.log(r.say, r.stats);`,
-
       stdio: `# Zero-port embedded backend over stdin/stdout NDJSON pipes:
 colo stdio --root . --packs core,fs
 
@@ -5886,7 +5592,6 @@ colo stdio --root . --packs core,fs
 
 # Or one-shot JSON CLI mode:
 colo --root . --prompt "Run tests" --json`,
-
       pack: `# Save in ~/.config/colosseum/packs/devops.ini
 # or <workspace>/.colosseum/packs/devops.ini
 [pack]
@@ -5908,33 +5613,26 @@ signature = &notify_ops <channel>
 description = Body: alert message to send to ops webhook.
 header = true
 body = true
-webhook = http://127.0.0.1:9000/ops/notify`,
+webhook = http://127.0.0.1:9000/ops/notify`
     };
     const snipLangMap = { curl: "bash", python: "py", js: "js", stdio: "json", pack: "ini" };
     const snipRaw = snippets[state.snippetTab] || snippets.curl;
     $("api-snippet-code").innerHTML = highlightCode(snipRaw, snipLangMap[state.snippetTab] || "bash");
     renderPlaygroundPacks();
   }
-
   function renderPlaygroundPacks() {
     const el = $("pg-packs");
     if (!el) return;
-    el.innerHTML = state.packs
-      .map(
-        (p) =>
-          `<label class="pg-pack-toggle"><input type="checkbox" value="${esc(p.name)}" ${p.enabled ? "checked" : ""}><span>${esc(p.name)}</span></label>`
-      )
-      .join("");
+    el.innerHTML = state.packs.map(
+      (p) => `<label class="pg-pack-toggle"><input type="checkbox" value="${esc(p.name)}" ${p.enabled ? "checked" : ""}><span>${esc(p.name)}</span></label>`
+    ).join("");
   }
-
-  // ---------- Status & SSE ----------
-
   function updateBusyUI(busy, statusText = "") {
     if (state.status) state.status.busy = busy;
     if (busy && !state.busySince) {
       state.busySince = Date.now();
       clearInterval(state.busyTimer);
-      state.busyTimer = setInterval(tickBusyTimer, 1000);
+      state.busyTimer = setInterval(tickBusyTimer, 1e3);
     } else if (!busy) {
       state.busySince = 0;
       clearInterval(state.busyTimer);
@@ -5946,7 +5644,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     if (statusText) $("status-strip-text").textContent = statusText;
     syncComposerSendState();
   }
-
   async function refreshStatus() {
     const st = await api("/api/status");
     state.status = st;
@@ -5959,9 +5656,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("workspace-pill").title = st.root || ".";
     $("topbar-effort").value = st.effort || "low";
     $("provider-dot").className = `dot ${st.connected ? "" : "warn"}`;
-    $("topbar-model-label").textContent = st.connected
-      ? `${st.provider_name || st.provider_kind} · ${st.model}`
-      : "Connect provider...";
+    $("topbar-model-label").textContent = st.connected ? `${st.provider_name || st.provider_kind} \xB7 ${st.model}` : "Connect provider...";
     if (st.theme) {
       state.activeThemeIdx = st.theme.index;
       applyTheme(st.theme);
@@ -5974,7 +5669,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     updateQueueUI(st.queue_len || 0, st.queued_text || "");
     refreshAiBuilderModelBadge();
   }
-
   function syncComposerSendState() {
     const ta = $("composer-input");
     const btn = $("btn-send");
@@ -5982,16 +5676,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     const busy = !!(state.status && state.status.busy);
     const blockedByQueue = busy && state.queueLen > 0;
     btn.disabled = !ta.value.trim() || blockedByQueue;
-    btn.title = blockedByQueue
-      ? "1 message already queued — click the queued bar above to edit or remove it"
-      : "";
-    ta.placeholder = blockedByQueue
-      ? "1 message queued — click it above to edit or remove before queuing another"
-      : busy
-      ? "Agent is running — send a message to steer mid-turn..."
-      : "Ask Colosseum anything... (Enter to send, Shift+Enter for newline)";
+    btn.title = blockedByQueue ? "1 message already queued \u2014 click the queued bar above to edit or remove it" : "";
+    ta.placeholder = blockedByQueue ? "1 message queued \u2014 click it above to edit or remove before queuing another" : busy ? "Agent is running \u2014 send a message to steer mid-turn..." : "Ask Colosseum anything\u2026";
   }
-
   function updateQueueUI(qlen, qtext = "") {
     state.queueLen = Math.max(0, Number(qlen) || 0);
     state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
@@ -6006,7 +5693,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
     syncComposerSendState();
   }
-
   async function popQueuedToInput() {
     if (!state.activeSession) return;
     try {
@@ -6017,7 +5703,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         const ta = $("composer-input");
         if (ta) {
           const cur = ta.value.trim();
-          ta.value = cur ? `${text}\n${cur}` : text;
+          ta.value = cur ? `${text}
+${cur}` : text;
           ta.style.height = "auto";
           ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
           ta.focus();
@@ -6030,23 +5717,24 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       toast(e.message, "err");
     }
   }
-
   async function loadSessions() {
     try {
       const sl = await api("/api/sessions");
       state.sessions = sl.sessions || [];
       renderSessionsList();
-    } catch (_) {}
+    } catch (_) {
+    }
   }
-
   async function loadSession(sid, opts = {}) {
+    const wasDraft = state.draftSession;
+    state.draftSession = false;
     const seq = ++state.loadSessionSeq;
     const sseBefore = state.sseStreamSeq;
     const switched = !state.activeSession || state.activeSession.id !== sid;
     const s = await api(`/api/sessions/${sid}`);
     if (seq !== state.loadSessionSeq) return;
     state.activeSession = s;
-    // Atomic swap on step_done (or session switch / idle): never clobber newer SSE chunks that arrived in flight.
+    if (wasDraft) renderSessionsList();
     if (switched || !s.busy) {
       state.streamSay = "";
       state.streamReasoning = "";
@@ -6075,36 +5763,30 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     renderInspector();
     if (switched || opts.forceScroll) scrollChatBottom(true);
     else scrollChatBottom();
-    // Refresh sidebar session list asynchronously so it never delays rendering committed chat turns.
     loadSessions();
   }
-
   async function refreshAll() {
     await refreshStatus();
     const [themesRes, sessRes] = await Promise.all([api("/api/themes"), api("/api/sessions")]);
     state.themes = themesRes.themes || [];
     state.themesMeta = {
       themes_dir: themesRes.themes_dir || "",
-      workspace_themes_dir: themesRes.workspace_themes_dir || "",
+      workspace_themes_dir: themesRes.workspace_themes_dir || ""
     };
     state.activeThemeIdx = themesRes.active || 0;
     $("badge-themes").textContent = String(state.themes.length);
     if (state.themes[state.activeThemeIdx]) applyTheme(state.themes[state.activeThemeIdx]);
     state.sessions = sessRes.sessions || [];
     await Promise.all([loadProfile(), loadPacks(), loadMcpServers(), loadProviders()]);
-    await loadSession(sessRes.active_id || (state.sessions[0] && state.sessions[0].id) || 1);
+    await loadSession(sessRes.active_id || state.sessions[0] && state.sessions[0].id || 1);
   }
-
-  // ---------- Auto-Update & Seamless Page Reload ----------
-
   function waitForServerRestartAndReload(prevBootId, prevVersion) {
     if (state.restartingForUpdate) return;
     state.restartingForUpdate = true;
     const fill = $("update-progress-fill");
     const txt = $("update-progress-text");
     if (fill) fill.style.width = "100%";
-    if (txt) txt.textContent = "Restarting Colosseum… Page will reload automatically.";
-
+    if (txt) txt.textContent = "Restarting Colosseum\u2026 Page will reload automatically.";
     let attempts = 0;
     const poll = async () => {
       attempts++;
@@ -6112,28 +5794,23 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         const res = await fetch("/api/status", { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
-          if (
-            (data.boot_id && prevBootId && data.boot_id !== prevBootId) ||
-            (data.version && prevVersion && data.version !== prevVersion)
-          ) {
-            if (txt) txt.textContent = `Updated to v${data.version} — reloading…`;
+          if (data.boot_id && prevBootId && data.boot_id !== prevBootId || data.version && prevVersion && data.version !== prevVersion) {
+            if (txt) txt.textContent = `Updated to v${data.version} \u2014 reloading\u2026`;
             setTimeout(() => window.location.reload(), 250);
             return;
           }
         }
       } catch (_) {
-        // Expected while old process exits and new binary binds the port.
       }
       if (attempts < 120) {
         setTimeout(poll, 500);
       } else {
         state.restartingForUpdate = false;
-        if (txt) txt.textContent = "Server is taking longer than expected — click reload manually.";
+        if (txt) txt.textContent = "Server is taking longer than expected \u2014 click reload manually.";
       }
     };
     setTimeout(poll, 800);
   }
-
   function renderUpdateUI(u, forceOpen = false) {
     if (!u) return;
     state.updateInfo = u;
@@ -6141,23 +5818,21 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     if (verBtn) {
       if (u.state === "available" && u.latest_version) {
         verBtn.classList.add("has-update");
-        verBtn.textContent = `↑ v${u.latest_version}`;
-        verBtn.title = `Update available: v${u.latest_version} — click to update`;
+        verBtn.textContent = `\u2191 v${u.latest_version}`;
+        verBtn.title = `Update available: v${u.latest_version} \u2014 click to update`;
       } else {
         verBtn.classList.remove("has-update");
-        verBtn.textContent = `v${u.current_version || (state.status && state.status.version) || ""}`;
+        verBtn.textContent = `v${u.current_version || state.status && state.status.version || ""}`;
         verBtn.title = "Check for updates";
       }
     }
-
     const modal = $("update-modal");
     if (!modal) return;
     const inProgress = ["downloading", "verifying", "installing", "restarting"].includes(u.state);
-    if (forceOpen || (u.state === "available" && !u.dismissed && !state.updateModalShown)) {
+    if (forceOpen || u.state === "available" && !u.dismissed && !state.updateModalShown) {
       state.updateModalShown = true;
       modal.hidden = false;
     }
-
     const titleEl = $("update-modal-title");
     const verBar = $("update-version-bar");
     const curEl = $("update-ver-cur");
@@ -6170,28 +5845,24 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     const btnApply = $("btn-update-apply");
     const btnLater = $("btn-update-later");
     const btnCheck = $("btn-update-check");
-
     if (curEl) curEl.textContent = `v${u.current_version || ""}`;
     if (newEl) newEl.textContent = u.latest_version ? `v${u.latest_version}` : "latest";
     if (linkEl) {
       linkEl.href = u.release_url || "https://github.com/pka-human/Colosseum/releases";
       linkEl.hidden = !u.release_url;
     }
-
     if (u.state === "available" || inProgress) {
-      titleEl.textContent = inProgress ? "Updating Colosseum…" : "New Version Available";
+      titleEl.textContent = inProgress ? "Updating Colosseum\u2026" : "New Version Available";
       verBar.hidden = false;
       progWrap.hidden = !inProgress;
       if (inProgress) {
         progFill.style.width = `${Math.max(5, Math.min(100, u.progress_pct || 0))}%`;
-        progText.textContent = u.message || "Updating…";
+        progText.textContent = u.message || "Updating\u2026";
       }
-      notesEl.innerHTML = u.release_notes
-        ? renderMarkdown(u.release_notes)
-        : `<p class="muted-text">Colosseum v${esc(u.latest_version || "")} is ready to download and install.</p>`;
+      notesEl.innerHTML = u.release_notes ? renderMarkdown(u.release_notes) : `<p class="muted-text">Colosseum v${esc(u.latest_version || "")} is ready to download and install.</p>`;
       btnApply.hidden = false;
       btnApply.disabled = inProgress || !u.can_auto_update;
-      btnApply.textContent = inProgress ? "Updating…" : "Update & Restart";
+      btnApply.textContent = inProgress ? "Updating\u2026" : "Update & Restart";
       btnLater.hidden = inProgress;
       btnLater.textContent = "Not now";
       btnCheck.hidden = true;
@@ -6199,11 +5870,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         waitForServerRestartAndReload(state.bootId, u.current_version);
       }
     } else if (u.state === "checking") {
-      titleEl.textContent = "Checking for Updates…";
+      titleEl.textContent = "Checking for Updates\u2026";
       verBar.hidden = true;
       progWrap.hidden = false;
       progFill.style.width = "35%";
-      progText.textContent = "Querying GitHub Releases…";
+      progText.textContent = "Querying GitHub Releases\u2026";
       notesEl.innerHTML = `<p class="muted-text">Checking for newer releases of Colosseum.</p>`;
       btnApply.hidden = true;
       btnLater.hidden = false;
@@ -6229,14 +5900,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       btnCheck.hidden = false;
     }
   }
-
   async function loadUpdateStatus(forceOpen = false) {
     try {
       const u = await api("/api/update");
       renderUpdateUI(u, forceOpen);
-    } catch (_) {}
+    } catch (_) {
+    }
   }
-
   function connectSSE() {
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
@@ -6245,12 +5915,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       state.lastSseAt = Date.now();
       $("conn-dot").classList.remove("offline");
       $("conn-dot").title = "Connected";
-      if (state.wasOffline || (state.status && state.status.busy)) {
+      if (state.wasOffline || state.status && state.status.busy) {
         state.wasOffline = false;
         try {
           await refreshStatus();
           if (state.activeSession) await loadSession(state.activeSession.id);
-        } catch (_) {}
+        } catch (_) {
+        }
       }
     });
     es.onerror = () => {
@@ -6285,7 +5956,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       try {
         const d = JSON.parse(e.data);
         updateQueueUI(d.queue_len || 0, d.queued_text || "");
-      } catch (_) {}
+      } catch (_) {
+      }
     });
     es.addEventListener("plan", (e) => {
       state.lastSseAt = Date.now();
@@ -6337,8 +6009,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         if (typeof d.queue_len === "number") {
           updateQueueUI(d.queue_len, d.queued_text || "");
         }
-      } catch (_) {}
-      // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
+      } catch (_) {
+      }
       if (state.activeSession) {
         await loadSession(state.activeSession.id, { fromStepDone: true });
       }
@@ -6355,7 +6027,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       try {
         const u = JSON.parse(e.data);
         renderUpdateUI(u, false);
-      } catch (_) {}
+      } catch (_) {
+      }
     });
     es.addEventListener("done", async (e) => {
       state.lastSseAt = Date.now();
@@ -6378,23 +6051,19 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
   }
-
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.status && state.status.busy) {
       reconcileBusyState(true);
     }
   });
-
-  // ---------- Event Wiring ----------
-
   function initEvents() {
     initChatInteractions();
-    document.querySelectorAll(".nav-item").forEach((b) => {
+    qsa(".nav-item").forEach((b) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
-
-    $("btn-sidebar-toggle").addEventListener("click", () =>
-      setSidebarOpen(!$("sidebar").classList.contains("open"))
+    $("btn-sidebar-toggle").addEventListener(
+      "click",
+      () => setSidebarOpen(!$("sidebar").classList.contains("open"))
     );
     $("btn-sidebar-collapse").addEventListener("click", () => {
       state.sidebarCollapsed = !state.sidebarCollapsed;
@@ -6402,8 +6071,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       applySidebarCollapsed();
     });
     applySidebarCollapsed();
-
-    // Update modal & version badge interactions
     $("brand-ver").addEventListener("click", async () => {
       if (state.updateInfo && state.updateInfo.state === "available") {
         renderUpdateUI(state.updateInfo, true);
@@ -6426,7 +6093,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         try {
           await api("/api/update/dismiss", { method: "POST" });
           state.updateInfo.dismissed = true;
-        } catch (_) {}
+        } catch (_) {
+        }
       }
     };
     $("update-modal-close").addEventListener("click", dismissUpdateModal);
@@ -6471,7 +6139,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("popover-model-input").addEventListener("keydown", async (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        const val = e.target.value.trim();
+        const val = tgt(e).value.trim();
         if (val) {
           await selectModelById(val);
           closeProviderPopover();
@@ -6480,41 +6148,57 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     document.addEventListener("click", (e) => {
       const pop = $("provider-popover");
-      if (pop && !pop.hidden && !pop.contains(e.target) && !$("topbar-model-pill").contains(e.target)) {
+      if (pop && !pop.hidden && !pop.contains(tgt(e)) && !$("topbar-model-pill").contains(tgt(e))) {
         closeProviderPopover();
       }
     });
-    $("composer-mode-chip").addEventListener("click", () => switchView("packs"));
-    $("composer-packs-chip").addEventListener("click", () => switchView("packs"));
+    qsa("#studio-tabs .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => setStudioTab(b.dataset.tab));
+    });
+    for (const id of ["chat-messages", "live-region"]) {
+      const root = $(id);
+      if (!root) continue;
+      root.addEventListener("click", async (ev) => {
+        const code = tgt(ev).closest("code");
+        if (!code || code.closest("pre")) return;
+        const ok = await copyText(code.textContent || "");
+        if (ok) toast("Copied to clipboard");
+      });
+    }
     $("btn-save-profile").addEventListener("click", () => saveProfileEditor());
-    $("composer-theme-chip").addEventListener("click", () => switchView("themes"));
-
     $("btn-cycle-theme").addEventListener("click", () => {
       if (!state.themes.length) return;
       selectTheme((state.activeThemeIdx + 1) % state.themes.length);
     });
-
     $("session-search").addEventListener("input", renderSessionsList);
-
     $("btn-new-session").addEventListener("click", () => {
-      confirmLeaveProviders(async () => {
-        try {
-          const s = await api("/api/sessions", { method: "POST" });
-          await loadSession(s.id);
+      confirmLeaveProviders(() => {
+        if (state.draftSession) {
+          setSidebarOpen(false);
           switchViewNow("chat");
-          toast(`Started session #${s.id}`);
-        } catch (e) {
-          toast(e.message, "err");
+          $("composer-input").focus();
+          return;
         }
+        const cur = state.activeSession;
+        const isEmpty = cur && !cur.busy && !(cur.events && cur.events.length);
+        if (isEmpty) {
+          setSidebarOpen(false);
+          switchViewNow("chat");
+          $("composer-input").focus();
+          return;
+        }
+        if (state.status && state.status.busy) {
+          toast("Stop the active turn before starting a new chat", "err");
+          return;
+        }
+        startDraftSession();
       });
     });
-
-    // Workspace directory switcher
     $("workspace-pill").addEventListener("click", openWorkspaceModal);
-    $("ws-modal-close").addEventListener("click", () => ($("workspace-modal").hidden = true));
-    $("ws-modal-cancel").addEventListener("click", () => ($("workspace-modal").hidden = true));
+    $("ws-modal-close").addEventListener("click", () => $("workspace-modal").hidden = true);
+    $("ws-modal-cancel").addEventListener("click", () => $("workspace-modal").hidden = true);
     $("workspace-modal").addEventListener("click", (e) => {
-      if (e.target === $("workspace-modal")) $("workspace-modal").hidden = true;
+      if (tgt(e) === $("workspace-modal")) $("workspace-modal").hidden = true;
     });
     $("ws-path-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -6529,25 +6213,23 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("ws-modal-select").addEventListener("click", () => {
       applyWorkspaceSwitch($("ws-path-input").value.trim() || state.wsBrowsePath);
     });
-
     $("topbar-effort").addEventListener("change", async (e) => {
       try {
-        await api("/api/config", { method: "PATCH", body: { effort: e.target.value } });
-        toast(`Reasoning effort set to ${e.target.value}`);
+        await api("/api/config", { method: "PATCH", body: { effort: tgt(e).value } });
+        toast(`Reasoning effort set to ${tgt(e).value}`);
       } catch (err) {
         toast(err.message, "err");
       }
     });
-
     $("btn-compact").addEventListener("click", async () => {
       if (!state.activeSession) return;
       const btn = $("btn-compact");
       if (btn.disabled) return;
       btn.disabled = true;
       const oldTxt = btn.textContent;
-      btn.textContent = "Compacting…";
+      btn.textContent = "Compacting\u2026";
       try {
-        toast("Compacting context…");
+        toast("Compacting context\u2026");
         const res = await api(`/api/sessions/${state.activeSession.id}/compact`, { method: "POST" });
         await refreshStatus();
         await loadSession(state.activeSession.id);
@@ -6559,30 +6241,25 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         btn.textContent = oldTxt;
       }
     });
-
-    $("btn-undo").addEventListener("click", () => undoSessionTurn(0));
-
     $("btn-export").addEventListener("click", () => {
       if (!state.activeSession) return;
       window.open(`/api/sessions/${state.activeSession.id}/export`, "_blank");
     });
-
-    // Inspector tabs
-    document.querySelectorAll(".insp-tab").forEach((t) => {
+    qsa(".insp-tab").forEach((t) => {
       t.addEventListener("click", () => {
-        document.querySelectorAll(".insp-tab").forEach((x) => x.classList.toggle("active", x === t));
-        document.querySelectorAll(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `insp-${t.dataset.tab}`));
+        qsa(".insp-tab").forEach((x) => x.classList.toggle("active", x === t));
+        qsa(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `insp-${t.dataset.tab}`));
         if (t.dataset.tab === "diff") refreshDiff();
       });
     });
     if ($("insp-agents")) {
       $("insp-agents").addEventListener("click", (ev) => {
-        const stopBtn = ev.target.closest("[data-sub-stop]");
+        const stopBtn = tgt(ev).closest("[data-sub-stop]");
         if (stopBtn) {
           stopSubagentByName(stopBtn.dataset.subStop);
           return;
         }
-        const tog = ev.target.closest("[data-sub-toggle]");
+        const tog = tgt(ev).closest("[data-sub-toggle]");
         if (tog) {
           const k = tog.dataset.subToggle;
           if (state.openKeys.has(k)) state.openKeys.delete(k);
@@ -6593,9 +6270,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     }
     $("btn-refresh-diff").addEventListener("click", refreshDiff);
-
-    // Starter prompts
-    document.querySelectorAll(".starter-card").forEach((c) => {
+    qsa(".starter-card").forEach((c) => {
       c.addEventListener("click", () => {
         const inp = $("composer-input");
         inp.value = c.dataset.prompt;
@@ -6603,8 +6278,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         $("composer-form").requestSubmit();
       });
     });
-
-    // Composer auto-resize & Enter submit
+    qsa("select").forEach(enhanceSelect);
+    initNavGroups();
+    initColosseumArt();
     const ta = $("composer-input");
     const syncSendState = () => syncComposerSendState();
     syncSendState();
@@ -6614,6 +6290,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       ta.style.height = "auto";
       ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
       syncSendState();
+      updateColosseumArt();
     });
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
@@ -6621,14 +6298,24 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         $("composer-form").requestSubmit();
       }
     });
-
     $("composer-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = ta.value.trim();
-      if (!text || !state.activeSession) return;
+      if (!text) return;
+      if (state.draftSession) {
+        try {
+          const s = await api("/api/sessions", { method: "POST" });
+          state.justAddedSessionId = s.id;
+          await loadSession(s.id);
+        } catch (err) {
+          toast(err.message, "err");
+          return;
+        }
+      }
+      if (!state.activeSession) return;
       const wasBusyBefore = !!(state.status && state.status.busy);
       if (wasBusyBefore && state.queueLen > 0) {
-        toast("1 message is already queued — click it above to edit or remove first", "err");
+        toast("1 message is already queued \u2014 click it above to edit or remove first", "err");
         return;
       }
       ta.value = "";
@@ -6646,7 +6333,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
           method: "POST",
-          body: { text },
+          body: { text }
         });
         if (res.queued) {
           updateQueueUI(res.queue_len || 1, res.queued_text || text);
@@ -6663,14 +6350,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         toast(err.message, "err");
       }
     });
-
     $("btn-stop").addEventListener("click", async () => {
       if (!state.activeSession) return;
       await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });
       toast("Cancellation requested");
     });
-
-    // Packs & Personas Studio controls
     $("btn-packs-prompt").addEventListener("click", togglePromptPreview);
     $("btn-close-prompt").addEventListener("click", () => {
       $("prompt-preview-card").hidden = true;
@@ -6686,8 +6370,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       if (!$("prompt-preview-card").hidden) await loadPromptPreview();
       toast("Reloaded packs, personas & skills from disk");
     });
-
-    // Direct upload + drag-and-drop for Personas & Packs separately
     const wireInlineDropzone = (zoneId, inputId, btnId, kind) => {
       const zone = $(zoneId);
       const inp = $(inputId);
@@ -6708,15 +6390,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
       if (inp) {
         inp.addEventListener("change", (e) => {
-          uploadAddonFiles(e.target.files, kind);
-          e.target.value = "";
+          uploadAddonFiles(tgt(e).files, kind);
+          tgt(e).value = "";
         });
       }
     };
     wireInlineDropzone("persona-drop-zone", "persona-file-input", "btn-upload-persona", "persona");
     wireInlineDropzone("pack-page-drop-zone", "pack-page-file-input", "btn-upload-pack", "pack");
-
-    // Global Skills dropzone, file upload & Markdown modal
     const skZone = $("skill-drop-zone");
     const skInp = $("skill-file-input");
     const skUpBtn = $("btn-upload-skill");
@@ -6736,13 +6416,14 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
     if (skInp) {
       skInp.addEventListener("change", (e) => {
-        uploadSkillFiles(e.target.files);
-        e.target.value = "";
+        uploadSkillFiles(tgt(e).files);
+        tgt(e).value = "";
       });
     }
     if ($("btn-skill-ai-new")) {
-      $("btn-skill-ai-new").addEventListener("click", () =>
-        openSkillEditorModal({ openAI: true, fullscreen: true })
+      $("btn-skill-ai-new").addEventListener(
+        "click",
+        () => openSkillEditorModal({ openAI: true, fullscreen: true })
       );
     }
     if ($("btn-skill-new")) {
@@ -6788,7 +6469,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         renderSkillAiLog();
       });
     }
-    document.querySelectorAll("[data-sk-ai-idea]").forEach((btn) => {
+    qsa("[data-sk-ai-idea]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idea = btn.dataset.skAiIdea || "";
         if ($("sk-ai-prompt")) {
@@ -6798,8 +6479,9 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     });
     if ($("btn-sk-fullscreen")) {
-      $("btn-sk-fullscreen").addEventListener("click", () =>
-        setSkillEditorFullscreen(!state.skillEditorFullscreen)
+      $("btn-sk-fullscreen").addEventListener(
+        "click",
+        () => setSkillEditorFullscreen(!state.skillEditorFullscreen)
       );
     }
     if ($("btn-sk-copy")) {
@@ -6847,7 +6529,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           const v = skTa.value;
           if (e.shiftKey) {
             const lineStart = v.lastIndexOf("\n", s - 1) + 1;
-            const rm = v.slice(lineStart, lineStart + 2) === "  " ? 2 : v[lineStart] === "\t" ? 1 : 0;
+            const rm = v.slice(lineStart, lineStart + 2) === "  " ? 2 : v[lineStart] === "	" ? 1 : 0;
             if (rm > 0) {
               skTa.value = v.slice(0, lineStart) + v.slice(lineStart + rm);
               skTa.selectionStart = Math.max(lineStart, s - rm);
@@ -6885,7 +6567,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     }
     if ($("skill-editor-modal")) {
       $("skill-editor-modal").addEventListener("click", (e) => {
-        if (e.target === $("skill-editor-modal")) closeSkillModal();
+        if (tgt(e) === $("skill-editor-modal")) closeSkillModal();
       });
     }
     if ($("skill-editor-form")) {
@@ -6901,7 +6583,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         try {
           const res = await api("/api/skills/install", {
             method: "POST",
-            body: { filename, content, scope },
+            body: { filename, content, scope }
           });
           closeSkillModal();
           await loadSkills();
@@ -6911,30 +6593,31 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         }
       });
     }
-
     $("btn-pack-install").addEventListener("click", () => openPackInstallModal({ kind: "pack" }));
     if ($("btn-pack-editor-new")) {
       $("btn-pack-editor-new").addEventListener("click", () => openPackInstallModal({ kind: "pack" }));
     }
     if ($("btn-pack-ai-open")) {
-      $("btn-pack-ai-open").addEventListener("click", () =>
-        openPackInstallModal({ kind: "pack", openAI: true, fullscreen: true })
+      $("btn-pack-ai-open").addEventListener(
+        "click",
+        () => openPackInstallModal({ kind: "pack", openAI: true, fullscreen: true })
       );
     }
     if ($("btn-pack-ai-custom")) {
-      $("btn-pack-ai-custom").addEventListener("click", () =>
-        openPackInstallModal({ kind: "pack", openAI: true })
+      $("btn-pack-ai-custom").addEventListener(
+        "click",
+        () => openPackInstallModal({ kind: "pack", openAI: true })
       );
     }
     if ($("btn-persona-new")) {
       $("btn-persona-new").addEventListener("click", () => openPackInstallModal({ kind: "persona" }));
     }
     if ($("btn-persona-ai")) {
-      $("btn-persona-ai").addEventListener("click", () =>
-        openPackInstallModal({ kind: "persona", openAI: true, fullscreen: true })
+      $("btn-persona-ai").addEventListener(
+        "click",
+        () => openPackInstallModal({ kind: "persona", openAI: true, fullscreen: true })
       );
     }
-
     const closePackEditor = () => {
       stopAiBuilderRun();
       setEditorFullscreen(false);
@@ -6943,7 +6626,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("pack-install-close").addEventListener("click", closePackEditor);
     $("pack-install-cancel").addEventListener("click", closePackEditor);
     $("pack-install-modal").addEventListener("click", (e) => {
-      if (e.target === $("pack-install-modal")) closePackEditor();
+      if (tgt(e) === $("pack-install-modal")) closePackEditor();
     });
     if ($("btn-pi-fullscreen")) {
       $("btn-pi-fullscreen").addEventListener("click", () => setEditorFullscreen(!state.editorFullscreen));
@@ -6961,13 +6644,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       });
     }
     if ($("btn-pi-clear")) {
-      $("btn-pi-clear").addEventListener("click", () => {
-        const ta = $("pi-content");
-        if (ta.value.trim() && !confirm("Clear editor contents?")) return;
-        ta.value = "";
+      $("btn-pi-clear").addEventListener("click", async () => {
+        const ta2 = $("pi-content");
+        if (ta2.value.trim() && !await uiConfirm("Clear editor contents?", { okLabel: "Clear" })) return;
+        ta2.value = "";
         setEditorValStatus("", "");
         syncPackEditorView();
-        ta.focus();
+        ta2.focus();
       });
     }
     if ($("btn-pi-ai-send")) {
@@ -7001,7 +6684,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         renderAiBuilderLog();
       });
     }
-    document.querySelectorAll("[data-ai-idea]").forEach((btn) => {
+    qsa("[data-ai-idea]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idea = btn.dataset.aiIdea || "";
         if (/persona/i.test(idea)) setEditorKind("persona");
@@ -7011,14 +6694,13 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         }
       });
     });
-
     $("pi-filename").addEventListener("input", syncPackEditorView);
-    document.querySelectorAll("#pi-kind-toggle .seg-btn").forEach((btn) => {
+    qsa("#pi-kind-toggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         setEditorKind(btn.dataset.kind);
       });
     });
-    document.querySelectorAll("#pi-fmt-toggle .seg-btn").forEach((btn) => {
+    qsa("#pi-fmt-toggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const fmt = btn.dataset.fmt;
         const fnEl = $("pi-filename");
@@ -7028,9 +6710,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         syncPackEditorView();
       });
     });
-    document.querySelectorAll("[data-pi-tpl]").forEach((btn) => {
+    qsa("[data-pi-tpl]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        // Safety guard: templates only insert when editor is empty!
         if (($("pi-content").value || "").trim().length > 0) return;
         const tpl = ADDON_TEMPLATES[btn.dataset.piTpl];
         if (!tpl) return;
@@ -7130,8 +6811,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     };
     $("btn-pack-browse-file").addEventListener("click", () => $("pack-file-input").click());
     $("pack-file-input").addEventListener("change", (e) => {
-      handlePackFile(e.target.files && e.target.files[0]);
-      e.target.value = "";
+      handlePackFile(tgt(e).files && tgt(e).files[0]);
+      tgt(e).value = "";
     });
     const dz = $("pack-drop-zone");
     dz.addEventListener("dragover", (e) => {
@@ -7154,7 +6835,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       try {
         const res = await api(endpoint, {
           method: "POST",
-          body: source ? { source, scope } : { filename, content, scope },
+          body: source ? { source, scope } : { filename, content, scope }
         });
         closePackEditor();
         await Promise.all([loadProfile(), loadPacks()]);
@@ -7162,17 +6843,40 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         const label = res.is_persona ? "persona" : "pack";
         toast(`Saved ${label} '${res.name || filename}'`);
       } catch (err) {
-        setEditorValStatus("err", `✗ ${err.message}`);
+        setEditorValStatus("err", `\u2717 ${err.message}`);
         toast(err.message, "err");
       }
     });
-
     $("btn-pack-create").addEventListener("click", () => openPackModal(null));
-    $("pack-modal-close").addEventListener("click", () => ($("pack-modal").hidden = true));
-    $("pack-modal-cancel").addEventListener("click", () => ($("pack-modal").hidden = true));
+    $("pack-modal-close").addEventListener("click", () => $("pack-modal").hidden = true);
+    $("pack-modal-cancel").addEventListener("click", () => $("pack-modal").hidden = true);
     $("pack-modal").addEventListener("click", (e) => {
-      if (e.target === $("pack-modal")) $("pack-modal").hidden = true;
+      if (tgt(e) === $("pack-modal")) $("pack-modal").hidden = true;
     });
+    $("ui-dialog-ok").addEventListener("click", () => {
+      const inp = $("ui-dialog-input");
+      uiDialogFinish(inp.hidden ? true : inp.value);
+    });
+    $("ui-dialog-cancel").addEventListener("click", () => uiDialogFinish($("ui-dialog-input").hidden ? false : null));
+    $("ui-dialog").addEventListener("click", (e) => {
+      if (tgt(e) === $("ui-dialog")) uiDialogFinish($("ui-dialog-input").hidden ? false : null);
+    });
+    $("ui-dialog-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("ui-dialog-ok").click();
+      }
+    });
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape" && !$("ui-dialog").hidden) {
+          e.stopPropagation();
+          uiDialogFinish($("ui-dialog-input").hidden ? false : null);
+        }
+      },
+      true
+    );
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeProviderPopover();
@@ -7194,7 +6898,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           "unsaved-modal",
           "mcp-modal",
           "mcp-import-modal",
-          "theme-modal",
+          "theme-modal"
         ]) {
           const el = $(mid);
           if (el && !el.hidden) {
@@ -7207,21 +6911,19 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
     $("btn-add-cmd-row").addEventListener("click", () => addCmdEditorRow());
-
     $("pack-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const commands = Array.from(document.querySelectorAll(".cmd-editor-row")).map((row) => ({
-        name: row.querySelector(".cmd-name").value.trim(),
-        signature: row.querySelector(".cmd-sig").value.trim(),
-        description: row.querySelector(".cmd-desc").value.trim(),
-        handler: row.querySelector(".cmd-handler").value,
-        target: row.querySelector(".cmd-target").value.trim(),
-        timeout: Number(row.querySelector(".cmd-timeout").value) || 30,
-        takes_header: row.querySelector(".cmd-hdr").checked,
-        takes_body: row.querySelector(".cmd-body").checked,
-        enabled: true,
+      const commands = Array.from(qsa(".cmd-editor-row")).map((row) => ({
+        name: qsel(row, ".cmd-name").value.trim(),
+        signature: qsel(row, ".cmd-sig").value.trim(),
+        description: qsel(row, ".cmd-desc").value.trim(),
+        handler: qsel(row, ".cmd-handler").value,
+        target: qsel(row, ".cmd-target").value.trim(),
+        timeout: Number(qsel(row, ".cmd-timeout").value) || 30,
+        takes_header: qsel(row, ".cmd-hdr").checked,
+        takes_body: qsel(row, ".cmd-body").checked,
+        enabled: true
       })).filter((c) => c.name);
-
       try {
         await api("/api/packs", {
           method: "POST",
@@ -7231,8 +6933,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
             description: $("pk-desc").value.trim(),
             instructions: $("pk-instr").value.trim(),
             enabled: $("pk-enabled").checked,
-            commands,
-          },
+            commands
+          }
         });
         $("pack-modal").hidden = true;
         await Promise.all([loadProfile(), loadPacks()]);
@@ -7242,8 +6944,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         toast(err.message, "err");
       }
     });
-
-    // MCP Servers controls
     $("btn-mcp-reload").addEventListener("click", async () => {
       await api("/api/mcp/reload", { method: "POST" });
       state.mcpToolsCache.clear();
@@ -7252,32 +6952,25 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     });
     $("btn-mcp-add").addEventListener("click", () => openMcpModal(null));
     $("mcp-transport").addEventListener("change", syncMcpTransportFields);
-    $("mcp-modal-close").addEventListener("click", () => ($("mcp-modal").hidden = true));
-    $("mcp-modal-cancel").addEventListener("click", () => ($("mcp-modal").hidden = true));
+    $("mcp-modal-close").addEventListener("click", () => $("mcp-modal").hidden = true);
+    $("mcp-modal-cancel").addEventListener("click", () => $("mcp-modal").hidden = true);
     $("mcp-modal").addEventListener("click", (e) => {
-      if (e.target === $("mcp-modal")) $("mcp-modal").hidden = true;
+      if (tgt(e) === $("mcp-modal")) $("mcp-modal").hidden = true;
     });
     $("mcp-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const transport = $("mcp-transport").value;
-      const args = $("mcp-args")
-        .value.split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const args = $("mcp-args").value.split("\n").map((s) => s.trim()).filter(Boolean);
       const env = {};
-      $("mcp-env")
-        .value.split("\n")
-        .forEach((ln) => {
-          const eq = ln.indexOf("=");
-          if (eq > 0) env[ln.slice(0, eq).trim()] = ln.slice(eq + 1).trim();
-        });
+      $("mcp-env").value.split("\n").forEach((ln) => {
+        const eq = ln.indexOf("=");
+        if (eq > 0) env[ln.slice(0, eq).trim()] = ln.slice(eq + 1).trim();
+      });
       const headers = {};
-      $("mcp-headers")
-        .value.split("\n")
-        .forEach((ln) => {
-          const co = ln.indexOf(":");
-          if (co > 0) headers[ln.slice(0, co).trim()] = ln.slice(co + 1).trim();
-        });
+      $("mcp-headers").value.split("\n").forEach((ln) => {
+        const co = ln.indexOf(":");
+        if (co > 0) headers[ln.slice(0, co).trim()] = ln.slice(co + 1).trim();
+      });
       try {
         await api("/api/mcp", {
           method: "POST",
@@ -7291,8 +6984,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
             env,
             url: $("mcp-url").value.trim(),
             headers,
-            enabled: $("mcp-enabled").checked,
-          },
+            enabled: $("mcp-enabled").checked
+          }
         });
         $("mcp-modal").hidden = true;
         await loadMcpServers();
@@ -7305,17 +6998,17 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       $("mcp-import-json").value = "";
       $("mcp-import-modal").hidden = false;
     });
-    $("mcp-import-close").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
-    $("mcp-import-cancel").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
+    $("mcp-import-close").addEventListener("click", () => $("mcp-import-modal").hidden = true);
+    $("mcp-import-cancel").addEventListener("click", () => $("mcp-import-modal").hidden = true);
     $("mcp-import-modal").addEventListener("click", (e) => {
-      if (e.target === $("mcp-import-modal")) $("mcp-import-modal").hidden = true;
+      if (tgt(e) === $("mcp-import-modal")) $("mcp-import-modal").hidden = true;
     });
     $("mcp-import-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const res = await api("/api/mcp/import", {
           method: "POST",
-          body: { json: $("mcp-import-json").value, scope: $("mcp-import-scope").value },
+          body: { json: $("mcp-import-json").value, scope: $("mcp-import-scope").value }
         });
         $("mcp-import-modal").hidden = true;
         await loadMcpServers();
@@ -7324,10 +7017,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         toast(err.message, "err");
       }
     });
-
-    // Themes search, filter & custom theme editor/importer
     $("theme-search").addEventListener("input", (e) => {
-      state.themeQuery = e.target.value;
+      state.themeQuery = tgt(e).value;
       renderThemesGallery();
     });
     $("theme-filter").querySelectorAll(".seg-btn").forEach((b) => {
@@ -7340,32 +7031,32 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("btn-theme-create").addEventListener("click", () => openThemeModal(null, false));
     $("btn-theme-import").addEventListener("click", () => $("theme-import-file").click());
     $("theme-import-file").addEventListener("change", (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = "";
+      const f = tgt(e).files && tgt(e).files[0];
+      tgt(e).value = "";
       if (!f) return;
       const reader = new FileReader();
       reader.onload = async () => {
         try {
           const res = await api("/api/themes", {
             method: "POST",
-            body: { raw_json: String(reader.result || ""), select: true },
+            body: { raw_json: String(reader.result || ""), select: true }
           });
           state.themes = res.themes || [];
           state.activeThemeIdx = res.active || 0;
           $("badge-themes").textContent = String(state.themes.length);
           if (res.theme) applyTheme(res.theme);
           renderThemesGallery();
-          toast(`Imported theme '${(res.theme && res.theme.name) || f.name}'`);
+          toast(`Imported theme '${res.theme && res.theme.name || f.name}'`);
         } catch (err) {
           toast(err.message, "err");
         }
       };
       reader.readAsText(f);
     });
-    $("theme-modal-close").addEventListener("click", () => ($("theme-modal").hidden = true));
-    $("theme-modal-cancel").addEventListener("click", () => ($("theme-modal").hidden = true));
+    $("theme-modal-close").addEventListener("click", () => $("theme-modal").hidden = true);
+    $("theme-modal-cancel").addEventListener("click", () => $("theme-modal").hidden = true);
     $("theme-modal").addEventListener("click", (e) => {
-      if (e.target === $("theme-modal")) $("theme-modal").hidden = true;
+      if (tgt(e) === $("theme-modal")) $("theme-modal").hidden = true;
     });
     $("th-base").addEventListener("change", () => {
       const base = state.themes.find((x) => x.id === $("th-base").value);
@@ -7377,20 +7068,20 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("theme-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const colors = {};
-      document.querySelectorAll("#th-color-grid .color-field").forEach((f) => {
-        colors[f.dataset.key] = f.querySelector(".color-field-hex").value.trim();
+      qsa("#th-color-grid .color-field").forEach((f) => {
+        colors[f.dataset.key] = qsel(f, ".color-field-hex").value.trim();
       });
       try {
         const res = await api("/api/themes", {
           method: "POST",
           body: {
-            id: state.editingThemeId || undefined,
+            id: state.editingThemeId || void 0,
             name: $("th-name").value.trim(),
             is_light: $("th-light").checked,
             scope: $("th-scope").value,
             colors,
-            select: true,
-          },
+            select: true
+          }
         });
         $("theme-modal").hidden = true;
         state.themes = res.themes || [];
@@ -7398,19 +7089,17 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         $("badge-themes").textContent = String(state.themes.length);
         if (res.theme) applyTheme(res.theme);
         renderThemesGallery();
-        toast(`Saved & applied custom theme '${(res.theme && res.theme.name) || ""}'`);
+        toast(`Saved & applied custom theme '${res.theme && res.theme.name || ""}'`);
       } catch (err) {
         toast(err.message, "err");
       }
     });
-
-    // Providers presets, auto model fetch, combobox & unsaved changes guard
     const presets = {
       openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-5.2" },
       anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5.5" },
       google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-pro" },
       local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen3-coder" },
-      gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" },
+      gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" }
     };
     $("prov-kind").addEventListener("change", () => {
       syncProviderKindPlaceholder();
@@ -7471,18 +7160,17 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     document.addEventListener("click", (e) => {
       const combo = $("prov-model-combo");
       const menu = $("prov-model-menu");
-      if (combo && menu && !menu.hidden && !combo.contains(e.target)) {
+      if (combo && menu && !menu.hidden && !combo.contains(tgt(e))) {
         menu.hidden = true;
       }
     });
-
     $("btn-prov-add").addEventListener("click", () => openProviderModal(null));
     $("prov-modal-close").addEventListener("click", closeProviderModal);
     $("btn-prov-cancel-edit").addEventListener("click", closeProviderModal);
     $("provider-modal").addEventListener("click", (e) => {
-      if (e.target === $("provider-modal")) closeProviderModal();
+      if (tgt(e) === $("provider-modal")) closeProviderModal();
     });
-    document.querySelectorAll("[data-preset]").forEach((b) => {
+    qsa("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         const pr = presets[b.dataset.preset];
         $("prov-id").value = "";
@@ -7497,7 +7185,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         scheduleProvModelFetch();
       });
     });
-
     async function saveProviderForm() {
       const kind = $("prov-kind").value;
       const url = $("prov-url").value.trim();
@@ -7509,21 +7196,20 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       await api("/api/providers", {
         method: "POST",
         body: {
-          id: $("prov-id").value.trim() || undefined,
+          id: $("prov-id").value.trim() || void 0,
           name: $("prov-name").value.trim(),
           kind,
           base_url: url,
           api_key: $("prov-key").value.trim(),
           user_agent: $("prov-user-agent") ? $("prov-user-agent").value.trim() : "",
-          model: $("prov-model").value.trim(),
-        },
+          model: $("prov-model").value.trim()
+        }
       });
       closeProviderModal();
       await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
       toast("Provider saved and selected");
       return true;
     }
-
     async function saveRoutingForm() {
       const cwRaw = $("cfg-context-window") ? $("cfg-context-window").value.trim() : "";
       const cwVal = cwRaw && cwRaw.toLowerCase() !== "auto" ? parseInt(cwRaw, 10) || 0 : 0;
@@ -7540,8 +7226,8 @@ webhook = http://127.0.0.1:9000/ops/notify`,
           user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
           show_thoughts: $("cfg-show-thoughts").checked,
           thoughts_protocol: $("cfg-thoughts-proto").checked,
-          auto_title: $("cfg-auto-title").checked,
-        },
+          auto_title: $("cfg-auto-title").checked
+        }
       });
       await Promise.all([refreshStatus(), loadProviders()]);
       state.routingSnapshot = captureRoutingFormState();
@@ -7549,7 +7235,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       toast("Model routing & settings saved");
       return true;
     }
-
     $("provider-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
@@ -7558,9 +7243,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         toast(err.message, "err");
       }
     });
-
     $("btn-fetch-models").addEventListener("click", () => fetchModelsForActive(false));
-
     ["slot-main", "slot-explore", "slot-work", "slot-review", "slot-title", "cfg-context-window", "cfg-user-agent"].forEach((id) => {
       if ($(id)) $(id).addEventListener("input", syncProvidersUnsavedUI);
     });
@@ -7570,7 +7253,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     ["cfg-effort", "cfg-show-thoughts", "cfg-thoughts-proto", "cfg-auto-title"].forEach((id) => {
       $(id).addEventListener("change", syncProvidersUnsavedUI);
     });
-
     $("routing-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
@@ -7579,8 +7261,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         toast(err.message, "err");
       }
     });
-
-    // Unsaved changes confirmation modal buttons
     const closeUnsavedModal = () => {
       $("unsaved-modal").hidden = true;
       state.pendingLeaveAction = null;
@@ -7588,7 +7268,7 @@ webhook = http://127.0.0.1:9000/ops/notify`,
     $("unsaved-close").addEventListener("click", closeUnsavedModal);
     $("btn-unsaved-stay").addEventListener("click", closeUnsavedModal);
     $("unsaved-modal").addEventListener("click", (e) => {
-      if (e.target === $("unsaved-modal")) closeUnsavedModal();
+      if (tgt(e) === $("unsaved-modal")) closeUnsavedModal();
     });
     $("btn-unsaved-discard").addEventListener("click", () => {
       const next = state.pendingLeaveAction;
@@ -7634,8 +7314,6 @@ webhook = http://127.0.0.1:9000/ops/notify`,
         e.returnValue = "";
       }
     });
-
-    // Backend hub snippets & playground
     $("snippet-tabs").querySelectorAll(".seg-btn").forEach((b) => {
       b.addEventListener("click", () => {
         state.snippetTab = b.dataset.snip;
@@ -7647,12 +7325,11 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       const ok = await copyText($("api-snippet-code").textContent);
       toast(ok ? "Snippet copied" : "Failed to copy", ok ? "ok" : "err");
     });
-
     $("playground-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const prompt = $("pg-prompt").value.trim();
       if (!prompt) return;
-      const packs = Array.from($("pg-packs").querySelectorAll("input:checked")).map((i) => i.value);
+      const packs = qsa("input:checked", $("pg-packs")).map((i) => i.value);
       const btn = $("pg-run-btn");
       const out = $("pg-output");
       btn.disabled = true;
@@ -7670,16 +7347,12 @@ webhook = http://127.0.0.1:9000/ops/notify`,
       }
     });
   }
-
-  // Boot
   initEvents();
-  refreshAll()
-    .then(() => {
-      connectSSE();
-      loadUpdateStatus(false);
-    })
-    .catch((e) => {
-      $("conn-dot").classList.add("offline");
-      toast(`Failed to load workspace: ${e.message}`, "err");
-    });
+  refreshAll().then(() => {
+    connectSSE();
+    loadUpdateStatus(false);
+  }).catch((e) => {
+    $("conn-dot").classList.add("offline");
+    toast(`Failed to load workspace: ${e.message}`, "err");
+  });
 })();

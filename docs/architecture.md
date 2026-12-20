@@ -27,7 +27,8 @@ src/
 web/
   index.html       Embedded single-page Web UI (Chat, Packs Studio, 30-Theme Gallery, Providers, Backend API)
   styles.css       Flat, neutral, theme-driven stylesheet
-  app.js           Zero-dependency SSE + REST client
+  src/*.ts         TypeScript source parts of the zero-dependency SSE + REST client (concatenated in order)
+  app.js           Generated from src/*.ts (esbuild) and committed; embedded into the binary
   mark.svg         Colosseum SVG emblem (embedded into binary via cmake/EmbedWebAssets.cmake)
 
 tui/
