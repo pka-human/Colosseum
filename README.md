@@ -108,7 +108,7 @@ Measured on 5 multi-file C engineering tasks (`deepseek-v4.1-flash`, identical p
 
 Grab the latest release from [GitHub Releases](https://github.com/pka-human/Colosseum/releases):
 
-- **macOS (arm64 / x64) & Linux (x64 / arm64):** Run the one-line installer at the top of this README (installs to `~/.local/lib/colosseum` and links `~/.local/bin/colo`), or extract the `.tar.gz` archive manually and run `./colo` or `./colo web`.
+- **macOS (arm64) & Linux (x64 / arm64):** Run the one-line installer at the top of this README (installs to `~/.local/lib/colosseum` and links `~/.local/bin/colo`), or extract the `.tar.gz` archive manually and run `./colo` or `./colo web`.
 - **Windows (x64):** Run [**`colosseum-windows-x64-setup.exe`**](https://github.com/pka-human/Colosseum/releases/latest/download/colosseum-windows-x64-setup.exe) (lightweight online Vesper-themed per-user installer that fetches & verifies the latest release, with Install, Update & Uninstall + optional "Also remove settings"), or extract the portable ZIP (`colo-web.cmd`, `colo.cmd`, or `.\install.ps1`).
 
 ### Run Modes

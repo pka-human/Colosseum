@@ -141,6 +141,10 @@ case "$ARCH_RAW" in
 esac
 
 TARGET="${OS}-${ARCH}"
+if [ "$TARGET" = "macos-x64" ]; then
+  say "Note: Intel macOS builds are no longer published for new releases."
+  say "Use --version v1.6.10 (or older), or build from source."
+fi
 
 if [ -z "$VERSION" ]; then
   say "Resolving latest Colosseum release..."
