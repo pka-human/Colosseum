@@ -2,6 +2,12 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.7.2] - 2026-12-20
+
+### Fixed
+- **Multi-question `&ask` restored:** `&ask` is intentionally repeatable in one message (the question dock shows "Question 1 of 2", up to 4). Duplicate-block rejection now applies only to `&thoughts`, `&status`, `&plan`, `&todo`, `&final`, `&report`, and `&handover`; `&say` and `&ask` may repeat. This supersedes the `&ask` restriction from 1.7.0.
+- **Duplicate-block diagnostic lifetime:** the duplicate error text is kept alive for the whole block so the `§err parse` detail can never read freed memory.
+
 ## [1.7.1] - 2026-12-20
 
 ### Fixed

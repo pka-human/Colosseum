@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Colosseum"
             VALUE "FileDescription", "Colosseum Harness"
-            VALUE "FileVersion", "1.7.1"
+            VALUE "FileVersion", "1.7.2"
             VALUE "InternalName", "colo"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "colo.exe"
             VALUE "ProductName", "Colosseum"
-            VALUE "ProductVersion", "1.7.1"
+            VALUE "ProductVersion", "1.7.2"
         END
     END
     BLOCK "VarFileInfo"

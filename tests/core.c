@@ -77,7 +77,6 @@ static void grammar(void) {
                              "&todo\n[~] a\n[~] b",
                              "&status one\ntwo",
                              "&status one\n&status two",
-                             "&ask First?\nA | a\nB | b\n&ask Second?\nC | c\nD | d",
                              "&plan one\n&plan two",
                              "&end",
                              "&read x n=12",

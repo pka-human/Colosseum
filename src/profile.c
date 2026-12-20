@@ -169,8 +169,8 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
-     "selecting multiple options. User may pick option(s) or reply with free text. At most one "
-     "&ask per message; it must be the last command before &end.",
+     "selecting multiple options. User may pick option(s) or reply with free text. Questions "
+     "must come last, right before &end (up to 4 per message, shown one at a time).",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true},
     {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
      "Body: self-contained English brief. Spawns async subagent and returns immediately (collect "

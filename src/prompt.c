@@ -229,8 +229,8 @@ char *prompt_build(const ProtocolProfile *p) {
         "earlier commands in the batch already succeeded (see `§out`) — do not re-check them; "
         "resend only the named dropped command in a smaller batch.\n");
     {
-        static const char *const singleton_cmds[] = {
-            "thoughts", "status", "plan", "todo", "say", "final", "ask", "report", "handover"};
+        static const char *const singleton_cmds[] = {"thoughts", "status", "plan",   "todo",
+                                                     "final",    "report", "handover"};
         GString *sing = g_string_new(NULL);
         for (size_t i = 0; i < G_N_ELEMENTS(singleton_cmds); i++) {
             if (profile_has_command(p, singleton_cmds[i])) {

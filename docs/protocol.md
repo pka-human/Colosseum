@@ -19,7 +19,7 @@ verify_token
 The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
-- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&say`, `&final`, `&ask`, `&report`, and `&handover`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`.
+- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&final`, `&report`, and `&handover`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
 - **No silent thinking bloat:** Provider `reasoning_content` streams natively into the UI (hidden by default; toggleable via `/thinking`), while protocol `&thoughts` is off by default (`--with-thoughts` enables it).
 
 ---
@@ -34,7 +34,7 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&plan` | Concise working plan (English), sent at kickoff of non-trivial work and when scope changes. |
 | `&todo` | Checklist rendered in the sidebar (`[ ]`, `[~]`, `[x]` — updated as each milestone completes). |
 | `&say` | User-facing message (Markdown). |
-| `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. At most one per message, and it must be the last block before `&end`. |
+| `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. Questions are the last blocks before `&end`; up to 4 per message are shown one at a time. |
 | `&thoughts` | Optional protocol-level reasoning block (disabled by default). |
 | `&end` | Mandatory closing delimiter for every turn. |
 
