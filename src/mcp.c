@@ -22,7 +22,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.7.2"
+#define COLOSSEUM_VERSION "1.7.3"
 #endif
 
 #define MCP_PROTO_VERSION "2025-03-26"

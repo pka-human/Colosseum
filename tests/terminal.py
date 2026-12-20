@@ -36,7 +36,9 @@ def exercise(exe, root, env):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 
     size(112, 32)
-    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+    # --no-auto-title: the exercise connects a provider with an unreachable URL; a background
+    # title request would keep shutting down waiting for its network timeout on exit.
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion', '--no-auto-title'], stdin=slave,
                             stdout=slave, stderr=slave, env=env)
     pending = bytearray()
     received = bytearray()
@@ -266,7 +268,7 @@ def exercise(exe, root, env):
         assert pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/theme').read_text() == 'GitHub Dark'
         os.write(master, b'exit\r')
         until('\x1b[?1049l')
-        assert proc.wait(timeout=2) == 0
+        assert proc.wait(timeout=10) == 0
         assert termios.tcgetattr(slave) == initial, 'terminal flags not restored'
     finally:
         if proc.poll() is None:

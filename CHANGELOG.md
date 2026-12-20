@@ -2,6 +2,11 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.7.3] - 2026-12-20
+
+### Fixed
+- **macOS terminal-test shutdown timeout:** the exercise TUI connects a provider with an unreachable URL, so a background auto-title request could keep the process busy during exit and trip `proc.wait(timeout=2)` after the app had already left the alternate screen. The test now runs that TUI with `--no-auto-title` and allows up to 10 seconds for a clean exit.
+
 ## [1.7.2] - 2026-12-20
 
 ### Fixed
