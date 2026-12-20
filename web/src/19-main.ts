@@ -345,6 +345,7 @@
         ta.value = "";
         hideSlashMenu();
         hideMentionMenu();
+        syncComposerHint();
         syncComposerHeight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);

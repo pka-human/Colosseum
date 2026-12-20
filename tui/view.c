@@ -3,7 +3,7 @@
 #include <string.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.7.0"
+#define COLOSSEUM_VERSION "1.7.1"
 #endif
 
 typedef struct {
@@ -3411,7 +3411,8 @@ void view(UI *u, gint64 now) {
     int ver_x = dx + 13;
     bool show_ver = width >= 44;
     if (show_ver) {
-        add_hit(u, ver_x, 0, ver_w, HIT_OPEN_PAGE, UPDATE, NULL, true, false);
+        // Display-only: the header row is also used for text selection, and a clickable
+        // cell here would hijack drags/clicks. /update and the ↑vX badge open updates.
         label(c, ver_x, 0, ver_w, MUTED, false, ver_lbl);
     }
     int brand_end = show_ver ? ver_x + ver_w : dx + 13;

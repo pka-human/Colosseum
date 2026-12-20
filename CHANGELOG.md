@@ -2,6 +2,14 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.7.1] - 2026-12-20
+
+### Fixed
+- **CI terminal test (TUI):** the version label added to the TUI header was clickable, so the test's mouse drag across the header row triggered a mouse-up hit and opened the Update page instead of the expected Connect modal. The version is now display-only (`/update` and the `↑vX` badge still open updates).
+- **TUI `/diff` keyboard navigation:** with the new per-file diff browser, `Enter` and arrow keys now operate the file list (previously the list was treated as a scrollable page, so Enter never opened a file).
+- **Terminal test fixtures:** `tests/terminal.py` now reads session databases from `<state>/colosseum/sessions/` and exercises the new two-level `/diff` UI (file list → per-file patch → back → close).
+- **WebUI composer hint:** the `/` commands · `@` files · images hint now hides as soon as the composer has any text or attached image.
+
 ## [1.7.0] - 2026-12-20
 
 ### Added

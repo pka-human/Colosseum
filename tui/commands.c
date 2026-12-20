@@ -4398,7 +4398,8 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         delta = MAX(1, u->canvas.h - 8);
     }
     if ((u->page != THEMES && u->page != SESSIONS && u->page != EFFORT && u->page != PROVIDERS &&
-         u->page != SUBAGENTS && u->page != PACKS) ||
+         u->page != SUBAGENTS && u->page != PACKS &&
+         !(u->page == DIFF && !u->diff_file)) ||
         (u->page == SUBAGENTS && u->subagent_detail_idx >= 0)) {
         if (code == OT_INPUT_KEY_HOME) {
             u->scroll = 0;

@@ -94,6 +94,7 @@
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
+        syncComposerHint();
         syncComposerSendState();
         toast("Returned queued message to input");
       }

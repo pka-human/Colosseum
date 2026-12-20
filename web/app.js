@@ -5808,6 +5808,7 @@ ${cur}` : text;
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
+        syncComposerHint();
         syncComposerSendState();
         toast("Returned queued message to input");
       }
@@ -6475,6 +6476,7 @@ ${cur}` : text;
         ta.value = "";
         hideSlashMenu();
         hideMentionMenu();
+        syncComposerHint();
         syncComposerHeight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
@@ -8131,8 +8133,16 @@ ${cur}` : text;
     state.mentionTokenStart = -1;
     if ($("mention-menu")) $("mention-menu").hidden = true;
   }
+  function syncComposerHint() {
+    const hint = $("composer-hint");
+    if (!hint) return;
+    const ta = $("composer-input");
+    const hasText = !!(ta && String(ta.value || "").trim().length);
+    hint.hidden = hasText || state.attachments.length > 0;
+  }
   function renderComposerAttachments() {
     const box = $("composer-attachments");
+    syncComposerHint();
     if (!box) return;
     if (!state.attachments.length) {
       box.hidden = true;
@@ -8352,7 +8362,10 @@ ${block}` : block;
       });
     }
     if (ta) {
-      ta.addEventListener("input", () => updateMentionMenu());
+      ta.addEventListener("input", () => {
+        syncComposerHint();
+        updateMentionMenu();
+      });
       ta.addEventListener("click", () => updateMentionMenu());
       ta.addEventListener("keyup", () => updateMentionMenu());
       ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
@@ -8392,6 +8405,7 @@ ${block}` : block;
       }
     });
     renderComposerAttachments();
+    syncComposerHint();
   }
   initEvents();
   refreshAll().then(() => {

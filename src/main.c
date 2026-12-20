@@ -23,7 +23,7 @@
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.7.0"
+#define COLOSSEUM_VERSION "1.7.1"
 #endif
 
 static int replay(Session *s, const char *path, Finish finish, bool verbose) {

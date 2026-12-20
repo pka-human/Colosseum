@@ -8,8 +8,17 @@
     if ($("mention-menu")) $("mention-menu").hidden = true;
   }
 
+  function syncComposerHint() {
+    const hint = $("composer-hint");
+    if (!hint) return;
+    const ta = $("composer-input");
+    const hasText = !!(ta && String(ta.value || "").trim().length);
+    hint.hidden = hasText || state.attachments.length > 0;
+  }
+
   function renderComposerAttachments() {
     const box = $("composer-attachments");
+    syncComposerHint();
     if (!box) return;
     if (!state.attachments.length) {
       box.hidden = true;
@@ -244,7 +253,10 @@
       });
     }
     if (ta) {
-      ta.addEventListener("input", () => updateMentionMenu());
+      ta.addEventListener("input", () => {
+        syncComposerHint();
+        updateMentionMenu();
+      });
       ta.addEventListener("click", () => updateMentionMenu());
       ta.addEventListener("keyup", () => updateMentionMenu());
       ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
@@ -284,6 +296,7 @@
       }
     });
     renderComposerAttachments();
+    syncComposerHint();
   }
 
   // Boot

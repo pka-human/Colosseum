@@ -138,12 +138,18 @@ def exercise(exe, root, env):
         until('custom-flash')
         escape()
 
-        # 5. Test /diff on workspace
+        # 5. Test /diff on workspace: compact file list first, then the per-file patch view.
+        # (Differential rendering can split long paths, so match the short +N stats instead.)
         os.write(master, b'/diff\r')
+        until('Workspace changes')
+        until('Click/Enter file')  # file list finished loading
+        os.write(master, b'\r')  # open the first (only) changed file
+        until('Diff · ')
         until('+first')
         until('+third')
         assert b'PRIVATE_SENTINEL' not in received
-        escape()
+        escape()  # back to the file list
+        escape()  # close the diff modal
 
         # Remove saved config so subsequent offline tests stay local
         pathlib.Path(env['XDG_CONFIG_HOME'], 'colosseum/config.ini').unlink()
@@ -276,7 +282,7 @@ def spinner(exe, root, env, reduced):
     env = {**env, 'XDG_STATE_HOME': str(state)}
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Ready', env=env,
                    capture_output=True, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 18, 45, 0, 0))
     args = [exe, '--root', root] + (['--no-motion'] if reduced else [])
@@ -441,7 +447,7 @@ def expand_write(exe, root, env):
     env = {**env, 'XDG_STATE_HOME': str(state)}
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Start', env=env,
                    capture_output=True, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     raw_turn = (
         '&status Writing demo\n&write demo.c\n'
         'int MAGIC_WRITE_BODY = 777;\n\nreturn 0;\n&end\n'
@@ -502,7 +508,7 @@ def expand_look_image(exe, root, env):
     img_path.write_bytes(_make_png(32, 24))
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Start', env=env,
                    capture_output=True, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     raw_turn = '&status Reviewing shot\n&look demo_shot.png\n&end\n'
     with sqlite3.connect(dbfile) as db:
         cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
@@ -615,7 +621,7 @@ def scroll_lock_and_bottom(exe, root, env):
         os.write(master, b'\x1b[<0;55;20M\x1b[<0;55;20m')
         until('ZXCVBNM_BOTTOM_25')
         # Start a local turn paused behind SQLite lock, scroll UP while it runs, then let it finish!
-        dbfile, = (state / 'colosseum').glob('*.sqlite3')
+        dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
         with sqlite3.connect(dbfile) as db:
             db.execute('BEGIN IMMEDIATE')
             os.write(master, b'\x1b[200~&status Sleeping\n&say AFTER_SCROLL_DONE\n&end\x1b[201~\r')
@@ -654,7 +660,7 @@ def thoughts_and_pasted_yellow(exe, root, env):
     env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Hello', env=env,
                    capture_output=True, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     long_ru = ('Проверяю архитектуру игры и вёрстку кнопок. ' * 16).strip() + ' ФИНАЛ_МЫСЛЕЙ_ОК'
     with sqlite3.connect(dbfile) as db:
         cur = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
@@ -732,7 +738,7 @@ def expand_read(exe, root, env):
     short_file.write_text('SHORT_ONE\nSHORT_TWO\n')
     subprocess.run([exe, '--root', root, '--replay', '-'], input=b'&say Ready', env=env,
                    capture_output=True, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     long_body = 'read long_read.txt lines=1-20/20\n' + '\n'.join(f'{i}\tLINE_{i:02d}' for i in range(1, 21))
     short_body = 'read short_read.txt lines=1-2/2\n1\tSHORT_ONE\n2\tSHORT_TWO'
     with sqlite3.connect(dbfile) as db:
@@ -1025,7 +1031,7 @@ def subagent_ui_and_compact_expand(exe, root, env):
     subprocess.run([exe, '--root', root, '--replay', '-', '--memory' if False else '--verbose'],
                    input=b'&todo\n[~] Check subagent UI\n&say Ready\n&end\n',
                    capture_output=True, env=env, check=True)
-    dbfile, = (state / 'colosseum').glob('*.sqlite3')
+    dbfile, = (state / 'colosseum' / 'sessions').glob('*.sqlite3')
     with sqlite3.connect(dbfile) as db:
         t1 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'assistant',?,'complete')",
                         (b'&sub critic role=review\nCheck layout spacing\n&say Launched critic.\n&end\n',)).lastrowid
@@ -1404,7 +1410,7 @@ def main():
         verbose = subprocess.run([exe, '--root', root, '--replay', '-', '--verbose', '--memory'],
                                  input=b'&read example.txt', capture_output=True, env=env, check=True)
         assert '§out read example.txt lines=1-3/3' in verbose.stdout.decode()
-        dbfile, = pathlib.Path(tmp, 'colosseum').glob('*.sqlite3')
+        dbfile, = pathlib.Path(tmp, 'colosseum', 'sessions').glob('*.sqlite3')
         with sqlite3.connect(dbfile) as db:
             assert db.execute('select count(*) from sessions').fetchone() == (1,)
             assert db.execute('select count(*) from turns').fetchone() == (1,)
