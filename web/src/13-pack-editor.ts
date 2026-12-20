@@ -46,7 +46,7 @@
     state.aiBuilderOpen = !!on;
     const pane = $("pi-ai-pane");
     const btn = $("btn-pi-ai-toggle");
-    if (pane) pane.hidden = !state.aiBuilderOpen;
+    setDockPane(pane, state.aiBuilderOpen);
     if (btn) btn.classList.toggle("active", state.aiBuilderOpen);
     refreshAiBuilderModelBadge();
     if (state.aiBuilderOpen && $("pi-ai-prompt")) {

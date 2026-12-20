@@ -89,8 +89,7 @@
         if (ta) {
           const cur = ta.value.trim();
           ta.value = cur ? `${text}\n${cur}` : text;
-          ta.style.height = "auto";
-          ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+          syncComposerHeight();
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }

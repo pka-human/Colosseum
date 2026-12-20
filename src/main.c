@@ -96,7 +96,7 @@ static char *builder_to_json(JsonBuilder *b) {
 static void headless_on_status(const char *st, void *ud) {
     bool verbose = *(bool *)ud;
     if (verbose && st && *st) {
-        fprintf(stderr, "· %s...\n", st);
+        fprintf(stderr, "- %s...\n", st);
     }
 }
 
@@ -508,7 +508,7 @@ static void daemon_on_status(const char *st, void *ud) {
     bool verbose = *(bool *)ud;
     if (verbose && st && *st) {
         g_autofree char *ts = daemon_timestamp();
-        fprintf(stderr, "[%s] · %s...\n", ts, st);
+        fprintf(stderr, "[%s] - %s...\n", ts, st);
         fflush(stderr);
     }
 }

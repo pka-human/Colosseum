@@ -157,7 +157,7 @@
       <div class="workspace-body">
         <!-- VIEW: CHAT -->
         <section class="view active" id="view-chat">
-          <canvas class="colosseum-art" id="colosseum-art" aria-hidden="true"></canvas>
+          <canvas class="colosseum-art mode-draft" id="colosseum-art" aria-hidden="true"></canvas>
           <div class="chat-scroll" id="chat-scroll">
             <div class="welcome-hero" id="welcome-hero">
               <div class="hero-emblem">
@@ -237,6 +237,10 @@
                 </div>
                 <div class="composer-actions">
                   <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
+                  <button type="button" class="icon-btn composer-fullscreen-btn" id="btn-composer-fullscreen" title="Expand composer (fullscreen)" aria-label="Expand composer">
+                    <svg class="ico-expand" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M16 21h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                    <svg class="ico-collapse" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M16 21v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
+                  </button>
                   <button type="submit" class="btn-primary" id="btn-send">
                     <span>Send</span>
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
@@ -277,11 +281,13 @@
               <pre class="prompt-code" id="prompt-code"></pre>
             </div>
 
-            <div class="seg-control studio-tabs" id="studio-tabs" role="tablist" aria-label="Studio sections">
-              <button type="button" class="seg-btn" data-tab="modes" role="tab">Modes</button>
-              <button type="button" class="seg-btn" data-tab="personas" role="tab">Personas</button>
-              <button type="button" class="seg-btn active" data-tab="packs" role="tab">Packs</button>
-              <button type="button" class="seg-btn" data-tab="skills" role="tab">Skills</button>
+            <div class="studio-tabs-row">
+              <div class="seg-control studio-tabs" id="studio-tabs" role="tablist" aria-label="Studio sections">
+                <button type="button" class="seg-btn" data-tab="modes" role="tab">Modes</button>
+                <button type="button" class="seg-btn" data-tab="personas" role="tab">Personas</button>
+                <button type="button" class="seg-btn active" data-tab="packs" role="tab">Packs</button>
+                <button type="button" class="seg-btn" data-tab="skills" role="tab">Skills</button>
+              </div>
             </div>
 
             <div class="chat-mode-banner" id="chat-mode-banner" hidden>
@@ -566,25 +572,27 @@
 
         <!-- RIGHT INSPECTOR -->
         <aside class="inspector" id="inspector">
-          <div class="inspector-tabs">
-            <button class="insp-tab active" data-tab="todo">Todo<span class="tab-cnt" id="tab-cnt-todo"></span></button>
-            <button class="insp-tab" data-tab="plan">Plan</button>
-            <button class="insp-tab" data-tab="diff">Diff</button>
-            <button class="insp-tab" data-tab="agents">Agents<span class="tab-cnt" id="tab-cnt-agents"></span></button>
-            <button class="insp-tab" data-tab="stats">Stats</button>
-          </div>
-          <div class="inspector-body">
-            <div class="insp-pane active" id="insp-todo"></div>
-            <div class="insp-pane" id="insp-plan"></div>
-            <div class="insp-pane" id="insp-diff">
-              <div class="insp-toolbar">
-                <span class="muted-text">Workspace Git Diff</span>
-                <button class="chip-btn" id="btn-refresh-diff">Refresh</button>
-              </div>
-              <div id="diff-content"></div>
+          <div class="inspector-inner">
+            <div class="inspector-tabs">
+              <button class="insp-tab active" data-tab="todo">Todo<span class="tab-cnt" id="tab-cnt-todo"></span></button>
+              <button class="insp-tab" data-tab="plan">Plan</button>
+              <button class="insp-tab" data-tab="diff">Diff</button>
+              <button class="insp-tab" data-tab="agents">Agents<span class="tab-cnt" id="tab-cnt-agents"></span></button>
+              <button class="insp-tab" data-tab="stats">Stats</button>
             </div>
-            <div class="insp-pane" id="insp-agents"></div>
-            <div class="insp-pane" id="insp-stats"></div>
+            <div class="inspector-body">
+              <div class="insp-pane active" id="insp-todo"></div>
+              <div class="insp-pane" id="insp-plan"></div>
+              <div class="insp-pane" id="insp-diff">
+                <div class="insp-toolbar">
+                  <span class="muted-text">Workspace Git Diff</span>
+                  <button class="chip-btn" id="btn-refresh-diff">Refresh</button>
+                </div>
+                <div id="diff-content"></div>
+              </div>
+              <div class="insp-pane" id="insp-agents"></div>
+              <div class="insp-pane" id="insp-stats"></div>
+            </div>
           </div>
         </aside>
       </div>

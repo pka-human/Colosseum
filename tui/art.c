@@ -35,6 +35,17 @@ static void arc(Plate *p, double a, double b, double z, double r, int ink) {
         prev = next;
     }
 }
+static int bay_tiers(int index) {
+    int n = ((index % 32) + 32) % 32;
+    return n < 10 || n >= 28 ? 1 : (n < 13 || n >= 25 ? 2 : 3);
+}
+static void column(Plate *p, double angle, int tiers, int pen) {
+    for (int floor = 0; floor < tiers; floor++) {
+        stroke(p, project(p, angle, floor, 1), project(p, angle, floor + .86, 1),
+               pen == 3 ? 2 : pen);
+    }
+    stroke(p, project(p, angle, tiers, 1), project(p, angle, tiers, .94), 3);
+}
 static void bay(Plate *p, int index, int tiers, int pen) {
     const double a = index * G_PI / 16, b = (index + 1) * G_PI / 16;
     for (int i = 0; i <= 32; i++) {
@@ -52,11 +63,15 @@ static void bay(Plate *p, int index, int tiers, int pen) {
             prev = next;
         }
         stroke(p, prev, project(p, a + (b - a) * .82, floor + .08, 1), pen);
-        stroke(p, project(p, a, floor, 1), project(p, a, floor + .86, 1), pen == 3 ? 2 : pen);
     }
     arc(p, a, b, tiers, 1, 3);
     arc(p, a, b, tiers, .94, pen);
-    stroke(p, project(p, a, tiers, 1), project(p, a, tiers, .94), 3);
+    // Draw both vertical boundaries: whichever bay is painted later restores
+    // the shared pillar, keeping them visible on every side while rotating.
+    int edge_left = MAX(tiers, bay_tiers(index - 1));
+    int edge_right = MAX(tiers, bay_tiers(index + 1));
+    column(p, a, edge_left, pen);
+    column(p, b, edge_right, pen);
 }
 typedef struct {
     int index;
@@ -106,8 +121,7 @@ void amphitheatre(Canvas *c, int x, int y, int width, int height, double amount,
     }
     for (int i = 0; i < 32; i++) {
         int n = bays[i].index;
-        int tiers = n < 10 || n >= 28 ? 1 : (n < 13 || n >= 25 ? 2 : 3);
-        bay(&p, n, tiers, bays[i].depth < 0 ? 1 : 2);
+        bay(&p, n, bay_tiers(n), bays[i].depth < 0 ? 1 : 2);
     }
     const int *rgb = theme_get(c->theme)->rgb;
     const int stone[] = {0x28242f, 0x372f43, 0x493d59};

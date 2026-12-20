@@ -181,7 +181,7 @@
     state.skillAiOpen = !!on;
     const pane = $("sk-ai-pane");
     const btn = $("btn-sk-ai-toggle");
-    if (pane) pane.hidden = !state.skillAiOpen;
+    setDockPane(pane, state.skillAiOpen);
     if (btn) btn.classList.toggle("active", state.skillAiOpen);
     refreshAiBuilderModelBadge();
     if (state.skillAiOpen && $("sk-ai-prompt")) {

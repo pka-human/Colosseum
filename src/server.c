@@ -6294,7 +6294,7 @@ int colo_server_run(ColoServer *srv) {
         fprintf(stderr, "Colosseum %s %s listening on http://%s:%d\n", COLOSSEUM_VERSION,
                 kind_label, srv->host, srv->port);
     }
-    fprintf(stderr, "Mode: %s · Workspace: %s\n",
+    fprintf(stderr, "Mode: %s | Workspace: %s\n",
             (srv->prof && srv->prof->active_mode) ? srv->prof->active_mode : "agent-coding",
             srv->session->path ? srv->session->path : ".");
     if (srv->auth_token && *srv->auth_token) {

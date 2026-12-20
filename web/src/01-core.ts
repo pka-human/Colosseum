@@ -90,6 +90,7 @@
     restartingForUpdate: false,
     sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
     studioTab: localStorage.getItem("colo.studioTab") || "packs",
+    composerFullscreen: false,
   };
 
   // DOM boundary: the legacy UI fetches elements by id and pokes at whatever
@@ -308,7 +309,7 @@
     if (!sel || sel.dataset.uiSelect) return;
     sel.dataset.uiSelect = "1";
     const wrap = document.createElement("div");
-    wrap.className = "ui-select";
+    wrap.className = "ui-select" + (sel.classList.contains("field-input") ? " ui-select-field" : "");
     sel.parentNode!.insertBefore(wrap, sel);
     wrap.appendChild(sel);
     sel.classList.add("ui-select-native");
@@ -428,6 +429,43 @@
 
   function uiPrompt(title: string, value: string, opts: UiDialogOptions = {}) {
     return uiDialogOpen({ title, value, input: true, okLabel: "Save", ...opts });
+  }
+
+  // Smoothly open/close a side dock (editor AI panes) without abrupt display jumps.
+  function setDockPane(pane: any, open: boolean) {
+    if (!pane) return;
+    const anyPane = pane as any;
+    if (anyPane._dockTimer) {
+      clearTimeout(anyPane._dockTimer);
+      anyPane._dockTimer = 0;
+    }
+    if (open) {
+      const wasHidden = !!pane.hidden;
+      pane.hidden = false;
+      if (wasHidden || pane.classList.contains("dock-collapsed")) {
+        pane.classList.add("dock-collapsed");
+        void pane.offsetWidth;
+        requestAnimationFrame(() => pane.classList.remove("dock-collapsed"));
+      }
+    } else {
+      if (pane.hidden) return;
+      pane.classList.add("dock-collapsed");
+      anyPane._dockTimer = setTimeout(() => {
+        anyPane._dockTimer = 0;
+        if (pane.classList.contains("dock-collapsed")) pane.hidden = true;
+      }, 240);
+    }
+  }
+
+  function syncComposerHeight() {
+    const ta = $("composer-input");
+    if (!ta) return;
+    if (state.composerFullscreen) {
+      ta.style.height = "";
+      return;
+    }
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
   }
 
   async function copyText(text: any) {

@@ -206,8 +206,8 @@
       } else {
         listEl.innerHTML = dirs
           .map(
-            (d: any) => `
-            <button type="button" class="ws-dir-row" data-path="${esc(d.path)}">
+            (d: any, idx: number) => `
+            <button type="button" class="ws-dir-row" data-path="${esc(d.path)}" style="--i:${Math.min(idx, 12)}">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>${esc(d.name)}</span>
             </button>`

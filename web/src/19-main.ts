@@ -1,5 +1,27 @@
   // ---------- Event Wiring ----------
 
+  function setComposerFullscreen(on: boolean) {
+    state.composerFullscreen = !!on;
+    const shell = qs(".composer-shell");
+    const btn = $("btn-composer-fullscreen");
+    if (shell) shell.classList.toggle("composer-fullscreen", state.composerFullscreen);
+    if (btn) {
+      btn.classList.toggle("active", state.composerFullscreen);
+      btn.title = state.composerFullscreen ? "Exit fullscreen (Esc)" : "Expand composer (fullscreen)";
+      btn.setAttribute("aria-label", state.composerFullscreen ? "Exit fullscreen" : "Expand composer");
+      btn.setAttribute("aria-pressed", state.composerFullscreen ? "true" : "false");
+    }
+    const ta = $("composer-input");
+    if (ta) {
+      ta.title = state.composerFullscreen
+        ? "Enter adds a newline — use Send to submit (Esc to exit)"
+        : "Enter to send, Shift+Enter for newline";
+      syncComposerHeight();
+      requestAnimationFrame(() => ta.focus());
+    }
+    if (typeof coloArtResize === "function") coloArtResize();
+  }
+
   function initEvents() {
     initChatInteractions();
     qsa(".nav-item").forEach((b: any) => {
@@ -248,14 +270,24 @@
     syncSendState();
     if ($("queue-bar-edit")) $("queue-bar-edit").addEventListener("click", popQueuedToInput);
     if ($("btn-queue-remove")) $("btn-queue-remove").addEventListener("click", popQueuedToInput);
+    if ($("btn-composer-fullscreen")) {
+      $("btn-composer-fullscreen").addEventListener("click", () => setComposerFullscreen(!state.composerFullscreen));
+    }
+    document.addEventListener("keydown", (e: any) => {
+      if (e.key === "Escape" && state.composerFullscreen && !qs(".modal-backdrop:not([hidden])")) {
+        e.preventDefault();
+        setComposerFullscreen(false);
+      }
+    });
     ta.addEventListener("input", () => {
-      ta.style.height = "auto";
-      ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+      syncComposerHeight();
       syncSendState();
       updateColosseumArt();
     });
     ta.addEventListener("keydown", (e: any) => {
-      if (e.key === "Enter" && !e.shiftKey) {
+      // Enter submits only in the compact composer; fullscreen is for writing
+      // long prompts, so Enter inserts a newline and Send submits explicitly.
+      if (e.key === "Enter" && !e.shiftKey && !state.composerFullscreen) {
         e.preventDefault();
         $("composer-form").requestSubmit();
       }
@@ -282,7 +314,8 @@
         return;
       }
       ta.value = "";
-      ta.style.height = "auto";
+      if (state.composerFullscreen) setComposerFullscreen(false);
+      syncComposerHeight();
       syncSendState();
       if (!wasBusyBefore) {
         state.liveTools = [];
@@ -307,8 +340,7 @@
       } catch (err: any) {
         if (!wasBusyBefore) updateBusyUI(false);
         ta.value = text;
-        ta.style.height = "auto";
-        ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+        syncComposerHeight();
         syncSendState();
         toast(err.message, "err");
       }
@@ -1316,6 +1348,12 @@
         state.snippetTab = b.dataset.snip;
         $("snippet-tabs").querySelectorAll(".seg-btn").forEach((x: any) => x.classList.toggle("active", x === b));
         renderBackendView();
+        const codeEl = $("api-snippet-code");
+        if (codeEl) {
+          codeEl.classList.remove("panel-swap");
+          void codeEl.offsetWidth;
+          codeEl.classList.add("panel-swap");
+        }
       });
     });
     $("btn-copy-snippet").addEventListener("click", async () => {

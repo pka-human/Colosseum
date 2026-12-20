@@ -14,13 +14,15 @@
     plateH: 0,
     pixels: new Uint8Array(0),
     step: 4,
-    fullPlateW: 0,
-    mode: "draft" as string,
     bays: Array.from({ length: 32 }, () => ({ index: 0, depth: 0 })),
     reduced: false as boolean,
+    visible: false,
   };
   const COLO_ART_SPEED = 0.095;
   const COLO_ART_FRAME_MS = 33;
+  const COLO_ART_K_RY = 0.2;
+  const COLO_ART_K_TIER = 0.24426;
+  const COLO_ART_SPAN = 2 * COLO_ART_K_RY + 3 * COLO_ART_K_TIER;
 
   function readColoArtColors() {
     const cs = getComputedStyle(document.documentElement);
@@ -30,22 +32,19 @@
 
   function coloArtResize() {
     const c = coloArt.canvas;
-    if (!c) return;
-    const cw = c.clientWidth;
-    const ch = c.clientHeight;
+    if (!c || c.classList.contains("hidden-art")) return;
+    // Never let an intrinsic canvas size feed back into its own backing store.
+    const cw = Math.min(c.clientWidth, Math.max(1, window.innerWidth));
+    const ch = Math.min(c.clientHeight, Math.max(1, window.innerHeight));
     if (!cw || !ch) return;
     coloArt.dpr = Math.min(window.devicePixelRatio || 1, 2);
     coloArt.vpW = cw;
     coloArt.vpH = ch;
     c.width = Math.floor(cw * coloArt.dpr);
     c.height = Math.floor(ch * coloArt.dpr);
-    coloArt.step = coloArt.mode === "composer" ? 3 : cw < 260 ? 3 : cw < 420 ? 4 : 5;
+    coloArt.step = cw < 260 ? 3 : cw < 420 ? 4 : 5;
     coloArt.plateW = Math.max(24, Math.floor(cw / coloArt.step));
     coloArt.plateH = Math.max(18, Math.floor(ch / coloArt.step));
-    // Keep the same camera scale as the full-width view even when the
-    // canvas is narrowed down to a right-hand window.
-    const parentW = c.parentElement ? c.parentElement.clientWidth : cw;
-    coloArt.fullPlateW = Math.max(coloArt.plateW, Math.floor(parentW / coloArt.step));
     coloArt.pixels = new Uint8Array(coloArt.plateW * coloArt.plateH);
     coloArtRender();
   }
@@ -89,6 +88,26 @@
     }
   }
 
+  function coloArtBayTiers(index: number) {
+    const n = ((index % 32) + 32) % 32;
+    return n < 10 || n >= 28 ? 1 : n < 13 || n >= 25 ? 2 : 3;
+  }
+
+  // One bay owns both vertical boundaries. Whichever bay is painted later
+  // redraws the shared separator, so pillars no longer vanish on the far side
+  // while the model rotates.
+  function coloArtColumn(p: any, angle: number, tiers: number, pen: number) {
+    for (let floor = 0; floor < tiers; floor++) {
+      coloArtStroke(
+        p,
+        coloArtProject(p, angle, floor, 1),
+        coloArtProject(p, angle, floor + 0.86, 1),
+        pen === 3 ? 2 : pen
+      );
+    }
+    coloArtStroke(p, coloArtProject(p, angle, tiers, 1), coloArtProject(p, angle, tiers, 0.94), 3);
+  }
+
   function coloArtDrawBay(p: any, index: number, tiers: number, pen: number) {
     const a = (index * Math.PI) / 16;
     const b = ((index + 1) * Math.PI) / 16;
@@ -112,11 +131,13 @@
         prev = next;
       }
       coloArtStroke(p, prev, coloArtProject(p, a + (b - a) * 0.82, floor + 0.08, 1), pen);
-      coloArtStroke(p, coloArtProject(p, a, floor, 1), coloArtProject(p, a, floor + 0.86, 1), pen === 3 ? 2 : pen);
     }
     coloArtArc(p, a, b, tiers, 1, 3, 9);
     coloArtArc(p, a, b, tiers, 0.94, pen, 9);
-    coloArtStroke(p, coloArtProject(p, a, tiers, 1), coloArtProject(p, a, tiers, 0.94), 3);
+    const edgeLeft = Math.max(tiers, coloArtBayTiers(index - 1));
+    const edgeRight = Math.max(tiers, coloArtBayTiers(index + 1));
+    coloArtColumn(p, a, edgeLeft, pen);
+    coloArtColumn(p, b, edgeRight, pen);
   }
 
   function coloArtRender() {
@@ -124,28 +145,27 @@
     if (!plateW || !plateH || !ctx) return;
     pixels.fill(0);
 
-    const mini = coloArt.mode === "composer";
     // Continuous circular rotation, like the reference scene.
-    const angle = coloArt.yaw + (mini ? 0.62 : 0);
+    const angle = coloArt.yaw;
     const cosine = Math.cos(angle);
     const sine = Math.sin(angle);
-    // Composer view: same model, but a close-up camera so the colonnade
-    // overflows the frame and is simply cropped by the canvas bounds.
-    const kRy = 0.2;
-    const kTier = 0.24426;
-    const maxRx = (plateW - 4) * (mini ? 0.5 : 0.46);
-    const maxRy = (plateH - 4) / (2 * kRy + 3 * kTier);
-    const r = 0.94 * Math.min(maxRx, maxRy) * (mini ? 2 : 1);
+
+    // Draft backdrop: the model is only shown before a conversation starts.
+    const maxRx = (plateW - 4) * 0.46;
+    const maxRy = (plateH - 4) / COLO_ART_SPAN;
+    const r = 0.94 * Math.min(maxRx, maxRy);
+    const cx = (plateW - 1) * 0.5;
+    const cy = (plateH - 1) * 0.54 + 1.45 * (r * COLO_ART_K_TIER);
 
     const p = {
       w: plateW,
       h: plateH,
       pixels,
-      cx: mini ? plateW - 1 - r : (plateW - 1) * 0.5,
+      cx,
       rx: r,
-      ry: r * kRy,
-      tier: r * kTier,
-      cy: mini ? (plateH - 1) * 0.25 + 3 * (r * kTier) : (plateH - 1) * 0.54 + 1.45 * (r * kTier),
+      ry: r * COLO_ART_K_RY,
+      tier: r * COLO_ART_K_TIER,
+      cy,
       cosine,
       sine,
     };
@@ -166,30 +186,43 @@
 
     for (let i = 0; i < 32; i++) {
       const n = coloArt.bays[i].index;
-      const tiers = n < 10 || n >= 28 ? 1 : n < 13 || n >= 25 ? 2 : 3;
-      coloArtDrawBay(p, n, tiers, coloArt.bays[i].depth < 0 ? 1 : 2);
+      coloArtDrawBay(p, n, coloArtBayTiers(n), coloArt.bays[i].depth < 0 ? 1 : 2);
     }
 
     ctx.setTransform(coloArt.dpr, 0, 0, coloArt.dpr, 0, 0);
     ctx.clearRect(0, 0, coloArt.vpW, coloArt.vpH);
 
     const step = coloArt.step;
-    const dotSize = step <= 3 ? 1.5 : step <= 4 ? 1.8 : 2.2;
+    const dotSize = step <= 2 ? 1.15 : step <= 3 ? 1.5 : step <= 4 ? 1.8 : 2.2;
     const offset = (step - dotSize) * 0.5;
-    const haloSize = dotSize + 2.4;
+    const haloSize = dotSize + 2.2;
     const haloOffset = (step - haloSize) * 0.5;
     const { accent, mint } = coloArt.colors;
 
-    const paint = (ink: number, color: string, alpha: number, size: number, off: number) => {
-      ctx.fillStyle = color;
-      ctx.globalAlpha = alpha;
-      for (let y = 0; y < plateH; y++) {
-        const row = y * plateW;
-        const py = y * step + off;
-        for (let x = 0; x < plateW; x++) {
-          if (pixels[row + x] === ink) ctx.fillRect(x * step + off, py, size, size);
+    // Group coordinates by ink once, then emit each ink layer as a single path
+    // fill instead of thousands of individual fillRect calls.
+    const buckets: number[][] = [[], [], [], [], []];
+    for (let y = 0; y < plateH; y++) {
+      const row = y * plateW;
+      for (let x = 0; x < plateW; x++) {
+        const ink = pixels[row + x];
+        if (ink) {
+          const arr = buckets[ink];
+          arr.push(x, y);
         }
       }
+    }
+
+    const paint = (ink: number, color: string, alpha: number, size: number, off: number) => {
+      const arr = buckets[ink];
+      if (!arr.length) return;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      for (let i = 0; i < arr.length; i += 2) {
+        ctx.rect(arr[i] * step + off, arr[i + 1] * step + off, size, size);
+      }
+      ctx.fill();
     };
 
     paint(1, accent, 0.26, dotSize, offset);
@@ -226,37 +259,6 @@
     coloArt.raf = 0;
   }
 
-  // Fit the composer watermark exactly in the gap between the Reasoning
-  // select and the Send button (with sane min/max bounds).
-  function layoutColoArt() {
-    const c = coloArt.canvas;
-    if (!c) return;
-    if (coloArt.mode !== "composer") {
-      c.style.left = "";
-      c.style.width = "";
-      return;
-    }
-    const box = $("composer-form");
-    const send = $("btn-send");
-    const effort = qs(".composer-meta .effort-wrap");
-    if (!box || !send || !effort) return;
-    const br = box.getBoundingClientRect();
-    const sr = send.getBoundingClientRect();
-    const er = effort.getBoundingClientRect();
-    const gap = 6;
-    const avail = sr.left - er.right - gap * 2;
-    if (avail < 48) {
-      // No room between Reasoning and Send (narrow phones): stay out of the way.
-      c.style.display = "none";
-      return;
-    }
-    c.style.display = "";
-    const width = Math.max(48, Math.min(380, avail));
-    const rightEdge = sr.left - br.left - gap;
-    c.style.left = `${Math.max(8, rightEdge - width)}px`;
-    c.style.width = `${width}px`;
-  }
-
   function updateColosseumArt() {
     const c = coloArt.canvas;
     if (!c) return;
@@ -267,28 +269,18 @@
       state.streamReasoning ||
       state.liveTools.length
     );
-    // New chat -> full-width backdrop in the chat view. Conversation -> inside the composer.
-    const target = hasContent ? $("composer-form") : $("view-chat");
-    if (target && c.parentElement !== target) {
-      if (hasContent) target.prepend(c);
-      else target.insertBefore(c, $("chat-scroll"));
-      coloArtResize();
-    }
-    const typing = hasContent && !!($("composer-input").value || "").trim();
-    const mode = hasContent ? "composer" : "draft";
-    if (mode !== coloArt.mode) {
-      coloArt.mode = mode;
-      layoutColoArt();
-      coloArtResize();
+    // The animated model is a new-chat backdrop only; once a conversation
+    // starts the composer stays clean and the art is fully hidden.
+    const show = inChat && !hasContent;
+    const wasVisible = coloArt.visible;
+    coloArt.visible = show;
+    c.classList.toggle("hidden-art", !show);
+    if (show) {
+      if (!wasVisible) coloArtResize();
+      coloArtStart();
     } else {
-      layoutColoArt();
+      coloArtStop();
     }
-    c.classList.toggle("mode-draft", !hasContent);
-    c.classList.toggle("mode-composer", hasContent);
-    c.classList.toggle("typing", typing);
-    c.classList.toggle("hidden-art", !inChat);
-    if (inChat) coloArtStart();
-    else coloArtStop();
   }
 
   function initColosseumArt() {
@@ -304,13 +296,8 @@
         coloArtResize();
         if (coloArt.reduced) coloArtRender();
       }).observe(c);
-      const box = $("composer-form");
-      if (box) new ResizeObserver(() => layoutColoArt()).observe(box);
-      const effort = qs(".composer-meta .effort-wrap");
-      if (effort) new ResizeObserver(() => layoutColoArt()).observe(effort);
     }
     window.addEventListener("resize", () => {
-      layoutColoArt();
       coloArtResize();
     });
     document.addEventListener("visibilitychange", () => {
@@ -321,4 +308,3 @@
     if (coloArt.reduced) coloArtRender();
     updateColosseumArt();
   }
-

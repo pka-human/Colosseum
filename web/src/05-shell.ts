@@ -78,6 +78,7 @@
   }
 
   function switchViewNow(name: string) {
+    if (name !== "chat" && state.composerFullscreen) setComposerFullscreen(false);
     state.view = name;
     qsa(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     qsa(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));

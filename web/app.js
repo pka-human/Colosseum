@@ -91,7 +91,8 @@
     updateModalShown: false,
     restartingForUpdate: false,
     sidebarCollapsed: localStorage.getItem("colo.sidebarCollapsed") === "1",
-    studioTab: localStorage.getItem("colo.studioTab") || "packs"
+    studioTab: localStorage.getItem("colo.studioTab") || "packs",
+    composerFullscreen: false
   };
   const $ = (id) => document.getElementById(id);
   const qs = (sel, root = document) => root.querySelector(sel);
@@ -118,7 +119,7 @@
     if (!sel || sel.dataset.uiSelect) return;
     sel.dataset.uiSelect = "1";
     const wrap = document.createElement("div");
-    wrap.className = "ui-select";
+    wrap.className = "ui-select" + (sel.classList.contains("field-input") ? " ui-select-field" : "");
     sel.parentNode.insertBefore(wrap, sel);
     wrap.appendChild(sel);
     sel.classList.add("ui-select-native");
@@ -227,6 +228,40 @@
   }
   function uiPrompt(title, value, opts = {}) {
     return uiDialogOpen({ title, value, input: true, okLabel: "Save", ...opts });
+  }
+  function setDockPane(pane, open) {
+    if (!pane) return;
+    const anyPane = pane;
+    if (anyPane._dockTimer) {
+      clearTimeout(anyPane._dockTimer);
+      anyPane._dockTimer = 0;
+    }
+    if (open) {
+      const wasHidden = !!pane.hidden;
+      pane.hidden = false;
+      if (wasHidden || pane.classList.contains("dock-collapsed")) {
+        pane.classList.add("dock-collapsed");
+        void pane.offsetWidth;
+        requestAnimationFrame(() => pane.classList.remove("dock-collapsed"));
+      }
+    } else {
+      if (pane.hidden) return;
+      pane.classList.add("dock-collapsed");
+      anyPane._dockTimer = setTimeout(() => {
+        anyPane._dockTimer = 0;
+        if (pane.classList.contains("dock-collapsed")) pane.hidden = true;
+      }, 240);
+    }
+  }
+  function syncComposerHeight() {
+    const ta = $("composer-input");
+    if (!ta) return;
+    if (state.composerFullscreen) {
+      ta.style.height = "";
+      return;
+    }
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
   }
   async function copyText(text) {
     const str = String(text ?? "");
@@ -1006,13 +1041,15 @@
     plateH: 0,
     pixels: new Uint8Array(0),
     step: 4,
-    fullPlateW: 0,
-    mode: "draft",
     bays: Array.from({ length: 32 }, () => ({ index: 0, depth: 0 })),
-    reduced: false
+    reduced: false,
+    visible: false
   };
   const COLO_ART_SPEED = 0.095;
   const COLO_ART_FRAME_MS = 33;
+  const COLO_ART_K_RY = 0.2;
+  const COLO_ART_K_TIER = 0.24426;
+  const COLO_ART_SPAN = 2 * COLO_ART_K_RY + 3 * COLO_ART_K_TIER;
   function readColoArtColors() {
     const cs = getComputedStyle(document.documentElement);
     coloArt.colors.accent = (cs.getPropertyValue("--accent") || "#ffc799").trim();
@@ -1020,20 +1057,18 @@
   }
   function coloArtResize() {
     const c = coloArt.canvas;
-    if (!c) return;
-    const cw = c.clientWidth;
-    const ch = c.clientHeight;
+    if (!c || c.classList.contains("hidden-art")) return;
+    const cw = Math.min(c.clientWidth, Math.max(1, window.innerWidth));
+    const ch = Math.min(c.clientHeight, Math.max(1, window.innerHeight));
     if (!cw || !ch) return;
     coloArt.dpr = Math.min(window.devicePixelRatio || 1, 2);
     coloArt.vpW = cw;
     coloArt.vpH = ch;
     c.width = Math.floor(cw * coloArt.dpr);
     c.height = Math.floor(ch * coloArt.dpr);
-    coloArt.step = coloArt.mode === "composer" ? 3 : cw < 260 ? 3 : cw < 420 ? 4 : 5;
+    coloArt.step = cw < 260 ? 3 : cw < 420 ? 4 : 5;
     coloArt.plateW = Math.max(24, Math.floor(cw / coloArt.step));
     coloArt.plateH = Math.max(18, Math.floor(ch / coloArt.step));
-    const parentW = c.parentElement ? c.parentElement.clientWidth : cw;
-    coloArt.fullPlateW = Math.max(coloArt.plateW, Math.floor(parentW / coloArt.step));
     coloArt.pixels = new Uint8Array(coloArt.plateW * coloArt.plateH);
     coloArtRender();
   }
@@ -1073,6 +1108,21 @@
       prev = next;
     }
   }
+  function coloArtBayTiers(index) {
+    const n = (index % 32 + 32) % 32;
+    return n < 10 || n >= 28 ? 1 : n < 13 || n >= 25 ? 2 : 3;
+  }
+  function coloArtColumn(p, angle, tiers, pen) {
+    for (let floor = 0; floor < tiers; floor++) {
+      coloArtStroke(
+        p,
+        coloArtProject(p, angle, floor, 1),
+        coloArtProject(p, angle, floor + 0.86, 1),
+        pen === 3 ? 2 : pen
+      );
+    }
+    coloArtStroke(p, coloArtProject(p, angle, tiers, 1), coloArtProject(p, angle, tiers, 0.94), 3);
+  }
   function coloArtDrawBay(p, index, tiers, pen) {
     const a = index * Math.PI / 16;
     const b = (index + 1) * Math.PI / 16;
@@ -1096,34 +1146,35 @@
         prev = next;
       }
       coloArtStroke(p, prev, coloArtProject(p, a + (b - a) * 0.82, floor + 0.08, 1), pen);
-      coloArtStroke(p, coloArtProject(p, a, floor, 1), coloArtProject(p, a, floor + 0.86, 1), pen === 3 ? 2 : pen);
     }
     coloArtArc(p, a, b, tiers, 1, 3, 9);
     coloArtArc(p, a, b, tiers, 0.94, pen, 9);
-    coloArtStroke(p, coloArtProject(p, a, tiers, 1), coloArtProject(p, a, tiers, 0.94), 3);
+    const edgeLeft = Math.max(tiers, coloArtBayTiers(index - 1));
+    const edgeRight = Math.max(tiers, coloArtBayTiers(index + 1));
+    coloArtColumn(p, a, edgeLeft, pen);
+    coloArtColumn(p, b, edgeRight, pen);
   }
   function coloArtRender() {
     const { plateW, plateH, pixels, ctx } = coloArt;
     if (!plateW || !plateH || !ctx) return;
     pixels.fill(0);
-    const mini = coloArt.mode === "composer";
-    const angle = coloArt.yaw + (mini ? 0.62 : 0);
+    const angle = coloArt.yaw;
     const cosine = Math.cos(angle);
     const sine = Math.sin(angle);
-    const kRy = 0.2;
-    const kTier = 0.24426;
-    const maxRx = (plateW - 4) * (mini ? 0.5 : 0.46);
-    const maxRy = (plateH - 4) / (2 * kRy + 3 * kTier);
-    const r = 0.94 * Math.min(maxRx, maxRy) * (mini ? 2 : 1);
+    const maxRx = (plateW - 4) * 0.46;
+    const maxRy = (plateH - 4) / COLO_ART_SPAN;
+    const r = 0.94 * Math.min(maxRx, maxRy);
+    const cx = (plateW - 1) * 0.5;
+    const cy = (plateH - 1) * 0.54 + 1.45 * (r * COLO_ART_K_TIER);
     const p = {
       w: plateW,
       h: plateH,
       pixels,
-      cx: mini ? plateW - 1 - r : (plateW - 1) * 0.5,
+      cx,
       rx: r,
-      ry: r * kRy,
-      tier: r * kTier,
-      cy: mini ? (plateH - 1) * 0.25 + 3 * (r * kTier) : (plateH - 1) * 0.54 + 1.45 * (r * kTier),
+      ry: r * COLO_ART_K_RY,
+      tier: r * COLO_ART_K_TIER,
+      cy,
       cosine,
       sine
     };
@@ -1141,27 +1192,37 @@
     }
     for (let i = 0; i < 32; i++) {
       const n = coloArt.bays[i].index;
-      const tiers = n < 10 || n >= 28 ? 1 : n < 13 || n >= 25 ? 2 : 3;
-      coloArtDrawBay(p, n, tiers, coloArt.bays[i].depth < 0 ? 1 : 2);
+      coloArtDrawBay(p, n, coloArtBayTiers(n), coloArt.bays[i].depth < 0 ? 1 : 2);
     }
     ctx.setTransform(coloArt.dpr, 0, 0, coloArt.dpr, 0, 0);
     ctx.clearRect(0, 0, coloArt.vpW, coloArt.vpH);
     const step = coloArt.step;
-    const dotSize = step <= 3 ? 1.5 : step <= 4 ? 1.8 : 2.2;
+    const dotSize = step <= 2 ? 1.15 : step <= 3 ? 1.5 : step <= 4 ? 1.8 : 2.2;
     const offset = (step - dotSize) * 0.5;
-    const haloSize = dotSize + 2.4;
+    const haloSize = dotSize + 2.2;
     const haloOffset = (step - haloSize) * 0.5;
     const { accent, mint } = coloArt.colors;
-    const paint = (ink, color, alpha, size, off) => {
-      ctx.fillStyle = color;
-      ctx.globalAlpha = alpha;
-      for (let y = 0; y < plateH; y++) {
-        const row = y * plateW;
-        const py = y * step + off;
-        for (let x = 0; x < plateW; x++) {
-          if (pixels[row + x] === ink) ctx.fillRect(x * step + off, py, size, size);
+    const buckets = [[], [], [], [], []];
+    for (let y = 0; y < plateH; y++) {
+      const row = y * plateW;
+      for (let x = 0; x < plateW; x++) {
+        const ink = pixels[row + x];
+        if (ink) {
+          const arr = buckets[ink];
+          arr.push(x, y);
         }
       }
+    }
+    const paint = (ink, color, alpha, size, off) => {
+      const arr = buckets[ink];
+      if (!arr.length) return;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      for (let i = 0; i < arr.length; i += 2) {
+        ctx.rect(arr[i] * step + off, arr[i + 1] * step + off, size, size);
+      }
+      ctx.fill();
     };
     paint(1, accent, 0.26, dotSize, offset);
     paint(4, mint, 0.24, dotSize, offset);
@@ -1193,59 +1254,21 @@
     if (coloArt.raf) cancelAnimationFrame(coloArt.raf);
     coloArt.raf = 0;
   }
-  function layoutColoArt() {
-    const c = coloArt.canvas;
-    if (!c) return;
-    if (coloArt.mode !== "composer") {
-      c.style.left = "";
-      c.style.width = "";
-      return;
-    }
-    const box = $("composer-form");
-    const send = $("btn-send");
-    const effort = qs(".composer-meta .effort-wrap");
-    if (!box || !send || !effort) return;
-    const br = box.getBoundingClientRect();
-    const sr = send.getBoundingClientRect();
-    const er = effort.getBoundingClientRect();
-    const gap = 6;
-    const avail = sr.left - er.right - gap * 2;
-    if (avail < 48) {
-      c.style.display = "none";
-      return;
-    }
-    c.style.display = "";
-    const width = Math.max(48, Math.min(380, avail));
-    const rightEdge = sr.left - br.left - gap;
-    c.style.left = `${Math.max(8, rightEdge - width)}px`;
-    c.style.width = `${width}px`;
-  }
   function updateColosseumArt() {
     const c = coloArt.canvas;
     if (!c) return;
     const inChat = state.view === "chat";
     const hasContent = !!(state.activeSession && state.activeSession.events && state.activeSession.events.length || state.streamSay || state.streamReasoning || state.liveTools.length);
-    const target = hasContent ? $("composer-form") : $("view-chat");
-    if (target && c.parentElement !== target) {
-      if (hasContent) target.prepend(c);
-      else target.insertBefore(c, $("chat-scroll"));
-      coloArtResize();
-    }
-    const typing = hasContent && !!($("composer-input").value || "").trim();
-    const mode = hasContent ? "composer" : "draft";
-    if (mode !== coloArt.mode) {
-      coloArt.mode = mode;
-      layoutColoArt();
-      coloArtResize();
+    const show = inChat && !hasContent;
+    const wasVisible = coloArt.visible;
+    coloArt.visible = show;
+    c.classList.toggle("hidden-art", !show);
+    if (show) {
+      if (!wasVisible) coloArtResize();
+      coloArtStart();
     } else {
-      layoutColoArt();
+      coloArtStop();
     }
-    c.classList.toggle("mode-draft", !hasContent);
-    c.classList.toggle("mode-composer", hasContent);
-    c.classList.toggle("typing", typing);
-    c.classList.toggle("hidden-art", !inChat);
-    if (inChat) coloArtStart();
-    else coloArtStop();
   }
   function initColosseumArt() {
     const c = $("colosseum-art");
@@ -1260,13 +1283,8 @@
         coloArtResize();
         if (coloArt.reduced) coloArtRender();
       }).observe(c);
-      const box = $("composer-form");
-      if (box) new ResizeObserver(() => layoutColoArt()).observe(box);
-      const effort = qs(".composer-meta .effort-wrap");
-      if (effort) new ResizeObserver(() => layoutColoArt()).observe(effort);
     }
     window.addEventListener("resize", () => {
-      layoutColoArt();
       coloArtResize();
     });
     document.addEventListener("visibilitychange", () => {
@@ -1346,6 +1364,7 @@
     $("composer-input").focus();
   }
   function switchViewNow(name) {
+    if (name !== "chat" && state.composerFullscreen) setComposerFullscreen(false);
     state.view = name;
     qsa(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     qsa(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
@@ -3425,7 +3444,7 @@
     state.skillAiOpen = !!on;
     const pane = $("sk-ai-pane");
     const btn = $("btn-sk-ai-toggle");
-    if (pane) pane.hidden = !state.skillAiOpen;
+    setDockPane(pane, state.skillAiOpen);
     if (btn) btn.classList.toggle("active", state.skillAiOpen);
     refreshAiBuilderModelBadge();
     if (state.skillAiOpen && $("sk-ai-prompt")) {
@@ -4194,7 +4213,7 @@ body = |
     state.aiBuilderOpen = !!on;
     const pane = $("pi-ai-pane");
     const btn = $("btn-pi-ai-toggle");
-    if (pane) pane.hidden = !state.aiBuilderOpen;
+    setDockPane(pane, state.aiBuilderOpen);
     if (btn) btn.classList.toggle("active", state.aiBuilderOpen);
     refreshAiBuilderModelBadge();
     if (state.aiBuilderOpen && $("pi-ai-prompt")) {
@@ -5059,8 +5078,8 @@ body = |
         listEl.innerHTML = `<div class="session-empty">No subdirectories here \u2014 click Select Directory to use this folder.</div>`;
       } else {
         listEl.innerHTML = dirs.map(
-          (d) => `
-            <button type="button" class="ws-dir-row" data-path="${esc(d.path)}">
+          (d, idx) => `
+            <button type="button" class="ws-dir-row" data-path="${esc(d.path)}" style="--i:${Math.min(idx, 12)}">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>${esc(d.name)}</span>
             </button>`
@@ -5360,6 +5379,7 @@ body = |
         const tip = `${p.name}${p.model ? ` \xB7 ${p.model}` : ""}${ep ? ` \xB7 ${ep}` : ""}`;
         return `
             <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(tip)}">
+              <span class="pop-radio" aria-hidden="true">${p.active ? "\u2713" : ""}</span>
               <span class="pop-provider-name">${esc(p.name)}</span>
             </button>`;
       }).join("");
@@ -5705,8 +5725,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
           const cur = ta.value.trim();
           ta.value = cur ? `${text}
 ${cur}` : text;
-          ta.style.height = "auto";
-          ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+          syncComposerHeight();
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
@@ -6056,6 +6075,25 @@ ${cur}` : text;
       reconcileBusyState(true);
     }
   });
+  function setComposerFullscreen(on) {
+    state.composerFullscreen = !!on;
+    const shell = qs(".composer-shell");
+    const btn = $("btn-composer-fullscreen");
+    if (shell) shell.classList.toggle("composer-fullscreen", state.composerFullscreen);
+    if (btn) {
+      btn.classList.toggle("active", state.composerFullscreen);
+      btn.title = state.composerFullscreen ? "Exit fullscreen (Esc)" : "Expand composer (fullscreen)";
+      btn.setAttribute("aria-label", state.composerFullscreen ? "Exit fullscreen" : "Expand composer");
+      btn.setAttribute("aria-pressed", state.composerFullscreen ? "true" : "false");
+    }
+    const ta = $("composer-input");
+    if (ta) {
+      ta.title = state.composerFullscreen ? "Enter adds a newline \u2014 use Send to submit (Esc to exit)" : "Enter to send, Shift+Enter for newline";
+      syncComposerHeight();
+      requestAnimationFrame(() => ta.focus());
+    }
+    if (typeof coloArtResize === "function") coloArtResize();
+  }
   function initEvents() {
     initChatInteractions();
     qsa(".nav-item").forEach((b) => {
@@ -6286,14 +6324,22 @@ ${cur}` : text;
     syncSendState();
     if ($("queue-bar-edit")) $("queue-bar-edit").addEventListener("click", popQueuedToInput);
     if ($("btn-queue-remove")) $("btn-queue-remove").addEventListener("click", popQueuedToInput);
+    if ($("btn-composer-fullscreen")) {
+      $("btn-composer-fullscreen").addEventListener("click", () => setComposerFullscreen(!state.composerFullscreen));
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.composerFullscreen && !qs(".modal-backdrop:not([hidden])")) {
+        e.preventDefault();
+        setComposerFullscreen(false);
+      }
+    });
     ta.addEventListener("input", () => {
-      ta.style.height = "auto";
-      ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+      syncComposerHeight();
       syncSendState();
       updateColosseumArt();
     });
     ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && !state.composerFullscreen) {
         e.preventDefault();
         $("composer-form").requestSubmit();
       }
@@ -6319,7 +6365,8 @@ ${cur}` : text;
         return;
       }
       ta.value = "";
-      ta.style.height = "auto";
+      if (state.composerFullscreen) setComposerFullscreen(false);
+      syncComposerHeight();
       syncSendState();
       if (!wasBusyBefore) {
         state.liveTools = [];
@@ -6344,8 +6391,7 @@ ${cur}` : text;
       } catch (err) {
         if (!wasBusyBefore) updateBusyUI(false);
         ta.value = text;
-        ta.style.height = "auto";
-        ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+        syncComposerHeight();
         syncSendState();
         toast(err.message, "err");
       }
@@ -7319,6 +7365,12 @@ ${cur}` : text;
         state.snippetTab = b.dataset.snip;
         $("snippet-tabs").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
         renderBackendView();
+        const codeEl = $("api-snippet-code");
+        if (codeEl) {
+          codeEl.classList.remove("panel-swap");
+          void codeEl.offsetWidth;
+          codeEl.classList.add("panel-swap");
+        }
       });
     });
     $("btn-copy-snippet").addEventListener("click", async () => {

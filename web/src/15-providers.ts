@@ -309,6 +309,7 @@
           const tip = `${p.name}${p.model ? ` · ${p.model}` : ""}${ep ? ` · ${ep}` : ""}`;
           return `
             <button type="button" class="pop-provider ${p.active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(tip)}">
+              <span class="pop-radio" aria-hidden="true">${p.active ? "✓" : ""}</span>
               <span class="pop-provider-name">${esc(p.name)}</span>
             </button>`;
         })
