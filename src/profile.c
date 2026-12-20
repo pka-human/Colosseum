@@ -902,6 +902,12 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
     } else if (p->vision == VISION_NONE) {
         p->vision = VISION_NATIVE;
     }
+    // &handover is an internal compaction-only block. agent_compact() enables it temporarily
+    // around §compact and restores it afterwards; it must not appear in the normal toolset.
+    CommandSpec *handover = find_mut(p, "handover");
+    if (handover) {
+        handover->enabled = false;
+    }
     sync_flags(p);
 }
 
