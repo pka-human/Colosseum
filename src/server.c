@@ -57,7 +57,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.6.10"
+#define COLOSSEUM_VERSION "1.7.0"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)
@@ -1386,6 +1386,113 @@ static bool query_has_true(const char *query, const char *key) {
     return false;
 }
 
+static bool ws_skip_dir_name(const char *name) {
+    if (!name || !*name) {
+        return true;
+    }
+    if (name[0] == '.') {
+        return true; // .git, .colosseum, .venv, .env, editor dirs
+    }
+    return g_ascii_strcasecmp(name, "node_modules") == 0 ||
+           g_ascii_strcasecmp(name, "__pycache__") == 0 ||
+           g_ascii_strcasecmp(name, "dist") == 0 ||
+           g_ascii_strcasecmp(name, "build") == 0 ||
+           g_ascii_strncasecmp(name, "build-", 6) == 0 ||
+           g_ascii_strcasecmp(name, "target") == 0;
+}
+
+static void ws_walk_files(const char *abs_dir, const char *rel_prefix, int depth, gint64 deadline,
+                          GPtrArray *out, guint max_files) {
+    if (!abs_dir || out->len >= max_files || depth > 6 || g_get_monotonic_time() >= deadline) {
+        return;
+    }
+    GDir *d = g_dir_open(abs_dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *name = NULL;
+    while ((name = g_dir_read_name(d)) != NULL && out->len < max_files) {
+        if (g_get_monotonic_time() >= deadline) {
+            break;
+        }
+        if (ws_skip_dir_name(name)) {
+            continue;
+        }
+        g_autofree char *abs_child = g_build_filename(abs_dir, name, NULL);
+        g_autofree char *rel_child =
+            (rel_prefix && *rel_prefix) ? g_strdup_printf("%s/%s", rel_prefix, name)
+                                        : g_strdup(name);
+        if (g_file_test(abs_child, G_FILE_TEST_IS_DIR)) {
+            ws_walk_files(abs_child, rel_child, depth + 1, deadline, out, max_files);
+        } else if (g_file_test(abs_child, G_FILE_TEST_IS_REGULAR)) {
+            g_ptr_array_add(out, g_steal_pointer(&rel_child));
+        }
+    }
+    g_dir_close(d);
+}
+
+static char *attachment_safe_basename(const char *filename, const char *mime) {
+    const char *base = filename ? filename : "";
+    const char *slash = strrchr(base, '/');
+    const char *back = strrchr(base, '\\');
+    if (slash && slash[1]) {
+        base = slash + 1;
+    }
+    if (back && back[1] && (!slash || back > slash)) {
+        base = back + 1;
+    }
+    GString *s = g_string_new(NULL);
+    for (const char *p = base; *p && s->len < 90; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (g_ascii_isalnum(c) || c == '.' || c == '_' || c == '-') {
+            g_string_append_c(s, (char)c);
+        } else if (c == ' ' || c == '(' || c == ')') {
+            g_string_append_c(s, '_');
+        }
+    }
+    if (s->len == 0) {
+        g_string_append(s, "image");
+    }
+    const char *dot = strrchr(s->str, '.');
+    if (!dot || !dot[1]) {
+        const char *ext = "png";
+        if (mime && strstr(mime, "jpeg")) {
+            ext = "jpg";
+        } else if (mime && strstr(mime, "gif")) {
+            ext = "gif";
+        } else if (mime && strstr(mime, "webp")) {
+            ext = "webp";
+        } else if (mime && strstr(mime, "bmp")) {
+            ext = "bmp";
+        }
+        g_string_append_c(s, '.');
+        g_string_append(s, ext);
+    }
+    return g_string_free(s, false);
+}
+
+static bool attachment_is_supported_image(const char *mime, const char *filename) {
+    if (mime && *mime) {
+        if (g_ascii_strncasecmp(mime, "image/", 6) != 0) {
+            return false;
+        }
+        if (strstr(mime, "svg")) {
+            return false; // avoid storing active SVG content
+        }
+    }
+    const char *ext = filename ? strrchr(filename, '.') : NULL;
+    if (!ext || !ext[1]) {
+        return mime && g_ascii_strncasecmp(mime, "image/", 6) == 0;
+    }
+    static const char *const ok[] = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"};
+    for (size_t i = 0; i < G_N_ELEMENTS(ok); i++) {
+        if (g_ascii_strcasecmp(ext, ok[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static char *run_git_cmd(const char *cwd, char *const argv[]) {
     g_autofree char *out = NULL;
     int status = 0;
@@ -1443,6 +1550,7 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const char *path) {
                              "/api/providers","/api/models",   "/api/themes",   "/api/packs",
                              "/api/personas", "/api/skills",   "/api/subagents","/api/prompt",
                              "/api/sessions", "/api/sessions/reset", "/api/btw",
+                             "/api/workspace/files", "/api/attachments",
                              "/api/events",   "/api/event",    "/api/run",
                              "/api/tool-calls/:id"};
         for (size_t i = 0; i < G_N_ELEMENTS(eps); i++) {
@@ -3974,6 +4082,125 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_end_array(b);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/workspace/files")) {
+        g_autofree char *q = srv_query_param(req->query, "q");
+        g_mutex_lock(&srv->lock);
+        g_autofree char *root = g_strdup(srv->session->path ? srv->session->path : ".");
+        g_mutex_unlock(&srv->lock);
+        g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
+        ws_walk_files(root, "", 0, g_get_monotonic_time() + 120000, files, 2500);
+        g_ptr_array_sort(files, cmp_str_ci_srv);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "files");
+        json_builder_begin_array(b);
+        guint emitted = 0;
+        for (guint i = 0; i < files->len && emitted < 500; i++) {
+            const char *f = files->pdata[i];
+            if (q && *q) {
+                g_autofree char *lf = g_ascii_strdown(f, -1);
+                g_autofree char *lq = g_ascii_strdown(q, -1);
+                if (!strstr(lf, lq)) {
+                    continue;
+                }
+            }
+            json_builder_add_string_value(b, f);
+            emitted++;
+        }
+        json_builder_end_array(b);
+        json_builder_set_member_name(b, "truncated");
+        json_builder_add_boolean_value(b, files->len >= 2500);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/attachments")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        const char *filename = obj ? jstr(obj, "filename") : NULL;
+        const char *mime = obj ? jstr(obj, "mime") : NULL;
+        const char *data = obj ? jstr(obj, "data") : NULL;
+        if (!data || !*data) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 400, "Missing 'data' (base64 image)");
+            return;
+        }
+        g_autofree char *derived_mime = NULL;
+        const char *b64 = strstr(data, ";base64,");
+        if (b64) {
+            if (!mime || !*mime) {
+                if (g_ascii_strncasecmp(data, "data:", 5) == 0) {
+                    derived_mime =
+                        g_strndup(data + 5, (gsize)(b64 - (data + 5)));
+                    mime = derived_mime;
+                }
+            }
+            b64 += strlen(";base64,");
+        } else if (g_str_has_prefix(data, "data:")) {
+            const char *comma = strchr(data, ',');
+            b64 = comma ? comma + 1 : data;
+        } else {
+            b64 = data;
+        }
+        g_autofree char *safe_name = attachment_safe_basename(filename, mime);
+        if (!attachment_is_supported_image(mime, safe_name)) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 400, "Only PNG, JPEG, GIF, WebP, or BMP images are supported");
+            return;
+        }
+        gsize decoded_len = 0;
+        g_autofree guchar *decoded = g_base64_decode(b64, &decoded_len);
+        if (!decoded || decoded_len == 0 || decoded_len > 3 * 1024 * 1024) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 400,
+                            "Invalid or too large image (base64 upload limit is ~3 MB)");
+            return;
+        }
+        g_mutex_lock(&srv->lock);
+        g_autofree char *root = g_strdup(srv->session->path ? srv->session->path : ".");
+        g_mutex_unlock(&srv->lock);
+        g_autofree char *dir = g_build_filename(root, ".colosseum", "tmp", "attachments", NULL);
+        if (g_mkdir_with_parents(dir, 0700) < 0) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 500, "Could not create attachment directory");
+            return;
+        }
+        g_autofree char *unique =
+            g_strdup_printf("%" G_GINT64_FORMAT "-%u-%s", g_get_real_time(),
+                            g_random_int_range(1000, 9999), safe_name);
+        g_autofree char *abs = g_build_filename(dir, unique, NULL);
+        g_autoptr(GError) gerr = NULL;
+        if (!g_file_set_contents_full(abs, (const char *)decoded, (gssize)decoded_len,
+                                      G_FILE_SET_CONTENTS_CONSISTENT, 0600, &gerr)) {
+            g_clear_object(&parser);
+            send_json_error(srv, fd, 500,
+                            gerr ? gerr->message : "Could not write attachment");
+            return;
+        }
+        g_autofree char *rel = g_strdup_printf(".colosseum/tmp/attachments/%s", unique);
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "path");
+        json_builder_add_string_value(b, rel);
+        json_builder_set_member_name(b, "absolute");
+        json_builder_add_string_value(b, abs);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, safe_name);
+        json_builder_set_member_name(b, "bytes");
+        json_builder_add_int_value(b, (gint64)decoded_len);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        g_clear_object(&parser);
         send_json(srv, fd, 200, js);
         return;
     }

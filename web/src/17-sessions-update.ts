@@ -53,7 +53,7 @@
     if (!ta || !btn) return;
     const busy = !!(state.status && state.status.busy);
     const blockedByQueue = busy && state.queueLen > 0;
-    btn.disabled = !ta.value.trim() || blockedByQueue;
+    btn.disabled = (!ta.value.trim() && !state.attachments.length) || blockedByQueue;
     btn.title = blockedByQueue
       ? "1 message already queued — click the queued bar above to edit or remove it"
       : "";

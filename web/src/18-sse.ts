@@ -109,6 +109,7 @@
       state.activityCache.clear();
       state.openKeys.clear();
       state.mcpToolsCache.clear();
+      onWorkspaceChangedForComposer();
       await refreshAll();
     });
     es.addEventListener("update", (e) => {

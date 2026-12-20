@@ -2,6 +2,23 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.7.0] - 2026-12-20
+
+### Added
+- **WebUI slash commands & `/btw`:** Composer now supports an adapted slash-command palette (`/new`, `/compact`, `/stats`, `/diff`, `/undo`, `/providers`, `/connect`, `/model`, `/mcp`, `/packs`, `/btw`, and more) with provider pages/modals instead of TUI-only views. `/btw [question]` opens a separate streaming side-channel chat using the active model, full trimmed session context and no tools/protocol; the temporary chat is cleared when the modal closes and never touches the main context or turn.
+- **WebUI `@` file mentions and image attachments:** Added TUI-style `@file` autocomplete backed by `GET /api/workspace/files`, plus an attach/paste/drop image picker with previews. Images upload to `.colosseum/tmp/attachments/` through `POST /api/attachments` and the agent receives only workspace paths (for `&look`). Composer hints now advertise `/` commands, `@` file tagging and image attachment.
+- **MCP self-install:** Added `&mcp_save` (single server JSON or `mcpServers` JSON, global/workspace scope, optional live enable) and `&mcp_enable <name> [off]` so the agent can install, verify, enable, and disable MCP servers without manual file editing. `colosseum-authoring` now documents MCP JSON, OS config paths, and web research for current MCP packages/endpoints.
+- **TUI stats & version:** Added a compact `/stats` modal with model/runtime, context/auto-compact, token/cache and Gladius details; the current version is now shown in the top-left header.
+- **Per-file diff browser:** WebUI Diff inspector now lists files with `+N/-M`, opens a modal per file, fills changed-line backgrounds (not the text) and keeps syntax highlighting. TUI `/diff` also gained a per-file list and drill-down view.
+- **Full session reset & SQLite cleanup:** Added WebUI reset button, TUI `/reset confirm`, and `POST /api/sessions/reset`. Session databases now live under `colosseum/sessions/`, legacy flat files migrate automatically, and full reset removes every Colosseum SQLite session file.
+
+### Fixed
+- **Protocol singleton enforcement:** Duplicate `&status`, `&ask`, `&plan`, `&todo`, `&say`, `&final`, `&thoughts`, `&report`, or `&handover` blocks now reject the whole message (`§err parse`); repeated violations stop the turn. The internal `&handover` block is no longer exposed in the normal toolset.
+- **Gladius edge cases:** Gladius is hidden when neither the binary nor a remote URL is available; context-overflow generation errors are recognized from message text; Gladius threshold/overflow compaction uses the programmatic fast path with no neural handover; prepared-chat rollover to `frontier` is persisted by TUI, server and headless modes; BTW/subagents/titles never consume one-shot prepared chats.
+- **Gladius/WebUI stats and `colo web` singleton:** Auto-Compact/Stats values were compacted to fit their tiles; `colo web`/`serve --open` now detects an already-running Colosseum instance and opens it instead of racing for the bind.
+- **Windows installer intro:** The static header emblem is hidden during the intro animation, removing the duplicate icon that appeared before the falling emblem landed.
+- **GitHub Pages:** Title is now simply `Colosseum Harness`.
+
 ## [1.6.10] - 2026-12-16
 
 ### Added

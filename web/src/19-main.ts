@@ -26,6 +26,7 @@
     initChatInteractions();
     initSlashCommands();
     initBtwModal();
+    initComposerTools();
     qsa(".nav-item").forEach((b: any) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
@@ -321,6 +322,7 @@
       updateColosseumArt();
     });
     ta.addEventListener("keydown", (e: any) => {
+      if (handleMentionMenuKey(e)) return;
       if (handleSlashMenuKey(e)) return;
       // Enter submits only in the compact composer; fullscreen is for writing
       // long prompts, so Enter inserts a newline and Send submits explicitly.
@@ -332,17 +334,24 @@
 
     $("composer-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
-      const text = ta.value.trim();
-      if (!text) return;
-      if (text.startsWith("/")) {
+      const rawText = ta.value.trim();
+      const pendingAttachments = state.attachments.slice();
+      if (!rawText && !pendingAttachments.length) return;
+      if (rawText.startsWith("/")) {
+        if (pendingAttachments.length) {
+          toast("Remove image attachments before running a slash command", "err");
+          return;
+        }
         ta.value = "";
         hideSlashMenu();
+        hideMentionMenu();
         syncComposerHeight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
-        runSlashCommand(text);
+        runSlashCommand(rawText);
         return;
       }
+      const text = composeComposerMessage(rawText);
       if (state.draftSession) {
         try {
           const s = await api("/api/sessions", { method: "POST" });
@@ -360,6 +369,8 @@
         return;
       }
       ta.value = "";
+      clearComposerAttachments();
+      hideMentionMenu();
       if (state.composerFullscreen) setComposerFullscreen(false);
       syncComposerHeight();
       syncSendState();
@@ -385,7 +396,8 @@
         }
       } catch (err: any) {
         if (!wasBusyBefore) updateBusyUI(false);
-        ta.value = text;
+        ta.value = rawText;
+        restoreComposerAttachments(pendingAttachments);
         syncComposerHeight();
         syncSendState();
         toast(err.message, "err");

@@ -95,6 +95,12 @@
     composerFullscreen: false,
     slashIndex: 0,
     slashMatches: [],
+    mentionItems: [],
+    mentionIndex: 0,
+    mentionTokenStart: -1,
+    workspaceFiles: [],
+    workspaceFilesAt: 0,
+    attachments: [],
     diffFiles: [],
     btwOpen: false,
     btwBusy: false,
@@ -5768,7 +5774,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
     if (!ta || !btn) return;
     const busy = !!(state.status && state.status.busy);
     const blockedByQueue = busy && state.queueLen > 0;
-    btn.disabled = !ta.value.trim() || blockedByQueue;
+    btn.disabled = !ta.value.trim() && !state.attachments.length || blockedByQueue;
     btn.title = blockedByQueue ? "1 message already queued \u2014 click the queued bar above to edit or remove it" : "";
     ta.placeholder = blockedByQueue ? "1 message queued \u2014 click it above to edit or remove before queuing another" : busy ? "Agent is running \u2014 send a message to steer mid-turn..." : "Ask Colosseum anything\u2026";
   }
@@ -6112,6 +6118,7 @@ ${cur}` : text;
       state.activityCache.clear();
       state.openKeys.clear();
       state.mcpToolsCache.clear();
+      onWorkspaceChangedForComposer();
       await refreshAll();
     });
     es.addEventListener("update", (e) => {
@@ -6171,6 +6178,7 @@ ${cur}` : text;
     initChatInteractions();
     initSlashCommands();
     initBtwModal();
+    initComposerTools();
     qsa(".nav-item").forEach((b) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
@@ -6447,6 +6455,7 @@ ${cur}` : text;
       updateColosseumArt();
     });
     ta.addEventListener("keydown", (e) => {
+      if (handleMentionMenuKey(e)) return;
       if (handleSlashMenuKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey && !state.composerFullscreen) {
         e.preventDefault();
@@ -6455,17 +6464,24 @@ ${cur}` : text;
     });
     $("composer-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const text = ta.value.trim();
-      if (!text) return;
-      if (text.startsWith("/")) {
+      const rawText = ta.value.trim();
+      const pendingAttachments = state.attachments.slice();
+      if (!rawText && !pendingAttachments.length) return;
+      if (rawText.startsWith("/")) {
+        if (pendingAttachments.length) {
+          toast("Remove image attachments before running a slash command", "err");
+          return;
+        }
         ta.value = "";
         hideSlashMenu();
+        hideMentionMenu();
         syncComposerHeight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
-        runSlashCommand(text);
+        runSlashCommand(rawText);
         return;
       }
+      const text = composeComposerMessage(rawText);
       if (state.draftSession) {
         try {
           const s = await api("/api/sessions", { method: "POST" });
@@ -6483,6 +6499,8 @@ ${cur}` : text;
         return;
       }
       ta.value = "";
+      clearComposerAttachments();
+      hideMentionMenu();
       if (state.composerFullscreen) setComposerFullscreen(false);
       syncComposerHeight();
       syncSendState();
@@ -6508,7 +6526,8 @@ ${cur}` : text;
         }
       } catch (err) {
         if (!wasBusyBefore) updateBusyUI(false);
-        ta.value = text;
+        ta.value = rawText;
+        restoreComposerAttachments(pendingAttachments);
         syncComposerHeight();
         syncSendState();
         toast(err.message, "err");
@@ -8106,6 +8125,273 @@ ${cur}` : text;
       }
     });
     wireBtwSuggestions();
+  }
+  function hideMentionMenu() {
+    state.mentionItems = [];
+    state.mentionTokenStart = -1;
+    if ($("mention-menu")) $("mention-menu").hidden = true;
+  }
+  function renderComposerAttachments() {
+    const box = $("composer-attachments");
+    if (!box) return;
+    if (!state.attachments.length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = state.attachments.map(
+      (a, i) => `
+          <div class="composer-attachment" title="${esc(a.path)}">
+            <img src="${esc(a.preview)}" alt="${esc(a.name)}">
+            <span class="composer-attachment-name">${esc(a.name)}</span>
+            <button type="button" class="composer-attachment-x" data-attachment-remove="${i}" title="Remove attachment">&times;</button>
+          </div>`
+    ).join("");
+  }
+  function clearComposerAttachments() {
+    state.attachments = [];
+    renderComposerAttachments();
+    syncComposerSendState();
+  }
+  function restoreComposerAttachments(items) {
+    state.attachments = items.slice();
+    renderComposerAttachments();
+    syncComposerSendState();
+  }
+  function composeComposerMessage(text) {
+    const body = String(text || "").trim();
+    if (!state.attachments.length) return body;
+    const paths = state.attachments.map((a) => a.path).join("\n");
+    const block = `Attached images (inspect with &look):
+${paths}`;
+    return body ? `${body}
+
+${block}` : block;
+  }
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(reader.error || new Error("Could not read file"));
+      reader.readAsDataURL(file);
+    });
+  }
+  let attachmentUploads = 0;
+  async function addImageFiles(files) {
+    if (!files) return;
+    const list = Array.from(files).filter((f) => {
+      if (!f || !String(f.type || "").startsWith("image/")) return false;
+      if (f.size > 2.5 * 1024 * 1024) {
+        toast(`Image '${f.name}' is too large (max ~2.5 MB)`, "err");
+        return false;
+      }
+      return true;
+    });
+    if (!list.length) return;
+    attachmentUploads += list.length;
+    if ($("btn-attach-image")) $("btn-attach-image").disabled = true;
+    for (const f of list) {
+      try {
+        const data = await readFileAsDataUrl(f);
+        const res = await api("/api/attachments", {
+          method: "POST",
+          body: { filename: f.name, mime: f.type, data }
+        });
+        state.attachments.push({
+          path: res.path,
+          name: res.name || f.name,
+          preview: data,
+          bytes: res.bytes
+        });
+        renderComposerAttachments();
+        syncComposerSendState();
+      } catch (e) {
+        toast(e.message || `Could not attach ${f.name}`, "err");
+      } finally {
+        attachmentUploads = Math.max(0, attachmentUploads - 1);
+        if (attachmentUploads === 0 && $("btn-attach-image")) {
+          $("btn-attach-image").disabled = false;
+        }
+      }
+    }
+  }
+  async function ensureWorkspaceFiles(force = false) {
+    const now = Date.now();
+    if (!force && state.workspaceFiles.length && now - state.workspaceFilesAt < 5e3) {
+      return state.workspaceFiles;
+    }
+    try {
+      const res = await api("/api/workspace/files");
+      state.workspaceFiles = Array.isArray(res.files) ? res.files : [];
+      state.workspaceFilesAt = Date.now();
+    } catch (_) {
+      state.workspaceFiles = [];
+    }
+    return state.workspaceFiles;
+  }
+  function mentionToken() {
+    const ta = $("composer-input");
+    if (!ta) return null;
+    const value = String(ta.value || "");
+    const cur = typeof ta.selectionStart === "number" ? ta.selectionStart : value.length;
+    let start = cur;
+    while (start > 0 && !/\s/.test(value[start - 1])) start--;
+    if (start >= cur || value[start] !== "@") return null;
+    const query = value.slice(start + 1, cur);
+    if (/[\r\n]/.test(query)) return null;
+    return { value, cur, start, query };
+  }
+  function updateMentionMenu() {
+    const tok = mentionToken();
+    const menu = $("mention-menu");
+    if (!tok || !menu) {
+      hideMentionMenu();
+      return;
+    }
+    const q = tok.query.toLowerCase();
+    ensureWorkspaceFiles(false).then((files) => {
+      const cur = mentionToken();
+      if (!cur || cur.start !== tok.start || cur.query !== tok.query) return;
+      const matches = files.filter((f) => !q || String(f).toLowerCase().includes(q)).slice(0, 12);
+      state.mentionItems = matches;
+      state.mentionTokenStart = tok.start;
+      if (!matches.length) {
+        menu.hidden = true;
+        return;
+      }
+      state.mentionIndex = Math.max(0, Math.min(state.mentionIndex, matches.length - 1));
+      menu.innerHTML = matches.map(
+        (f, i) => `
+            <button type="button" class="slash-item ${i === state.mentionIndex ? "active" : ""}" data-mention="${esc(f)}">
+              <span class="slash-name mention-file">@${esc(f)}</span>
+              <span class="slash-hint">tag workspace file</span>
+            </button>`
+      ).join("");
+      menu.hidden = false;
+      qsa("[data-mention]", menu).forEach((b) => {
+        b.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          applyMentionPath(b.dataset.mention);
+        });
+      });
+    });
+    if (!state.mentionItems.length) menu.hidden = true;
+  }
+  function applyMentionPath(path) {
+    const ta = $("composer-input");
+    if (!ta || !path) return;
+    const value = String(ta.value || "");
+    const cur = typeof ta.selectionStart === "number" ? ta.selectionStart : value.length;
+    const start = state.mentionTokenStart >= 0 ? state.mentionTokenStart : cur;
+    const insert = `@${path} `;
+    ta.value = value.slice(0, start) + insert + value.slice(cur);
+    const pos = start + insert.length;
+    ta.selectionStart = ta.selectionEnd = pos;
+    hideMentionMenu();
+    ta.focus();
+    syncComposerHeight();
+    syncComposerSendState();
+    updateColosseumArt();
+  }
+  function handleMentionMenuKey(e) {
+    const menu = $("mention-menu");
+    if (!menu || menu.hidden || !state.mentionItems.length) return false;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.mentionIndex = (state.mentionIndex + 1) % state.mentionItems.length;
+      updateMentionMenu();
+      return true;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.mentionIndex = (state.mentionIndex + state.mentionItems.length - 1) % state.mentionItems.length;
+      updateMentionMenu();
+      return true;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      applyMentionPath(state.mentionItems[state.mentionIndex]);
+      return true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      hideMentionMenu();
+      return true;
+    }
+    return false;
+  }
+  function onWorkspaceChangedForComposer() {
+    state.workspaceFiles = [];
+    state.workspaceFilesAt = 0;
+    hideMentionMenu();
+    clearComposerAttachments();
+  }
+  function initComposerTools() {
+    const ta = $("composer-input");
+    const fileInp = $("composer-image-input");
+    const attachBtn = $("btn-attach-image");
+    if (attachBtn && fileInp) {
+      attachBtn.addEventListener("click", () => fileInp.click());
+      fileInp.addEventListener("change", (e) => {
+        addImageFiles(tgt(e).files);
+        tgt(e).value = "";
+      });
+    }
+    if ($("composer-attachments")) {
+      $("composer-attachments").addEventListener("click", (e) => {
+        const rm = tgt(e).closest("[data-attachment-remove]");
+        if (!rm) return;
+        const idx = Number(rm.dataset.attachmentRemove);
+        if (idx >= 0 && idx < state.attachments.length) {
+          state.attachments.splice(idx, 1);
+          renderComposerAttachments();
+          syncComposerSendState();
+        }
+      });
+    }
+    if (ta) {
+      ta.addEventListener("input", () => updateMentionMenu());
+      ta.addEventListener("click", () => updateMentionMenu());
+      ta.addEventListener("keyup", () => updateMentionMenu());
+      ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
+      ta.addEventListener("paste", (e) => {
+        const files = e.clipboardData && e.clipboardData.files;
+        if (files && files.length) {
+          const images = Array.from(files).filter((f) => String(f.type || "").startsWith("image/"));
+          if (images.length) {
+            e.preventDefault();
+            addImageFiles(images);
+          }
+        }
+      });
+      ta.addEventListener("dragover", (e) => {
+        if (e.dataTransfer && Array.from(e.dataTransfer.files || []).some((f) => String(f.type || "").startsWith("image/"))) {
+          e.preventDefault();
+          ta.classList.add("drop-images");
+        }
+      });
+      ta.addEventListener("dragleave", () => ta.classList.remove("drop-images"));
+      ta.addEventListener("drop", (e) => {
+        ta.classList.remove("drop-images");
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) {
+          const images = Array.from(files).filter((f) => String(f.type || "").startsWith("image/"));
+          if (images.length) {
+            e.preventDefault();
+            addImageFiles(images);
+          }
+        }
+      });
+    }
+    document.addEventListener("click", (e) => {
+      const menu = $("mention-menu");
+      if (menu && !menu.hidden && !menu.contains(tgt(e)) && tgt(e) !== $("composer-input")) {
+        hideMentionMenu();
+      }
+    });
+    renderComposerAttachments();
   }
   initEvents();
   refreshAll().then(() => {

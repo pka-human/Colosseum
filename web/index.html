@@ -29,7 +29,7 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.6.3</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.7.0</button>
           </div>
         </div>
         <div class="brand-right">
@@ -220,8 +220,12 @@
               <button type="button" class="queue-remove-btn" id="btn-queue-remove" title="Remove from queue and return to input" aria-label="Remove queued message">&times;</button>
             </div>
             <div class="slash-menu" id="slash-menu" hidden></div>
+            <div class="slash-menu mention-menu" id="mention-menu" hidden></div>
+            <div class="composer-attachments" id="composer-attachments" hidden></div>
             <form class="composer-box" id="composer-form">
-              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything…" title="Enter to send, Shift+Enter for newline"></textarea>
+              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything… (/ commands · @ files · images)" title="Enter to send, Shift+Enter for newline · / commands · @ files · paste or drop images"></textarea>
+              <div class="composer-hint" id="composer-hint"><kbd>/</kbd> commands&nbsp;&nbsp;·&nbsp;&nbsp;<kbd>@</kbd> tag files&nbsp;&nbsp;·&nbsp;&nbsp;paste / drop / attach images</div>
+              <input type="file" id="composer-image-input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple hidden>
               <div class="composer-bar">
                 <div class="composer-meta">
                   <button type="button" class="model-pill" id="topbar-model-pill" aria-haspopup="true" aria-expanded="false" title="Switch provider or model">
@@ -240,6 +244,9 @@
                   </label>
                 </div>
                 <div class="composer-actions">
+                  <button type="button" class="icon-btn composer-attach-btn" id="btn-attach-image" title="Attach images (sent as workspace paths for &look)" aria-label="Attach images">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21.4 11.6 12 21a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
+                  </button>
                   <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
                   <button type="button" class="icon-btn composer-fullscreen-btn" id="btn-composer-fullscreen" title="Expand composer (fullscreen)" aria-label="Expand composer">
                     <svg class="ico-expand" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M16 21h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
@@ -1127,9 +1134,9 @@
       </div>
       <div class="modal-body form-stack">
         <div class="update-version-bar" id="update-version-bar">
-          <span class="update-ver-pill current" id="update-ver-cur">v1.6.3</span>
+          <span class="update-ver-pill current" id="update-ver-cur">v1.7.0</span>
           <span class="muted-text">&rarr;</span>
-          <span class="update-ver-pill next" id="update-ver-new">v1.6.3</span>
+          <span class="update-ver-pill next" id="update-ver-new">v1.7.0</span>
           <a class="popover-link" id="update-release-link" href="#" target="_blank" rel="noopener" style="margin-left:auto">GitHub Release &nearr;</a>
         </div>
         <div class="update-progress-wrap" id="update-progress-wrap" hidden>
