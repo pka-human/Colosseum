@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -59,9 +59,20 @@ jobs:
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "Installing missing Homebrew packages: ${missing[*]}"
             if [ "$(uname -m)" = "x86_64" ]; then
-              # Homebrew dropped Intel macOS bottle builds; never upgrade preinstalled deps from source.
-              brew install --quiet --force-bottle --ignore-dependencies "${missing[@]}" \
-                || brew install --quiet --ignore-dependencies "${missing[@]}"
+              # Homebrew no longer publishes Intel macOS bottles. LuaJIT has no
+              # dependencies, so build just that formula locally and keep using
+              # bottles for the rest.
+              rest=()
+              for pkg in "${missing[@]}"; do
+                if [ "$pkg" = "luajit" ]; then
+                  brew install --quiet --build-from-source luajit
+                else
+                  rest+=("$pkg")
+                fi
+              done
+              if [ "${#rest[@]}" -gt 0 ]; then
+                brew install --quiet --force-bottle "${rest[@]}" || brew install --quiet "${rest[@]}"
+              fi
             else
               brew install --quiet "${missing[@]}"
             fi
@@ -140,10 +151,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

@@ -36,7 +36,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -74,9 +74,20 @@ jobs:
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "Installing missing Homebrew packages: ${missing[*]}"
             if [ "$(uname -m)" = "x86_64" ]; then
-              # Homebrew dropped Intel macOS bottle builds; never upgrade preinstalled deps from source.
-              brew install --quiet --force-bottle --ignore-dependencies "${missing[@]}" \
-                || brew install --quiet --ignore-dependencies "${missing[@]}"
+              # Homebrew no longer publishes Intel macOS bottles. LuaJIT has no
+              # dependencies, so build just that formula locally and keep using
+              # bottles for the rest.
+              rest=()
+              for pkg in "${missing[@]}"; do
+                if [ "$pkg" = "luajit" ]; then
+                  brew install --quiet --build-from-source luajit
+                else
+                  rest+=("$pkg")
+                fi
+              done
+              if [ "${#rest[@]}" -gt 0 ]; then
+                brew install --quiet --force-bottle "${rest[@]}" || brew install --quiet "${rest[@]}"
+              fi
             else
               brew install --quiet "${missing[@]}"
             fi
@@ -568,7 +579,7 @@ jobs:
           ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-server-${TAG}-${TARGET}.zip" "dist/colosseum-${TARGET}-setup.exe"
 
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -583,7 +594,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -596,7 +607,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download all release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: artifacts
@@ -626,7 +637,7 @@ jobs:
           cat release-notes.md
 
       - name: Create / Update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Colosseum ${{ steps.meta.outputs.tag }}
