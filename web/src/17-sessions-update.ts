@@ -1,14 +1,14 @@
   // ---------- Status & SSE ----------
 
-  function updateBusyUI(busy, statusText = "") {
+  function updateBusyUI(busy: any, statusText = "") {
     if (state.status) state.status.busy = busy;
     if (busy && !state.busySince) {
       state.busySince = Date.now();
-      clearInterval(state.busyTimer);
+      clearInterval(state.busyTimer!);
       state.busyTimer = setInterval(tickBusyTimer, 1000);
     } else if (!busy) {
       state.busySince = 0;
-      clearInterval(state.busyTimer);
+      clearInterval(state.busyTimer!);
       state.busyTimer = null;
     }
     tickBusyTimer();
@@ -63,7 +63,7 @@
       : "Ask Colosseum anything…";
   }
 
-  function updateQueueUI(qlen, qtext = "") {
+  function updateQueueUI(qlen: any, qtext = "") {
     state.queueLen = Math.max(0, Number(qlen) || 0);
     state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
     const bar = $("queue-bar");
@@ -97,7 +97,7 @@
         syncComposerSendState();
         toast("Returned queued message to input");
       }
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -107,7 +107,7 @@
       const sl = await api("/api/sessions");
       state.sessions = sl.sessions || [];
       renderSessionsList();
-    } catch (_) {}
+    } catch (_: any) {}
   }
 
   async function loadSession(sid: number, opts: LoadSessionOptions = {}) {
@@ -171,7 +171,7 @@
 
   // ---------- Auto-Update & Seamless Page Reload ----------
 
-  function waitForServerRestartAndReload(prevBootId, prevVersion) {
+  function waitForServerRestartAndReload(prevBootId: any, prevVersion: any) {
     if (state.restartingForUpdate) return;
     state.restartingForUpdate = true;
     const fill = $("update-progress-fill");
@@ -195,7 +195,7 @@
             return;
           }
         }
-      } catch (_) {
+      } catch (_: any) {
         // Expected while old process exits and new binary binds the port.
       }
       if (attempts < 120) {
@@ -208,7 +208,7 @@
     setTimeout(poll, 800);
   }
 
-  function renderUpdateUI(u, forceOpen = false) {
+  function renderUpdateUI(u: any, forceOpen = false) {
     if (!u) return;
     state.updateInfo = u;
     const verBtn = $("brand-ver");
@@ -308,6 +308,6 @@
     try {
       const u = await api("/api/update");
       renderUpdateUI(u, forceOpen);
-    } catch (_) {}
+    } catch (_: any) {}
   }
 

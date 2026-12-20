@@ -3,7 +3,7 @@
   function renderBackendView() {
     const base = window.location.origin;
     $("api-base-badge").textContent = base;
-    const snippets = {
+    const snippets: Record<string, string> = {
       curl: `# 1. Start headless API-only server on any IP/port with auth token
 colo serve --api-only --host 0.0.0.0 --port 8080 --token my-secret
 
@@ -108,7 +108,7 @@ header = true
 body = true
 webhook = http://127.0.0.1:9000/ops/notify`,
     };
-    const snipLangMap = { curl: "bash", python: "py", js: "js", stdio: "json", pack: "ini" };
+    const snipLangMap: Record<string, string> = { curl: "bash", python: "py", js: "js", stdio: "json", pack: "ini" };
     const snipRaw = snippets[state.snippetTab] || snippets.curl;
     $("api-snippet-code").innerHTML = highlightCode(snipRaw, snipLangMap[state.snippetTab] || "bash");
     renderPlaygroundPacks();

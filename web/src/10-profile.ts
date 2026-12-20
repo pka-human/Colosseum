@@ -1,6 +1,6 @@
   // ---------- Agent Mode, Profile & Packs Studio ----------
 
-  function modeDisplayLabel(mode) {
+  function modeDisplayLabel(mode: any) {
     if (!mode || mode === "agent-coding") return "Agent Coding";
     if (mode === "chat") return "Chat";
     if (mode === "custom") return "Custom";
@@ -122,13 +122,13 @@
     }
   }
 
-  function renderPathRows(containerId, rows) {
+  function renderPathRows(containerId: string, rows: Array<{ label: string; path: string }>) {
     const box = $(containerId);
     if (!box) return;
     box.innerHTML = rows
-      .filter((r) => r.path)
+      .filter((r: { label: string; path: string }) => r.path)
       .map(
-        (r) =>
+        (r: { label: string; path: string }) =>
           `<div class="path-row"><span class="path-key">${esc(r.label)}</span><code class="path-val" title="Click to copy" data-copy-path="${esc(r.path)}">${esc(r.path)}</code></div>`
       )
       .join("");
@@ -140,7 +140,7 @@
     });
   }
 
-  function splitCsvNames(s) {
+  function splitCsvNames(s: any) {
     return String(s || "")
       .split(",")
       .map((x) => x.trim())
@@ -175,8 +175,8 @@
         const rulesHtml = [
           ...forcedOn.map((n) => `<span class="rule-chip on" title="Forced ON when persona is active">+${esc(n)}</span>`),
           ...forcedOff.map((n) => `<span class="rule-chip off" title="Forced OFF when persona is active">-${esc(n)}</span>`),
-          ...skills.map((s) => `<span class="rule-chip skill" title="${esc(s.summary || "Persona skill")}">skill:${esc(s.name)}</span>`),
-          ...cmds.map((c) => `<span class="rule-chip" title="${esc(c.description || c.signature)}">&amp;${esc(c.name)}</span>`),
+          ...skills.map((s: any) => `<span class="rule-chip skill" title="${esc(s.summary || "Persona skill")}">skill:${esc(s.name)}</span>`),
+          ...cmds.map((c: any) => `<span class="rule-chip" title="${esc(c.description || c.signature)}">&amp;${esc(c.name)}</span>`),
         ].join("");
         return `
           <div class="pack-card persona-card ${isActive ? "active enabled" : ""}">
@@ -227,7 +227,7 @@
             content: src.content || "",
             scope: ps.source_path && ps.source_path.includes(".colosseum") ? "workspace" : "global",
           });
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -241,7 +241,7 @@
           await Promise.all([loadProfile(), loadPacks()]);
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
           toast(`Deleted persona '${name}'`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -265,7 +265,7 @@
           body: { filename: file.name, content, scope: "global" },
         });
         installed.push(res.name || file.name);
-      } catch (err) {
+      } catch (err: any) {
         errors.push(`${file.name}: ${err.message}`);
       }
     }
@@ -285,10 +285,10 @@
       state.profile = res.profile || null;
       renderProfileStudio();
       if (state.packs && state.packs.length) await loadPacks();
-    } catch (_) {}
+    } catch (_: any) {}
   }
 
-  async function switchAgentMode(mode) {
+  async function switchAgentMode(mode: string) {
     try {
       const res = await api("/api/profile", { method: "PATCH", body: { mode } });
       state.profile = res.profile || null;
@@ -296,7 +296,7 @@
       await loadPacks();
       if (!$("prompt-preview-card").hidden) await loadPromptPreview();
       toast(`Switched mode to ${modeDisplayLabel(mode)}`);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -304,7 +304,6 @@
   async function saveProfileEditor() {
     if (!state.profile) return;
     const isChat = !!state.profile.plain_chat;
-    const isCoding = (state.profile.mode || "agent-coding") === "agent-coding";
     const body: Record<string, any> = {
       system_prompt: $("prof-system-prompt").value,
     };
@@ -320,7 +319,7 @@
       await loadPacks();
       if (!$("prompt-preview-card").hidden) await loadPromptPreview();
       toast("Profile & system prompt saved");
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }

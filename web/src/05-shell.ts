@@ -2,10 +2,10 @@
 
   const NAV_GROUP_KEY = "colo.navGroups";
 
-  function readNavGroups() {
+  function readNavGroups(): Record<string, any> {
     try {
       return JSON.parse(localStorage.getItem(NAV_GROUP_KEY) || "{}") || {};
-    } catch (_) {
+    } catch (_: any) {
       return {};
     }
   }
@@ -38,7 +38,7 @@
     if (btn) btn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
   }
 
-  function setSidebarOpen(open) {
+  function setSidebarOpen(open: boolean) {
     $("sidebar").classList.toggle("open", open);
     const bd = $("sidebar-backdrop");
     if (bd) bd.hidden = !open;
@@ -46,7 +46,7 @@
 
   // ---------- Studio tabs (Packs view) ----------
 
-  function setStudioTab(name) {
+  function setStudioTab(name: string) {
     if (!["modes", "personas", "packs", "skills"].includes(name)) name = "packs";
     state.studioTab = name;
     localStorage.setItem("colo.studioTab", name);
@@ -77,7 +77,7 @@
     $("composer-input").focus();
   }
 
-  function switchViewNow(name) {
+  function switchViewNow(name: string) {
     state.view = name;
     qsa(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     qsa(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
@@ -138,7 +138,7 @@
 
     qselAll(el, ".session-row").forEach((row) => {
       const sid = Number(row.dataset.sid);
-      row.addEventListener("click", async (ev) => {
+      row.addEventListener("click", async (ev: Event) => {
         const actBtn = tgt(ev).closest("[data-act]");
         if (actBtn) {
           ev.stopPropagation();
@@ -154,7 +154,7 @@
               try {
                 await api(`/api/sessions/${sid}`, { method: "DELETE" });
                 await refreshAll();
-              } catch (e) {
+              } catch (e: any) {
                 toast(e.message, "err");
               }
             }
@@ -170,7 +170,7 @@
           try {
             await loadSession(sid);
             switchViewNow("chat");
-          } catch (e) {
+          } catch (e: any) {
             toast(e.message, "err");
           }
         });

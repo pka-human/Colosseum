@@ -11,7 +11,7 @@
         try {
           await refreshStatus();
           if (state.activeSession) await loadSession(state.activeSession.id);
-        } catch (_) {}
+        } catch (_: any) {}
       }
     });
     es.onerror = () => {
@@ -46,7 +46,7 @@
       try {
         const d = JSON.parse(e.data);
         updateQueueUI(d.queue_len || 0, d.queued_text || "");
-      } catch (_) {}
+      } catch (_: any) {}
     });
     es.addEventListener("plan", (e) => {
       state.lastSseAt = Date.now();
@@ -98,7 +98,7 @@
         if (typeof d.queue_len === "number") {
           updateQueueUI(d.queue_len, d.queued_text || "");
         }
-      } catch (_) {}
+      } catch (_: any) {}
       // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
       if (state.activeSession) {
         await loadSession(state.activeSession.id, { fromStepDone: true });
@@ -116,7 +116,7 @@
       try {
         const u = JSON.parse(e.data);
         renderUpdateUI(u, false);
-      } catch (_) {}
+      } catch (_: any) {}
     });
     es.addEventListener("done", async (e) => {
       state.lastSseAt = Date.now();

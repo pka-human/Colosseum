@@ -22,7 +22,7 @@
     // Remember which blocks the user expanded, and lazy-load full turn commands on status-block open.
     sc.addEventListener(
       "toggle",
-      (ev) => {
+      (ev: Event) => {
         const d = tgt(ev);
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         if (d.open) {
@@ -47,7 +47,7 @@
       true
     );
 
-    sc.addEventListener("click", (ev) => {
+    sc.addEventListener("click", (ev: Event) => {
       const copyCode = tgt(ev).closest(".copy-code-btn");
       if (copyCode) {
         const code = copyCode.closest(".code-block-wrap").querySelector("code");
@@ -139,7 +139,7 @@
       toast(
         `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
       );
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -192,7 +192,7 @@
           }
         }
       }
-    } catch (_) {
+    } catch (_: any) {
     } finally {
       state.reconciling = false;
     }
@@ -218,20 +218,20 @@
     // Todo
     const todoRaw = (sess && sess.todo) || "";
     const todoEl = $("insp-todo");
-    const todoLines = todoRaw.split("\n").map((l) => l.trim()).filter(Boolean);
+    const todoLines = todoRaw.split("\n").map((l: string) => l.trim()).filter(Boolean);
     const todoCnt = $("tab-cnt-todo");
     if (!todoLines.length) {
       if (todoCnt) todoCnt.textContent = "";
       todoEl.innerHTML = `<p class="muted-text">No active checklist yet. Multi-step tasks appear here automatically via <code>&amp;todo</code>.</p>`;
     } else {
-      const done = todoLines.filter((l) => l.startsWith("[x]")).length;
+      const done = todoLines.filter((l: string) => l.startsWith("[x]")).length;
       const pct = Math.round((done * 100) / todoLines.length);
       if (todoCnt) todoCnt.textContent = `${done}/${todoLines.length}`;
       todoEl.innerHTML = `
         <div class="section-row"><strong>Progress</strong><span class="muted-text">${done}/${todoLines.length} (${pct}%)</span></div>
         <div class="todo-progress"><div class="todo-progress-fill" style="width:${pct}%"></div></div>
         ${todoLines
-          .map((l) => {
+          .map((l: string) => {
             const isDone = l.startsWith("[x]");
             const isAct = l.startsWith("[~]");
             const mark = isDone ? "✓" : isAct ? "▶" : "○";
@@ -249,7 +249,7 @@
 
     // Subagents
     const subs = (sess && sess.subagents) || [];
-    const workingCount = subs.filter((s) => s.state === "working").length;
+    const workingCount = subs.filter((s: any) => s.state === "working").length;
     const agCnt = $("tab-cnt-agents");
     if (agCnt) {
       agCnt.textContent = subs.length ? (workingCount ? `${workingCount}/${subs.length}` : String(subs.length)) : "";
@@ -258,11 +258,10 @@
     const agPane = $("insp-agents");
     agPane.innerHTML = !subs.length
       ? `<p class="muted-text">No subagents spawned in this session.</p>`
-      : subs.map((s) => subagentCardHtml(s, { compact: false })).join("");
+      : subs.map((s: any) => subagentCardHtml(s, { compact: false })).join("");
 
     // Stats
     const st = (sess && sess.stats) || (!state.draftSession && state.status && state.status.stats) || {};
-    const totalTok = (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0);
     const effCtx = (state.status && state.status.effective_context_window) || 128000;
     const ctxAuto = !state.status || state.status.context_window_auto !== false;
     const lastPrompt = st.last_prompt_tokens || 0;
@@ -299,7 +298,7 @@
         return;
       }
       el.innerHTML = `<div class="diff-view">${renderDiffLines(res.diff || res.status || "")}</div>`;
-    } catch (e) {
+    } catch (e: any) {
       $("diff-content").innerHTML = `<p class="muted-text">${esc(e.message)}</p>`;
     }
   }

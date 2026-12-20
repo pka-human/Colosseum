@@ -129,7 +129,7 @@
           if (res.theme) applyTheme(res.theme);
           renderThemesGallery();
           toast(`Deleted theme '${btn.dataset.tid}'`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -159,7 +159,7 @@
       </div>`;
   }
 
-  function fillThemeEditorColors(colors) {
+  function fillThemeEditorColors(colors: Record<string, string>) {
     const grid = $("th-color-grid");
     grid.innerHTML = THEME_COLOR_KEYS.map(([key, label]) => {
       const hex = (colors && colors[key]) || "#101010";
@@ -188,7 +188,7 @@
     updateThemeEditorPreview();
   }
 
-  function openThemeModal(baseTheme = null, asClone = false) {
+  function openThemeModal(baseTheme: Theme | null = null, asClone = false) {
     const baseSel = $("th-base");
     baseSel.innerHTML = state.themes
       .map((t) => `<option value="${esc(t.id)}">${esc(t.name)}${t.custom ? " (custom)" : ""}</option>`)
@@ -196,12 +196,12 @@
     const src = baseTheme || state.themes[state.activeThemeIdx] || state.themes[0];
     state.editingThemeId = baseTheme && baseTheme.custom && !asClone ? baseTheme.id : null;
     $("theme-modal-title").textContent = state.editingThemeId
-      ? `Edit Custom Theme: ${baseTheme.name}`
+      ? `Edit Custom Theme: ${baseTheme!.name}`
       : "Create Custom Theme";
     $("th-name").value = state.editingThemeId
-      ? baseTheme.name
+      ? baseTheme!.name
       : asClone && baseTheme
-      ? `${baseTheme.name} Custom`
+      ? `${baseTheme!.name} Custom`
       : "";
     $("th-light").checked = !!(src && src.is_light);
     $("th-scope").value =
@@ -213,14 +213,14 @@
     $("theme-modal").hidden = false;
   }
 
-  async function selectTheme(idx) {
+  async function selectTheme(idx: number) {
     try {
       const res = await api("/api/theme", { method: "POST", body: { index: idx } });
       state.activeThemeIdx = res.theme.index;
       applyTheme(res.theme);
       renderThemesGallery();
       toast(`Theme set to ${res.theme.name}`);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }

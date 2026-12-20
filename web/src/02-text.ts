@@ -1,12 +1,12 @@
   // ---------- Theme-Synced Syntax Highlighter (Matches TUI rich.c) ----------
 
-  function detectCodeLang(langOrPath) {
+  function detectCodeLang(langOrPath: any) {
     if (!langOrPath) return "code";
     let s = String(langOrPath).trim().toLowerCase();
     // Strip optional line range suffix like `src/main.c:10-40`
     s = s.replace(/:\d+(?:-\d+)?$/, "");
     // Extract basename / extension if path-like
-    const base = s.split(/[\\/]/).pop();
+    const base = s.split(/[\\/]/).pop()!;
     if (base === "dockerfile") return "sh";
     if (base === "makefile" || base === "cmakelists.txt") return "sh";
     const dot = base.lastIndexOf(".");
@@ -29,7 +29,7 @@
     return "code";
   }
 
-  function highlightHtmlXml(code) {
+  function highlightHtmlXml(code: string) {
     const re = /(<!--[\s\S]*?-->)|(<\/?[A-Za-z_][\w:-]*)|(\/?>)|(\s[A-Za-z_:][\w:.-]*(?=\s*=))|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
     let out = "";
     let last = 0;
@@ -46,7 +46,7 @@
     return out;
   }
 
-  function highlightJson(code) {
+  function highlightJson(code: string) {
     const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"(?=\s*:))|("(?:\\.|[^"\\])*")|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
     let out = "";
     let last = 0;
@@ -64,7 +64,7 @@
     return out;
   }
 
-  function highlightCss(code) {
+  function highlightCss(code: string) {
     const re = /(\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(@[A-Za-z-]+)|(--[A-Za-z0-9_-]+)|([A-Za-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg|fr)?\b)/g;
     let out = "";
     let last = 0;
@@ -83,10 +83,10 @@
     return out;
   }
 
-  function highlightIniYaml(code) {
+  function highlightIniYaml(code: string) {
     return code
       .split("\n")
-      .map((ln) => {
+      .map((ln: string) => {
         if (/^\s*[#;]/.test(ln)) return `<span class="tok-com">${esc(ln)}</span>`;
         if (/^\s*\[[^\]]+\]\s*$/.test(ln)) return `<span class="tok-typ">${esc(ln)}</span>`;
         const kv = ln.match(/^(\s*[\w.-]+)(\s*[:=]\s*)(.*)$/);
@@ -107,7 +107,7 @@
       .join("\n");
   }
 
-  function highlightMdInline(text) {
+  function highlightMdInline(text: string) {
     // Strictly color-only tokens (no font-weight/size changes) so overlay caret stays 1:1 aligned.
     const re =
       /(`[^`\n]+`)|(\[[^\]\n]+\]\([^)\n]+\))|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(\*[^*\n]+\*)|((?:^|\s)&[a-z_][a-z0-9_-]*)/g;
@@ -141,13 +141,13 @@
     return out;
   }
 
-  function highlightMarkdown(code) {
+  function highlightMarkdown(code: any) {
     const lines = String(code ?? "").split("\n");
-    const out = [];
+    const out: string[] = [];
     let inFrontmatter = false;
     let inFence = false;
     let fenceLang = "";
-    let fenceBuf = [];
+    let fenceBuf: string[] = [];
 
     const flushFence = () => {
       if (!fenceBuf.length) return;
@@ -245,7 +245,7 @@
     return out.join("\n");
   }
 
-  function highlightCode(code, langOrPath) {
+  function highlightCode(code: any, langOrPath: any) {
     const src = String(code ?? "");
     if (!src) return "";
     const lang = detectCodeLang(langOrPath);
@@ -311,9 +311,9 @@
   }
 
   // Split flat-span highlighted HTML into per-line HTML strings, safely reopening multiline tokens.
-  function splitHighlightedLines(highlightedHtml) {
+  function splitHighlightedLines(highlightedHtml: string) {
     const rawLines = highlightedHtml.split("\n");
-    const out = [];
+    const out: string[] = [];
     let openTag = "";
     for (const ln of rawLines) {
       let cur = openTag + ln;
@@ -349,13 +349,13 @@
     return `<div class="act-code code-numbered${opts.cls ? ` ${opts.cls}` : ""}">${rows}</div>`;
   }
 
-  function renderReadOutput(text, filePath) {
+  function renderReadOutput(text: any, filePath: any) {
     const lines = String(text || "").split("\n");
     // Detect `&read` numbered lines (`12\tcode...`) vs directory listing (`dir/` / `file`).
     const numberedCount = lines.filter((l) => /^\d+\t/.test(l)).length;
     if (numberedCount >= Math.max(1, Math.floor(lines.length * 0.5))) {
-      const nums = [];
-      const codeLines = [];
+      const nums: string[] = [];
+      const codeLines: string[] = [];
       for (const l of lines) {
         const m = l.match(/^(\d+)\t(.*)$/);
         if (m) {
@@ -373,23 +373,23 @@
 
   // ---------- Full GFM Markdown Renderer (Zero-Dependency, Safe) ----------
 
-  function sanitizeHref(url) {
+  function sanitizeHref(url: any) {
     const u = String(url || "").trim();
     if (/^(https?:\/\/|mailto:|#|\/)/i.test(u)) return u;
     return "";
   }
 
-  function sanitizeImgSrc(url) {
+  function sanitizeImgSrc(url: any) {
     const u = String(url || "").trim();
     if (/^(https?:\/\/|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,|\/)/i.test(u)) return u;
     return "";
   }
 
-  function splitTableRowCells(row) {
+  function splitTableRowCells(row: string) {
     let s = row.trim();
     if (s.startsWith("|")) s = s.slice(1);
     if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-    const out = [];
+    const out: string[] = [];
     let cur = "";
     let inCode = false;
     for (let i = 0; i < s.length; i++) {
@@ -411,9 +411,9 @@
     return out;
   }
 
-  function renderInline(text) {
-    const slots = [];
-    const stash = (html) => {
+  function renderInline(text: any) {
+    const slots: string[] = [];
+    const stash = (html: string) => {
       slots.push(html);
       return `\u0000${slots.length - 1}\u0000`;
     };
@@ -461,7 +461,7 @@
     return s;
   }
 
-  function renderTable(rows) {
+  function renderTable(rows: string[]) {
     const head = splitTableRowCells(rows[0]);
     const sep = splitTableRowCells(rows[1]);
     const aligns = sep.map((c) => {
@@ -487,13 +487,13 @@
     return `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`;
   }
 
-  function renderMarkdown(md) {
+  function renderMarkdown(md: any) {
     if (!md) return "";
     const src = String(md).replace(/\r\n/g, "\n");
     const lines = src.split("\n");
     let html = "";
-    const listStack = []; // [{ tag: "ul"|"ol", indent: number }]
-    let para = [];
+    const listStack: Array<{ tag: string; indent: number }> = []; // [{ tag: "ul"|"ol", indent: number }]
+    let para: string[] = [];
 
     const closePara = () => {
       if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
@@ -501,7 +501,7 @@
     };
     const closeListsTo = (minIndent = -1) => {
       while (listStack.length && listStack[listStack.length - 1].indent > minIndent) {
-        html += `</${listStack.pop().tag}>`;
+        html += `</${listStack.pop()!.tag}>`;
       }
     };
 
@@ -517,7 +517,7 @@
         const fenceCh = fence[0];
         const fenceLen = fence.length;
         const lang = (fenceOpen[2] || "").trim().split(/\s+/)[0] || "text";
-        const codeLines = [];
+        const codeLines: string[] = [];
         i++;
         const closeRe = new RegExp(`^\\s{0,3}${fenceCh}{${fenceLen},}\\s*$`);
         while (i < lines.length && !closeRe.test(lines[i])) {
@@ -568,7 +568,7 @@
       if (/^\s{0,3}>\s?/.test(line)) {
         closePara();
         closeListsTo(-1);
-        const bqLines = [];
+        const bqLines: string[] = [];
         while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
           bqLines.push(lines[i++].replace(/^\s{0,3}>\s?/, ""));
         }
@@ -584,7 +584,7 @@
         const indent = lm[1].replace(/\t/g, "  ").length;
         const want = lm[2] ? "ul" : "ol";
         while (listStack.length && listStack[listStack.length - 1].indent > indent) {
-          html += `</${listStack.pop().tag}>`;
+          html += `</${listStack.pop()!.tag}>`;
         }
         if (
           !listStack.length ||
@@ -592,7 +592,7 @@
           listStack[listStack.length - 1].tag !== want
         ) {
           if (listStack.length && listStack[listStack.length - 1].indent === indent) {
-            html += `</${listStack.pop().tag}>`;
+            html += `</${listStack.pop()!.tag}>`;
           }
           const startAttr = want === "ol" && lm[3] && lm[3] !== "1" ? ` start="${Number(lm[3])}"` : "";
           html += `<${want}${startAttr}>`;

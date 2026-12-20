@@ -3,7 +3,7 @@
     return fn.endsWith(".ini") || fn.endsWith(".cfg") || fn.endsWith(".conf") ? "ini" : "lua";
   }
 
-  function setEditorKind(kind) {
+  function setEditorKind(kind: any) {
     state.editorKind = kind === "persona" ? "persona" : "pack";
     const kb = $("pi-kind-badge");
     if (kb) kb.textContent = state.editorKind === "persona" ? "PERSONA" : "PACK";
@@ -16,7 +16,7 @@
     }
   }
 
-  function setEditorFullscreen(on) {
+  function setEditorFullscreen(on: any) {
     state.editorFullscreen = !!on;
     const dlg = $("pack-editor-dialog");
     const bd = $("pack-install-modal");
@@ -42,7 +42,7 @@
     }
   }
 
-  function setAiBuilderOpen(on) {
+  function setAiBuilderOpen(on: any) {
     state.aiBuilderOpen = !!on;
     const pane = $("pi-ai-pane");
     const btn = $("btn-pi-ai-toggle");
@@ -54,7 +54,7 @@
     }
   }
 
-  function setEditorValStatus(kind, msg) {
+  function setEditorValStatus(kind: string, msg: string) {
     const el = $("pi-val-status");
     if (!el) return;
     if (!msg) {
@@ -113,7 +113,7 @@
         const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
         const opts = (m.ask.body || "")
           .split("\n")
-          .map((l) => l.trim())
+          .map((l: string) => l.trim())
           .filter(Boolean);
         const askWrap = document.createElement("div");
         askWrap.className = "editor-ai-ask";
@@ -121,8 +121,8 @@
           <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
           <div class="editor-ai-ask-opts">
             ${opts
-              .map((line) => {
-                const [lbl, desc] = line.split("|").map((x) => x.trim());
+              .map((line: string) => {
+                const [lbl, desc] = line.split("|").map((x: string) => x.trim());
                 return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
               })
               .join("")}
@@ -130,7 +130,7 @@
           ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-ai-ask-submit disabled>Submit selection</button></div>` : ""}
           ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
         if (isActiveAsk) {
-          const selected = new Set();
+          const selected = new Set<string>();
           const submitMulti = qsel(askWrap, "[data-ai-ask-submit]");
           qselAll(askWrap, "[data-ai-ans]").forEach((b) => {
             b.addEventListener("click", () => {
@@ -261,11 +261,11 @@
     if (toolsEl) {
       const tools = live.tools || [];
       toolsEl.hidden = !tools.length;
-      const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
+      const sig = tools.map((t: any) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
       if (toolsEl.dataset.sig !== sig) {
         toolsEl.dataset.sig = sig;
         toolsEl.innerHTML = tools
-          .map((t) => {
+          .map((t: any) => {
             const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
             const icon =
               t.state === "ok"
@@ -299,7 +299,7 @@
     if (state.aiBuilderAbort) {
       try {
         state.aiBuilderAbort.abort();
-      } catch (_) {}
+      } catch (_: any) {}
       state.aiBuilderAbort = null;
     }
   }
@@ -329,13 +329,13 @@
       }
       setEditorValStatus("err", `✗ ${res.error || "Invalid"}`);
       return false;
-    } catch (e) {
+    } catch (e: any) {
       setEditorValStatus("err", `✗ ${e.message}`);
       return false;
     }
   }
 
-  async function runAiPackBuilder(overridePrompt = null) {
+  async function runAiPackBuilder(overridePrompt: string | null = null) {
     if (state.aiBuilderBusy) {
       stopAiBuilderRun();
       return;
@@ -403,7 +403,7 @@
     const prevCode = $("pi-content").value;
     const prevFn = $("pi-filename").value;
     let savedUndo = false;
-    const applyDraftToEditor = (draft) => {
+    const applyDraftToEditor = (draft: any) => {
       if (!draft || !draft.code) return;
       if (!savedUndo) {
         state.aiBuilderPrevCode = prevCode;
@@ -460,7 +460,7 @@
         const dec = new TextDecoder();
         let buf = "";
 
-        const handleSseBlock = (block) => {
+        const handleSseBlock = (block: string) => {
           if (!block.trim()) return;
           let evName = "message";
           const dataLines = [];
@@ -472,7 +472,7 @@
           let payload = null;
           try {
             payload = JSON.parse(dataLines.join("\n"));
-          } catch (_) {
+          } catch (_: any) {
             return;
           }
           const live = state.aiBuilderLive;
@@ -599,7 +599,7 @@
           ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
           : `<span class="editor-val-badge err">No draft emitted</span>`;
         const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
-        const cmds = (res.commands || []).map((c) => `<code>&amp;${esc(c)}</code>`).join(" ");
+        const cmds = (res.commands || []).map((c: any) => `<code>&amp;${esc(c)}</code>`).join(" ");
         setEditorValStatus(
           res.valid ? "ok" : "err",
           res.valid
@@ -620,7 +620,7 @@
           toast(res.error, "err");
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       state.aiBuilderLive = null;
       if (err && err.name === "AbortError") {
         state.aiBuilderHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
@@ -802,7 +802,7 @@
         });
         testOut.className = `lua-test-out ${res.ok ? "" : "err"}`;
         testOut.textContent = `[§${res.kind}] ${res.output}`;
-      } catch (e) {
+      } catch (e: any) {
         testOut.className = "lua-test-out err";
         testOut.textContent = e.message;
       } finally {
@@ -813,7 +813,7 @@
     $("pk-commands-list").appendChild(row);
   }
 
-  function openPackModal(existing = null) {
+  function openPackModal(existing: Pack | null = null) {
     state.editingPackName = existing ? existing.name : null;
     $("pack-modal-title").textContent = existing ? `Edit Pack: ${existing.name}` : "Create Custom Pack";
     $("pk-name").value = existing ? existing.name : "";

@@ -1,16 +1,16 @@
   // ---------- Chat Rendering (Terminal-Grade Status Blocks & Thoughts) ----------
 
-  function countLines(s) {
+  function countLines(s: any) {
     if (!s) return 0;
     const t = String(s).replace(/\n+$/, "");
     return t ? t.split("\n").length : 0;
   }
 
-  function fmtChars(n) {
+  function fmtChars(n: number) {
     return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
   }
 
-  function fmtDuration(ms) {
+  function fmtDuration(ms: number) {
     if (!ms || ms < 1) return "";
     if (ms < 1000) return `${Math.round(ms)}ms`;
     const s = ms / 1000;
@@ -19,7 +19,7 @@
     return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
   }
 
-  function shortPath(p, maxLen = 40) {
+  function shortPath(p: any, maxLen = 40) {
     if (!p) return "";
     const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "");
     if (norm.length <= maxLen) return norm;
@@ -27,17 +27,17 @@
     return parts.length >= 2 ? parts.slice(-2).join("/") : norm.slice(-maxLen);
   }
 
-  function lastNonEmptyLine(text) {
+  function lastNonEmptyLine(text: any) {
     const lines = String(text || "").split("\n").map((l) => l.trim()).filter(Boolean);
     return lines.length ? lines[lines.length - 1] : "";
   }
 
-  function isProtocolErrorBody(body) {
+  function isProtocolErrorBody(body: any) {
     if (!body) return false;
     return /^(parse|cut|truncated|trailing):/.test(body);
   }
 
-  function extractTokenAfter(s, prefix) {
+  function extractTokenAfter(s: string, prefix: string) {
     if (!s || !s.startsWith(prefix)) return "";
     let rest = s.slice(prefix.length).trimStart();
     if (!rest) return "";
@@ -48,7 +48,7 @@
   }
 
   // Exact port of tui/chat.c derive_single_label()
-  function deriveSingleLabel(ev) {
+  function deriveSingleLabel(ev: ChatEvent) {
     const b = ev.body || "";
     if (ev.kind === "err") {
       if (b.startsWith("parse:")) return "Protocol parse error";
@@ -138,9 +138,9 @@
   }
 
   // Exact port of tui/chat.c derive_activity_label()
-  function deriveActivityLabel(evs) {
+  function deriveActivityLabel(evs: ChatEvent[]) {
     let nAll = 0, nReads = 0, nWrites = 0, nBash = 0, nLook = 0, nSub = 0, nWait = 0, nErr = 0;
-    let onlyEv = null, waitEv = null;
+    let onlyEv: ChatEvent | null = null, waitEv: ChatEvent | null = null;
     for (const e of evs) {
       if (e.kind !== "out" && e.kind !== "err") continue;
       onlyEv = e;
@@ -164,7 +164,7 @@
     if (nWrites === nAll) return { label: `Edited ${nWrites} files`, hasError };
     if (nBash === nAll) return { label: `Ran ${nBash} commands`, hasError };
     if (nLook === nAll) return { label: "Inspected images", hasError };
-    const parts = [];
+    const parts: string[] = [];
     if (nWait) parts.push("wait");
     if (nSub) parts.push("subagent");
     if (nReads) parts.push("read");
@@ -178,7 +178,7 @@
   }
 
   // Exact port of src/session.c activity_summary(..., true)
-  function activitySummary(evs) {
+  function activitySummary(evs: ChatEvent[]) {
     let edits = 0, tools = 0, errors = 0;
     for (const e of evs) {
       const isOut = e.kind === "out";
@@ -189,7 +189,7 @@
       if (/^(edit|write|patch|mv|rm) /.test(b)) edits++;
       else if (isOut) tools++;
     }
-    const out = [];
+    const out: string[] = [];
     if (edits) out.push(`${edits} edit${edits === 1 ? "" : "s"}`);
     if (tools) out.push(`${tools} tool${tools === 1 ? "" : "s"}`);
     if (errors) out.push(`${errors} error${errors === 1 ? "" : "s"}`);
@@ -197,9 +197,9 @@
   }
 
   // Groups raw session events into messages + terminal status blocks, nesting thoughts under statuses.
-  function projectChat(events) {
-    const entries = [];
-    let group = null;
+  function projectChat(events: ChatEvent[]) {
+    const entries: any[] = [];
+    let group: any = null;
 
     for (let first = 0; first < events.length; ) {
       const head = events[first];
@@ -219,9 +219,9 @@
 
       // Preserve exact chronological order inside each turn so &say is never reordered or wrapped,
       // and thoughts before &say stay before &say instead of teleporting beneath it.
-      const pendingThoughts = [];
+      const pendingThoughts: ChatEvent[] = [];
       let timedTurn = 0;
-      const attachPendingThoughtsToGroup = (g, turn) => {
+      const attachPendingThoughtsToGroup = (g: any, turn: any) => {
         if (!pendingThoughts.length) return;
         g.thoughts.push(...pendingThoughts);
         const list = g.turnThoughts.get(turn) || [];
@@ -315,7 +315,7 @@
         entry.hasError = derived.hasError;
       } else {
         entry.label = entry.status;
-        entry.hasError = entry.events.some((ev) => ev.kind === "err");
+        entry.hasError = entry.events.some((ev: any) => ev.kind === "err");
       }
       entry.counts = activitySummary(entry.events);
     }

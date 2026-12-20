@@ -4,14 +4,11 @@
     "module": "none",
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
     "strict": true,
-    "strictNullChecks": false,
-    "noImplicitAny": false,
-    "noUnusedLocals": false,
-    "noUnusedParameters": false,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "removeComments": false,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true,
-    "useUnknownInCatchVariables": false
+    "forceConsistentCasingInFileNames": true
   },
   "include": ["src/**/*.ts"]
 }

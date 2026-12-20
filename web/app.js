@@ -2790,7 +2790,6 @@
     const agPane = $("insp-agents");
     agPane.innerHTML = !subs.length ? `<p class="muted-text">No subagents spawned in this session.</p>` : subs.map((s) => subagentCardHtml(s, { compact: false })).join("");
     const st = sess && sess.stats || !state.draftSession && state.status && state.status.stats || {};
-    const totalTok = (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0);
     const effCtx = state.status && state.status.effective_context_window || 128e3;
     const ctxAuto = !state.status || state.status.context_window_auto !== false;
     const lastPrompt = st.last_prompt_tokens || 0;
@@ -3090,7 +3089,6 @@
   async function saveProfileEditor() {
     if (!state.profile) return;
     const isChat = !!state.profile.plain_chat;
-    const isCoding = (state.profile.mode || "agent-coding") === "agent-coding";
     const body = {
       system_prompt: $("prof-system-prompt").value
     };

@@ -82,7 +82,7 @@
             scope: src.source || scope,
             content: src.content || "",
           });
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -98,14 +98,14 @@
           });
           await loadSkills();
           toast(`Deleted skill '${name}'`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
     });
   }
 
-  function setSkillEditorFullscreen(on) {
+  function setSkillEditorFullscreen(on: any) {
     state.skillEditorFullscreen = !!on;
     const dlg = $("skill-editor-dialog");
     const bd = $("skill-editor-modal");
@@ -177,7 +177,7 @@
     }
   }
 
-  function setSkillAiOpen(on) {
+  function setSkillAiOpen(on: any) {
     state.skillAiOpen = !!on;
     const pane = $("sk-ai-pane");
     const btn = $("btn-sk-ai-toggle");
@@ -234,7 +234,7 @@
         const cleanQ = m.ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
         const opts = (m.ask.body || "")
           .split("\n")
-          .map((l) => l.trim())
+          .map((l: string) => l.trim())
           .filter(Boolean);
         const askWrap = document.createElement("div");
         askWrap.className = "editor-ai-ask";
@@ -242,8 +242,8 @@
           <div class="editor-ai-ask-q"><strong>Question:</strong> ${esc(cleanQ)}${isMulti ? ` <span class="muted-text">(multi)</span>` : ""}</div>
           <div class="editor-ai-ask-opts">
             ${opts
-              .map((line) => {
-                const [lbl, desc] = line.split("|").map((x) => x.trim());
+              .map((line: string) => {
+                const [lbl, desc] = line.split("|").map((x: string) => x.trim());
                 return `<button type="button" class="ask-opt-btn editor-ai-ask-btn" data-sk-ai-ans="${esc(lbl)}" ${isActiveAsk ? "" : "disabled"}>${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
               })
               .join("")}
@@ -251,7 +251,7 @@
           ${isMulti && isActiveAsk ? `<div style="margin-top:6px"><button type="button" class="btn-primary btn-sm" data-sk-ai-ask-submit disabled>Submit selection</button></div>` : ""}
           ${isActiveAsk ? `<div class="muted-text" style="font-size:11px;margin-top:5px">Pick an option above or type a custom reply below.</div>` : ""}`;
         if (isActiveAsk) {
-          const selected = new Set();
+          const selected = new Set<string>();
           const submitMulti = qsel(askWrap, "[data-sk-ai-ask-submit]");
           qselAll(askWrap, "[data-sk-ai-ans]").forEach((b) => {
             b.addEventListener("click", () => {
@@ -382,11 +382,11 @@
     if (toolsEl) {
       const tools = live.tools || [];
       toolsEl.hidden = !tools.length;
-      const sig = tools.map((t) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
+      const sig = tools.map((t: any) => `${t.name}|${t.arg}|${t.state}|${t.note}`).join(";");
       if (toolsEl.dataset.sig !== sig) {
         toolsEl.dataset.sig = sig;
         toolsEl.innerHTML = tools
-          .map((t) => {
+          .map((t: any) => {
             const cls = t.state === "ok" ? "ok" : t.state === "err" ? "err" : "run";
             const icon =
               t.state === "ok"
@@ -420,12 +420,12 @@
     if (state.skillAiAbort) {
       try {
         state.skillAiAbort.abort();
-      } catch (_) {}
+      } catch (_: any) {}
       state.skillAiAbort = null;
     }
   }
 
-  async function runSkillAiBuilder(overridePrompt = null) {
+  async function runSkillAiBuilder(overridePrompt: string | null = null) {
     if (state.skillAiBusy) {
       stopSkillAiRun();
       return;
@@ -492,7 +492,7 @@
     const prevCode = $("sk-content").value;
     const prevFn = $("sk-filename").value;
     let savedUndo = false;
-    const applyDraftToSkillEditor = (draft) => {
+    const applyDraftToSkillEditor = (draft: any) => {
       if (!draft || !draft.code) return;
       if (!savedUndo) {
         state.skillAiPrevCode = prevCode;
@@ -538,7 +538,7 @@
         const dec = new TextDecoder();
         let buf = "";
 
-        const handleSseBlock = (block) => {
+        const handleSseBlock = (block: string) => {
           if (!block.trim()) return;
           let evName = "message";
           const dataLines = [];
@@ -550,7 +550,7 @@
           let payload = null;
           try {
             payload = JSON.parse(dataLines.join("\n"));
-          } catch (_) {
+          } catch (_: any) {
             return;
           }
           const live = state.skillAiLive;
@@ -689,7 +689,7 @@
           toast(res.error, "err");
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       state.skillAiLive = null;
       if (err && err.name === "AbortError") {
         state.skillAiHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
@@ -761,7 +761,7 @@
         });
         okCount++;
         names.push(res.installed || f.name);
-      } catch (e) {
+      } catch (e: any) {
         toast(`${f.name}: ${e.message}`, "err");
       }
     }
@@ -797,7 +797,7 @@
     }
     try {
       await loadPromptPreview();
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -865,7 +865,7 @@ return {
 }
 `;
 
-  const ADDON_TEMPLATES = {
+  const ADDON_TEMPLATES: Record<string, any> = {
     "lua-tool": {
       filename: "mytools.lua",
       content: LUA_ADDON_TEMPLATE,

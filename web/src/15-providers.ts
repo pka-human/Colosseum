@@ -1,6 +1,6 @@
   // ---------- Providers & Models ----------
 
-  function providerEndpointLabel(p) {
+  function providerEndpointLabel(p: any) {
     if (!p) return "";
     if (p.kind === "gladius" && !p.base_url) return "managed local gladius";
     return (p.base_url || "").replace(/^https?:\/\//, "").replace(/\/+$/, "");
@@ -47,7 +47,7 @@
     if (badge) badge.hidden = !getProvidersDirtyInfo().any;
   }
 
-  function confirmLeaveProviders(proceedFn) {
+  function confirmLeaveProviders(proceedFn: () => void) {
     if (state.view !== "providers" || !getProvidersDirtyInfo().any) {
       proceedFn();
       return;
@@ -86,7 +86,7 @@
       )
       .join("");
     qselAll(menu, ".pop-model").forEach((btn) => {
-      btn.addEventListener("mousedown", (e) => {
+      btn.addEventListener("mousedown", (e: any) => {
         // Use mousedown so blur doesn't close menu before click fires
         e.preventDefault();
         $("prov-model").value = btn.dataset.mid;
@@ -141,8 +141,8 @@
         if (st) st.textContent = "";
         if (!silent) toast(state.provModelsError, "err");
       } else {
-        const ids = (res.models || []).map((m) => m.id).filter(Boolean);
-        state.provFormModels = [...new Set(ids)];
+        const ids = (res.models || []).map((m: any): string => m.id).filter(Boolean);
+        state.provFormModels = [...new Set<string>(ids)];
         state.provModelsError = "";
         if (st) {
           st.textContent = state.provFormModels.length
@@ -157,7 +157,7 @@
         }
         if (!silent) toast(`Loaded ${state.provFormModels.length} models`);
       }
-    } catch (err) {
+    } catch (err: any) {
       state.provModelsError = err.message;
       if (st) st.textContent = "";
       if (!silent) toast(err.message, "err");
@@ -168,14 +168,14 @@
   }
 
   function scheduleProvModelFetch() {
-    clearTimeout(state.provModelFetchTimer);
+    clearTimeout(state.provModelFetchTimer!);
     if (!canAutoFetchProvModels()) return;
     state.provModelFetchTimer = setTimeout(() => {
       fetchModelsForProviderForm(true);
     }, 500);
   }
 
-  function openProviderModal(p = null) {
+  function openProviderModal(p: Provider | null = null) {
     if (p) {
       editProviderInForm(p);
     } else {
@@ -229,7 +229,7 @@
       : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
   }
 
-  function editProviderInForm(p) {
+  function editProviderInForm(p: any) {
     if (!p) return;
     $("prov-id").value = p.id || "";
     $("prov-name").value = p.name || "";
@@ -250,7 +250,7 @@
     }
   }
 
-  async function selectProviderById(pid) {
+  async function selectProviderById(pid: string) {
     try {
       await api(`/api/providers/${encodeURIComponent(pid)}/select`, { method: "POST" });
       state.models = [];
@@ -260,12 +260,12 @@
       const sel = state.providers.find((x) => x.id === pid);
       toast(`Switched provider to ${(sel && sel.name) || pid}`);
       await fetchModelsForActive(true);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
 
-  async function selectModelById(modelId) {
+  async function selectModelById(modelId: string) {
     const clean = String(modelId || "").trim();
     if (!clean) return;
     try {
@@ -273,7 +273,7 @@
       await Promise.all([refreshStatus(), loadProviders()]);
       renderProviderPopover();
       toast(`Model set to ${clean}`);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -281,7 +281,7 @@
   async function fetchModelsForActive(silent = false) {
     try {
       const res = await api("/api/models");
-      const fetched = (res.models || []).map((m) => m.id).filter(Boolean);
+      const fetched = (res.models || []).map((m: any): string => m.id).filter(Boolean);
       const recent = (res.recent || []).filter(Boolean);
       state.models = [...new Set([...fetched, ...recent])];
       state.recentModels = recent;
@@ -290,7 +290,7 @@
       if (dl) dl.innerHTML = state.models.map((id) => `<option value="${esc(id)}"></option>`).join("");
       renderProviderPopover();
       if (!silent) toast(`Loaded ${state.models.length} model${state.models.length === 1 ? "" : "s"}`);
-    } catch (err) {
+    } catch (err: any) {
       if (!silent) toast(err.message, "err");
     }
   }
@@ -359,7 +359,7 @@
       return;
     }
     if (!state.providers.length) {
-      try { await loadProviders(); } catch (_) {}
+      try { await loadProviders(); } catch (_: any) {}
     }
     closeAllUiSelects();
     $("popover-model-input").value = "";
@@ -415,11 +415,11 @@
       const activate = () => {
         if (!card.classList.contains("active")) selectProviderById(pid);
       };
-      card.addEventListener("click", (ev) => {
+      card.addEventListener("click", (ev: any) => {
         if (tgt(ev).closest(".provider-acts")) return;
         activate();
       });
-      card.addEventListener("keydown", (ev) => {
+      card.addEventListener("keydown", (ev: any) => {
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
           activate();
@@ -427,13 +427,13 @@
       });
     });
     qselAll(list, ".prov-edit").forEach((b) => {
-      b.addEventListener("click", (ev) => {
+      b.addEventListener("click", (ev: any) => {
         ev.stopPropagation();
         editProviderInForm(state.providers.find((x) => x.id === b.dataset.id));
       });
     });
     qselAll(list, ".prov-del").forEach((b) => {
-      b.addEventListener("click", async (ev) => {
+      b.addEventListener("click", async (ev: any) => {
         ev.stopPropagation();
         if (!(await uiConfirm(`Delete provider '${b.dataset.id}'?`, { danger: true, okLabel: "Delete" }))) return;
         await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });

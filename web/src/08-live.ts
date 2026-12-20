@@ -12,8 +12,8 @@
 
     const entries = projectChat(events);
     state.statusEntries = new Map();
-    const blocks = [];
-    let curSeg = null;
+    const blocks: any[] = [];
+    let curSeg: any = null;
     let lastUserTurn = 0;
     const flushSeg = () => {
       if (curSeg && curSeg.items.length) {
@@ -21,7 +21,7 @@
       }
       curSeg = null;
     };
-    const pushRailItem = (key, item) => {
+    const pushRailItem = (key: any, item: any) => {
       if (!curSeg) curSeg = { firstKey: key, items: [] };
       curSeg.items.push(item);
     };
@@ -138,7 +138,7 @@
     updateColosseumArt();
   }
 
-  function liveToolRowHtml(t, idx) {
+  function liveToolRowHtml(t: any, idx: number) {
     const key = `live-${idx}`;
     const open = state.openKeys.has(key);
     const out = t.output ? String(t.output).replace(/^[^\n]*\n?/, "") : "";
@@ -187,7 +187,7 @@
       .join(";");
   }
 
-  function ensureLiveRegionShell(el) {
+  function ensureLiveRegionShell(el: any) {
     if (qsel(el, "[data-live-rail]")) return;
     // Render streamed &say BEFORE live work-rail so live layout matches committed chat order (TUI parity).
     el.innerHTML = `
@@ -221,7 +221,7 @@
       </div>`;
   }
 
-  function fmtSubElapsed(ms) {
+  function fmtSubElapsed(ms: number) {
     if (!ms || ms < 100) return "";
     if (ms < 1000) return `${ms}ms`;
     const s = ms / 1000;
@@ -240,7 +240,7 @@
     const statusDot = isWork
       ? `<span class="spinner accent" aria-hidden="true"></span>`
       : `<span class="sub-dot ${stateCls}" aria-hidden="true"></span>`;
-    const metaBits = [];
+    const metaBits: string[] = [];
     if (s.model) metaBits.push(s.model);
     if (s.turns) metaBits.push(`${s.turns} turn${s.turns === 1 ? "" : "s"}`);
     if (s.total_tokens) metaBits.push(`${Number(s.total_tokens).toLocaleString()} tok`);
@@ -278,14 +278,14 @@
                 ${
                   trace.length
                     ? `<div class="sub-det-sec"><div class="sub-det-lbl">Activity (${trace.length})</div><div class="sub-trace-list">${trace
-                        .map((t) => `<div class="sub-trace-item">${esc(t)}</div>`)
+                        .map((t: any) => `<div class="sub-trace-item">${esc(t)}</div>`)
                         .join("")}</div></div>`
                     : ""
                 }
                 ${
                   files.length
                     ? `<div class="sub-det-sec"><div class="sub-det-lbl">Changed Files</div><div class="sub-files">${files
-                        .map((f) => `<code>${esc(f)}</code>`)
+                        .map((f: any) => `<code>${esc(f)}</code>`)
                         .join(" ")}</div></div>`
                     : ""
                 }
@@ -314,7 +314,7 @@
     });
   }
 
-  async function stopSubagentByName(name) {
+  async function stopSubagentByName(name: string) {
     if (!name) return;
     try {
       const res = await api(`/api/subagents/${encodeURIComponent(name)}/stop`, { method: "POST" });
@@ -324,7 +324,7 @@
       renderInspector();
       renderLiveRegion();
       toast(res.message || `Stopped subagent ${name}`);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -332,8 +332,8 @@
   function renderLiveRegion() {
     const el = $("live-region");
     const busy = !!(state.status && state.status.busy);
-    const allSubs = (state.activeSession && state.activeSession.subagents) || [];
-    const activeSubs = allSubs.filter((s) => s.state === "working" || (busy && s.state === "idle"));
+    const allSubs: any[] = (state.activeSession && state.activeSession.subagents) || [];
+    const activeSubs: any[] = allSubs.filter((s: any) => s.state === "working" || (busy && s.state === "idle"));
     if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length && !activeSubs.length) {
       el.hidden = true;
       el.innerHTML = "";
@@ -408,15 +408,15 @@
         subBox.hidden = activeSubs.length === 0;
         const subsSig = activeSubs
           .map(
-            (s) =>
+            (s: any) =>
               `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${(s.trace && s.trace.length) || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
           )
           .join(";");
         if (el.dataset.subsSig !== subsSig) {
           el.dataset.subsSig = subsSig;
           subBox.innerHTML = activeSubs.length
-            ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
-                .map((s) => subagentCardHtml(s, { compact: true }))
+            ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x: any) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
+                .map((s: any) => subagentCardHtml(s, { compact: true }))
                 .join("")}`
             : "";
         }
@@ -450,9 +450,9 @@
     const cleanQ = ask.question.replace(/\s+\[?multi\]?\s*$/i, "");
     const opts = (ask.body || "")
       .split("\n")
-      .map((l) => l.trim())
+      .map((l: string) => l.trim())
       .filter(Boolean);
-    const selected = new Set();
+    const selected = new Set<string>();
     banner.innerHTML = `
       <div class="ask-hdr-row">
         <strong>Agent Question:</strong> ${esc(cleanQ)}
@@ -460,8 +460,8 @@
       </div>
       <div class="ask-options">
         ${opts
-          .map((line) => {
-            const [lbl, desc] = line.split("|").map((x) => x.trim());
+          .map((line: string) => {
+            const [lbl, desc] = line.split("|").map((x: string) => x.trim());
             return `<button type="button" class="ask-opt-btn" data-ans="${esc(lbl)}">${isMulti ? `<span class="ask-chk" aria-hidden="true">○</span> ` : ""}<strong>${esc(lbl)}</strong>${desc ? ` <span class="muted-text">— ${esc(desc)}</span>` : ""}</button>`;
           })
           .join("")}
@@ -471,15 +471,15 @@
         ${isMulti ? `<button type="button" class="btn-primary ask-submit-multi" disabled>Submit selection</button>` : ""}
       </div>`;
 
-    const submitAnswer = async (ans) => {
+    const submitAnswer = async (ans: any) => {
       try {
-        await api(`/api/sessions/${state.activeSession.id}/ask`, {
+        await api(`/api/sessions/${state.activeSession!.id}/ask`, {
           method: "POST",
           body: { answer: ans },
         });
         banner.hidden = true;
         updateBusyUI(true, "Resuming after answer...");
-      } catch (e) {
+      } catch (e: any) {
         toast(e.message, "err");
       }
     };

@@ -1,4 +1,4 @@
-  function renderDiffLines(text, defaultPath = "") {
+  function renderDiffLines(text: any, defaultPath = "") {
     let curPath = defaultPath;
     return String(text || "")
       .split("\n")
@@ -22,11 +22,11 @@
       .join("");
   }
 
-  function renderEditBody(body, filePath = "") {
+  function renderEditBody(body: any, filePath = "") {
     // Parse &search / &replace pairs into a clean syntax-highlighted diff preview.
     const lines = String(body || "").split("\n");
     let mode = "";
-    const out = [];
+    const out: string[] = [];
     for (const ln of lines) {
       if (ln.trim() === "&search") {
         mode = "del";
@@ -44,7 +44,7 @@
     return `<div class="act-diff">${out.join("")}</div>`;
   }
 
-  function renderActivityDetails(sid, entry) {
+  function renderActivityDetails(sid: any, entry: any) {
     const orderedTurns =
       entry && entry.allTurns && entry.allTurns.length
         ? entry.allTurns
@@ -52,10 +52,10 @@
         ? entry.turns
         : [];
     const fallbackEvents = (entry && entry.events) || [];
-    const html = [];
+    const html: string[] = [];
 
     for (const turn of orderedTurns) {
-      const stepParts = [];
+      const stepParts: string[] = [];
       const thList = (entry && entry.turnThoughts && entry.turnThoughts.get(turn)) || [];
       for (const th of thList) {
         stepParts.push(renderThoughtRow(th));
@@ -278,7 +278,7 @@
     return html.length ? html.join("") : `<div class="act-note">No detailed command log for this block.</div>`;
   }
 
-  async function ensureTurnsLoaded(sid, turns, blockEl) {
+  async function ensureTurnsLoaded(sid: any, turns: any[], blockEl: any) {
     const entry = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : null;
     const detailEl =
       blockEl && (qsel(blockEl, ".sb-details") || qsel(blockEl, ".sb-body"));
@@ -308,7 +308,7 @@
           state.activityCache.set(`${sid}:${mt}`, []);
         }
       }
-    } catch (e) {
+    } catch (e: any) {
       if (detailEl) detailEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
       return;
     } finally {
@@ -323,7 +323,7 @@
     }
   }
 
-  function renderThoughtRow(ev) {
+  function renderThoughtRow(ev: any) {
     const key = `th-${ev.id}`;
     const open = state.openKeys.has(key);
     const text = (ev.body || "").trim();
@@ -344,16 +344,16 @@
       </details>`;
   }
 
-  function formatMetaCounts(text) {
+  function formatMetaCounts(text: any) {
     return esc(text).replace(/\b(\d+\s+errors?)\b/g, '<span class="meta-err">$1</span>');
   }
 
-  function renderStatusBlock(sid, entry, compactLive = false) {
+  function renderStatusBlock(sid: any, entry: any, compactLive = false) {
     const open = state.openKeys.has(entry.key);
     const dots =
       entry.explicitStatus && !/(\.\.\.|…)$/.test(entry.label) ? "..." : "";
     const dur = fmtDuration(entry.elapsedMs);
-    const metaParts = [];
+    const metaParts: string[] = [];
     if (compactLive) {
       if (entry.actionCount > 0) {
         metaParts.push(esc(`${entry.actionCount} action${entry.actionCount === 1 ? "" : "s"}`));
@@ -395,21 +395,21 @@
       </details>`;
   }
 
-  function renderWorkSegment(sid, seg, isLiveTail) {
+  function renderWorkSegment(sid: any, seg: any, isLiveTail: boolean) {
     if (!seg.items.length) return "";
     // During active execution, show concise statuses with action counts directly (thoughts hidden under statuses).
     if (isLiveTail) {
       const inner = seg.items
-        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, true) : it.html))
+        .map((it: any) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, true) : it.html))
         .join("");
       return `<div class="work-rail live">${inner}</div>`;
     }
     // Avoid double-nested duplicate <details> when there is 0 or 1 status block.
-    const statusItems = seg.items.filter((it) => it.kind === "status");
+    const statusItems = seg.items.filter((it: any) => it.kind === "status");
     const stepCount = statusItems.length;
     if (stepCount <= 1) {
       const inner = seg.items
-        .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
+        .map((it: any) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
         .join("");
       return `<div class="work-rail">${inner}</div>`;
     }
@@ -430,13 +430,13 @@
         : stepCount === 1
         ? statusItems[0].entry.label
         : `${seg.items.length} activity items`;
-    const metaParts = [];
+    const metaParts: string[] = [];
     if (totalActions > 0) metaParts.push(esc(`${totalActions} action${totalActions === 1 ? "" : "s"}`));
     if (totalErrors > 0) metaParts.push(`<span class="meta-err">${totalErrors} error${totalErrors === 1 ? "" : "s"}</span>`);
     const dur = fmtDuration(totalMs);
     if (dur) metaParts.push(esc(dur));
     const inner = seg.items
-      .map((it) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
+      .map((it: any) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
       .join("");
     return `
       <details class="work-summary${totalErrors > 0 ? " has-err" : ""}" data-key="${summaryKey}"${open ? " open" : ""}>

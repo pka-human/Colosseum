@@ -1,9 +1,9 @@
 
   const state = {
     status: null as StatusInfo | null,
-    profile: null,
+    profile: null as Profile | null,
     sessions: [] as Session[],
-    activeSession: null,
+    activeSession: null as Session | null,
     draftSession: false,
     themes: [] as Theme[],
     themesMeta: { themes_dir: "", workspace_themes_dir: "" },
@@ -21,42 +21,42 @@
     skillEditorFullscreen: false,
     skillAiOpen: false,
     skillAiBusy: false,
-    skillAiHistory: [],
-    skillAiPrevCode: null,
-    skillAiPrevFn: null,
-    skillAiAbort: null,
-    skillAiTimer: null,
-    skillAiLive: null,
+    skillAiHistory: [] as any[],
+    skillAiPrevCode: null as string | null,
+    skillAiPrevFn: null as any,
+    skillAiAbort: null as AbortController | null,
+    skillAiTimer: null as ReturnType<typeof setInterval> | null,
+    skillAiLive: null as any,
     skillAiThinkOpen: false,
-    skillAiPendingAsk: null,
+    skillAiPendingAsk: null as any,
     aiBuilderOpen: false,
     aiBuilderBusy: false,
-    aiBuilderHistory: [],
-    aiBuilderPrevCode: null,
-    aiBuilderPrevFn: null,
-    aiBuilderAbort: null,
-    aiBuilderTimer: null,
-    aiBuilderLive: null,
+    aiBuilderHistory: [] as any[],
+    aiBuilderPrevCode: null as string | null,
+    aiBuilderPrevFn: null as any,
+    aiBuilderAbort: null as AbortController | null,
+    aiBuilderTimer: null as ReturnType<typeof setInterval> | null,
+    aiBuilderLive: null as any,
     aiBuilderThinkOpen: false,
-    aiBuilderPendingAsk: null,
+    aiBuilderPendingAsk: null as any,
     mcpServers: [] as McpServer[],
     mcpMeta: { user_path: "", workspace_path: "" },
-    mcpToolsCache: new Map(),
+    mcpToolsCache: new Map<string, any>(),
     providers: [] as Provider[],
     models: [] as ModelInfo[],
-    recentModels: [],
+    recentModels: [] as string[],
     modelsForProvider: "",
-    provFormModels: [],
+    provFormModels: [] as string[],
     provModelsLoading: false,
     provModelsError: "",
-    provModelFetchTimer: null,
-    provSnapshot: null,
-    routingSnapshot: null,
-    pendingLeaveAction: null,
+    provModelFetchTimer: null as ReturnType<typeof setTimeout> | null,
+    provSnapshot: null as string | null,
+    routingSnapshot: null as string | null,
+    pendingLeaveAction: null as (() => void) | null,
     wsBrowsePath: "",
     wsBrowseParent: "",
     wsBrowseHome: "",
-    liveTools: [],
+    liveTools: [] as any[],
     streamSay: "",
     streamReasoning: "",
     queueLen: 0,
@@ -66,20 +66,20 @@
     view: "chat",
     builtinLocked: false,
     justAddedSessionId: null as number | null,
-    sse: null,
+    sse: null as EventSource | null,
     snippetTab: "curl",
-    editingPackName: null,
-    editingMcpName: null,
-    editingThemeId: null,
-    openKeys: new Set(),
-    activityCache: new Map(),
-    activityLoading: new Set(),
-    statusEntries: new Map(),
+    editingPackName: null as string | null,
+    editingMcpName: null as string | null,
+    editingThemeId: null as string | null,
+    openKeys: new Set<string>(),
+    activityCache: new Map<string, any[]>(),
+    activityLoading: new Set<string>(),
+    statusEntries: new Map<string, any>(),
     liveStepOpen: false,
     liveThinkOpen: false,
     stick: true,
     busySince: 0,
-    busyTimer: null,
+    busyTimer: null as ReturnType<typeof setInterval> | null,
     lastSseAt: 0,
     lastReconcileAt: 0,
     reconciling: false,
@@ -171,10 +171,13 @@
   }
 
   interface Theme {
-    id?: string;
-    name?: string;
+    id: string;
+    name: string;
     is_light?: boolean;
-    colors?: Record<string, string>;
+    colors: Record<string, string>;
+    custom?: boolean;
+    source_path?: string;
+    index?: number;
     [key: string]: any;
   }
 
@@ -229,6 +232,17 @@
     [key: string]: any;
   }
 
+  interface Profile {
+    mode?: string;
+    plain_chat?: boolean;
+    agent_name?: string;
+    role_description?: string;
+    system_prompt?: string;
+    replace_system_prompt?: boolean;
+    personas?: Persona[];
+    [key: string]: any;
+  }
+
   interface StatusInfo {
     version?: string;
     busy?: boolean;
@@ -242,20 +256,36 @@
     [key: string]: any;
   }
 
+  interface ChatEvent {
+    id?: any;
+    turn: number;
+    kind: string;
+    body?: any;
+    elapsed_ms?: number;
+    cycle_ms?: number;
+    [key: string]: any;
+  }
+
+  interface ChatEntry {
+    type: string;
+    event?: ChatEvent;
+    [key: string]: any;
+  }
+
   interface UpdateInfo {
     state?: string;
     version?: string;
     dismissed?: boolean;
     [key: string]: any;
   }
-  const esc = (s) =>
+  const esc = (s: any): string =>
     String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
-  function toast(msg, kind = "ok") {
+  function toast(msg: any, kind = "ok") {
     const stack = $("toast-stack");
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
@@ -268,7 +298,7 @@
 
   // ---------- Custom select (keeps the native element for value/events) ----------
 
-  const uiSelectCloseFns = [];
+  const uiSelectCloseFns: Array<() => void> = [];
 
   function closeAllUiSelects() {
     uiSelectCloseFns.forEach((fn) => fn());
@@ -279,7 +309,7 @@
     sel.dataset.uiSelect = "1";
     const wrap = document.createElement("div");
     wrap.className = "ui-select";
-    sel.parentNode.insertBefore(wrap, sel);
+    sel.parentNode!.insertBefore(wrap, sel);
     wrap.appendChild(sel);
     sel.classList.add("ui-select-native");
     sel.setAttribute("tabindex", "-1");
@@ -325,7 +355,7 @@
     };
 
     uiSelectCloseFns.push(closeMenu);
-    btn.addEventListener("click", (e) => {
+    btn.addEventListener("click", (e: Event) => {
       e.preventDefault();
       e.stopPropagation();
       if (!menu.hidden) {
@@ -350,14 +380,14 @@
     new MutationObserver(syncLabel).observe(sel, { childList: true, subtree: true, attributes: true });
 
     // Programmatic `select.value = x` should update the visible label too.
-    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!;
     Object.defineProperty(sel, "value", {
       configurable: true,
       get() {
-        return desc.get.call(sel);
+        return desc.get!.call(sel);
       },
       set(v) {
-        desc.set.call(sel, v);
+        desc.set!.call(sel, v);
         syncLabel();
       },
     });
@@ -385,7 +415,7 @@
     });
   }
 
-  function uiDialogFinish(result) {
+  function uiDialogFinish(result: any) {
     const resolve = uiDialogResolve;
     uiDialogResolve = null;
     $("ui-dialog").hidden = true;
@@ -400,13 +430,13 @@
     return uiDialogOpen({ title, value, input: true, okLabel: "Save", ...opts });
   }
 
-  async function copyText(text) {
+  async function copyText(text: any) {
     const str = String(text ?? "");
     if (navigator.clipboard && window.isSecureContext) {
       try {
         await navigator.clipboard.writeText(str);
         return true;
-      } catch (_) {}
+      } catch (_: any) {}
     }
     try {
       const ta = document.createElement("textarea");
@@ -419,7 +449,7 @@
       const ok = document.execCommand("copy");
       ta.remove();
       return ok;
-    } catch (_) {
+    } catch (_: any) {
       return false;
     }
   }

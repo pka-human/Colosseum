@@ -2,7 +2,7 @@
 
   function initEvents() {
     initChatInteractions();
-    qsa(".nav-item").forEach((b) => {
+    qsa(".nav-item").forEach((b: any) => {
       b.addEventListener("click", () => switchView(b.dataset.view));
     });
 
@@ -25,13 +25,13 @@
         try {
           await api("/api/update/check", { method: "POST" });
           await loadUpdateStatus(true);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       }
     });
     const dismissUpdateModal = async () => {
-      if (state.updateInfo && ["downloading", "verifying", "installing", "restarting"].includes(state.updateInfo.state)) {
+      if (state.updateInfo && ["downloading", "verifying", "installing", "restarting"].includes(state.updateInfo.state!)) {
         return;
       }
       $("update-modal").hidden = true;
@@ -39,7 +39,7 @@
         try {
           await api("/api/update/dismiss", { method: "POST" });
           state.updateInfo.dismissed = true;
-        } catch (_) {}
+        } catch (_: any) {}
       }
     };
     $("update-modal-close").addEventListener("click", dismissUpdateModal);
@@ -48,7 +48,7 @@
       try {
         await api("/api/update/check", { method: "POST" });
         await loadUpdateStatus(true);
-      } catch (e) {
+      } catch (e: any) {
         toast(e.message, "err");
       }
     });
@@ -57,7 +57,7 @@
         $("btn-update-apply").disabled = true;
         await api("/api/update/apply", { method: "POST" });
         await loadUpdateStatus(true);
-      } catch (e) {
+      } catch (e: any) {
         $("btn-update-apply").disabled = false;
         toast(e.message, "err");
       }
@@ -71,7 +71,7 @@
         insp.classList.toggle("collapsed");
       }
     });
-    $("topbar-model-pill").addEventListener("click", (e) => {
+    $("topbar-model-pill").addEventListener("click", (e: any) => {
       e.stopPropagation();
       toggleProviderPopover();
     });
@@ -81,7 +81,7 @@
     });
     $("btn-popover-fetch").addEventListener("click", () => fetchModelsForActive(false));
     $("popover-model-input").addEventListener("input", renderProviderPopover);
-    $("popover-model-input").addEventListener("keydown", async (e) => {
+    $("popover-model-input").addEventListener("keydown", async (e: any) => {
       if (e.key === "Enter") {
         e.preventDefault();
         const val = tgt(e).value.trim();
@@ -91,19 +91,19 @@
         }
       }
     });
-    document.addEventListener("click", (e) => {
+    document.addEventListener("click", (e: any) => {
       const pop = $("provider-popover");
       if (pop && !pop.hidden && !pop.contains(tgt(e)) && !$("topbar-model-pill").contains(tgt(e))) {
         closeProviderPopover();
       }
     });
-    qsa("#studio-tabs .seg-btn").forEach((b) => {
+    qsa("#studio-tabs .seg-btn").forEach((b: any) => {
       b.addEventListener("click", () => setStudioTab(b.dataset.tab));
     });
     for (const id of ["chat-messages", "live-region"]) {
       const root = $(id);
       if (!root) continue;
-      root.addEventListener("click", async (ev) => {
+      root.addEventListener("click", async (ev: any) => {
         const code = tgt(ev).closest("code");
         if (!code || code.closest("pre")) return;
         const ok = await copyText(code.textContent || "");
@@ -149,10 +149,10 @@
     $("workspace-pill").addEventListener("click", openWorkspaceModal);
     $("ws-modal-close").addEventListener("click", () => ($("workspace-modal").hidden = true));
     $("ws-modal-cancel").addEventListener("click", () => ($("workspace-modal").hidden = true));
-    $("workspace-modal").addEventListener("click", (e) => {
+    $("workspace-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("workspace-modal")) $("workspace-modal").hidden = true;
     });
-    $("ws-path-form").addEventListener("submit", (e) => {
+    $("ws-path-form").addEventListener("submit", (e: any) => {
       e.preventDefault();
       browseWorkspaceDir($("ws-path-input").value.trim());
     });
@@ -166,11 +166,11 @@
       applyWorkspaceSwitch($("ws-path-input").value.trim() || state.wsBrowsePath);
     });
 
-    $("topbar-effort").addEventListener("change", async (e) => {
+    $("topbar-effort").addEventListener("change", async (e: any) => {
       try {
         await api("/api/config", { method: "PATCH", body: { effort: tgt(e).value } });
         toast(`Reasoning effort set to ${tgt(e).value}`);
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
@@ -188,7 +188,7 @@
         await refreshStatus();
         await loadSession(state.activeSession.id);
         toast(res.summary || "Context compacted");
-      } catch (e) {
+      } catch (e: any) {
         toast(e.message, "err");
       } finally {
         btn.disabled = false;
@@ -205,13 +205,13 @@
     // Inspector tabs
     qsa(".insp-tab").forEach((t) => {
       t.addEventListener("click", () => {
-        qsa(".insp-tab").forEach((x) => x.classList.toggle("active", x === t));
+        qsa(".insp-tab").forEach((x: any) => x.classList.toggle("active", x === t));
         qsa(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `insp-${t.dataset.tab}`));
         if (t.dataset.tab === "diff") refreshDiff();
       });
     });
     if ($("insp-agents")) {
-      $("insp-agents").addEventListener("click", (ev) => {
+      $("insp-agents").addEventListener("click", (ev: any) => {
         const stopBtn = tgt(ev).closest("[data-sub-stop]");
         if (stopBtn) {
           stopSubagentByName(stopBtn.dataset.subStop);
@@ -254,14 +254,14 @@
       syncSendState();
       updateColosseumArt();
     });
-    ta.addEventListener("keydown", (e) => {
+    ta.addEventListener("keydown", (e: any) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         $("composer-form").requestSubmit();
       }
     });
 
-    $("composer-form").addEventListener("submit", async (e) => {
+    $("composer-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       const text = ta.value.trim();
       if (!text) return;
@@ -270,7 +270,7 @@
           const s = await api("/api/sessions", { method: "POST" });
           state.justAddedSessionId = s.id;
           await loadSession(s.id);
-        } catch (err) {
+        } catch (err: any) {
           toast(err.message, "err");
           return;
         }
@@ -304,7 +304,7 @@
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });
         }
-      } catch (err) {
+      } catch (err: any) {
         if (!wasBusyBefore) updateBusyUI(false);
         ta.value = text;
         ta.style.height = "auto";
@@ -338,26 +338,26 @@
     });
 
     // Direct upload + drag-and-drop for Personas & Packs separately
-    const wireInlineDropzone = (zoneId, inputId, btnId, kind) => {
+    const wireInlineDropzone = (zoneId: string, inputId: string, btnId: string, kind: string) => {
       const zone = $(zoneId);
       const inp = $(inputId);
       const btn = $(btnId);
       if (btn && inp) btn.addEventListener("click", () => inp.click());
       if (zone && inp) {
         zone.addEventListener("click", () => inp.click());
-        zone.addEventListener("dragover", (e) => {
+        zone.addEventListener("dragover", (e: any) => {
           e.preventDefault();
           zone.classList.add("dragover");
         });
         zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
-        zone.addEventListener("drop", (e) => {
+        zone.addEventListener("drop", (e: any) => {
           e.preventDefault();
           zone.classList.remove("dragover");
           uploadAddonFiles(e.dataTransfer && e.dataTransfer.files, kind);
         });
       }
       if (inp) {
-        inp.addEventListener("change", (e) => {
+        inp.addEventListener("change", (e: any) => {
           uploadAddonFiles(tgt(e).files, kind);
           tgt(e).value = "";
         });
@@ -373,19 +373,19 @@
     if (skUpBtn && skInp) skUpBtn.addEventListener("click", () => skInp.click());
     if (skZone && skInp) {
       skZone.addEventListener("click", () => skInp.click());
-      skZone.addEventListener("dragover", (e) => {
+      skZone.addEventListener("dragover", (e: any) => {
         e.preventDefault();
         skZone.classList.add("dragover");
       });
       skZone.addEventListener("dragleave", () => skZone.classList.remove("dragover"));
-      skZone.addEventListener("drop", (e) => {
+      skZone.addEventListener("drop", (e: any) => {
         e.preventDefault();
         skZone.classList.remove("dragover");
         uploadSkillFiles(e.dataTransfer && e.dataTransfer.files);
       });
     }
     if (skInp) {
-      skInp.addEventListener("change", (e) => {
+      skInp.addEventListener("change", (e: any) => {
         uploadSkillFiles(tgt(e).files);
         tgt(e).value = "";
       });
@@ -412,7 +412,7 @@
       $("btn-sk-ai-send").addEventListener("click", () => runSkillAiBuilder());
     }
     if ($("sk-ai-prompt")) {
-      $("sk-ai-prompt").addEventListener("keydown", (e) => {
+      $("sk-ai-prompt").addEventListener("keydown", (e: any) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           runSkillAiBuilder();
@@ -484,7 +484,7 @@
         }
         if ($("sk-gutter")) $("sk-gutter").scrollTop = skTa.scrollTop;
       });
-      skTa.addEventListener("keydown", (e) => {
+      skTa.addEventListener("keydown", (e: any) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
           if ($("skill-editor-form")) $("skill-editor-form").requestSubmit();
@@ -514,12 +514,12 @@
     }
     const skDrop = $("skill-drop-zone");
     if (skDrop) {
-      skDrop.addEventListener("dragover", (e) => {
+      skDrop.addEventListener("dragover", (e: any) => {
         e.preventDefault();
         skDrop.classList.add("dragover");
       });
       skDrop.addEventListener("dragleave", () => skDrop.classList.remove("dragover"));
-      skDrop.addEventListener("drop", async (e) => {
+      skDrop.addEventListener("drop", async (e: any) => {
         e.preventDefault();
         skDrop.classList.remove("dragover");
         const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -534,12 +534,12 @@
       });
     }
     if ($("skill-editor-modal")) {
-      $("skill-editor-modal").addEventListener("click", (e) => {
+      $("skill-editor-modal").addEventListener("click", (e: any) => {
         if (tgt(e) === $("skill-editor-modal")) closeSkillModal();
       });
     }
     if ($("skill-editor-form")) {
-      $("skill-editor-form").addEventListener("submit", async (e) => {
+      $("skill-editor-form").addEventListener("submit", async (e: any) => {
         e.preventDefault();
         const filename = ($("sk-filename").value || "").trim() || "skill.md";
         const content = $("sk-content").value || "";
@@ -556,7 +556,7 @@
           closeSkillModal();
           await loadSkills();
           toast(`Saved ${scope} skill '${res.installed || filename}'`);
-        } catch (err) {
+        } catch (err: any) {
           toast(err.message, "err");
         }
       });
@@ -592,7 +592,7 @@
     };
     $("pack-install-close").addEventListener("click", closePackEditor);
     $("pack-install-cancel").addEventListener("click", closePackEditor);
-    $("pack-install-modal").addEventListener("click", (e) => {
+    $("pack-install-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("pack-install-modal")) closePackEditor();
     });
     if ($("btn-pi-fullscreen")) {
@@ -624,7 +624,7 @@
       $("btn-pi-ai-send").addEventListener("click", () => runAiPackBuilder());
     }
     if ($("pi-ai-prompt")) {
-      $("pi-ai-prompt").addEventListener("keydown", (e) => {
+      $("pi-ai-prompt").addEventListener("keydown", (e: any) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           runAiPackBuilder();
@@ -716,7 +716,7 @@
       }
       if (gutter) gutter.scrollTop = piTa.scrollTop;
     });
-    piTa.addEventListener("keydown", (e) => {
+    piTa.addEventListener("keydown", (e: any) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         $("pack-install-form").requestSubmit();
@@ -766,7 +766,7 @@
         }
       }
     });
-    const handlePackFile = (file) => {
+    const handlePackFile = (file: any) => {
       if (!file) return;
       $("pi-filename").value = file.name;
       const reader = new FileReader();
@@ -779,22 +779,22 @@
       reader.readAsText(file);
     };
     $("btn-pack-browse-file").addEventListener("click", () => $("pack-file-input").click());
-    $("pack-file-input").addEventListener("change", (e) => {
+    $("pack-file-input").addEventListener("change", (e: any) => {
       handlePackFile(tgt(e).files && tgt(e).files[0]);
       tgt(e).value = "";
     });
     const dz = $("pack-drop-zone");
-    dz.addEventListener("dragover", (e) => {
+    dz.addEventListener("dragover", (e: any) => {
       e.preventDefault();
       dz.classList.add("dragover");
     });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-    dz.addEventListener("drop", (e) => {
+    dz.addEventListener("drop", (e: any) => {
       e.preventDefault();
       dz.classList.remove("dragover");
       handlePackFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
     });
-    $("pack-install-form").addEventListener("submit", async (e) => {
+    $("pack-install-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       const source = $("pi-source").value.trim();
       const content = $("pi-content").value;
@@ -811,7 +811,7 @@
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
         const label = res.is_persona ? "persona" : "pack";
         toast(`Saved ${label} '${res.name || filename}'`);
-      } catch (err) {
+      } catch (err: any) {
         setEditorValStatus("err", `✗ ${err.message}`);
         toast(err.message, "err");
       }
@@ -820,7 +820,7 @@
     $("btn-pack-create").addEventListener("click", () => openPackModal(null));
     $("pack-modal-close").addEventListener("click", () => ($("pack-modal").hidden = true));
     $("pack-modal-cancel").addEventListener("click", () => ($("pack-modal").hidden = true));
-    $("pack-modal").addEventListener("click", (e) => {
+    $("pack-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("pack-modal")) $("pack-modal").hidden = true;
     });
     // In-app dialog wiring (confirm / prompt)
@@ -829,10 +829,10 @@
       uiDialogFinish(inp.hidden ? true : inp.value);
     });
     $("ui-dialog-cancel").addEventListener("click", () => uiDialogFinish($("ui-dialog-input").hidden ? false : null));
-    $("ui-dialog").addEventListener("click", (e) => {
+    $("ui-dialog").addEventListener("click", (e: any) => {
       if (tgt(e) === $("ui-dialog")) uiDialogFinish($("ui-dialog-input").hidden ? false : null);
     });
-    $("ui-dialog-input").addEventListener("keydown", (e) => {
+    $("ui-dialog-input").addEventListener("keydown", (e: any) => {
       if (e.key === "Enter") {
         e.preventDefault();
         $("ui-dialog-ok").click();
@@ -840,7 +840,7 @@
     });
     document.addEventListener(
       "keydown",
-      (e) => {
+      (e: any) => {
         if (e.key === "Escape" && !$("ui-dialog").hidden) {
           e.stopPropagation();
           uiDialogFinish($("ui-dialog-input").hidden ? false : null);
@@ -848,7 +848,7 @@
       },
       true
     );
-    document.addEventListener("keydown", (e) => {
+    document.addEventListener("keydown", (e: any) => {
       if (e.key === "Escape") {
         closeProviderPopover();
         if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
@@ -883,7 +883,7 @@
     });
     $("btn-add-cmd-row").addEventListener("click", () => addCmdEditorRow());
 
-    $("pack-form").addEventListener("submit", async (e) => {
+    $("pack-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       const commands = Array.from(qsa(".cmd-editor-row")).map((row) => ({
         name: qsel(row, ".cmd-name").value.trim(),
@@ -913,7 +913,7 @@
         await Promise.all([loadProfile(), loadPacks()]);
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
         toast("Custom pack saved");
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
@@ -929,27 +929,27 @@
     $("mcp-transport").addEventListener("change", syncMcpTransportFields);
     $("mcp-modal-close").addEventListener("click", () => ($("mcp-modal").hidden = true));
     $("mcp-modal-cancel").addEventListener("click", () => ($("mcp-modal").hidden = true));
-    $("mcp-modal").addEventListener("click", (e) => {
+    $("mcp-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("mcp-modal")) $("mcp-modal").hidden = true;
     });
-    $("mcp-form").addEventListener("submit", async (e) => {
+    $("mcp-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       const transport = $("mcp-transport").value;
       const args = $("mcp-args")
         .value.split("\n")
-        .map((s) => s.trim())
+        .map((s: string) => s.trim())
         .filter(Boolean);
-      const env = {};
+      const env: Record<string, string> = {};
       $("mcp-env")
         .value.split("\n")
-        .forEach((ln) => {
+        .forEach((ln: string) => {
           const eq = ln.indexOf("=");
           if (eq > 0) env[ln.slice(0, eq).trim()] = ln.slice(eq + 1).trim();
         });
-      const headers = {};
+      const headers: Record<string, string> = {};
       $("mcp-headers")
         .value.split("\n")
-        .forEach((ln) => {
+        .forEach((ln: string) => {
           const co = ln.indexOf(":");
           if (co > 0) headers[ln.slice(0, co).trim()] = ln.slice(co + 1).trim();
         });
@@ -972,7 +972,7 @@
         $("mcp-modal").hidden = true;
         await loadMcpServers();
         toast("MCP server saved");
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
@@ -982,10 +982,10 @@
     });
     $("mcp-import-close").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
     $("mcp-import-cancel").addEventListener("click", () => ($("mcp-import-modal").hidden = true));
-    $("mcp-import-modal").addEventListener("click", (e) => {
+    $("mcp-import-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("mcp-import-modal")) $("mcp-import-modal").hidden = true;
     });
-    $("mcp-import-form").addEventListener("submit", async (e) => {
+    $("mcp-import-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       try {
         const res = await api("/api/mcp/import", {
@@ -995,26 +995,26 @@
         $("mcp-import-modal").hidden = true;
         await loadMcpServers();
         toast(`Imported ${res.imported || 0} MCP server(s)`);
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
 
     // Themes search, filter & custom theme editor/importer
-    $("theme-search").addEventListener("input", (e) => {
+    $("theme-search").addEventListener("input", (e: any) => {
       state.themeQuery = tgt(e).value;
       renderThemesGallery();
     });
-    $("theme-filter").querySelectorAll(".seg-btn").forEach((b) => {
+    $("theme-filter").querySelectorAll(".seg-btn").forEach((b: any) => {
       b.addEventListener("click", () => {
         state.themeFilter = b.dataset.filter;
-        $("theme-filter").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        $("theme-filter").querySelectorAll(".seg-btn").forEach((x: any) => x.classList.toggle("active", x === b));
         renderThemesGallery();
       });
     });
     $("btn-theme-create").addEventListener("click", () => openThemeModal(null, false));
     $("btn-theme-import").addEventListener("click", () => $("theme-import-file").click());
-    $("theme-import-file").addEventListener("change", (e) => {
+    $("theme-import-file").addEventListener("change", (e: any) => {
       const f = tgt(e).files && tgt(e).files[0];
       tgt(e).value = "";
       if (!f) return;
@@ -1031,7 +1031,7 @@
           if (res.theme) applyTheme(res.theme);
           renderThemesGallery();
           toast(`Imported theme '${(res.theme && res.theme.name) || f.name}'`);
-        } catch (err) {
+        } catch (err: any) {
           toast(err.message, "err");
         }
       };
@@ -1039,19 +1039,19 @@
     });
     $("theme-modal-close").addEventListener("click", () => ($("theme-modal").hidden = true));
     $("theme-modal-cancel").addEventListener("click", () => ($("theme-modal").hidden = true));
-    $("theme-modal").addEventListener("click", (e) => {
+    $("theme-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("theme-modal")) $("theme-modal").hidden = true;
     });
     $("th-base").addEventListener("change", () => {
-      const base = state.themes.find((x) => x.id === $("th-base").value);
+      const base = state.themes.find((x: any) => x.id === $("th-base").value);
       if (base) {
         $("th-light").checked = !!base.is_light;
         fillThemeEditorColors(base.colors || {});
       }
     });
-    $("theme-form").addEventListener("submit", async (e) => {
+    $("theme-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
-      const colors = {};
+      const colors: Record<string, string> = {};
       qsa("#th-color-grid .color-field").forEach((f) => {
         colors[f.dataset.key] = qsel(f, ".color-field-hex").value.trim();
       });
@@ -1074,13 +1074,13 @@
         if (res.theme) applyTheme(res.theme);
         renderThemesGallery();
         toast(`Saved & applied custom theme '${(res.theme && res.theme.name) || ""}'`);
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
 
     // Providers presets, auto model fetch, combobox & unsaved changes guard
-    const presets = {
+    const presets: Record<string, any> = {
       openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-5.2" },
       anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5.5" },
       google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-pro" },
@@ -1123,7 +1123,7 @@
         if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
       }, 150);
     });
-    $("btn-prov-model-toggle").addEventListener("click", (e) => {
+    $("btn-prov-model-toggle").addEventListener("click", (e: any) => {
       e.preventDefault();
       const menu = $("prov-model-menu");
       if (!menu.hidden) {
@@ -1143,7 +1143,7 @@
       renderProvModelMenu();
       $("prov-model").focus();
     });
-    document.addEventListener("click", (e) => {
+    document.addEventListener("click", (e: any) => {
       const combo = $("prov-model-combo");
       const menu = $("prov-model-menu");
       if (combo && menu && !menu.hidden && !combo.contains(tgt(e))) {
@@ -1154,10 +1154,10 @@
     $("btn-prov-add").addEventListener("click", () => openProviderModal(null));
     $("prov-modal-close").addEventListener("click", closeProviderModal);
     $("btn-prov-cancel-edit").addEventListener("click", closeProviderModal);
-    $("provider-modal").addEventListener("click", (e) => {
+    $("provider-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("provider-modal")) closeProviderModal();
     });
-    qsa("[data-preset]").forEach((b) => {
+    qsa("[data-preset]").forEach((b: any) => {
       b.addEventListener("click", () => {
         const pr = presets[b.dataset.preset];
         $("prov-id").value = "";
@@ -1225,11 +1225,11 @@
       return true;
     }
 
-    $("provider-form").addEventListener("submit", async (e) => {
+    $("provider-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       try {
         await saveProviderForm();
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
@@ -1246,11 +1246,11 @@
       $(id).addEventListener("change", syncProvidersUnsavedUI);
     });
 
-    $("routing-form").addEventListener("submit", async (e) => {
+    $("routing-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       try {
         await saveRoutingForm();
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
@@ -1262,7 +1262,7 @@
     };
     $("unsaved-close").addEventListener("click", closeUnsavedModal);
     $("btn-unsaved-stay").addEventListener("click", closeUnsavedModal);
-    $("unsaved-modal").addEventListener("click", (e) => {
+    $("unsaved-modal").addEventListener("click", (e: any) => {
       if (tgt(e) === $("unsaved-modal")) closeUnsavedModal();
     });
     $("btn-unsaved-discard").addEventListener("click", () => {
@@ -1299,11 +1299,11 @@
           await saveRoutingForm();
         }
         if (next) next();
-      } catch (err) {
+      } catch (err: any) {
         toast(err.message, "err");
       }
     });
-    window.addEventListener("beforeunload", (e) => {
+    window.addEventListener("beforeunload", (e: any) => {
       if (state.view === "providers" && getProvidersDirtyInfo().any) {
         e.preventDefault();
         e.returnValue = "";
@@ -1311,10 +1311,10 @@
     });
 
     // Backend hub snippets & playground
-    $("snippet-tabs").querySelectorAll(".seg-btn").forEach((b) => {
+    $("snippet-tabs").querySelectorAll(".seg-btn").forEach((b: any) => {
       b.addEventListener("click", () => {
         state.snippetTab = b.dataset.snip;
-        $("snippet-tabs").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        $("snippet-tabs").querySelectorAll(".seg-btn").forEach((x: any) => x.classList.toggle("active", x === b));
         renderBackendView();
       });
     });
@@ -1323,7 +1323,7 @@
       toast(ok ? "Snippet copied" : "Failed to copy", ok ? "ok" : "err");
     });
 
-    $("playground-form").addEventListener("submit", async (e) => {
+    $("playground-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       const prompt = $("pg-prompt").value.trim();
       if (!prompt) return;
@@ -1337,7 +1337,7 @@
       try {
         const res = await api("/api/run", { method: "POST", body: { prompt, packs } });
         out.textContent = JSON.stringify(res, null, 2);
-      } catch (err) {
+      } catch (err: any) {
         out.textContent = `Error: ${err.message}`;
       } finally {
         btn.disabled = false;
@@ -1353,7 +1353,7 @@
       connectSSE();
       loadUpdateStatus(false);
     })
-    .catch((e) => {
+    .catch((e: any) => {
       $("conn-dot").classList.add("offline");
       toast(`Failed to load workspace: ${e.message}`, "err");
     });

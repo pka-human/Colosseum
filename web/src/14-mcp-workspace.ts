@@ -13,7 +13,7 @@
         { label: "Workspace", path: state.mcpMeta.workspace_path },
       ]);
       renderMcpServers();
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }
@@ -42,7 +42,7 @@
               tlist.length
                 ? tlist
                     .map(
-                      (t) => `
+                      (t: any) => `
                   <div class="mcp-tool-item">
                     <div class="mcp-tool-head">
                       <span class="mcp-tool-name">${esc(t.name)}</span>
@@ -93,7 +93,7 @@
           });
           await loadMcpServers();
           toast(`MCP server '${inp.dataset.mcp}' ${inp.checked ? "enabled" : "disabled"}`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
           await loadMcpServers();
         }
@@ -114,7 +114,7 @@
             toast(res.error || "Connection failed", "err");
           }
           await loadMcpServers();
-        } catch (e) {
+        } catch (e: any) {
           state.mcpToolsCache.set(name, { error: e.message });
           renderMcpServers();
           toast(e.message, "err");
@@ -135,7 +135,7 @@
           state.mcpToolsCache.delete(btn.dataset.mcp);
           await loadMcpServers();
           toast(`Deleted MCP server '${btn.dataset.mcp}'`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -148,7 +148,7 @@
     $("mcp-http-fields").hidden = !isHttp;
   }
 
-  function openMcpModal(existing = null) {
+  function openMcpModal(existing: McpServer | null = null) {
     state.editingMcpName = existing ? existing.name : null;
     $("mcp-modal-title").textContent = existing ? `Edit MCP Server: ${existing.name}` : "Add MCP Server";
     $("mcp-name").value = existing ? existing.name : "";
@@ -194,7 +194,7 @@
 
       const drivesEl = $("ws-drives");
       drivesEl.innerHTML = (res.drives || [])
-        .map((d) => `<button type="button" class="chip-btn ws-drv-btn" data-path="${esc(d)}">${esc(d)}</button>`)
+        .map((d: any) => `<button type="button" class="chip-btn ws-drv-btn" data-path="${esc(d)}">${esc(d)}</button>`)
         .join("");
       qselAll(drivesEl, ".ws-drv-btn").forEach((b) => {
         b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
@@ -206,7 +206,7 @@
       } else {
         listEl.innerHTML = dirs
           .map(
-            (d) => `
+            (d: any) => `
             <button type="button" class="ws-dir-row" data-path="${esc(d.path)}">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>${esc(d.name)}</span>
@@ -217,7 +217,7 @@
           b.addEventListener("click", () => browseWorkspaceDir(b.dataset.path));
         });
       }
-    } catch (e) {
+    } catch (e: any) {
       listEl.innerHTML = `<div class="session-empty" style="color:var(--removed)">${esc(e.message)}</div>`;
     }
   }
@@ -227,7 +227,7 @@
     browseWorkspaceDir((state.status && state.status.root) || "");
   }
 
-  async function applyWorkspaceSwitch(targetPath) {
+  async function applyWorkspaceSwitch(targetPath: any) {
     const clean = String(targetPath || "").trim();
     if (!clean) return;
     try {
@@ -239,7 +239,7 @@
       await refreshAll();
       switchViewNow("chat");
       toast(`Workspace switched to ${shortPath(clean, 44)}`);
-    } catch (e) {
+    } catch (e: any) {
       toast(e.message, "err");
     }
   }

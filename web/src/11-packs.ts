@@ -1,7 +1,7 @@
 
   async function loadPacks() {
     const res = await api("/api/packs");
-    state.packs = (res.packs || []).filter((p) => !p.is_persona);
+    state.packs = (res.packs || []).filter((p: any) => !p.is_persona);
     state.packsMeta = {
       packs_dir: res.packs_dir || "",
       workspace_packs_dir: res.workspace_packs_dir || "",
@@ -29,7 +29,7 @@
     $("custom-packs-count").textContent = `${customs.length} custom pack${customs.length === 1 ? "" : "s"}`;
 
     const activeLabel = modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding");
-    const renderCard = (pk) => {
+    const renderCard = (pk: any) => {
       const forced = pk.forced || "";
       const isForced = forced === "on" || forced === "off";
       const forcedBadge =
@@ -59,7 +59,7 @@
         <p class="pack-desc">${esc(pk.description || "No description")}</p>
         <div class="cmd-chips">
           ${(pk.commands || [])
-            .map((c) => {
+            .map((c: any) => {
               const isSubOnly = !!c.subagent_only;
               const isLocked = isForced;
               const cls = `cmd-chip ${c.enabled ? "" : "off"}${isSubOnly ? " subagent-only" : ""}${isLocked ? " locked" : ""}`;
@@ -103,7 +103,7 @@
           await loadPacks();
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
           toast(`Pack '${inp.dataset.pack}' ${inp.checked ? "enabled" : "disabled"}`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
           await loadPacks();
         }
@@ -129,7 +129,7 @@
           });
           await loadPacks();
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -149,7 +149,7 @@
             content: src.content || "",
             scope: pk.source_path && pk.source_path.includes(".colosseum") ? "workspace" : "global",
           });
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -169,7 +169,7 @@
           await Promise.all([loadProfile(), loadPacks()]);
           if (!$("prompt-preview-card").hidden) await loadPromptPreview();
           toast(`Deleted pack '${b.dataset.pack}'`);
-        } catch (e) {
+        } catch (e: any) {
           toast(e.message, "err");
         }
       });
@@ -179,7 +179,7 @@
     loadSkills().catch(() => {});
   }
 
-  function fmtBytes(n) {
+  function fmtBytes(n: any) {
     const b = Number(n || 0);
     if (b < 1024) return `${b} B`;
     if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;

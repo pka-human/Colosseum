@@ -1,8 +1,8 @@
   // ---------- Rotating Colosseum art ----------
 
   const coloArt = {
-    canvas: null,
-    ctx: null,
+    canvas: null as HTMLCanvasElement | null,
+    ctx: null as CanvasRenderingContext2D | null,
     colors: { accent: "#ffc799", mint: "#99ffe4" },
     yaw: 0.24,
     raf: 0,
@@ -15,9 +15,9 @@
     pixels: new Uint8Array(0),
     step: 4,
     fullPlateW: 0,
-    mode: "draft",
+    mode: "draft" as string,
     bays: Array.from({ length: 32 }, () => ({ index: 0, depth: 0 })),
-    reduced: false,
+    reduced: false as boolean,
   };
   const COLO_ART_SPEED = 0.095;
   const COLO_ART_FRAME_MS = 33;
@@ -50,7 +50,7 @@
     coloArtRender();
   }
 
-  function coloArtProject(p, angle, height, radius) {
+  function coloArtProject(p: any, angle: number, height: number, radius: number) {
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
     return {
@@ -59,7 +59,7 @@
     };
   }
 
-  function coloArtStroke(p, a, b, ink) {
+  function coloArtStroke(p: any, a: any, b: any, ink: number) {
     const n = Math.ceil(Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y)));
     const pw = p.w;
     const ph = p.h;
@@ -79,7 +79,7 @@
     }
   }
 
-  function coloArtArc(p, a, b, z, r, ink, segs) {
+  function coloArtArc(p: any, a: number, b: number, z: number, r: number, ink: number, segs?: number) {
     const steps = segs || 9;
     let prev = coloArtProject(p, a, z, r);
     for (let i = 1; i <= steps; i++) {
@@ -89,7 +89,7 @@
     }
   }
 
-  function coloArtDrawBay(p, index, tiers, pen) {
+  function coloArtDrawBay(p: any, index: number, tiers: number, pen: number) {
     const a = (index * Math.PI) / 16;
     const b = ((index + 1) * Math.PI) / 16;
     const maskCols = Math.max(32, Math.ceil(p.rx * (b - a) * 1.45));
@@ -180,7 +180,7 @@
     const haloOffset = (step - haloSize) * 0.5;
     const { accent, mint } = coloArt.colors;
 
-    const paint = (ink, color, alpha, size, off) => {
+    const paint = (ink: number, color: string, alpha: number, size: number, off: number) => {
       ctx.fillStyle = color;
       ctx.globalAlpha = alpha;
       for (let y = 0; y < plateH; y++) {
@@ -200,7 +200,7 @@
     ctx.globalAlpha = 1;
   }
 
-  function coloArtTick(now) {
+  function coloArtTick(now: number) {
     coloArt.raf = 0;
     const c = coloArt.canvas;
     if (!c || document.hidden || c.classList.contains("hidden-art")) return;
