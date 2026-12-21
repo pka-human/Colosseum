@@ -142,6 +142,16 @@ static void reader(void) {
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(abs_out, "2\t&read"));
 
+    // CRLF files are shown with clean line content (no stray carriage returns).
+    g_autofree char *crlf = g_build_filename(dir, "crlf", NULL);
+    g_assert_true(g_file_set_contents(crlf, "one\r\ntwo\r\n", -1, NULL));
+    g_autofree char *crlf_out = workspace_read(root, "crlf", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_null(strchr(crlf_out, '\r'));
+    g_assert_nonnull(strstr(crlf_out, "1\tone"));
+    g_assert_nonnull(strstr(crlf_out, "2\ttwo"));
+    unlink(crlf);
+
     g_autofree char *abs_w = g_build_filename(dir, "abs_written.txt", NULL);
     g_autofree char *w_res = workspace_write(root, abs_w, "written via abs path", &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -581,6 +591,19 @@ static void tools_suite(void) {
     g_autofree char *b1 = tool_execute(tc, &bash_blk, &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(b1, "hello-colo"));
+
+    // Windows text-mode output ("\r\r\n") must keep its line content; a lone CR still rewrites.
+    Block cr_blk = {.name = "bash",
+                    .argument = "10",
+                    .body = g_string_new(
+                        "printf 'crlf-line\\r\\nold\\rrewritten\\r\\r\\nfinal\\n'")};
+    g_autofree char *cr_out = tool_execute(tc, &cr_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(cr_out, "crlf-line"));
+    g_assert_nonnull(strstr(cr_out, "rewritten"));
+    g_assert_nonnull(strstr(cr_out, "final"));
+    g_assert_null(strstr(cr_out, "old"));
+    g_string_free(cr_blk.body, true);
 
     // 6. &mv and &rm (trash).
     Block mv_blk = {.name = "mv", .argument = "sample.txt moved.txt", .body = g_string_new("")};

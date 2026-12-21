@@ -92,7 +92,7 @@ static const BuiltinCmd builtins[] = {
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
      "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
      "(default 200, max 500; overflow spills to an OS temp log path). Timed-out non-sleep commands "
-     "move to background as job<N>.",
+     "move to background as job<N>; poll it with &bglog instead of sleeping.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "

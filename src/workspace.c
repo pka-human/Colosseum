@@ -349,6 +349,11 @@ char *workspace_read(int root, const char *argument, const char **kind) {
         if (end) {
             *end = 0;
         }
+        // CRLF files: keep the line content, not the carriage return.
+        size_t plen = strlen(p);
+        if (plen && p[plen - 1] == '\r') {
+            p[plen - 1] = 0;
+        }
         line++;
         if (line >= first && line <= last) {
             glong length = g_utf8_strlen(p, -1);

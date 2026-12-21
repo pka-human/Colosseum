@@ -2314,8 +2314,14 @@ static char *clean_terminal_output(const char *raw) {
             continue;
         }
         if (*p == '\r') {
-            if (p[1] == '\n') {
-                p++;
+            // A run of CRs that ends in LF is a line ending, not an overwrite: Windows
+            // text-mode tools emit "\r\r\n" (e.g. pip), which must not erase the line.
+            const unsigned char *q = p;
+            while (*q == '\r') {
+                q++;
+            }
+            if (*q == '\n') {
+                p = q;
                 continue;
             }
             // Overwrite current line (progress bar collapse).
