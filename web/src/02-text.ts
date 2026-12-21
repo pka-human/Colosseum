@@ -452,7 +452,7 @@
       stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
     );
     // 5b. @file tags: highlight the token (including quoted paths with spaces).
-    s = s.replace(/(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@<>]+))/g, (whole, pre, quoted, bare) => {
+    s = s.replace(/(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@<>]+))/g, (_whole, pre, quoted, bare) => {
       const token = quoted != null ? `@"${quoted}"` : `@${bare}`;
       return pre + stash(`<span class="md-mention">${esc(token)}</span>`);
     });
