@@ -353,6 +353,10 @@
     }
     return data;
   }
+  const ICON_COPY = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const ICON_CHECK = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+  const ICON_UNDO = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg>`;
+  const ICON_REDO = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h4"/></svg>`;
   function detectCodeLang(langOrPath) {
     if (!langOrPath) return "code";
     let s = String(langOrPath).trim().toLowerCase();
@@ -735,6 +739,10 @@
       /<(https?:\/\/[^\s<>]+)>/g,
       (_, url) => stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
     );
+    s = s.replace(/(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@<>]+))/g, (whole, pre, quoted, bare) => {
+      const token = quoted != null ? `@"${quoted}"` : `@${bare}`;
+      return pre + stash(`<span class="md-mention">${esc(token)}</span>`);
+    });
     s = esc(s);
     s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
     s = s.replace(/(^|[^\w])___([^_\n]+)___(?!\w)/g, "$1<strong><em>$2</em></strong>");
@@ -799,7 +807,7 @@
         }
         const rawCode = codeLines.join("\n");
         const hiCode = highlightCode(rawCode, lang);
-        html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${hiCode}</code></pre></div>`;
+        html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn" title="Copy code" aria-label="Copy code">${ICON_COPY}</button></div><pre><code>${hiCode}</code></pre></div>`;
         continue;
       }
       if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes("|")) {
@@ -1402,6 +1410,7 @@
     state.streamReasoning = "";
     state.liveTools = [];
     state.liveThinkOpen = false;
+    updateRedoAvailability();
     $("topbar-title").textContent = "New conversation";
     $("topbar-title").title = "New conversation";
     updateQueueUI(0, "");
@@ -1977,7 +1986,7 @@
                 <div class="act-call-box" data-raw-call="${esc(rawCall)}">
                   <div class="act-call-hdr">
                     <span>Tool call</span>
-                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
                   </div>
                   <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
                 </div>`;
@@ -2160,7 +2169,7 @@
         </summary>
         <div class="think-body-wrap">
           <div class="think-body">${esc(text)}</div>
-          <button type="button" class="tiny-copy-btn" data-copy-think title="Copy reasoning">Copy</button>
+          <button type="button" class="tiny-copy-btn" data-copy-think title="Copy reasoning" aria-label="Copy reasoning">${ICON_COPY}</button>
         </div>
       </details>`;
   }
@@ -2315,8 +2324,8 @@
             <div class="msg-body">${renderMarkdown(e.body)}</div>
             <div class="msg-hover-bar">
               <span class="msg-turn-tag">#${e.turn}</span>
-              ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)">Undo</button>` : ""}
-              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
+              ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)" aria-label="Undo from this message">${ICON_UNDO}</button>` : ""}
+              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
             </div>
           </article>`
         });
@@ -2351,8 +2360,8 @@
                 <div class="msg-foot-row">
                   ${cycle ? `<span class="msg-foot">${esc(cycle)}</span>` : `<span></span>`}
                   <div class="msg-foot-actions">
-                    ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${undoTurn}" title="Undo this turn and restore modified files">Undo</button>` : ""}
-                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
+                    ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${undoTurn}" title="Undo this turn and restore modified files" aria-label="Undo this turn">${ICON_UNDO}</button>` : ""}
+                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply" aria-label="Copy reply">${ICON_COPY}</button>
                   </div>
                 </div>
               </div>
@@ -2389,7 +2398,7 @@
       <div class="act-call-box" data-raw-call="${esc(rawLiveCall)}">
         <div class="act-call-hdr">
           <span>Tool call</span>
-          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
         </div>
         <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8e3))}</pre>
       </div>`;
@@ -2679,6 +2688,23 @@
     if (!state.stick) return;
     sc.scrollTop = sc.scrollHeight;
   }
+  function flashCopied(btn) {
+    if (!btn) return;
+    if (btn.dataset.copyTimer) clearTimeout(Number(btn.dataset.copyTimer));
+    if (!btn.dataset.copyTitle) btn.dataset.copyTitle = btn.title || "Copy";
+    btn.classList.add("copied");
+    btn.innerHTML = ICON_CHECK;
+    btn.title = "Copied";
+    btn.setAttribute("aria-label", "Copied");
+    const timer = setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.innerHTML = ICON_COPY;
+      btn.title = btn.dataset.copyTitle || "Copy";
+      btn.setAttribute("aria-label", btn.dataset.copyTitle || "Copy");
+      btn.dataset.copyTimer = "";
+    }, 1400);
+    btn.dataset.copyTimer = String(timer);
+  }
   function initChatInteractions() {
     const sc = $("chat-scroll");
     const jump = $("btn-jump-bottom");
@@ -2723,8 +2749,7 @@
       if (copyCode) {
         const code = copyCode.closest(".code-block-wrap").querySelector("code");
         copyText(code ? code.textContent : "");
-        copyCode.textContent = "Copied";
-        setTimeout(() => copyCode.textContent = "Copy", 1400);
+        flashCopied(copyCode);
         return;
       }
       const copyCall = tgt(ev).closest("[data-copy-call]");
@@ -2732,16 +2757,14 @@
         ev.stopPropagation();
         const box = copyCall.closest("[data-raw-call]");
         copyText(box && box.dataset.rawCall || "");
-        copyCall.textContent = "Copied";
-        setTimeout(() => copyCall.textContent = "Copy", 1400);
+        flashCopied(copyCall);
         return;
       }
       const copyMsg = tgt(ev).closest("[data-copy-msg]");
       if (copyMsg) {
         const card = copyMsg.closest("[data-raw]");
         copyText(card && card.dataset.raw || "");
-        copyMsg.textContent = "Copied";
-        setTimeout(() => copyMsg.textContent = "Copy", 1400);
+        flashCopied(copyMsg);
         return;
       }
       const undoMsg = tgt(ev).closest("[data-undo-turn]");
@@ -2754,8 +2777,7 @@
       if (copyThink) {
         const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
         copyText(body ? body.textContent : "");
-        copyThink.textContent = "Copied";
-        setTimeout(() => copyThink.textContent = "Copy", 1400);
+        flashCopied(copyThink);
         return;
       }
       if (tgt(ev).closest("[data-live-step]")) {
@@ -2788,7 +2810,7 @@
       }
     });
   }
-  async function undoSessionTurn(turn = 0) {
+  async function undoSessionTurn(turn = 0, force = false) {
     if (!state.activeSession) return;
     if (state.status && state.status.busy) {
       toast("Cannot undo while a turn is running", "err");
@@ -2797,8 +2819,9 @@
     try {
       const res = await api(`/api/sessions/${state.activeSession.id}/undo`, {
         method: "POST",
-        body: turn > 0 ? { turn } : {}
+        body: { ...turn > 0 ? { turn } : {}, ...force ? { force: true } : {} }
       });
+      if (state.activeSession) state.activeSession.redo_available = !!res.redo_available;
       await loadSession(state.activeSession.id);
       refreshDiff();
       if (res.prompt) {
@@ -2806,8 +2829,35 @@
         $("composer-input").dispatchEvent(new Event("input"));
         $("composer-input").focus();
       }
+      const base = `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`;
+      toast(res.notice ? `${base} \xB7 ${res.notice}` : base);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+  function updateRedoAvailability() {
+    const btn = $("btn-redo");
+    if (!btn) return;
+    const busy = !!(state.status && state.status.busy);
+    const available = !!(state.activeSession && state.activeSession.redo_available);
+    btn.hidden = !available || busy || state.draftSession;
+  }
+  async function redoSessionTurn() {
+    if (!state.activeSession) return;
+    if (state.status && state.status.busy) {
+      toast("Cannot redo while a turn is running", "err");
+      return;
+    }
+    const sid = state.activeSession.id;
+    try {
+      const res = await api(`/api/sessions/${sid}/redo`, { method: "POST" });
+      if (state.activeSession && state.activeSession.id === sid) {
+        state.activeSession.redo_available = !!res.redo_available;
+      }
+      await loadSession(sid);
+      refreshDiff();
       toast(
-        `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
+        `Redid ${res.turns_restored || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
       );
     } catch (e) {
       toast(e.message, "err");
@@ -5776,6 +5826,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
     $("btn-stop").hidden = !busy;
     if (statusText) $("status-strip-text").textContent = statusText;
     syncComposerSendState();
+    updateRedoAvailability();
   }
   async function refreshStatus() {
     const st = await api("/api/status");
@@ -5840,6 +5891,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
           ta.value = cur ? `${text}
 ${cur}` : text;
           syncComposerHeight();
+          updateMentionHighlight();
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
@@ -6206,6 +6258,7 @@ ${cur}` : text;
     if (ta) {
       ta.title = state.composerFullscreen ? "Enter adds a newline \u2014 use Send to submit (Esc to exit)" : "Enter to send, Shift+Enter for newline";
       syncComposerHeight();
+      updateMentionHighlight();
       requestAnimationFrame(() => ta.focus());
     }
     if (typeof coloArtResize === "function") coloArtResize();
@@ -6513,6 +6566,7 @@ ${cur}` : text;
         hideMentionMenu();
         syncComposerHint();
         syncComposerHeight();
+        updateMentionHighlight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
         runSlashCommand(rawText);
@@ -6538,6 +6592,7 @@ ${cur}` : text;
       ta.value = "";
       clearComposerAttachments();
       hideMentionMenu();
+      updateMentionHighlight();
       if (state.composerFullscreen) setComposerFullscreen(false);
       syncComposerHeight();
       syncSendState();
@@ -6570,6 +6625,7 @@ ${cur}` : text;
         toast(err.message, "err");
       }
     });
+    if ($("btn-redo")) $("btn-redo").addEventListener("click", () => redoSessionTurn());
     $("btn-stop").addEventListener("click", async () => {
       if (!state.activeSession) return;
       await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });
@@ -7592,6 +7648,7 @@ ${cur}` : text;
     { name: "/agents", hint: "Open subagents" },
     { name: "/subagents", hint: "Open subagents" },
     { name: "/undo", hint: "Undo the last turn and restore edited files" },
+    { name: "/redo", hint: "Redo the last undone turn" },
     { name: "/export", hint: "Export this session as Markdown" },
     { name: "/rename", hint: "Rename the active session", arg: true },
     { name: "/providers", hint: "Open Providers & Models" },
@@ -7714,7 +7771,10 @@ ${cur}` : text;
         openInspectorTab("agents");
         return;
       case "/undo":
-        if (sid) await undoSessionTurn(0);
+        if (sid) await undoSessionTurn(0, /^force$/i.test(arg));
+        return;
+      case "/redo":
+        if (sid) await redoSessionTurn();
         return;
       case "/export":
         $("btn-export").click();
@@ -7905,6 +7965,7 @@ ${cur}` : text;
     ta.setSelectionRange(ta.value.length, ta.value.length);
     hideSlashMenu();
     syncComposerHeight();
+    updateMentionHighlight();
     syncComposerSendState();
   }
   function handleSlashMenuKey(e) {
@@ -8168,6 +8229,83 @@ ${cur}` : text;
     state.mentionTokenStart = -1;
     if ($("mention-menu")) $("mention-menu").hidden = true;
   }
+  const MENTION_RE = /(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@]+))/g;
+  function splitMentionToken(raw) {
+    const m = String(raw || "").match(/[.,;:!?)\]}]+$/);
+    if (!m) return { path: String(raw || ""), suffix: "" };
+    return { path: String(raw).slice(0, -m[0].length), suffix: m[0] };
+  }
+  function mentionLooksLikePath(path) {
+    const p = String(path || "");
+    if (!p) return false;
+    if (/[\\/]/.test(p)) return true;
+    if (/^[A-Za-z]:/.test(p)) return true;
+    if (p === "." || p === "..") return true;
+    if (/\.[A-Za-z0-9_+-]{1,10}$/.test(p)) return true;
+    return state.workspaceFiles.some((f) => f === p);
+  }
+  function normalizeMentionPath(raw) {
+    const p = String(raw || "").replace(/\\/g, "/");
+    if (!p || p === "~" || p.startsWith("~/")) return p;
+    const rootRaw = String(state.status && state.status.root || "").replace(/\\/g, "/");
+    const root = rootRaw.replace(/\/+$/, "");
+    const isAbs = /^[A-Za-z]:\//.test(p) || p.startsWith("/");
+    const full = isAbs || !root ? p : `${root}/${p}`;
+    const parts = [];
+    for (const seg of full.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (parts.length) parts.pop();
+        continue;
+      }
+      parts.push(seg);
+    }
+    let prefix = "";
+    if (/^[A-Za-z]:$/.test(parts[0] || "")) prefix = parts.shift() + "/";
+    else if (full.startsWith("/")) prefix = "/";
+    const resolved = prefix + parts.join("/");
+    const fold = (v) => /^[A-Za-z]:/.test(v) ? v.toLowerCase() : v;
+    if (root && (fold(resolved) === fold(root) || fold(resolved).startsWith(fold(root) + "/"))) {
+      return resolved.slice(root.length + 1) || ".";
+    }
+    return resolved;
+  }
+  function normalizeMentionsForModel(text) {
+    return String(text || "").replace(MENTION_RE, (whole, pre, quoted, bare) => {
+      const rawSrc = quoted != null ? quoted : bare;
+      const { path, suffix } = quoted != null ? { path: rawSrc, suffix: "" } : splitMentionToken(rawSrc);
+      if (!mentionLooksLikePath(path)) return whole;
+      const norm = normalizeMentionPath(path);
+      const needsQuote = quoted != null || /\s/.test(norm);
+      return `${pre}${needsQuote ? `"${norm}"` : norm}${suffix}`;
+    });
+  }
+  function mentionHighlightMarkup(value) {
+    let out = "";
+    let last = 0;
+    const re = new RegExp(MENTION_RE.source, "g");
+    let m;
+    while ((m = re.exec(value)) !== null) {
+      const start = m.index + m[1].length;
+      const token = m[0].slice(m[1].length);
+      if (start > last) out += esc(value.slice(last, start));
+      out += `<span class="mention-hl">${esc(token)}</span>`;
+      last = re.lastIndex;
+    }
+    out += esc(value.slice(last));
+    return out;
+  }
+  function updateMentionHighlight() {
+    const ta = $("composer-input");
+    const layer = $("composer-mention-layer");
+    if (!ta || !layer) return;
+    if (state.composerFullscreen) {
+      layer.innerHTML = "";
+      return;
+    }
+    layer.innerHTML = mentionHighlightMarkup(String(ta.value || "")) + "\u200B";
+    layer.style.transform = `translateY(${-ta.scrollTop}px)`;
+  }
   function syncComposerHint() {
     const hint = $("composer-hint");
     if (!hint) return;
@@ -8205,7 +8343,7 @@ ${cur}` : text;
     syncComposerSendState();
   }
   function composeComposerMessage(text) {
-    const body = String(text || "").trim();
+    const body = normalizeMentionsForModel(String(text || "").trim());
     if (!state.attachments.length) return body;
     const paths = state.attachments.map((a) => a.path).join("\n");
     const block = `Attached images (inspect with &look):
@@ -8283,8 +8421,9 @@ ${block}` : block;
     let start = cur;
     while (start > 0 && !/\s/.test(value[start - 1])) start--;
     if (start >= cur || value[start] !== "@") return null;
-    const query = value.slice(start + 1, cur);
+    let query = value.slice(start + 1, cur);
     if (/[\r\n]/.test(query)) return null;
+    if (query.startsWith('"')) query = query.endsWith('"') && query.length > 1 ? query.slice(1, -1) : query.slice(1);
     return { value, cur, start, query };
   }
   function updateMentionMenu() {
@@ -8299,6 +8438,9 @@ ${block}` : block;
       const cur = mentionToken();
       if (!cur || cur.start !== tok.start || cur.query !== tok.query) return;
       const matches = files.filter((f) => !q || String(f).toLowerCase().includes(q)).slice(0, 12);
+      if (tok.query && !matches.includes(tok.query) && /[\\/]|^[A-Za-z]:|^\./.test(tok.query)) {
+        matches.unshift(tok.query);
+      }
       state.mentionItems = matches;
       state.mentionTokenStart = tok.start;
       if (!matches.length) {
@@ -8310,7 +8452,7 @@ ${block}` : block;
         (f, i) => `
             <button type="button" class="slash-item ${i === state.mentionIndex ? "active" : ""}" data-mention="${esc(f)}">
               <span class="slash-name mention-file">@${esc(f)}</span>
-              <span class="slash-hint">tag workspace file</span>
+              <span class="slash-hint">${files.includes(f) ? "tag workspace file" : "use typed path"}</span>
             </button>`
       ).join("");
       menu.hidden = false;
@@ -8329,12 +8471,15 @@ ${block}` : block;
     const value = String(ta.value || "");
     const cur = typeof ta.selectionStart === "number" ? ta.selectionStart : value.length;
     const start = state.mentionTokenStart >= 0 ? state.mentionTokenStart : cur;
-    const insert = `@${path} `;
+    const wasQuoted = value[start + 1] === '"';
+    const insertPath = wasQuoted || /\s/.test(path) ? `"${path}"` : path;
+    const insert = `@${insertPath} `;
     ta.value = value.slice(0, start) + insert + value.slice(cur);
     const pos = start + insert.length;
     ta.selectionStart = ta.selectionEnd = pos;
     hideMentionMenu();
     ta.focus();
+    updateMentionHighlight();
     syncComposerHeight();
     syncComposerSendState();
     updateColosseumArt();
@@ -8399,10 +8544,12 @@ ${block}` : block;
     if (ta) {
       ta.addEventListener("input", () => {
         syncComposerHint();
+        updateMentionHighlight();
         updateMentionMenu();
       });
       ta.addEventListener("click", () => updateMentionMenu());
       ta.addEventListener("keyup", () => updateMentionMenu());
+      ta.addEventListener("scroll", () => updateMentionHighlight());
       ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
       ta.addEventListener("paste", (e) => {
         const files = e.clipboardData && e.clipboardData.files;
@@ -8441,6 +8588,7 @@ ${block}` : block;
     });
     renderComposerAttachments();
     syncComposerHint();
+    updateMentionHighlight();
   }
   initEvents();
   refreshAll().then(() => {

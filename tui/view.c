@@ -1344,39 +1344,63 @@ static void paint_composer_text(UI *u, int x, int y, int w, const char *s) {
     int col = 0;
     const char *p = s;
     while (*p && col < w) {
-        const char *hit = strstr(p, "[Pasted ");
-        const char *close = hit ? strchr(hit, ']') : NULL;
-        if (!hit || !close) {
-            label(c, x + col, y, w - col, TEXT, false, p);
-            break;
-        }
-        if (hit > p) {
-            g_autofree char *pre = g_strndup(p, (size_t)(hit - p));
-            label(c, x + col, y, w - col, TEXT, false, pre);
-            for (const char *q = pre; *q; q = g_utf8_next_char(q)) {
-                col += cells(g_utf8_get_char(q));
+        if (*p == '@' && p[1] && !g_ascii_isspace(p[1]) &&
+            (p == s || g_ascii_isspace(p[-1]))) {
+            const char *end = p + 1;
+            while (*end && !g_ascii_isspace(*end)) {
+                end++;
             }
-            if (col >= w) {
+            g_autofree char *tok = g_strndup(p, (size_t)(end - p));
+            int tok_w = 0;
+            for (const char *q = tok; *q; q = g_utf8_next_char(q)) {
+                tok_w += cells(g_utf8_get_char(q));
+            }
+            int draw_w = MIN(tok_w, w - col);
+            if (draw_w > 0) {
+                label(c, x + col, y, draw_w, ACCENT, true, tok);
+            }
+            col += tok_w;
+            p = end;
+            continue;
+        }
+        if (g_str_has_prefix(p, "[Pasted ")) {
+            const char *close = strchr(p, ']');
+            if (close) {
+                g_autofree char *chip = g_strndup(p, (size_t)(close - p + 1));
+                int chip_w = 0;
+                for (const char *q = chip; *q; q = g_utf8_next_char(q)) {
+                    chip_w += cells(g_utf8_get_char(q));
+                }
+                int draw_w = MIN(chip_w, w - col);
+                if (draw_w > 0) {
+                    rect_rgb(c, x + col, y, draw_w, 1, yellow_bg);
+                    label_rgb(c, x + col, y, draw_w, yellow_fg, true, chip);
+                }
+                col += chip_w;
+                p = close + 1;
+                continue;
+            }
+        }
+        const char *next = p + 1;
+        while (*next) {
+            if (*next == '@' && g_ascii_isspace(next[-1])) {
                 break;
             }
+            if (g_str_has_prefix(next, "[Pasted ")) {
+                break;
+            }
+            next++;
         }
-        g_autofree char *chip = g_strndup(hit, (size_t)(close - hit + 1));
-        int chip_w = 0;
-        for (const char *q = chip; *q; q = g_utf8_next_char(q)) {
-            chip_w += cells(g_utf8_get_char(q));
+        g_autofree char *run = g_strndup(p, (size_t)(next - p));
+        label(c, x + col, y, w - col, TEXT, false, run);
+        for (const char *q = run; *q; q = g_utf8_next_char(q)) {
+            col += cells(g_utf8_get_char(q));
         }
-        int draw_w = MIN(chip_w, w - col);
-        if (draw_w > 0) {
-            rect_rgb(c, x + col, y, draw_w, 1, yellow_bg);
-            label_rgb(c, x + col, y, draw_w, yellow_fg, true, chip);
-        }
-        col += chip_w;
-        p = close + 1;
+        p = next;
     }
 }
 // Clean, calm single-line editor with slim beam cursor (no distracting flashing block!).
-static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset,
-                        bool highlight_pasted) {
+static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset) {
     Canvas *c = &u->canvas;
     const char *cursor = s + offset, *start = cursor;
     int before = 0;
@@ -1390,11 +1414,7 @@ static void editor_line(UI *u, int x, int y, int w, const char *s, size_t offset
     }
     const char *end = strchr(cursor, '\n');
     g_autofree char *visible = g_strndup(start, end ? (size_t)(end - start) : strlen(start));
-    if (highlight_pasted && strstr(visible, "[Pasted ")) {
-        paint_composer_text(u, x, y, w, visible);
-    } else {
-        label(c, x, y, w, TEXT, false, visible);
-    }
+    paint_composer_text(u, x, y, w, visible);
     if (*cursor && *cursor != '\n') {
         g_autofree char *ch = g_strndup(cursor, (size_t)(g_utf8_next_char(cursor) - cursor));
         rect(c, x + before, y, 1, 1, ACCENT);
@@ -1449,14 +1469,10 @@ static int composer(UI *u, int x, int bottom, int w, int max_lines, double dt) {
             label(c, x + 4, line, w - 6, MUTED, false, "Message, @file, or /command");
         } else if (first <= cursor && (!end || cursor <= end)) {
             label(c, x + 2, line, 1, ACCENT, true, "›");
-            editor_line(u, x + 4, line, w - 5, first, (size_t)(cursor - first), true);
+            editor_line(u, x + 4, line, w - 5, first, (size_t)(cursor - first));
         } else {
             g_autofree char *part = g_strndup(first, end ? (size_t)(end - first) : strlen(first));
-            if (strstr(part, "[Pasted ")) {
-                paint_composer_text(u, x + 4, line, w - 5, part);
-            } else {
-                label(c, x + 4, line, w - 5, TEXT, false, part);
-            }
+            paint_composer_text(u, x + 4, line, w - 5, part);
         }
         if (end) {
             first = end + 1;
@@ -1538,8 +1554,7 @@ static int question_dock(UI *u, int x, int top, int bottom, int w, gint64 now) {
         if (i == custom_row && u->editing_answer) {
             int indent = multi ? 7 : 3;
             rect(c, x + 3 + indent, line, inner - indent, 1, PANEL);
-            editor_line(u, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor,
-                        false);
+            editor_line(u, x + 3 + indent, line, inner - indent, u->custom->str, u->custom_cursor);
         }
     }
     const char *hint = u->editing_answer ? "Enter send   Esc back"
@@ -1981,7 +1996,7 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_section(rows, "Sessions & System", width);
     help_item(rows, "/sessions  ·  /new", "Switch, delete, or start a new session", width);
     help_item(rows, "/rename <title>", "Rename the active session", width);
-    help_item(rows, "/undo  ·  /redo", "Roll back or restore workspace file edits", width);
+    help_item(rows, "/undo  ·  /redo", "Roll back or redo turns (conversation + files)", width);
     help_item(rows, "/compact [new|fast]", "Compact into a warm epoch (fast = no LLM handover)", width);
     help_item(rows, "/stats  ·  /status", "Open the compact stats table or quick status notice", width);
     help_item(rows, "/reset confirm", "Delete all sessions & every SQLite session file", width);
@@ -2458,7 +2473,7 @@ static void modal(UI *u, gint64 now) {
             label(c, x + 3, fy + 1, 2, active ? ACCENT : BORDER, active, active ? "›" : " ");
             if (active) {
                 editor_line(u, x + 5, fy + 1, body - 3, u->connect_fields[f]->str,
-                            u->connect_cursor[f], false);
+                            u->connect_cursor[f]);
             } else {
                 g_autofree char *disp =
                     f == 2 ? mask_api_key(u->connect_fields[2]->str)
@@ -2572,7 +2587,7 @@ static void modal(UI *u, gint64 now) {
             label(c, x + 4, filter_y, 1, ACCENT, true, "›");
             if (u->model_filter->len) {
                 editor_line(u, x + 6, filter_y, filter_w - 4, u->model_filter->str,
-                            u->model_filter_cursor, false);
+                            u->model_filter_cursor);
             } else {
                 label(c, x + 6, filter_y, filter_w - 4, MUTED, false,
                       is_gladius_models

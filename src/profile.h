@@ -87,7 +87,7 @@ typedef struct {
     bool custom;
     CustomCommandHandler handler_kind;
     char *handler_target; // shell command (exec) or URL (webhook)
-    int timeout_sec;      // default 30
+    int timeout_sec;      // seconds; 0 = no limit; default 30
 } CommandSpec;
 
 typedef struct {

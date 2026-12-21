@@ -25,7 +25,7 @@ const Command commands[] = {
     {"/cd", "Change active workspace directory", true},
     {"/dir", "Change active workspace directory (alias for /cd)", true},
     {"/undo", "Undo last turn & restore modified workspace files", false},
-    {"/redo", "Restore workspace files from last /undo", false},
+    {"/redo", "Redo the last undone turn (conversation + files)", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
     {"/subagents", "Inspect active and completed subagents", false},
     {"/agents", "Inspect active and completed subagents", false},
@@ -161,6 +161,117 @@ static bool contains_ci(const char *hay, const char *needle) {
     return strstr(lh, ln) != NULL;
 }
 
+static bool mention_path_like(UI *u, const char *path) {
+    if (!path || !*path) {
+        return false;
+    }
+    if (strpbrk(path, "/\\")) {
+        return true;
+    }
+    if (g_ascii_isalpha(path[0]) && path[1] == ':') {
+        return true;
+    }
+    if (!strcmp(path, ".") || !strcmp(path, "..")) {
+        return true;
+    }
+    const char *dot = strrchr(path, '.');
+    if (dot && dot != path && strlen(dot + 1) <= 10) {
+        return true;
+    }
+    if (u && u->workspace_files) {
+        for (guint i = 0; i < u->workspace_files->len; i++) {
+            if (!strcmp(u->workspace_files->pdata[i], path)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Normalize one @tag path for the model: workspace-relative inside the session
+// workspace, absolute (forward slashes) otherwise.
+static char *normalize_mention_path(UI *u, const char *path) {
+    if (!path || !*path || path[0] == '~') {
+        return g_strdup(path ? path : "");
+    }
+    g_autofree char *abs = g_canonicalize_filename(path, u->session->path);
+    g_autofree char *root = g_strdup(u->session->path);
+    for (char *q = abs; *q; q++) {
+        if (*q == '\\') {
+            *q = '/';
+        }
+    }
+    for (char *q = root; *q; q++) {
+        if (*q == '\\') {
+            *q = '/';
+        }
+    }
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl - 1] == '/') {
+        root[--rl] = '\0';
+    }
+#ifdef _WIN32
+    bool inside = g_ascii_strncasecmp(abs, root, rl) == 0;
+#else
+    bool inside = strncmp(abs, root, rl) == 0;
+#endif
+    if (inside && (abs[rl] == '/' || abs[rl] == '\0')) {
+        const char *rel = abs[rl] == '/' ? abs + rl + 1 : abs + rl;
+        return g_strdup(*rel ? rel : ".");
+    }
+    return g_steal_pointer(&abs);
+}
+
+// Strip '@' from file tags and normalize their paths before the message reaches the model.
+static char *normalize_mentions_for_model(UI *u, const char *text) {
+    GString *out = g_string_new(NULL);
+    const char *p = text;
+    while (p && *p) {
+        if (*p == '@' && p[1] && !g_ascii_isspace(p[1]) &&
+            (p == text || g_ascii_isspace(p[-1]))) {
+            bool quoted = p[1] == '"';
+            const char *raw_start = p + 1 + (quoted ? 1 : 0);
+            const char *raw_end = raw_start;
+            const char *end = NULL;
+            if (quoted) {
+                const char *close = strchr(raw_start, '"');
+                raw_end = close ? close : raw_start + strlen(raw_start);
+                end = close ? close + 1 : raw_end;
+            } else {
+                while (*raw_end && !g_ascii_isspace(*raw_end)) {
+                    raw_end++;
+                }
+                end = raw_end;
+            }
+            g_autofree char *raw = g_strndup(raw_start, (gsize)(raw_end - raw_start));
+            g_autofree char *suffix = NULL;
+            if (!quoted) {
+                size_t n = strlen(raw), cut = n;
+                while (cut > 0 && strchr(".,;:!?)]}", raw[cut - 1])) {
+                    cut--;
+                }
+                if (cut < n) {
+                    suffix = g_strdup(raw + cut);
+                    raw[cut] = '\0';
+                }
+            }
+            if (mention_path_like(u, raw)) {
+                g_autofree char *norm = normalize_mention_path(u, raw);
+                bool need_q = quoted || strchr(norm, ' ') != NULL;
+                g_string_append_printf(out, "%s%s%s%s", need_q ? "\"" : "", norm,
+                                       need_q ? "\"" : "", suffix ? suffix : "");
+            } else {
+                g_string_append_len(out, p, (gssize)(end - p));
+            }
+            p = end;
+            continue;
+        }
+        g_string_append_c(out, *p);
+        p = g_utf8_next_char(p);
+    }
+    return g_string_free(out, false);
+}
+
 int mention_candidates(UI *u) {
     if (u->page != CHAT || u->mention_dismissed || !u->input->len || u->input->str[0] == '/') {
         if (u->mention_matches) {
@@ -182,6 +293,14 @@ int mention_candidates(UI *u) {
     }
     u->mention_start = at;
     g_autofree char *query = g_strndup(s + at + 1, cur - at - 1);
+    if (query[0] == '"') {
+        char *inner = query + 1;
+        size_t il = strlen(inner);
+        if (il && inner[il - 1] == '"') {
+            inner[il - 1] = '\0';
+        }
+        memmove(query, inner, strlen(inner) + 1);
+    }
     gint64 now = g_get_monotonic_time();
     if (!u->workspace_files || now - u->workspace_files_at > 5000000) {
         g_clear_pointer(&u->workspace_files, g_ptr_array_unref);
@@ -200,6 +319,19 @@ int mention_candidates(UI *u) {
             g_ptr_array_add(u->mention_matches, g_strdup(f));
         }
     }
+    // Arbitrary typed paths (absolute, ../outside, drive paths) can be accepted verbatim.
+    if (*query && mention_path_like(u, query)) {
+        bool exact = false;
+        for (guint i = 0; i < u->mention_matches->len; i++) {
+            if (!strcmp(u->mention_matches->pdata[i], query)) {
+                exact = true;
+                break;
+            }
+        }
+        if (!exact) {
+            g_ptr_array_insert(u->mention_matches, 0, g_strdup(query));
+        }
+    }
     if (u->mention_matches->len) {
         u->mention_sel = CLAMP(u->mention_sel, 0, (int)u->mention_matches->len - 1);
     } else {
@@ -216,8 +348,11 @@ static void apply_mention(UI *u, int idx) {
     size_t start = u->mention_start;
     size_t end = MIN(u->cursor, u->input->len);
     if (start <= end && end <= u->input->len) {
+        bool was_quoted = start + 1 < u->input->len && u->input->str[start + 1] == '"';
         g_string_erase(u->input, (gssize)start, (gssize)(end - start));
-        g_autofree char *ins = g_strdup_printf("@%s ", path);
+        g_autofree char *ins = (was_quoted || strchr(path, ' '))
+                                   ? g_strdup_printf("@\"%s\" ", path)
+                                   : g_strdup_printf("@%s ", path);
         g_string_insert(u->input, (gssize)start, ins);
         u->cursor = start + strlen(ins);
         u->mention_sel = 0;
@@ -2215,6 +2350,8 @@ static void dispatch_user_message(UI *u, const char *s) {
         start_local_turn(u, s);
         return;
     }
+    g_autofree char *normalized = normalize_mentions_for_model(u, s);
+    s = normalized;
     if (!session_note(u->session, s)) {
         notice(u, u->session->error);
         refresh(u);
@@ -2271,7 +2408,8 @@ void submit(UI *u) {
 
     // Queue a single non-slash message cleanly while a turn is running!
     if (u->work && *s != '/') {
-        if (!agent_queue_try_push_single(u->agent, s)) {
+        g_autofree char *queued = *s == '&' ? NULL : normalize_mentions_for_model(u, s);
+        if (!agent_queue_try_push_single(u->agent, queued ? queued : s)) {
             u->copy_message = "1 message already queued — click it or press Esc/Up to edit";
             u->copied_until = g_get_monotonic_time() + 2200000;
             u->dirty = true;
@@ -2773,20 +2911,23 @@ void submit(UI *u) {
                 notice(u, "Wait for the current turn to finish (or press Esc twice) before /undo.");
             } else {
                 g_autofree char *gmsg = NULL;
-                if (!agent_undo_gladius_prepare(u->agent, force_undo, &gmsg)) {
+                if (!agent_undo_gladius_prepare(u->agent, force_undo, 0, &gmsg)) {
                     notice(u, gmsg ? gmsg : "Cannot undo right now.");
                 } else {
                     g_autofree char *prompt = NULL;
                     g_autoptr(GPtrArray) entries = NULL;
                     int removed = 0;
-                    if (!session_undo_turn(u->session, &prompt, &entries, &removed)) {
+                    int redo_batch = 0;
+                    if (!session_undo_from_turn_ex(u->session, 0, &prompt, &entries, &removed,
+                                                   &redo_batch)) {
                         notice(u, u->session->error);
                     } else {
                         int files_restored = 0;
                         g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
                         if (entries && entries->len > 0) {
-                            undo_restore_entries(u->session->path, entries, &u->redo_entries,
-                                                 &files_restored);
+                            session_redo_prepare_files(u->session, redo_batch, entries);
+                            undo_restore_entries_ex(u->session->path, entries, true,
+                                                    &files_restored);
                         }
                         g_free(u->redo_prompt);
                         u->redo_prompt = prompt && *prompt ? g_strdup(prompt) : NULL;
@@ -2819,19 +2960,40 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/redo")) {
             if (u->work) {
                 notice(u, "Wait for the current turn to finish before /redo.");
-            } else if (!u->redo_entries || !u->redo_entries->len) {
-                notice(u, "Nothing to redo.");
             } else {
-                int files_restored = 0;
-                if (undo_restore_entries(u->session->path, u->redo_entries, NULL,
-                                         &files_restored)) {
-                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
-                    g_autofree char *msg = g_strdup_printf(
-                        "Restored workspace files from /undo backup (%d file%s).", files_restored,
-                        files_restored == 1 ? "" : "s");
-                    notice(u, msg);
+                g_autoptr(GPtrArray) redo_files = NULL;
+                int turns_restored = 0;
+                int redo_batch = 0;
+                if (!session_redo(u->session, &redo_files, &turns_restored, &redo_batch)) {
+                    notice(u, u->session->error);
                 } else {
-                    notice(u, "Failed to restore /redo backup.");
+                    int files_restored = 0;
+                    if (redo_files && redo_files->len > 0) {
+                        undo_restore_entries_ex(u->session->path, redo_files, false,
+                                                &files_restored);
+                    }
+                    undo_redo_cleanup_batch(u->session->path, redo_batch);
+                    agent_rebuild_from_session(u->agent);
+                    agent_after_redo(u->agent);
+                    g_hash_table_remove_all(u->expanded_cmds);
+                    image_cache_clear(u);
+                    if (u->redo_prompt && g_str_equal(u->input->str, u->redo_prompt)) {
+                        g_string_truncate(u->input, 0);
+                        u->cursor = 0;
+                        u->draft_cursor = 0;
+                    }
+                    g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
+                    g_clear_pointer(&u->redo_prompt, g_free);
+                    refresh(u);
+                    g_autofree char *msg =
+                        files_restored > 0
+                            ? g_strdup_printf(
+                                  "Redid %d turn%s (restored %d file%s).", turns_restored,
+                                  turns_restored == 1 ? "" : "s", files_restored,
+                                  files_restored == 1 ? "" : "s")
+                            : g_strdup_printf("Redid %d turn%s.", turns_restored,
+                                              turns_restored == 1 ? "" : "s");
+                    notice(u, msg);
                 }
             }
         } else if (!strcmp(copy, "/compact")) {

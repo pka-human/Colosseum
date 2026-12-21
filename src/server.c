@@ -482,7 +482,7 @@ static void json_add_pack_skills_and_cmds(JsonBuilder *b, const ProtocolProfile 
         json_builder_set_member_name(b, "target");
         json_builder_add_string_value(b, c->handler_target ? c->handler_target : "");
         json_builder_set_member_name(b, "timeout");
-        json_builder_add_int_value(b, c->timeout_sec > 0 ? c->timeout_sec : 30);
+        json_builder_add_int_value(b, c->timeout_sec >= 0 ? c->timeout_sec : 30);
         json_builder_end_object(b);
     }
     json_builder_end_array(b);
@@ -683,8 +683,9 @@ static char *srv_external_tool_hook(const CommandSpec *spec, const char *argumen
     broadcast_sse_locked(srv, sid, "external_tool_call", payload);
     g_mutex_unlock(&srv->lock);
 
-    int timeout_sec = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 5, 600) : 120;
-    gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC;
+    int timeout_sec = spec->timeout_sec >= 0 ? spec->timeout_sec : 120;
+    gint64 deadline =
+        timeout_sec > 0 ? g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC : 0;
     bool resolved = false, ok = false;
     char *output = NULL;
 
@@ -695,10 +696,11 @@ static char *srv_external_tool_hook(const CommandSpec *spec, const char *argumen
             break;
         }
         gint64 now = g_get_monotonic_time();
-        if (now >= deadline) {
+        if (deadline && now >= deadline) {
             break;
         }
-        g_cond_wait_until(&call->cond, &call->lock, MIN(deadline, now + 200000));
+        g_cond_wait_until(&call->cond, &call->lock,
+                          deadline ? MIN(deadline, now + 200000) : now + 200000);
     }
     resolved = call->resolved;
     ok = call->ok;
@@ -2275,6 +2277,8 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     json_builder_add_string_value(b, title ? title : "");
     json_builder_set_member_name(b, "busy");
     json_builder_add_boolean_value(b, srv->busy);
+    json_builder_set_member_name(b, "redo_available");
+    json_builder_add_boolean_value(b, session_redo_available(srv->session));
     json_builder_set_member_name(b, "live_status");
     json_builder_add_string_value(b, srv->live_status ? srv->live_status : "");
     json_builder_set_member_name(b, "stream_say");
@@ -5021,7 +5025,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 tmp.pack_name = g_strdup(spec->pack_name ? spec->pack_name : "custom");
                 tmp.handler_kind = CMD_HANDLER_LUA;
                 tmp.handler_target = g_strdup(spec->handler_target ? spec->handler_target : "");
-                tmp.timeout_sec = spec->timeout_sec > 0 ? spec->timeout_sec : 15;
+                tmp.timeout_sec = spec->timeout_sec >= 0 ? spec->timeout_sec : 15;
                 found = true;
             }
         }
@@ -6207,11 +6211,13 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/undo")) {
             int req_turn = 0;
+            bool req_force = false;
             if (req->body && req->body_len > 0) {
                 JsonParser *up = NULL;
                 JsonObject *uo = parse_json_obj(req->body, req->body_len, &up);
                 if (uo) {
                     req_turn = (int)jint(uo, "turn", 0);
+                    req_force = jbool(uo, "force", false);
                 }
                 g_clear_object(&up);
             }
@@ -6221,17 +6227,26 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 409, "Cannot undo while a turn is running");
                 return;
             }
+            g_autofree char *gmsg = NULL;
+            if (!agent_undo_gladius_prepare(srv->agent, req_force, req_turn, &gmsg)) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, gmsg ? gmsg : "Cannot undo right now");
+                return;
+            }
             g_autofree char *prompt_restored = NULL;
             g_autoptr(GPtrArray) entries = NULL;
             int turns_removed = 0;
-            bool ok = session_undo_from_turn(srv->session, req_turn, &prompt_restored, &entries,
-                                             &turns_removed);
+            int redo_batch = 0;
+            bool ok = session_undo_from_turn_ex(srv->session, req_turn, &prompt_restored, &entries,
+                                                &turns_removed, &redo_batch);
             int files_changed = 0;
             if (ok && entries && entries->len > 0) {
-                undo_restore_entries(srv->session->path, entries, NULL, &files_changed);
+                session_redo_prepare_files(srv->session, redo_batch, entries);
+                undo_restore_entries_ex(srv->session->path, entries, true, &files_changed);
             }
             if (ok) {
                 agent_rebuild_from_session(srv->agent);
+                detect_pending_ask_locked(srv);
             }
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
@@ -6243,6 +6258,53 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_add_int_value(b, files_changed);
             json_builder_set_member_name(b, "prompt");
             json_builder_add_string_value(b, prompt_restored ? prompt_restored : "");
+            json_builder_set_member_name(b, "notice");
+            json_builder_add_string_value(b, gmsg ? gmsg : "");
+            json_builder_set_member_name(b, "redo_available");
+            json_builder_add_boolean_value(b, ok && session_redo_available(srv->session));
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, ok ? 200 : 400, js);
+            return;
+        }
+        if (g_str_equal(m, "POST") && g_str_equal(sub, "/redo")) {
+            g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot redo while a turn is running");
+                return;
+            }
+            g_autoptr(GPtrArray) files = NULL;
+            int turns_restored = 0;
+            int redo_batch = 0;
+            bool ok = session_redo(srv->session, &files, &turns_restored, &redo_batch);
+            int files_restored = 0;
+            if (ok) {
+                if (files && files->len > 0) {
+                    undo_restore_entries_ex(srv->session->path, files, false, &files_restored);
+                }
+                if (redo_batch > 0) {
+                    undo_redo_cleanup_batch(srv->session->path, redo_batch);
+                }
+                agent_rebuild_from_session(srv->agent);
+                agent_after_redo(srv->agent);
+                detect_pending_ask_locked(srv);
+            }
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, ok);
+            json_builder_set_member_name(b, "turns_restored");
+            json_builder_add_int_value(b, turns_restored);
+            json_builder_set_member_name(b, "files_restored");
+            json_builder_add_int_value(b, files_restored);
+            if (!ok) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, srv->session->error);
+            }
+            json_builder_set_member_name(b, "redo_available");
+            json_builder_add_boolean_value(b, ok && session_redo_available(srv->session));
             json_builder_end_object(b);
             g_autofree char *js = json_build_to_string(b);
             g_mutex_unlock(&srv->lock);

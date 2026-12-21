@@ -49,6 +49,8 @@ typedef struct {
     char *path;
     char *db_path; // NULL for :memory:
     char error[256];
+    GPtrArray *redo_trash_paths; // char* files to unlink after redo invalidation commits
+    GArray *redo_trash_batches;  // int redo batch ids whose snapshot dirs can be removed
 } Session;
 bool session_open(Session *s, const char *root, const char *database);
 bool session_switch_root(Session *s, const char *new_root, char *err, size_t err_size);
@@ -68,6 +70,20 @@ bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_o
                        int *turns_removed_out);
 bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
                             GPtrArray **undo_entries_out, int *turns_removed_out);
+// Like session_undo_from_turn, also returns the redo batch id archiving the undone turns.
+bool session_undo_from_turn_ex(Session *s, int from_turn, char **prompt_out,
+                               GPtrArray **undo_entries_out, int *turns_removed_out,
+                               int *redo_batch_out);
+// Snapshot the current (post-turn) state of every file affected by undo_entries into redo batch
+// storage and record it for persistent redo. Call before undo_restore_entries_ex().
+bool session_redo_prepare_files(Session *s, int redo_batch, GPtrArray *undo_entries);
+// Restore the most recently undone turn batch. Files are returned in *redo_files_out and must
+// be restored by the caller with undo_restore_entries_ex(..., preserve_backups=false, ...).
+bool session_redo(Session *s, GPtrArray **redo_files_out, int *turns_restored_out,
+                  int *redo_batch_out);
+bool session_redo_available(Session *s);
+// Highest user turn id in this session (0 when none), used to scope undo coordination.
+int session_last_user_turn(Session *s);
 char *session_export_markdown(Session *s);
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted);
 // Commit the batch returned by protocol_parse for these raw bytes (caller retains ownership).

@@ -642,6 +642,9 @@ static void agent_on_before_mutate(const char *abs_path, void *userdata) {
     }
 }
 
+static char *agent_lua_wait(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
+                            const char **kind);
+
 Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile) {
     Agent *a = g_new0(Agent, 1);
     a->session = session;
@@ -657,6 +660,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->tools = tool_context_new(session->root, session->path);
     a->tools->hash_lock = &a->hash_lock;
     tool_context_set_cancel(a->tools, &a->cancel);
+    tool_context_set_wait_hook(a->tools, agent_lua_wait, a);
     tool_context_set_llm(a->tools, config);
     tool_context_set_mutate_hook(a->tools, agent_on_before_mutate, a);
     a->subagents = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, subagent_free);
@@ -752,6 +756,7 @@ void agent_clear_gladius_session(Agent *a) {
     a->gladius_quota_pct = -1.0;
     a->gladius_last_turn_steps = 0;
     a->gladius_undone_once = false;
+    a->gladius_remote_undone = false;
 }
 
 static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
@@ -799,7 +804,7 @@ static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
     }
 }
 
-bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out) {
+bool agent_undo_gladius_prepare(Agent *a, bool force, int from_turn, char **msg_out) {
     if (msg_out) {
         *msg_out = NULL;
     }
@@ -811,13 +816,18 @@ bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out) {
                      (a->gladius_mode && (g_str_equal(a->gladius_mode, "battle") ||
                                           g_str_equal(a->gladius_mode, "prepared") ||
                                           g_str_equal(a->gladius_mode, "frontier")));
+    // A native 1-message undo is only safe when the latest user message is the one
+    // being rolled back; undoing an older message removes several turns locally.
+    int latest_user = session_last_user_turn(a->session);
+    bool older_message = from_turn > 0 && latest_user > 0 && from_turn < latest_user;
 
-    // Case A: Exact 1-step turn and not yet undone on Arena — perform native remote undo.
-    if (a->gladius_last_turn_steps == 1 && !a->gladius_undone_once) {
+    // Case A: Exact 1-step turn and not yet undone on Arena - perform native remote undo.
+    if (!older_message && a->gladius_last_turn_steps == 1 && !a->gladius_undone_once) {
         g_autofree char *ecode = NULL;
         g_autofree char *err = NULL;
         if (gladius_session_undo(a->config, a->gladius_session_id, &ecode, &err)) {
             a->gladius_undone_once = true;
+            a->gladius_remote_undone = true;
             a->gladius_last_turn_steps = 0;
             if (msg_out) {
                 *msg_out = g_strdup("Arena.ai 1-message undo synced.");
@@ -860,6 +870,13 @@ bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out) {
                     "keep this frontier model (§undo notice sent next turn), or '/new' for a fresh "
                     "chat.",
                     short_sid);
+            } else if (older_message) {
+                *msg_out = g_strdup_printf(
+                    "Arena.ai only allows undoing 1 message and you rolled back older history on "
+                    "pinned frontier session %s. Run '/undo force' to restore files locally and "
+                    "keep this frontier model (§undo notice sent next turn), or '/new' for a fresh "
+                    "chat.",
+                    short_sid);
             } else {
                 *msg_out = g_strdup_printf(
                     "Arena.ai only allows undoing 1 message, but the last turn used %d steps on "
@@ -872,15 +889,21 @@ bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out) {
         return false;
     }
 
-    // Case D: Explicit `/undo force` — keep pinned frontier session and notify model on next turn.
+    // Case D: Explicit `/undo force` - keep pinned frontier session and notify model on next turn.
     a->gladius_undone_once = true;
     a->gladius_last_turn_steps = 0;
     g_free(a->gladius_pending_notice);
-    a->gladius_pending_notice = g_strdup(
-        "§undo\n"
-        "The user rolled back the previous turn and restored workspace files locally. "
-        "Treat the previous turn's file edits and claims as reverted; re-read any file "
-        "before editing.\n");
+    a->gladius_pending_notice = g_strdup(older_message
+                                            ? "§undo\n"
+                                              "The user rolled back earlier turns and restored "
+                                              "workspace files locally. Treat those turns' file "
+                                              "edits and claims as reverted; re-read any file "
+                                              "before editing.\n"
+                                            : "§undo\n"
+                                              "The user rolled back the previous turn and restored "
+                                              "workspace files locally. Treat the previous turn's "
+                                              "file edits and claims as reverted; re-read any file "
+                                              "before editing.\n");
     if (msg_out) {
         *msg_out = g_strdup(
             "Restored locally while keeping pinned frontier session (§undo notice will be sent "
@@ -961,6 +984,7 @@ void agent_rebuild_from_session(Agent *a) {
     double keep_score = a->gladius_zebench_score;
     double keep_quota = a->gladius_quota_pct;
     bool keep_undone = a->gladius_undone_once;
+    bool keep_remote = a->gladius_remote_undone;
 
     agent_reset(a);
 
@@ -975,6 +999,7 @@ void agent_rebuild_from_session(Agent *a) {
     a->gladius_zebench_score = keep_score;
     a->gladius_quota_pct = keep_quota;
     a->gladius_undone_once = keep_undone;
+    a->gladius_remote_undone = keep_remote;
     g_autoptr(GPtrArray) evs = session_events(a->session, 200);
     bool have_any = false;
     for (guint i = 0; i < evs->len; i++) {
@@ -1009,6 +1034,22 @@ void agent_rebuild_from_session(Agent *a) {
                 append_message(a, "assistant", asst, NULL);
             }
         }
+    }
+}
+
+void agent_after_redo(Agent *a) {
+    if (!a) {
+        return;
+    }
+    // Redo restores locally what /undo removed; a queued §undo notice is now stale.
+    g_clear_pointer(&a->gladius_pending_notice, g_free);
+    if (a->gladius_remote_undone) {
+        // The 1-message Arena undo already happened remotely and cannot be replayed, so the
+        // remote chat is behind the restored local history. Start a fresh Arena chat on the
+        // next prompt, seeded from the complete local history.
+        agent_clear_gladius_session(a);
+    } else {
+        a->gladius_undone_once = false;
     }
 }
 
@@ -3009,7 +3050,8 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
     for (guint i = 0; i < toks->len; i++) {
         const char *t = toks->pdata[i];
         if (g_str_has_prefix(t, "t=")) {
-            timeout_sec = CLAMP(atoi(t + 2), 1, 600);
+            // 0 (or any non-positive value) disables the timeout for trusted addons.
+            timeout_sec = MAX(0, atoi(t + 2));
         } else if (g_str_equal(t, "all")) {
             wait_all = true;
         } else if (g_str_equal(t, "any")) {
@@ -3026,11 +3068,12 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
                 }
             }
         } else if (g_ascii_isdigit(*t)) {
-            timeout_sec = CLAMP(atoi(t), 1, 600);
+            timeout_sec = MAX(0, atoi(t));
         }
     }
 
-    gint64 deadline = g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC;
+    gint64 deadline =
+        timeout_sec > 0 ? g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC : 0;
     g_autofree char *last_status = NULL;
     g_autoptr(GPtrArray) collected = g_ptr_array_new_with_free_func(g_free);
 
@@ -3091,7 +3134,7 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
             }
         }
         gint64 now = g_get_monotonic_time();
-        if (now >= deadline) {
+        if (deadline && now >= deadline) {
             *kind = "out";
             if (collected->len > 0) {
                 g_autofree char *base = format_wait_collected(collected);
@@ -3106,10 +3149,20 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
         g_mutex_lock(&a->swarm_lock);
         if (a->async_events->len == 0 && !g_atomic_int_get(&a->cancel)) {
             g_cond_wait_until(&a->async_cond, &a->swarm_lock,
-                              MIN(deadline, now + 100000));
+                              deadline ? MIN(deadline, now + 100000) : now + 100000);
         }
         g_mutex_unlock(&a->swarm_lock);
     }
+}
+
+// ToolContext bridge: Colosseum's Lua addons can block on model/timer/subagent events.
+static char *agent_lua_wait(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
+                            const char **kind) {
+    Agent *a = userdata;
+    g_autofree char *arg =
+        g_strdup_printf("t=%d %s%s%s", MAX(0, timeout_sec), wait_all ? "all" : "any",
+                        (from_csv && *from_csv) ? " from=" : "", from_csv ? from_csv : "");
+    return do_wait(a, arg, NULL, kind);
 }
 
 static char *selfmod_err(const char **kind, const char *msg) {

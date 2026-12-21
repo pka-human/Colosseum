@@ -113,6 +113,7 @@ typedef struct {
     double gladius_quota_pct;     // <0 when unknown
     int gladius_last_turn_steps;  // Arena turns used in the latest user prompt
     bool gladius_undone_once;     // Arena allows at most 1 undo on the latest turn
+    bool gladius_remote_undone;   // the 1-message Arena undo was actually applied remotely
     bool gladius_config_dirty;    // true when a one-shot prepared:* rolled over to frontier
     bool gladius_active;          // tracks whether profile defaults were synced for Gladius
     char *gladius_pending_notice; // optional §undo notice prepended on next prompt
@@ -131,8 +132,12 @@ void agent_sync_workspace(Agent *a);
 void agent_clear_gladius_session(Agent *a);
 
 // Coordinate /undo with Arena.ai's 1-message undo limit.
-// Returns true if local SQLite/workspace undo may proceed; writes an explanation to *msg_out.
-bool agent_undo_gladius_prepare(Agent *a, bool force, char **msg_out);
+// from_turn is the message the user acted on (0 = latest). Returns true if local
+// SQLite/workspace undo may proceed; writes an explanation to *msg_out.
+bool agent_undo_gladius_prepare(Agent *a, bool force, int from_turn, char **msg_out);
+
+// Reconcile Arena state after /redo restored locally undone turns.
+void agent_after_redo(Agent *a);
 
 // Rebuild conversation context cleanly from SQLite after /undo.
 void agent_rebuild_from_session(Agent *a);

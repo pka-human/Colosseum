@@ -16,6 +16,7 @@
     $("btn-stop").hidden = !busy;
     if (statusText) $("status-strip-text").textContent = statusText;
     syncComposerSendState();
+    updateRedoAvailability();
   }
 
   async function refreshStatus() {
@@ -91,6 +92,7 @@
           const cur = ta.value.trim();
           ta.value = cur ? `${text}\n${cur}` : text;
           syncComposerHeight();
+          updateMentionHighlight();
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }

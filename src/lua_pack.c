@@ -407,7 +407,12 @@ static int l_colo_http(lua_State *L) {
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
+    // Optional 5th arg: seconds (0 = no limit). Packs are trusted local content.
+    long http_timeout = 25;
+    if (lua_isnumber(L, 5)) {
+        http_timeout = (long)MAX(0, lua_tointeger(L, 5));
+    }
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, http_timeout);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, lua_curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, resp);
     if (hdrs) {
@@ -437,6 +442,79 @@ static int l_colo_http(lua_State *L) {
         lua_pushstring(L, curl_easy_strerror(rc));
         lua_setfield(L, -2, "error");
     }
+    return 1;
+}
+
+// Wait on model/timer/subagent events through the owning agent (0 timeout = no deadline).
+static int l_colo_wait(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    int timeout_sec = 600;
+    bool wait_all = false;
+    g_autofree char *from_csv = NULL;
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "timeout");
+        if (lua_isnumber(L, -1)) {
+            timeout_sec = MAX(0, (int)lua_tointeger(L, -1));
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "all");
+        wait_all = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "from");
+        if (lua_isstring(L, -1)) {
+            from_csv = g_strdup(lua_tostring(L, -1));
+        } else if (lua_istable(L, -1)) {
+            GString *csv = g_string_new(NULL);
+            size_t n = lua_objlen(L, -1);
+            for (size_t i = 1; i <= n; i++) {
+                lua_rawgeti(L, -1, (int)i);
+                if (lua_isstring(L, -1)) {
+                    const char *v = lua_tostring(L, -1);
+                    if (v && *v) {
+                        g_string_append_printf(csv, "%s%s", csv->len ? "," : "", v);
+                    }
+                }
+                lua_pop(L, 1);
+            }
+            from_csv = g_string_free(csv, false);
+        }
+        lua_pop(L, 1);
+    } else if (lua_isnumber(L, 1)) {
+        timeout_sec = MAX(0, (int)lua_tointeger(L, 1));
+    }
+    if (!ctx || !ctx->tc || !ctx->tc->on_wait) {
+        lua_pushnil(L);
+        lua_pushstring(L, "wait is unavailable in this context");
+        return 2;
+    }
+    const char *kind = "out";
+    char *text = ctx->tc->on_wait(ctx->tc->wait_userdata, timeout_sec, wait_all, from_csv, &kind);
+    lua_createtable(L, 0, 5);
+    lua_pushboolean(L, g_strcmp0(kind, "err") != 0);
+    lua_setfield(L, -2, "ok");
+    lua_pushboolean(L, text && strstr(text, "timeout after") != NULL);
+    lua_setfield(L, -2, "timed_out");
+    lua_pushboolean(L, text && strstr(text, "interrupted by incoming user message") != NULL);
+    lua_setfield(L, -2, "interrupted");
+    lua_pushstring(L, text ? text : "");
+    lua_setfield(L, -2, "text");
+    lua_newtable(L);
+    int n = 0;
+    if (text) {
+        const char *p = strchr(text, '\n');
+        while (p && p[1]) {
+            p++;
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (!(len >= 6 && g_str_has_prefix(p, "wait: "))) {
+                lua_pushlstring(L, p, len);
+                lua_rawseti(L, -2, ++n);
+            }
+            p = nl;
+        }
+    }
+    lua_setfield(L, -2, "events");
+    g_free(text);
     return 1;
 }
 
@@ -627,6 +705,7 @@ static void register_colo_lib(lua_State *L, LuaExecCtx *ctx) {
         {"env", l_colo_env},
         {"exec", l_colo_exec},
         {"http", l_colo_http},
+        {"wait", l_colo_wait},
         {"json_encode", l_colo_json_encode},
         {"json_decode", l_colo_json_decode},
         {"state_get", l_colo_state_get},
@@ -744,8 +823,8 @@ static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *c
     bool body = lua_field_bool(L, cmd_idx, "body", false);
     bool en = pack_enabled && lua_field_bool(L, cmd_idx, "enabled", true);
     int timeout = lua_field_int(L, cmd_idx, "timeout", 30);
-    if (timeout <= 0 || timeout > 600) {
-        timeout = 30;
+    if (timeout < 0) {
+        timeout = 30; // 0 disables the timeout (trusted addons)
     }
 
     lua_getfield(L, cmd_idx, "run");
@@ -798,7 +877,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
     LuaExecCtx ctx = {
         .root_path = pack_dir,
         .pack_dir = pack_dir,
-        .deadline_us = g_get_monotonic_time() + 5 * G_USEC_PER_SEC,
+        .deadline_us = 0, // manifests are trusted local content; cancel still applies when set
         .cancel_flag = NULL,
     };
     register_colo_lib(L, &ctx);
@@ -1151,13 +1230,18 @@ char *lua_pack_execute(ToolContext *tc, const CommandSpec *spec, const char *roo
         pack_dir = g_strdup(root_path ? root_path : ".");
     }
 
-    int timeout_sec = (spec && spec->timeout_sec > 0) ? spec->timeout_sec : 30;
+    int timeout_sec = spec ? spec->timeout_sec : 30;
+    if (timeout_sec < 0) {
+        timeout_sec = 30; // 0 = no deadline for trusted addons
+    }
     LuaExecCtx ctx = {
         .tc = tc,
         .root_path = (root_path && *root_path) ? root_path : ".",
         .pack_dir = pack_dir,
         .pack_name = (spec && spec->pack_name) ? spec->pack_name : cname,
-        .deadline_us = g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC,
+        .deadline_us = timeout_sec > 0
+                           ? g_get_monotonic_time() + (gint64)timeout_sec * G_USEC_PER_SEC
+                           : 0,
         .cancel_flag = cancel_flag,
     };
     register_colo_lib(L, &ctx);
@@ -1301,7 +1385,7 @@ char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const c
         .root_path = (root_path && *root_path) ? root_path : ".",
         .pack_dir = pack_dir,
         .pack_name = (pack_name && *pack_name) ? pack_name : "watch",
-        .deadline_us = g_get_monotonic_time() + 15 * G_USEC_PER_SEC,
+        .deadline_us = 0, // trusted local pack; the cancel flag still stops it
         .cancel_flag = cancel_flag,
     };
     register_colo_lib(L, &ctx);

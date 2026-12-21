@@ -13,6 +13,11 @@ typedef struct {
 typedef char *(*ToolExternalFn)(const CommandSpec *spec, const char *argument, const char *body,
                                 const char **kind, void *userdata);
 
+// Optional bridge to the owning agent so Lua packs can wait on model/timer/subagent events.
+// timeout_sec == 0 waits without a deadline; from_csv may be NULL.
+typedef char *(*ToolWaitFn)(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
+                            const char **kind);
+
 typedef struct {
     int root_fd;
     char *root_path;
@@ -38,6 +43,8 @@ typedef struct {
     void *mutate_userdata;
     ToolExternalFn on_external_tool;
     void *external_userdata;
+    ToolWaitFn on_wait;
+    void *wait_userdata;
 } ToolContext;
 
 ToolContext *tool_context_new(int root_fd, const char *root_path);
@@ -50,6 +57,7 @@ void tool_context_set_mutate_hook(ToolContext *tc,
                                   void (*cb)(const char *abs_path, void *userdata),
                                   void *userdata);
 void tool_context_set_external_hook(ToolContext *tc, ToolExternalFn fn, void *userdata);
+void tool_context_set_wait_hook(ToolContext *tc, ToolWaitFn fn, void *userdata);
 void tool_context_set_llm(ToolContext *tc, const struct ColoConfig *cfg);
 void tool_context_share_hashes(ToolContext *tc, GHashTable *shared_hashes, GMutex *lock);
 void tool_context_set_owns(ToolContext *tc, const char *csv_globs);

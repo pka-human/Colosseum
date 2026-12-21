@@ -1,6 +1,7 @@
 #include "snapshot.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -156,6 +157,98 @@ static void prune_empty_parents_under(const char *root_path, const char *abs_fil
         char *parent = g_path_get_dirname(dir);
         g_free(dir);
         dir = parent;
+    }
+}
+
+static char *redo_batch_dir(const char *root_path, int batch) {
+    g_autofree char *ws_hash =
+        g_compute_checksum_for_string(G_CHECKSUM_SHA256, root_path ? root_path : ".", -1);
+    g_autofree char *ws_tag = g_strndup(ws_hash, 16);
+    g_autofree char *batch_dir = g_strdup_printf("batch-%d", batch);
+    return g_build_filename(g_get_user_state_dir(), "colosseum", "redo", ws_tag, batch_dir, NULL);
+}
+
+UndoEntry *undo_capture_redo_file(const char *root_path, int redo_batch, const char *abs_path,
+                                  int seq) {
+    if (!root_path || !abs_path || !*abs_path || redo_batch <= 0) {
+        return NULL;
+    }
+    struct stat st;
+#ifdef _WIN32
+    if (stat(abs_path, &st) < 0) {
+#else
+    if (lstat(abs_path, &st) < 0) {
+#endif
+        if (errno == ENOENT) {
+            return undo_entry_new(abs_path, false, NULL);
+        }
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size > UNDO_MAX_FILE_BYTES) {
+        return NULL;
+    }
+    g_autofree char *dir = redo_batch_dir(root_path, redo_batch);
+    if (g_mkdir_with_parents(dir, 0700) < 0) {
+        return NULL;
+    }
+    g_autofree char *bak = g_strdup_printf("%s%c%d.bak", dir, G_DIR_SEPARATOR, seq);
+    if (!copy_file_exact(abs_path, bak)) {
+        return NULL;
+    }
+    return undo_entry_new(abs_path, true, bak);
+}
+
+bool undo_restore_entries_ex(const char *root_path, GPtrArray *entries, bool preserve_backups,
+                             int *files_changed) {
+    if (files_changed) {
+        *files_changed = 0;
+    }
+    int changed = 0;
+    if (entries) {
+        for (guint i = entries->len; i > 0; i--) {
+            UndoEntry *e = entries->pdata[i - 1];
+            if (!e || !e->abs_path || !*e->abs_path) {
+                continue;
+            }
+            if (e->existed) {
+                if (e->backup_path && copy_file_exact(e->backup_path, e->abs_path)) {
+                    if (!preserve_backups) {
+                        unlink(e->backup_path);
+                    }
+                    changed++;
+                }
+            } else {
+                if (unlink(e->abs_path) == 0) {
+                    prune_empty_parents_under(root_path, e->abs_path);
+                    changed++;
+                }
+            }
+        }
+    }
+    if (files_changed) {
+        *files_changed = changed;
+    }
+    return true;
+}
+
+void undo_redo_cleanup_batch(const char *root_path, int redo_batch) {
+    if (redo_batch <= 0) {
+        return;
+    }
+    g_autofree char *dir = redo_batch_dir(root_path, redo_batch);
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (d) {
+        const char *name = NULL;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            g_autofree char *f = g_build_filename(dir, name, NULL);
+            g_remove(f);
+        }
+        g_dir_close(d);
+    }
+    g_remove(dir);
+    g_autofree char *ws_dir = g_path_get_dirname(dir);
+    if (ws_dir) {
+        rmdir(ws_dir);
     }
 }
 

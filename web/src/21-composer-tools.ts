@@ -8,6 +8,95 @@
     if ($("mention-menu")) $("mention-menu").hidden = true;
   }
 
+  // Matches an @tag at a token boundary, optionally quoted for paths with spaces.
+  const MENTION_RE = /(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@]+))/g;
+
+  // Split trailing sentence punctuation off an unquoted mention token.
+  function splitMentionToken(raw: string): { path: string; suffix: string } {
+    const m = String(raw || "").match(/[.,;:!?)\]}]+$/);
+    if (!m) return { path: String(raw || ""), suffix: "" };
+    return { path: String(raw).slice(0, -m[0].length), suffix: m[0] };
+  }
+
+  function mentionLooksLikePath(path: string): boolean {
+    const p = String(path || "");
+    if (!p) return false;
+    if (/[\\/]/.test(p)) return true;
+    if (/^[A-Za-z]:/.test(p)) return true;
+    if (p === "." || p === "..") return true;
+    if (/\.[A-Za-z0-9_+-]{1,10}$/.test(p)) return true;
+    return state.workspaceFiles.some((f) => f === p);
+  }
+
+  // Normalize a path for the model: workspace-relative inside the workspace,
+  // absolute (forward slashes) otherwise.
+  function normalizeMentionPath(raw: string): string {
+    const p = String(raw || "").replace(/\\/g, "/");
+    if (!p || p === "~" || p.startsWith("~/")) return p;
+    const rootRaw = String((state.status && state.status.root) || "").replace(/\\/g, "/");
+    const root = rootRaw.replace(/\/+$/, "");
+    const isAbs = /^[A-Za-z]:\//.test(p) || p.startsWith("/");
+    const full = isAbs || !root ? p : `${root}/${p}`;
+    const parts: string[] = [];
+    for (const seg of full.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (parts.length) parts.pop();
+        continue;
+      }
+      parts.push(seg);
+    }
+    let prefix = "";
+    if (/^[A-Za-z]:$/.test(parts[0] || "")) prefix = parts.shift() + "/";
+    else if (full.startsWith("/")) prefix = "/";
+    const resolved = prefix + parts.join("/");
+    const fold = (v: string) => (/^[A-Za-z]:/.test(v) ? v.toLowerCase() : v);
+    if (root && (fold(resolved) === fold(root) || fold(resolved).startsWith(fold(root) + "/"))) {
+      return resolved.slice(root.length + 1) || ".";
+    }
+    return resolved;
+  }
+
+  function normalizeMentionsForModel(text: string): string {
+    return String(text || "").replace(MENTION_RE, (whole: string, pre: string, quoted: any, bare: any) => {
+      const rawSrc = quoted != null ? quoted : bare;
+      const { path, suffix } = quoted != null ? { path: rawSrc, suffix: "" } : splitMentionToken(rawSrc);
+      if (!mentionLooksLikePath(path)) return whole;
+      const norm = normalizeMentionPath(path);
+      const needsQuote = quoted != null || /\s/.test(norm);
+      return `${pre}${needsQuote ? `"${norm}"` : norm}${suffix}`;
+    });
+  }
+
+  // Mirror overlay behind the textarea so @file tags read as highlighted chips.
+  function mentionHighlightMarkup(value: string): string {
+    let out = "";
+    let last = 0;
+    const re = new RegExp(MENTION_RE.source, "g");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(value)) !== null) {
+      const start = m.index + m[1].length;
+      const token = m[0].slice(m[1].length);
+      if (start > last) out += esc(value.slice(last, start));
+      out += `<span class="mention-hl">${esc(token)}</span>`;
+      last = re.lastIndex;
+    }
+    out += esc(value.slice(last));
+    return out;
+  }
+
+  function updateMentionHighlight() {
+    const ta = $("composer-input");
+    const layer = $("composer-mention-layer");
+    if (!ta || !layer) return;
+    if (state.composerFullscreen) {
+      layer.innerHTML = "";
+      return;
+    }
+    layer.innerHTML = mentionHighlightMarkup(String(ta.value || "")) + "\u200b";
+    layer.style.transform = `translateY(${-ta.scrollTop}px)`;
+  }
+
   function syncComposerHint() {
     const hint = $("composer-hint");
     if (!hint) return;
@@ -51,7 +140,7 @@
   }
 
   function composeComposerMessage(text: string): string {
-    const body = String(text || "").trim();
+    const body = normalizeMentionsForModel(String(text || "").trim());
     if (!state.attachments.length) return body;
     const paths = state.attachments.map((a) => a.path).join("\n");
     const block = `Attached images (inspect with &look):\n${paths}`;
@@ -131,8 +220,9 @@
     let start = cur;
     while (start > 0 && !/\s/.test(value[start - 1])) start--;
     if (start >= cur || value[start] !== "@") return null;
-    const query = value.slice(start + 1, cur);
+    let query = value.slice(start + 1, cur);
     if (/[\r\n]/.test(query)) return null;
+    if (query.startsWith('"')) query = query.endsWith('"') && query.length > 1 ? query.slice(1, -1) : query.slice(1);
     return { value, cur, start, query };
   }
 
@@ -148,6 +238,10 @@
       const cur = mentionToken();
       if (!cur || cur.start !== tok.start || cur.query !== tok.query) return;
       const matches = files.filter((f) => !q || String(f).toLowerCase().includes(q)).slice(0, 12);
+      // Arbitrary typed paths (absolute, ../outside, etc.) can be accepted verbatim.
+      if (tok.query && !matches.includes(tok.query) && /[\\/]|^[A-Za-z]:|^\./.test(tok.query)) {
+        matches.unshift(tok.query);
+      }
       state.mentionItems = matches;
       state.mentionTokenStart = tok.start;
       if (!matches.length) {
@@ -160,7 +254,7 @@
           (f, i) => `
             <button type="button" class="slash-item ${i === state.mentionIndex ? "active" : ""}" data-mention="${esc(f)}">
               <span class="slash-name mention-file">@${esc(f)}</span>
-              <span class="slash-hint">tag workspace file</span>
+              <span class="slash-hint">${files.includes(f) ? "tag workspace file" : "use typed path"}</span>
             </button>`
         )
         .join("");
@@ -181,12 +275,15 @@
     const value = String(ta.value || "");
     const cur = typeof ta.selectionStart === "number" ? ta.selectionStart : value.length;
     const start = state.mentionTokenStart >= 0 ? state.mentionTokenStart : cur;
-    const insert = `@${path} `;
+    const wasQuoted = value[start + 1] === '"';
+    const insertPath = wasQuoted || /\s/.test(path) ? `"${path}"` : path;
+    const insert = `@${insertPath} `;
     ta.value = value.slice(0, start) + insert + value.slice(cur);
     const pos = start + insert.length;
     ta.selectionStart = ta.selectionEnd = pos;
     hideMentionMenu();
     ta.focus();
+    updateMentionHighlight();
     syncComposerHeight();
     syncComposerSendState();
     updateColosseumArt();
@@ -255,10 +352,12 @@
     if (ta) {
       ta.addEventListener("input", () => {
         syncComposerHint();
+        updateMentionHighlight();
         updateMentionMenu();
       });
       ta.addEventListener("click", () => updateMentionMenu());
       ta.addEventListener("keyup", () => updateMentionMenu());
+      ta.addEventListener("scroll", () => updateMentionHighlight());
       ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
       ta.addEventListener("paste", (e: any) => {
         const files = e.clipboardData && e.clipboardData.files;
@@ -297,6 +396,7 @@
     });
     renderComposerAttachments();
     syncComposerHint();
+    updateMentionHighlight();
   }
 
   // Boot

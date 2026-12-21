@@ -29,6 +29,7 @@ An **addon** is one file (or folder) that adds commands (`&name ...`) the model 
 | Addon state (`colo.state_get/set`) | `<state>/pack-state/<addon>.json` | — |
 | Session history (SQLite) | `<state>/<hash>.sqlite3` | — |
 | Undo snapshots | `<state>/undo/` | — |
+| Redo snapshots | `<state>/redo/` | — |
 | Temporary output / background jobs | OS temp dir (`colosseum-run`, `colosseum-out`) | — |
 
 Nothing is ever written to your Desktop or to a project folder unless **you** create a project-level `.colosseum/` yourself (or the agent's scratch/sketchpad feature does in the workspace).
@@ -103,7 +104,7 @@ signature = &weather <city>          ; what the model sees
 description = Current weather for a city.
 header = true                        ; first line carries an argument
 body = false                         ; no multi-line body
-timeout = 20                         ; seconds, 1..600, default 30
+timeout = 20                         ; seconds, default 30; 0 = no limit
 exec = curl -s "wttr.in/$COLO_ARG?format=3"
 
 [command.ping]
@@ -139,7 +140,7 @@ reply = Note recorded.
 | --- | --- |
 | `signature`, `description` | Shown to the model. Required. |
 | `header`, `body` | Booleans, see §2. |
-| `timeout` | Seconds, 1–600, default 30. |
+| `timeout` | Seconds, default 30. `0` disables the timeout (packs are trusted local content). |
 | `exec` | Shell command. See below. |
 | `webhook` | `http(s)://` URL. See §4. |
 | `lua` | Inline Lua code. Globals: `ctx`, `colo`. Return `colo.ok(...)`/`colo.err(...)` or a string. |
@@ -229,14 +230,15 @@ return {
 | a plain string | Success. |
 | `{ ok = true, output = "…", images = { "path-or-url", … } }` | Success with images (see §8). |
 | `nil` | Success with empty output. |
-| A runtime error / timeout | `§err lua error: …` / `timeout`. Default timeout 30 s, set per command with `timeout` (1–600). |
+| A runtime error / timeout | `§err lua error: …` / `timeout`. Default timeout 30 s, set per command with `timeout` (`0` disables it). |
 
 ### The `colo` library
 
 | Function | Description |
 | --- | --- |
 | `colo.ok(s)`, `colo.err(s)` | Build a result. |
-| `colo.http(method, url, body, headers)` | HTTP(S) request. Returns `{ ok=bool, status=int, body=string, error=string }`. `headers` is a table `{["Authorization"]="Bearer …"}`. 25 s limit. |
+| `colo.http(method, url, body, headers, timeout)` | HTTP(S) request. Returns `{ ok=bool, status=int, body=string, error=string }`. `headers` is a table `{["Authorization"]="Bearer …"}`. `timeout` seconds, default 25; `0` = no limit. |
+| `colo.wait{ timeout=600, all=false, from="name" }` | Block on model events: async subagent reports, timers, or an incoming user message. `timeout=0` waits without a deadline, `all=true` waits for every subagent, `from` limits to named subagent(s). Returns `{ ok, timed_out, interrupted, text, events }`. |
 | `colo.json_encode(v)` / `colo.json_decode(s)` | Any Lua value ⇄ JSON (scalars, arrays, objects). |
 | `colo.read(path)` | File contents, or `nil, err`. |
 | `colo.write(path, data)` | Write file (creates parent folders), `true` or `nil, err`. |

@@ -17,6 +17,7 @@
         ? "Enter adds a newline — use Send to submit (Esc to exit)"
         : "Enter to send, Shift+Enter for newline";
       syncComposerHeight();
+      updateMentionHighlight();
       requestAnimationFrame(() => ta.focus());
     }
     if (typeof coloArtResize === "function") coloArtResize();
@@ -347,6 +348,7 @@
         hideMentionMenu();
         syncComposerHint();
         syncComposerHeight();
+        updateMentionHighlight();
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
         runSlashCommand(rawText);
@@ -372,6 +374,7 @@
       ta.value = "";
       clearComposerAttachments();
       hideMentionMenu();
+      updateMentionHighlight();
       if (state.composerFullscreen) setComposerFullscreen(false);
       syncComposerHeight();
       syncSendState();
@@ -405,6 +408,7 @@
       }
     });
 
+    if ($("btn-redo")) $("btn-redo").addEventListener("click", () => redoSessionTurn());
     $("btn-stop").addEventListener("click", async () => {
       if (!state.activeSession) return;
       await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });

@@ -111,8 +111,8 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"wait", "&wait [all | any | from=<name1>,<name2>] [t=<sec>]",
      "Block until the next async event (default: any), all working subagents (all), or specific "
-     "subagent(s) (from=a,b), incoming user message, or timeout t (default 600s, max 600s). "
-     "Returns immediately with 0 events if nothing matching is active.",
+     "subagent(s) (from=a,b), incoming user message, or timeout t (default 600s; t=0 waits with "
+     "no deadline). Returns immediately with 0 events if nothing matching is active.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
      "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,
@@ -1513,8 +1513,8 @@ void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const c
     if (!profile_find_pack(p, pname)) {
         profile_upsert_custom_pack(p, pname, "Custom command pack", "", enabled, NULL);
     }
-    if (timeout_sec <= 0) {
-        timeout_sec = 30;
+    if (timeout_sec < 0) {
+        timeout_sec = 30; // 0 disables the timeout for trusted packs
     }
     g_autofree char *default_sig = g_strdup_printf("&%s", name);
     const char *sig = (signature && *signature) ? signature : default_sig;
@@ -1657,8 +1657,8 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     if (g_key_file_has_key(kf, group, "timeout", NULL)) {
         g_autoptr(GError) terr = NULL;
         int t = g_key_file_get_integer(kf, group, "timeout", &terr);
-        if (!terr && t > 0 && t <= 600) {
-            timeout = t;
+        if (!terr && t >= 0) {
+            timeout = t; // 0 disables the timeout for trusted packs
         }
     }
 
@@ -2116,7 +2116,7 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_key_file_set_boolean(kf, grp, "header", c->takes_header);
         g_key_file_set_boolean(kf, grp, "body", c->takes_body);
         g_key_file_set_boolean(kf, grp, "enabled", c->enabled);
-        if (c->timeout_sec > 0 && c->timeout_sec != 30) {
+        if (c->timeout_sec >= 0 && c->timeout_sec != 30) {
             g_key_file_set_integer(kf, grp, "timeout", c->timeout_sec);
         }
         if (c->handler_kind == CMD_HANDLER_LUA && c->handler_target && *c->handler_target) {

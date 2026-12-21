@@ -14,7 +14,7 @@ src/
   prompt.c         Dynamic system prompt composer built from the active profile & custom pack instructions
   protocol.c       Colosseum v4.1 parser, completion gate, lenient/strict validator
   workspace.c      Pinned directory-fd reader/writer with secret & .colosseum/ policy enforcement
-  snapshot.{h,c}   Instant copy-on-write per-file backups in .colosseum/undo/ for /undo & /redo
+  snapshot.{h,c}   Instant copy-on-write per-file backups under <state>/colosseum/undo/ for /undo & /redo
   tools.{h,c}      Tool executor (&read cache, &write, &edit, &patch, &find, &grep, &mv, &rm, &bash,
                    &bg*, &timer, &wait, &web, &fetch, &look, &digest, &skill, plus custom exec/webhook/external packs)
   llm.{h,c}        OpenAI, Anthropic, and Google Gemini SSE streaming client (libcurl + native Windows CA + json-glib)
@@ -67,8 +67,8 @@ tests/
 ## Persistence, Safety & Memory
 
 - **Configuration:** Saved to `$XDG_CONFIG_HOME/colosseum/config.ini` with `0600` permissions; selected theme saved alongside it.
-- **Sessions:** Stored per workspace hash in `$XDG_STATE_HOME/colosseum/<sha256>.sqlite3` (`turns`, `events`, `timing`, `undo_files`, `sessions`). Use `--memory` for ephemeral runs.
-- **Copy-on-write `/undo`:** Before mutating any workspace file, only that exact file's pre-image (or creation marker) is recorded into `.colosseum/undo/`. No full-tree Git scans, sub-millisecond dispatch latency even in multi-gigabyte directories.
+- **Sessions:** Stored per workspace hash in `$XDG_STATE_HOME/colosseum/<sha256>.sqlite3` (`turns`, `events`, `timing`, `undo_files`, `sessions`, and `redo_*` archive tables). Use `--memory` for ephemeral runs.
+- **Copy-on-write `/undo` & persistent `/redo`:** Before mutating any workspace file, only that exact file's pre-image (or creation marker) is recorded under `<state>/colosseum/undo/`. Undone turns are archived in SQLite (conversation rows and file backups) and the post-turn file state is kept under `<state>/colosseum/redo/`, so `/redo` restores both the conversation and the files in LIFO order. No full-tree Git scans, sub-millisecond dispatch latency even in multi-gigabyte directories.
 - **Workspace policy:** Relative, absolute, and `~/` paths are supported; `.git`, `.env`, `.env.*`, and internal `.colosseum/` paths (other than `.colosseum/tmp/` and `.colosseum/sketchpad/`) are blocked from writes.
 - **Zero-leak terminal images:** Expanded `&look` previews decode, downscale immediately, destroy the full-resolution OpenTUI image handle, cap live thumbnails at 4, and run `image_cache_prune()` every frame so any collapsed, offscreen, or modal-covered image is destroyed immediately.
 

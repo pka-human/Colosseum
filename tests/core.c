@@ -727,6 +727,158 @@ static void snapshot_and_undo(void) {
     config_free(cfg);
     session_close(&s);
 }
+static void persistent_redo(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-redo-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *state = g_build_filename(dir, "state", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(state, 0700), ==, 0);
+    g_autofree char *old_state = g_strdup(g_getenv("XDG_STATE_HOME"));
+    g_setenv("XDG_STATE_HOME", state, TRUE);
+
+    g_autofree char *keep = g_build_filename(dir, "keep.txt", NULL);
+    g_autofree char *extra = g_build_filename(dir, "extra.txt", NULL);
+    g_assert_true(g_file_set_contents(keep, "original\n", -1, NULL));
+
+    Session s;
+    bool accepted = false;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+
+    // Turn 1: keep.txt original -> one, plus a new file.
+    g_assert_true(session_note(&s, "first"));
+    int t1 = s.last_turn;
+    UndoEntry *u1 = undo_capture_file(dir, t1, keep, 1);
+    g_assert_nonnull(u1);
+    g_assert_true(session_record_undo_file(&s, t1, u1->abs_path, u1->existed, u1->backup_path));
+    g_free(u1);
+    g_assert_true(g_file_set_contents(keep, "one\n", -1, NULL));
+    g_assert_true(session_record_undo_file(&s, t1, extra, false, NULL));
+    g_assert_true(g_file_set_contents(extra, "created\n", -1, NULL));
+    const char *reply1 = "&say\nreply one";
+    g_assert_true(session_apply(&s, reply1, strlen(reply1), COMPLETE, &accepted));
+
+    // Turn 2: keep.txt one -> two.
+    g_assert_true(session_note(&s, "second"));
+    int t2 = s.last_turn;
+    UndoEntry *u2 = undo_capture_file(dir, t2, keep, 1);
+    g_assert_nonnull(u2);
+    g_assert_true(session_record_undo_file(&s, t2, u2->abs_path, u2->existed, u2->backup_path));
+    g_free(u2);
+    g_assert_true(g_file_set_contents(keep, "two\n", -1, NULL));
+    const char *reply2 = "&say\nreply two";
+    g_assert_true(session_apply(&s, reply2, strlen(reply2), COMPLETE, &accepted));
+    g_assert_false(session_redo_available(&s));
+
+    // Undo turn 2: persistent redo snapshot holds its post-turn file state.
+    g_autofree char *prompt = NULL;
+    g_autoptr(GPtrArray) entries = NULL;
+    int removed = 0, redo_batch = 0;
+    g_assert_true(session_undo_from_turn_ex(&s, 0, &prompt, &entries, &removed, &redo_batch));
+    g_assert_cmpstr(prompt, ==, "second");
+    g_assert_cmpint(removed, ==, 2);
+    g_assert_cmpint(redo_batch, >, 0);
+    g_assert_true(session_redo_available(&s));
+    g_assert_true(session_redo_prepare_files(&s, redo_batch, entries));
+    int changed = 0;
+    g_assert_true(undo_restore_entries_ex(dir, entries, true, &changed));
+    g_assert_cmpint(changed, ==, 1);
+    g_autofree char *text = NULL;
+    g_assert_true(g_file_get_contents(keep, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "one\n");
+    g_clear_pointer(&text, g_free);
+
+    // Undo turn 1 (multi-step undo) and then redo both steps LIFO.
+    g_clear_pointer(&prompt, g_free);
+    g_clear_pointer(&entries, g_ptr_array_unref);
+    int redo_batch2 = 0;
+    g_assert_true(session_undo_from_turn_ex(&s, 0, &prompt, &entries, &removed, &redo_batch2));
+    g_assert_cmpstr(prompt, ==, "first");
+    g_assert_cmpint(removed, ==, 2);
+    g_assert_true(session_redo_prepare_files(&s, redo_batch2, entries));
+    g_assert_true(undo_restore_entries_ex(dir, entries, true, &changed));
+    g_assert_cmpint(changed, ==, 2);
+    g_assert_true(g_file_get_contents(keep, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "original\n");
+    g_clear_pointer(&text, g_free);
+    g_assert_false(g_file_test(extra, G_FILE_TEST_EXISTS));
+
+    g_autoptr(GPtrArray) redo_files = NULL;
+    int restored = 0, used_batch = 0;
+    g_assert_true(session_redo(&s, &redo_files, &restored, &used_batch));
+    g_assert_cmpint(restored, ==, 2);
+    g_assert_cmpint(used_batch, ==, redo_batch2);
+    g_assert_cmpint(redo_files->len, ==, 2);
+    g_assert_true(undo_restore_entries_ex(dir, redo_files, false, &changed));
+    undo_redo_cleanup_batch(dir, used_batch);
+    g_assert_cmpint(changed, ==, 2);
+    g_assert_true(g_file_get_contents(keep, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "one\n");
+    g_clear_pointer(&text, g_free);
+    g_assert_true(g_file_get_contents(extra, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "created\n");
+    g_clear_pointer(&text, g_free);
+    g_assert_true(session_redo_available(&s));
+
+    g_clear_pointer(&redo_files, g_ptr_array_unref);
+    g_assert_true(session_redo(&s, &redo_files, &restored, &used_batch));
+    g_assert_cmpint(restored, ==, 2);
+    g_assert_cmpint(used_batch, ==, redo_batch);
+    g_assert_true(undo_restore_entries_ex(dir, redo_files, false, &changed));
+    undo_redo_cleanup_batch(dir, used_batch);
+    g_assert_cmpint(changed, ==, 1);
+    g_assert_true(g_file_get_contents(keep, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "two\n");
+    g_clear_pointer(&text, g_free);
+    g_assert_false(session_redo_available(&s));
+    g_autofree char *reply = session_latest(&s, "say");
+    g_assert_cmpstr(reply, ==, "reply two");
+
+    // A new turn invalidates the redo stack and its snapshots.
+    g_clear_pointer(&prompt, g_free);
+    g_clear_pointer(&entries, g_ptr_array_unref);
+    g_assert_true(session_undo_from_turn_ex(&s, 0, &prompt, &entries, &removed, &redo_batch));
+    g_assert_true(session_redo_prepare_files(&s, redo_batch, entries));
+    g_assert_true(undo_restore_entries_ex(dir, entries, true, &changed));
+    g_assert_true(session_redo_available(&s));
+    g_assert_true(session_note(&s, "new branch"));
+    g_assert_false(session_redo_available(&s));
+    g_clear_pointer(&redo_files, g_ptr_array_unref);
+    g_assert_false(session_redo(&s, &redo_files, &restored, &used_batch));
+    g_assert_true(g_file_get_contents(keep, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "one\n");
+    g_clear_pointer(&text, g_free);
+
+    // Answering an open question also invalidates redo.
+    g_assert_true(session_new(&s));
+    s.interactive = true;
+    g_assert_true(session_note(&s, "before ask"));
+    const char *askraw = "&ask Pick?\nA | a\nB | b";
+    g_assert_true(session_apply(&s, askraw, strlen(askraw), COMPLETE, &accepted));
+    g_autoptr(GPtrArray) chat = session_chat(&s, 10);
+    int question = 0;
+    for (guint i = 0; i < chat->len; i++) {
+        Event *e = chat->pdata[i];
+        if (!strcmp(e->kind, "ask")) {
+            question = e->id;
+            break;
+        }
+    }
+    g_assert_cmpint(question, >, 0);
+    g_assert_true(session_note(&s, "after ask"));
+    g_clear_pointer(&prompt, g_free);
+    g_clear_pointer(&entries, g_ptr_array_unref);
+    g_assert_true(session_undo_from_turn(&s, 0, &prompt, &entries, &removed));
+    g_assert_true(session_redo_available(&s));
+    g_assert_true(session_answer(&s, question, "A"));
+    g_assert_false(session_redo_available(&s));
+    s.interactive = false;
+
+    session_close(&s);
+    if (old_state) {
+        g_setenv("XDG_STATE_HOME", old_state, TRUE);
+    } else {
+        g_unsetenv("XDG_STATE_HOME");
+    }
+}
 static void swarm_and_spec(void) {
     g_autofree char *dir = g_dir_make_tmp("colosseum-swarm-XXXXXX", NULL);
     g_assert_nonnull(dir);
@@ -2120,7 +2272,7 @@ static void gladius_native_http_and_undo(void) {
     // 3. Test 1-message undo limits & pinned frontier protection
     // Multi-step (2 Arena turns) on pinned frontier requires /undo force!
     g_autofree char *umsg1 = NULL;
-    g_assert_false(agent_undo_gladius_prepare(a, false, &umsg1));
+    g_assert_false(agent_undo_gladius_prepare(a, false, 0, &umsg1));
     g_assert_nonnull(umsg1);
     g_assert_nonnull(strstr(umsg1, "/undo force"));
 
@@ -2128,18 +2280,18 @@ static void gladius_native_http_and_undo(void) {
     a->gladius_last_turn_steps = 1;
     a->gladius_undone_once = false;
     g_autofree char *umsg2 = NULL;
-    g_assert_true(agent_undo_gladius_prepare(a, false, &umsg2));
+    g_assert_true(agent_undo_gladius_prepare(a, false, 0, &umsg2));
     g_assert_true(a->gladius_undone_once);
     g_assert_cmpint(srv.undo_posts, ==, 1);
 
     // 2nd consecutive undo on pinned frontier without force is blocked!
     g_autofree char *umsg3 = NULL;
-    g_assert_false(agent_undo_gladius_prepare(a, false, &umsg3));
+    g_assert_false(agent_undo_gladius_prepare(a, false, 0, &umsg3));
     g_assert_nonnull(strstr(umsg3, "/undo force"));
 
     // 2nd undo WITH force=true keeps pinned frontier and sets §undo notice!
     g_autofree char *umsg4 = NULL;
-    g_assert_true(agent_undo_gladius_prepare(a, true, &umsg4));
+    g_assert_true(agent_undo_gladius_prepare(a, true, 0, &umsg4));
     g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
     g_assert_nonnull(a->gladius_pending_notice);
     g_assert_nonnull(strstr(a->gladius_pending_notice, "§undo"));
@@ -2155,8 +2307,26 @@ static void gladius_native_http_and_undo(void) {
     a->gladius_mode = g_strdup("direct");
     a->gladius_undone_once = true;
     g_autofree char *umsg5 = NULL;
-    g_assert_true(agent_undo_gladius_prepare(a, false, &umsg5));
+    g_assert_true(agent_undo_gladius_prepare(a, false, 0, &umsg5));
     g_assert_null(a->gladius_session_id);
+
+    // /redo after a remote 1-message undo cannot re-apply it remotely: drop the stale binding
+    // and pending notice so the next prompt starts a fresh Arena chat from local history.
+    a->gladius_session_id = g_strdup("11111111-2222-3333-4444-555555555555");
+    a->gladius_remote_undone = true;
+    a->gladius_pending_notice = g_strdup("stale undo notice");
+    agent_after_redo(a);
+    g_assert_null(a->gladius_session_id);
+    g_assert_null(a->gladius_pending_notice);
+    // Without a remote undo, /redo keeps the session and only clears stale undo bookkeeping.
+    a->gladius_session_id = g_strdup("11111111-2222-3333-4444-555555555555");
+    a->gladius_remote_undone = false;
+    a->gladius_undone_once = true;
+    a->gladius_pending_notice = g_strdup("stale undo notice");
+    agent_after_redo(a);
+    g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
+    g_assert_false(a->gladius_undone_once);
+    g_assert_null(a->gladius_pending_notice);
 
     // 6. Account fetch (hasGooglePassword) & recycle preview / confirmed start
     g_autoptr(GPtrArray) accs = NULL;
@@ -3008,6 +3178,15 @@ static void luajit_pack_addons_test(void) {
         "        local dec = colo.json_decode(encoded)\n"
         "        return colo.ok(dec.arg .. '|' .. dec.note)\n"
         "      end\n"
+        "    },\n"
+        "    lua_wait = {\n"
+        "      signature = '&lua_wait',\n"
+        "      description = 'Wait smoke test (no agent hook in plain tool context)',\n"
+        "      timeout = 0,\n"
+        "      run = function(ctx)\n"
+        "        local r, err = colo.wait({ timeout = 0 })\n"
+        "        return colo.ok(tostring(r) .. '|' .. tostring(err))\n"
+        "      end\n"
         "    }\n"
         "  }\n"
         "}\n";
@@ -3037,6 +3216,17 @@ static void luajit_pack_addons_test(void) {
     g_assert_cmpstr(kind, ==, "err");
     g_assert_nonnull(strstr(out_err, "forced lua failure"));
     g_string_free(err_blk.body, TRUE);
+
+    // timeout = 0 is preserved (no deadline for trusted packs) and colo.wait degrades cleanly
+    // when the tool context has no agent wait bridge.
+    const CommandSpec *wait_spec = profile_find_command(prof, "lua_wait", strlen("lua_wait"));
+    g_assert_nonnull(wait_spec);
+    g_assert_cmpint(wait_spec->timeout_sec, ==, 0);
+    Block wait_blk = {.name = "lua_wait", .argument = "", .body = g_string_new("")};
+    g_autofree char *out_wait = tool_execute_with_profile(tc, prof, &wait_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(out_wait, "wait is unavailable"));
+    g_string_free(wait_blk.body, TRUE);
 
     g_assert_true(profile_delete_custom_pack(prof, "luademo", true, err, sizeof err));
     tool_context_free(tc);
@@ -4422,6 +4612,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/gladius/native-http-and-undo", gladius_native_http_and_undo);
     g_test_add_func("/tools/execution", tools_suite);
     g_test_add_func("/snapshot/undo", snapshot_and_undo);
+    g_test_add_func("/snapshot/persistent-redo", persistent_redo);
     g_test_add_func("/swarm/spec", swarm_and_spec);
     g_test_add_func("/swarm/snapshots", swarm_snapshots);
     g_test_add_func("/swarm/empty-report-nudge", swarm_empty_report_nudge);

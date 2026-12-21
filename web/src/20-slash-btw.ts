@@ -21,6 +21,7 @@
     { name: "/agents", hint: "Open subagents" },
     { name: "/subagents", hint: "Open subagents" },
     { name: "/undo", hint: "Undo the last turn and restore edited files" },
+    { name: "/redo", hint: "Redo the last undone turn" },
     { name: "/export", hint: "Export this session as Markdown" },
     { name: "/rename", hint: "Rename the active session", arg: true },
     { name: "/providers", hint: "Open Providers & Models" },
@@ -154,7 +155,10 @@
         openInspectorTab("agents");
         return;
       case "/undo":
-        if (sid) await undoSessionTurn(0);
+        if (sid) await undoSessionTurn(0, /^force$/i.test(arg));
+        return;
+      case "/redo":
+        if (sid) await redoSessionTurn();
         return;
       case "/export":
         $("btn-export").click();
@@ -351,6 +355,7 @@
     ta.setSelectionRange(ta.value.length, ta.value.length);
     hideSlashMenu();
     syncComposerHeight();
+    updateMentionHighlight();
     syncComposerSendState();
   }
 

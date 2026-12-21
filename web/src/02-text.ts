@@ -1,3 +1,10 @@
+  // ---------- Shared inline SVG icons (no emoji/text glyphs in controls) ----------
+
+  const ICON_COPY = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const ICON_CHECK = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+  const ICON_UNDO = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg>`;
+  const ICON_REDO = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h4"/></svg>`;
+
   // ---------- Theme-Synced Syntax Highlighter (Matches TUI rich.c) ----------
 
   function detectCodeLang(langOrPath: any) {
@@ -444,6 +451,11 @@
     s = s.replace(/<(https?:\/\/[^\s<>]+)>/g, (_, url) =>
       stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
     );
+    // 5b. @file tags: highlight the token (including quoted paths with spaces).
+    s = s.replace(/(^|[\s(\[{])@(?:"([^"\n]+)"|([^\s@<>]+))/g, (whole, pre, quoted, bare) => {
+      const token = quoted != null ? `@"${quoted}"` : `@${bare}`;
+      return pre + stash(`<span class="md-mention">${esc(token)}</span>`);
+    });
 
     s = esc(s);
     // 6. Bold + Italic, Bold (** and __), Italic (* and _), Strikethrough (~~)
@@ -525,7 +537,7 @@
         }
         const rawCode = codeLines.join("\n");
         const hiCode = highlightCode(rawCode, lang);
-        html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn">Copy</button></div><pre><code>${hiCode}</code></pre></div>`;
+        html += `<div class="code-block-wrap"><div class="code-block-hdr"><span>${esc(lang)}</span><button type="button" class="chip-btn copy-code-btn" title="Copy code" aria-label="Copy code">${ICON_COPY}</button></div><pre><code>${hiCode}</code></pre></div>`;
         continue;
       }
 

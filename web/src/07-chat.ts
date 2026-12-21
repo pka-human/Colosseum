@@ -201,7 +201,7 @@
                 <div class="act-call-box" data-raw-call="${esc(rawCall)}">
                   <div class="act-call-hdr">
                     <span>Tool call</span>
-                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
                   </div>
                   <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
                 </div>`;
@@ -402,7 +402,7 @@
         </summary>
         <div class="think-body-wrap">
           <div class="think-body">${esc(text)}</div>
-          <button type="button" class="tiny-copy-btn" data-copy-think title="Copy reasoning">Copy</button>
+          <button type="button" class="tiny-copy-btn" data-copy-think title="Copy reasoning" aria-label="Copy reasoning">${ICON_COPY}</button>
         </div>
       </details>`;
   }

@@ -67,6 +67,7 @@
     state.streamReasoning = "";
     state.liveTools = [];
     state.liveThinkOpen = false;
+    updateRedoAvailability();
     $("topbar-title").textContent = "New conversation";
     $("topbar-title").title = "New conversation";
     updateQueueUI(0, "");

@@ -5,6 +5,25 @@
     sc.scrollTop = sc.scrollHeight;
   }
 
+  // Copy controls are icon-only: flash a check glyph and restore the original icon/title.
+  function flashCopied(btn: any) {
+    if (!btn) return;
+    if (btn.dataset.copyTimer) clearTimeout(Number(btn.dataset.copyTimer));
+    if (!btn.dataset.copyTitle) btn.dataset.copyTitle = btn.title || "Copy";
+    btn.classList.add("copied");
+    btn.innerHTML = ICON_CHECK;
+    btn.title = "Copied";
+    btn.setAttribute("aria-label", "Copied");
+    const timer = setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.innerHTML = ICON_COPY;
+      btn.title = btn.dataset.copyTitle || "Copy";
+      btn.setAttribute("aria-label", btn.dataset.copyTitle || "Copy");
+      btn.dataset.copyTimer = "";
+    }, 1400);
+    btn.dataset.copyTimer = String(timer);
+  }
+
   function initChatInteractions() {
     const sc = $("chat-scroll");
     const jump = $("btn-jump-bottom");
@@ -52,8 +71,7 @@
       if (copyCode) {
         const code = copyCode.closest(".code-block-wrap").querySelector("code");
         copyText(code ? code.textContent : "");
-        copyCode.textContent = "Copied";
-        setTimeout(() => (copyCode.textContent = "Copy"), 1400);
+        flashCopied(copyCode);
         return;
       }
       const copyCall = tgt(ev).closest("[data-copy-call]");
@@ -61,16 +79,14 @@
         ev.stopPropagation();
         const box = copyCall.closest("[data-raw-call]");
         copyText((box && box.dataset.rawCall) || "");
-        copyCall.textContent = "Copied";
-        setTimeout(() => (copyCall.textContent = "Copy"), 1400);
+        flashCopied(copyCall);
         return;
       }
       const copyMsg = tgt(ev).closest("[data-copy-msg]");
       if (copyMsg) {
         const card = copyMsg.closest("[data-raw]");
         copyText((card && card.dataset.raw) || "");
-        copyMsg.textContent = "Copied";
-        setTimeout(() => (copyMsg.textContent = "Copy"), 1400);
+        flashCopied(copyMsg);
         return;
       }
       const undoMsg = tgt(ev).closest("[data-undo-turn]");
@@ -83,8 +99,7 @@
       if (copyThink) {
         const body = copyThink.closest(".think-body-wrap").querySelector(".think-body");
         copyText(body ? body.textContent : "");
-        copyThink.textContent = "Copied";
-        setTimeout(() => (copyThink.textContent = "Copy"), 1400);
+        flashCopied(copyThink);
         return;
       }
       if (tgt(ev).closest("[data-live-step]")) {
@@ -118,7 +133,7 @@
     });
   }
 
-  async function undoSessionTurn(turn = 0) {
+  async function undoSessionTurn(turn = 0, force = false) {
     if (!state.activeSession) return;
     if (state.status && state.status.busy) {
       toast("Cannot undo while a turn is running", "err");
@@ -127,8 +142,9 @@
     try {
       const res = await api(`/api/sessions/${state.activeSession.id}/undo`, {
         method: "POST",
-        body: turn > 0 ? { turn } : {},
+        body: { ...(turn > 0 ? { turn } : {}), ...(force ? { force: true } : {}) },
       });
+      if (state.activeSession) state.activeSession.redo_available = !!res.redo_available;
       await loadSession(state.activeSession.id);
       refreshDiff();
       if (res.prompt) {
@@ -136,8 +152,37 @@
         $("composer-input").dispatchEvent(new Event("input"));
         $("composer-input").focus();
       }
+      const base = `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`;
+      toast(res.notice ? `${base} · ${res.notice}` : base);
+    } catch (e: any) {
+      toast(e.message, "err");
+    }
+  }
+
+  function updateRedoAvailability() {
+    const btn = $("btn-redo");
+    if (!btn) return;
+    const busy = !!(state.status && state.status.busy);
+    const available = !!(state.activeSession && state.activeSession.redo_available);
+    btn.hidden = !available || busy || state.draftSession;
+  }
+
+  async function redoSessionTurn() {
+    if (!state.activeSession) return;
+    if (state.status && state.status.busy) {
+      toast("Cannot redo while a turn is running", "err");
+      return;
+    }
+    const sid = state.activeSession.id;
+    try {
+      const res = await api(`/api/sessions/${sid}/redo`, { method: "POST" });
+      if (state.activeSession && state.activeSession.id === sid) {
+        state.activeSession.redo_available = !!res.redo_available;
+      }
+      await loadSession(sid);
+      refreshDiff();
       toast(
-        `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
+        `Redid ${res.turns_restored || 1} turn(s) (${res.files_restored || 0} file(s) restored)`
       );
     } catch (e: any) {
       toast(e.message, "err");

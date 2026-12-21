@@ -69,8 +69,8 @@
             <div class="msg-body">${renderMarkdown(e.body)}</div>
             <div class="msg-hover-bar">
               <span class="msg-turn-tag">#${e.turn}</span>
-              ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)">Undo</button>` : ""}
-              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message">Copy</button>
+              ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${e.turn}" title="Undo from this message (restores files & puts prompt back in editor)" aria-label="Undo from this message">${ICON_UNDO}</button>` : ""}
+              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
             </div>
           </article>`,
         });
@@ -105,8 +105,8 @@
                 <div class="msg-foot-row">
                   ${cycle ? `<span class="msg-foot">${esc(cycle)}</span>` : `<span></span>`}
                   <div class="msg-foot-actions">
-                    ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${undoTurn}" title="Undo this turn and restore modified files">Undo</button>` : ""}
-                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply">Copy</button>
+                    ${!busy ? `<button type="button" class="tiny-copy-btn" data-undo-turn="${undoTurn}" title="Undo this turn and restore modified files" aria-label="Undo this turn">${ICON_UNDO}</button>` : ""}
+                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy reply" aria-label="Copy reply">${ICON_COPY}</button>
                   </div>
                 </div>
               </div>
@@ -158,7 +158,7 @@
       <div class="act-call-box" data-raw-call="${esc(rawLiveCall)}">
         <div class="act-call-hdr">
           <span>Tool call</span>
-          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call">Copy</button>
+          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
         </div>
         <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8000))}</pre>
       </div>`;

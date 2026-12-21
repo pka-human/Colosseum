@@ -368,7 +368,7 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART2 =
     "`[command.<name>]` keys:\n"
     "- `signature`, `description` (required; shown in the prompt).\n"
     "- `header` (default true), `body` (default false).\n"
-    "- `timeout` seconds (1..600, default 30).\n"
+    "- `timeout` seconds (default 30; 0 = no limit).\n"
     "- One handler: `exec = <shell>`, `webhook = <https URL>`, `lua = <inline code>`, "
     "`lua_file = <absolute path>`, `handler = event` with optional `reply = <text>`, or "
     "`handler = external`.\n"
@@ -711,6 +711,13 @@ void tool_context_set_external_hook(ToolContext *tc, ToolExternalFn fn, void *us
     if (tc) {
         tc->on_external_tool = fn;
         tc->external_userdata = userdata;
+    }
+}
+
+void tool_context_set_wait_hook(ToolContext *tc, ToolWaitFn fn, void *userdata) {
+    if (tc) {
+        tc->on_wait = fn;
+        tc->wait_userdata = userdata;
     }
 }
 
@@ -4059,7 +4066,7 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
         *kind = "err";
         return g_strdup_printf("%s config: missing exec command", spec->name);
     }
-    int timeout_sec = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 1, 600) : 30;
+    int timeout_sec = spec->timeout_sec >= 0 ? spec->timeout_sec : 30;
     g_autofree char *run_dir = colosseum_temp_run_dir();
     int seq = ++tc->bg_seq;
     g_autofree char *in_path = g_strdup_printf("%s/custom-in-%d-%d.txt", run_dir, (int)getpid(), seq);
@@ -4070,7 +4077,7 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
     }
 
     gint64 t0 = g_get_monotonic_time();
-    gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
+    gint64 deadline = timeout_sec > 0 ? t0 + (gint64)timeout_sec * G_USEC_PER_SEC : 0;
     bool timed_out = false, cancelled = false, child_done = false;
     int exit_code = 0;
 
@@ -4151,7 +4158,7 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
             g_spawn_close_pid(child_pid);
             break;
         }
-        if (g_get_monotonic_time() >= deadline) {
+        if (deadline && g_get_monotonic_time() >= deadline) {
             timed_out = true;
             TerminateProcess((HANDLE)child_pid, 1);
             WaitForSingleObject((HANDLE)child_pid, 2000);
@@ -4219,7 +4226,7 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
             }
             break;
         }
-        if (g_get_monotonic_time() >= deadline) {
+        if (deadline && g_get_monotonic_time() >= deadline) {
             timed_out = true;
             kill(-pid, SIGKILL);
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
@@ -4293,7 +4300,7 @@ static char *do_custom_webhook(ToolContext *tc, const CommandSpec *spec, const c
     headers = curl_slist_append(headers, "Accept: application/json, text/plain");
 
     g_autoptr(GString) buf = g_string_new(NULL);
-    long timeout = spec->timeout_sec > 0 ? CLAMP(spec->timeout_sec, 1, 600) : 30;
+    long timeout = spec->timeout_sec >= 0 ? spec->timeout_sec : 30;
     curl_easy_setopt(curl, CURLOPT_URL, spec->handler_target);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);

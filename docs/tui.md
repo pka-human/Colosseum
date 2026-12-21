@@ -21,8 +21,8 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 
 | Command | Description |
 | --- | --- |
-| `/undo` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write `.colosseum/undo/`), and return the prompt to the composer. |
-| `/redo` | Re-apply workspace files backed up by the latest `/undo`. |
+| `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write snapshots under the Colosseum state directory), and return the prompt to the composer. `force` keeps a pinned Gladius frontier session and sends a §undo notice. |
+| `/redo` | Redo the most recently undone turn: restore its conversation turns and workspace files. |
 | `/compact [new\|fast]` | Compact into a fresh KV-cache epoch. `new` forces a separate stateless handover; `fast` skips all model calls and builds the new epoch programmatically (recommended for Gladius overflow recovery). |
 | `/thinking`, `/thoughts [on\|hidden\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/hidden` in the top bar), or toggle protocol `&thoughts`. |
 | `/copy` | Copy the latest assistant reply to the desktop clipboard (Wayland/X11 native service with OSC 52 fallback). |

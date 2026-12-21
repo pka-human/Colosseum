@@ -114,6 +114,27 @@ static void purge_sqlite_files_in(const char *dir) {
     g_dir_close(d);
 }
 
+static void purge_tree_in(const char *dir) {
+    if (!dir || !*dir) {
+        return;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *name = NULL;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *path = g_build_filename(dir, name, NULL);
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            purge_tree_in(path);
+            g_rmdir(path);
+        } else {
+            g_remove(path);
+        }
+    }
+    g_dir_close(d);
+}
+
 static char *canonical_root(const char *root) {
 #ifdef _WIN32
     char *abs = _fullpath(NULL, root, 0);
@@ -198,6 +219,31 @@ bool session_open(Session *s, const char *root, const char *database) {
             "ON DELETE CASCADE, elapsed INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS ask_answers(question INTEGER PRIMARY KEY REFERENCES events "
             "ON DELETE CASCADE, answer TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS redo_batches(id INTEGER PRIMARY KEY, sid INTEGER NOT NULL "
+            "REFERENCES sessions ON DELETE CASCADE, from_turn INTEGER NOT NULL, prompt TEXT NOT "
+            "NULL);"
+            "CREATE TABLE IF NOT EXISTS redo_turns(batch INTEGER NOT NULL REFERENCES redo_batches "
+            "ON DELETE CASCADE, id INTEGER NOT NULL, sid INTEGER NOT NULL, role TEXT NOT NULL, "
+            "raw BLOB NOT NULL, finish TEXT NOT NULL, PRIMARY KEY(batch,id));"
+            "CREATE TABLE IF NOT EXISTS redo_events(batch INTEGER NOT NULL REFERENCES redo_batches "
+            "ON DELETE CASCADE, id INTEGER NOT NULL, turn INTEGER NOT NULL, kind TEXT NOT NULL, "
+            "body TEXT NOT NULL, PRIMARY KEY(batch,id));"
+            "CREATE TABLE IF NOT EXISTS redo_timing(batch INTEGER NOT NULL REFERENCES redo_batches "
+            "ON DELETE CASCADE, turn INTEGER NOT NULL, started INTEGER NOT NULL, elapsed INTEGER "
+            "NOT NULL, cycle INTEGER NOT NULL, PRIMARY KEY(batch,turn));"
+            "CREATE TABLE IF NOT EXISTS redo_status_time(batch INTEGER NOT NULL REFERENCES "
+            "redo_batches ON DELETE CASCADE, status INTEGER NOT NULL, elapsed INTEGER NOT NULL, "
+            "PRIMARY KEY(batch,status));"
+            "CREATE TABLE IF NOT EXISTS redo_ask_answers(batch INTEGER NOT NULL REFERENCES "
+            "redo_batches ON DELETE CASCADE, question INTEGER NOT NULL, answer TEXT NOT NULL, "
+            "PRIMARY KEY(batch,question));"
+            "CREATE TABLE IF NOT EXISTS redo_undo_files(batch INTEGER NOT NULL REFERENCES "
+            "redo_batches ON DELETE CASCADE, id INTEGER NOT NULL, user_turn INTEGER NOT NULL, "
+            "abs_path TEXT NOT NULL, existed INTEGER NOT NULL, backup_path TEXT NOT NULL, "
+            "PRIMARY KEY(batch,id));"
+            "CREATE TABLE IF NOT EXISTS redo_files(batch INTEGER NOT NULL REFERENCES redo_batches "
+            "ON DELETE CASCADE, seq INTEGER NOT NULL, abs_path TEXT NOT NULL, existed INTEGER NOT "
+            "NULL, backup_path TEXT NOT NULL, PRIMARY KEY(batch,seq));"
             "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
             "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
             "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
@@ -221,7 +267,43 @@ bool session_open(Session *s, const char *root, const char *database) {
     sqlite3_finalize(q);
     return ok || fail(s, sqlite3_errmsg(s->db));
 }
+static void redo_drop_trash_locked(Session *s) {
+    if (s->redo_trash_paths) {
+        g_ptr_array_set_size(s->redo_trash_paths, 0);
+    }
+    if (s->redo_trash_batches) {
+        g_array_set_size(s->redo_trash_batches, 0);
+    }
+}
+
+static void redo_flush_trash_locked(Session *s) {
+    if (s->redo_trash_paths) {
+        for (guint i = 0; i < s->redo_trash_paths->len; i++) {
+            const char *path = s->redo_trash_paths->pdata[i];
+            if (!path || !*path) {
+                continue;
+            }
+            g_remove(path);
+            g_autofree char *parent = g_path_get_dirname(path);
+            if (parent) {
+                g_rmdir(parent);
+            }
+        }
+        g_ptr_array_set_size(s->redo_trash_paths, 0);
+    }
+    if (s->redo_trash_batches) {
+        for (guint i = 0; i < s->redo_trash_batches->len; i++) {
+            int batch = g_array_index(s->redo_trash_batches, int, i);
+            undo_redo_cleanup_batch(s->path, batch);
+        }
+        g_array_set_size(s->redo_trash_batches, 0);
+    }
+}
+
 void session_close(Session *s) {
+    redo_drop_trash_locked(s);
+    g_clear_pointer(&s->redo_trash_paths, g_ptr_array_unref);
+    g_clear_pointer(&s->redo_trash_batches, g_array_unref);
     if (s->db) {
         sqlite3_close(s->db);
     }
@@ -348,8 +430,71 @@ bool session_switch_root(Session *s, const char *new_root, char *err, size_t err
     (void)g_chdir(s->path);
     return true;
 }
+static void redo_add_trash_path_locked(Session *s, const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (!s->redo_trash_paths) {
+        s->redo_trash_paths = g_ptr_array_new_with_free_func(g_free);
+    }
+    g_ptr_array_add(s->redo_trash_paths, g_strdup(path));
+}
+
+static void redo_collect_trash_locked(Session *s, int sid) {
+    if (!s->redo_trash_batches) {
+        s->redo_trash_batches = g_array_new(FALSE, FALSE, sizeof(int));
+    }
+    sqlite3_stmt *q = prepare(s,
+                              "SELECT r.backup_path FROM redo_batches b JOIN redo_files r ON "
+                              "r.batch=b.id WHERE b.sid=?1 AND r.backup_path<>''");
+    if (q) {
+        sqlite3_bind_int(q, 1, sid);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            redo_add_trash_path_locked(s, (const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+    }
+    q = prepare(s, "SELECT u.backup_path FROM redo_batches b JOIN redo_undo_files u ON "
+                   "u.batch=b.id WHERE b.sid=?1 AND u.backup_path<>''");
+    if (q) {
+        sqlite3_bind_int(q, 1, sid);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            redo_add_trash_path_locked(s, (const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+    }
+    q = prepare(s, "SELECT id FROM redo_batches WHERE sid=?1");
+    if (q) {
+        sqlite3_bind_int(q, 1, sid);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            int batch = sqlite3_column_int(q, 0);
+            g_array_append_val(s->redo_trash_batches, batch);
+        }
+        sqlite3_finalize(q);
+    }
+}
+
+// Invalidate the redo stack for a session. Must run inside an active write transaction; files are
+// only removed once finish_turn() commits successfully.
+static bool invalidate_redo_locked(Session *s, int sid) {
+    redo_collect_trash_locked(s, sid);
+    sqlite3_stmt *q = prepare(s, "DELETE FROM redo_batches WHERE sid=?");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, sid);
+    return done(s, q);
+}
+
+static bool invalidate_redo_self_locked(Session *s) {
+    return invalidate_redo_locked(s, s->id);
+}
+
 static int start_turn(Session *s, const char *role, const char *raw, size_t len,
                       const char *finish) {
+    if (!invalidate_redo_self_locked(s)) {
+        return 0;
+    }
     sqlite3_stmt *q = prepare(s, "INSERT INTO turns(sid,role,raw,finish) VALUES(?,?,?,?)");
     if (!q) {
         return 0;
@@ -372,9 +517,11 @@ static bool event(Session *s, int turn, const char *kind, const char *body) {
 }
 static bool finish_turn(Session *s, bool ok) {
     if (ok && sql(s, "COMMIT")) {
+        redo_flush_trash_locked(s);
         return true;
     }
     sql(s, "ROLLBACK");
+    redo_drop_trash_locked(s);
     return false;
 }
 static bool execute_id(Session *s, const char *query, int id) {
@@ -413,6 +560,9 @@ bool session_delete(Session *s, int id) {
         }
         sqlite3_finalize(q);
     }
+    if (ok) {
+        redo_collect_trash_locked(s, id);
+    }
     ok = ok &&
          execute_id(s, "DELETE FROM events WHERE turn IN (SELECT id FROM turns WHERE sid=?)", id) &&
          execute_id(s, "DELETE FROM turns WHERE sid=?", id) &&
@@ -434,6 +584,7 @@ bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t
         return false;
     }
     g_mutex_lock(&s->lock);
+    redo_drop_trash_locked(s);
     g_autofree char *path_copy = g_strdup(s->path);
     g_autofree char *db_copy = g_strdup(s->db_path);
     bool was_memory = (s->db_path == NULL);
@@ -457,6 +608,8 @@ bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t
         purge_sqlite_files_in(state_root);
         g_autofree char *sessions_dir = g_build_filename(state_root, "sessions", NULL);
         purge_sqlite_files_in(sessions_dir);
+        g_autofree char *redo_dir = g_build_filename(state_root, "redo", NULL);
+        purge_tree_in(redo_dir);
     } else if (db_copy) {
         g_remove(db_copy);
         g_autofree char *wal = g_strconcat(db_copy, "-wal", NULL);
@@ -566,8 +719,8 @@ bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, b
         return false;
     }
     g_mutex_lock(&s->lock);
-    bool ok = false;
-    if (sql(s, "BEGIN IMMEDIATE")) {
+    bool ok = sql(s, "BEGIN IMMEDIATE") && invalidate_redo_self_locked(s);
+    if (ok) {
         sqlite3_stmt *q = prepare(
             s, "INSERT INTO undo_files(sid,user_turn,abs_path,existed,backup_path) "
                "SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS("
@@ -579,14 +732,90 @@ bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, b
             sqlite3_bind_int(q, 4, existed ? 1 : 0);
             sqlite3_bind_text(q, 5, backup_path ? backup_path : "", -1, SQLITE_STATIC);
             ok = done(s, q);
+        } else {
+            ok = false;
         }
+    }
+    if (ok || sqlite3_get_autocommit(s->db) == 0) {
         ok = finish_turn(s, ok);
     }
     g_mutex_unlock(&s->lock);
     return ok;
 }
-bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
-                            GPtrArray **undo_entries_out, int *turns_removed_out) {
+static bool redo_batch_exec3(Session *s, const char *query, int batch, int sid, int target) {
+    sqlite3_stmt *q = prepare(s, query);
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, batch);
+    sqlite3_bind_int(q, 2, sid);
+    sqlite3_bind_int(q, 3, target);
+    return done(s, q);
+}
+
+static bool redo_batch_exec1(Session *s, const char *query, int batch) {
+    sqlite3_stmt *q = prepare(s, query);
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, batch);
+    return done(s, q);
+}
+
+static bool archive_redo_batch_locked(Session *s, int target_turn, const char *prompt,
+                                      int *batch_out) {
+    sqlite3_stmt *q = prepare(s, "INSERT INTO redo_batches(sid,from_turn,prompt) VALUES(?,?,?)");
+    if (!q) {
+        return false;
+    }
+    sqlite3_bind_int(q, 1, s->id);
+    sqlite3_bind_int(q, 2, target_turn);
+    sqlite3_bind_text(q, 3, prompt ? prompt : "", -1, SQLITE_STATIC);
+    if (!done(s, q)) {
+        return false;
+    }
+    int batch = (int)sqlite3_last_insert_rowid(s->db);
+    bool ok =
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_turns(batch,id,sid,role,raw,finish) "
+                         "SELECT ?1,id,sid,role,raw,finish FROM turns WHERE sid=?2 AND id>=?3",
+                         batch, s->id, target_turn) &&
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_events(batch,id,turn,kind,body) "
+                         "SELECT ?1,id,turn,kind,body FROM events WHERE turn IN "
+                         "(SELECT id FROM turns WHERE sid=?2 AND id>=?3)",
+                         batch, s->id, target_turn) &&
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_timing(batch,turn,started,elapsed,cycle) "
+                         "SELECT ?1,turn,started,elapsed,cycle FROM timing WHERE turn IN "
+                         "(SELECT id FROM turns WHERE sid=?2 AND id>=?3)",
+                         batch, s->id, target_turn) &&
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_status_time(batch,status,elapsed) "
+                         "SELECT ?1,status,elapsed FROM status_time WHERE status IN "
+                         "(SELECT e.id FROM events e JOIN turns t ON t.id=e.turn "
+                         "WHERE t.sid=?2 AND t.id>=?3)",
+                         batch, s->id, target_turn) &&
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_ask_answers(batch,question,answer) "
+                         "SELECT ?1,question,answer FROM ask_answers WHERE question IN "
+                         "(SELECT e.id FROM events e JOIN turns t ON t.id=e.turn "
+                         "WHERE t.sid=?2 AND t.id>=?3)",
+                         batch, s->id, target_turn) &&
+        redo_batch_exec3(s,
+                         "INSERT INTO redo_undo_files(batch,id,user_turn,abs_path,existed,"
+                         "backup_path) SELECT ?1,id,user_turn,abs_path,existed,backup_path "
+                         "FROM undo_files WHERE sid=?2 AND user_turn>=?3",
+                         batch, s->id, target_turn);
+    if (ok && batch_out) {
+        *batch_out = batch;
+    }
+    return ok;
+}
+
+bool session_undo_from_turn_ex(Session *s, int from_turn, char **prompt_out,
+                               GPtrArray **undo_entries_out, int *turns_removed_out,
+                               int *redo_batch_out) {
     if (prompt_out) {
         *prompt_out = NULL;
     }
@@ -595,6 +824,9 @@ bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
     }
     if (turns_removed_out) {
         *turns_removed_out = 0;
+    }
+    if (redo_batch_out) {
+        *redo_batch_out = 0;
     }
     g_mutex_lock(&s->lock);
     sqlite3_stmt *q = NULL;
@@ -667,6 +899,10 @@ bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
     }
 
     bool ok = sql(s, "BEGIN IMMEDIATE");
+    int redo_batch = 0;
+    if (ok) {
+        ok = archive_redo_batch_locked(s, target_turn, prompt, &redo_batch);
+    }
     if (ok) {
         sqlite3_stmt *d1 = prepare(
             s, "DELETE FROM events WHERE turn IN (SELECT id FROM turns WHERE sid=? AND id>=?)");
@@ -719,15 +955,217 @@ bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
         if (turns_removed_out) {
             *turns_removed_out = removed;
         }
+        if (redo_batch_out) {
+            *redo_batch_out = redo_batch;
+        }
     } else {
         g_ptr_array_unref(entries);
     }
     g_mutex_unlock(&s->lock);
     return ok;
 }
+
+bool session_undo_from_turn(Session *s, int from_turn, char **prompt_out,
+                            GPtrArray **undo_entries_out, int *turns_removed_out) {
+    return session_undo_from_turn_ex(s, from_turn, prompt_out, undo_entries_out, turns_removed_out,
+                                     NULL);
+}
+
 bool session_undo_turn(Session *s, char **prompt_out, GPtrArray **undo_entries_out,
                        int *turns_removed_out) {
     return session_undo_from_turn(s, 0, prompt_out, undo_entries_out, turns_removed_out);
+}
+
+bool session_redo_prepare_files(Session *s, int redo_batch, GPtrArray *undo_entries) {
+    if (redo_batch <= 0 || !undo_entries || undo_entries->len == 0) {
+        return true;
+    }
+    g_mutex_lock(&s->lock);
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
+    for (guint i = 0; i < undo_entries->len; i++) {
+        UndoEntry *e = undo_entries->pdata[i];
+        if (!e || !e->abs_path || !*e->abs_path || g_hash_table_contains(seen, e->abs_path)) {
+            continue;
+        }
+        g_hash_table_add(seen, g_strdup(e->abs_path));
+        g_ptr_array_add(paths, g_strdup(e->abs_path));
+    }
+    g_hash_table_unref(seen);
+
+    bool ok = sql(s, "BEGIN IMMEDIATE");
+    if (ok) {
+        sqlite3_stmt *q = prepare(s,
+                                  "INSERT INTO redo_files(batch,seq,abs_path,existed,backup_path) "
+                                  "VALUES(?,?,?,?,?)");
+        if (!q) {
+            ok = false;
+        } else {
+            int seq = 0;
+            for (guint i = 0; ok && i < paths->len; i++) {
+                const char *path = paths->pdata[i];
+                UndoEntry *re = undo_capture_redo_file(s->path, redo_batch, path, ++seq);
+                if (!re) {
+                    continue;
+                }
+                sqlite3_reset(q);
+                sqlite3_clear_bindings(q);
+                sqlite3_bind_int(q, 1, redo_batch);
+                sqlite3_bind_int(q, 2, seq);
+                sqlite3_bind_text(q, 3, re->abs_path, -1, SQLITE_STATIC);
+                sqlite3_bind_int(q, 4, re->existed ? 1 : 0);
+                sqlite3_bind_text(q, 5, re->backup_path ? re->backup_path : "", -1, SQLITE_STATIC);
+                if (sqlite3_step(q) != SQLITE_DONE) {
+                    fail(s, sqlite3_errmsg(s->db));
+                    ok = false;
+                }
+                undo_entry_free(re);
+            }
+            sqlite3_finalize(q);
+        }
+        ok = finish_turn(s, ok);
+        if (!ok) {
+            undo_redo_cleanup_batch(s->path, redo_batch);
+        }
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+
+bool session_redo_available(Session *s) {
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(s, "SELECT 1 FROM redo_batches WHERE sid=? LIMIT 1");
+    bool found = false;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        found = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return found;
+}
+
+int session_last_user_turn(Session *s) {
+    if (!s || !s->db) {
+        return 0;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q =
+        prepare(s, "SELECT coalesce(max(id),0) FROM turns WHERE sid=? AND role='user'");
+    int turn = 0;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            turn = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return turn;
+}
+
+bool session_redo(Session *s, GPtrArray **redo_files_out, int *turns_restored_out,
+                  int *redo_batch_out) {
+    if (redo_files_out) {
+        *redo_files_out = NULL;
+    }
+    if (turns_restored_out) {
+        *turns_restored_out = 0;
+    }
+    if (redo_batch_out) {
+        *redo_batch_out = 0;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(s, "SELECT id FROM redo_batches WHERE sid=? ORDER BY id DESC LIMIT 1");
+    int batch = 0;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            batch = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+    }
+    if (!batch) {
+        fail(s, "Nothing to redo in this session.");
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
+    GPtrArray *files = g_ptr_array_new_with_free_func(undo_entry_free);
+    q = prepare(s, "SELECT abs_path,existed,backup_path FROM redo_files WHERE batch=? "
+                   "ORDER BY seq ASC");
+    if (q) {
+        sqlite3_bind_int(q, 1, batch);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *ap = (const char *)sqlite3_column_text(q, 0);
+            bool ex = sqlite3_column_int(q, 1) != 0;
+            const char *bp = (const char *)sqlite3_column_text(q, 2);
+            g_ptr_array_add(files, undo_entry_new(ap, ex, (bp && *bp) ? bp : NULL));
+        }
+        sqlite3_finalize(q);
+    }
+    int turns_restored = 0;
+    q = prepare(s, "SELECT count(*) FROM redo_turns WHERE batch=?");
+    if (q) {
+        sqlite3_bind_int(q, 1, batch);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            turns_restored = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+    }
+    bool ok = sql(s, "BEGIN IMMEDIATE");
+    if (ok) {
+        ok = redo_batch_exec1(s,
+                              "INSERT INTO turns(id,sid,role,raw,finish) "
+                              "SELECT id,sid,role,raw,finish FROM redo_turns WHERE batch=?1 "
+                              "ORDER BY id",
+                              batch) &&
+             redo_batch_exec1(s,
+                              "INSERT INTO events(id,turn,kind,body) "
+                              "SELECT id,turn,kind,body FROM redo_events WHERE batch=?1 ORDER BY id",
+                              batch) &&
+             redo_batch_exec1(s,
+                              "INSERT INTO timing(turn,started,elapsed,cycle) "
+                              "SELECT turn,started,elapsed,cycle FROM redo_timing WHERE batch=?1",
+                              batch) &&
+             redo_batch_exec1(s,
+                              "INSERT INTO status_time(status,elapsed) "
+                              "SELECT status,elapsed FROM redo_status_time WHERE batch=?1",
+                              batch) &&
+             redo_batch_exec1(s,
+                              "INSERT INTO ask_answers(question,answer) "
+                              "SELECT question,answer FROM redo_ask_answers WHERE batch=?1",
+                              batch) &&
+             redo_batch_exec1(s,
+                              "INSERT INTO undo_files(id,sid,user_turn,abs_path,existed,"
+                              "backup_path) SELECT id,(SELECT sid FROM redo_batches WHERE id=?1),"
+                              "user_turn,abs_path,existed,backup_path FROM redo_undo_files "
+                              "WHERE batch=?1 ORDER BY id",
+                              batch) &&
+             redo_batch_exec1(s, "DELETE FROM redo_batches WHERE id=?1", batch);
+    }
+    ok = finish_turn(s, ok);
+    if (ok) {
+        q = prepare(s, "SELECT coalesce(max(id),0) FROM turns WHERE sid=?");
+        if (q) {
+            sqlite3_bind_int(q, 1, s->id);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                s->last_turn = sqlite3_column_int(q, 0);
+            }
+            sqlite3_finalize(q);
+        }
+        if (turns_restored_out) {
+            *turns_restored_out = turns_restored;
+        }
+        if (redo_batch_out) {
+            *redo_batch_out = batch;
+        }
+        if (redo_files_out) {
+            *redo_files_out = g_steal_pointer(&files);
+        }
+    }
+    g_clear_pointer(&files, g_ptr_array_unref);
+    g_mutex_unlock(&s->lock);
+    return ok;
 }
 char *session_export_markdown(Session *s) {
     g_autofree char *title = session_title(s);
@@ -818,7 +1256,11 @@ bool session_answer(Session *s, int question, const char *answer) {
     if (!*answer || strlen(answer) > MESSAGE_LIMIT || !g_utf8_validate(answer, -1, NULL)) {
         return fail(s, "Expected a nonempty UTF-8 answer, up to 256 KiB");
     }
-    return sql(s, "BEGIN IMMEDIATE") && finish_turn(s, answer_question(s, question, answer));
+    g_mutex_lock(&s->lock);
+    bool ok = sql(s, "BEGIN IMMEDIATE") && invalidate_redo_self_locked(s) &&
+              finish_turn(s, answer_question(s, question, answer));
+    g_mutex_unlock(&s->lock);
+    return ok;
 }
 bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool *accepted) {
     *accepted = false;

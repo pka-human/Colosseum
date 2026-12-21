@@ -223,6 +223,7 @@
             <div class="slash-menu mention-menu" id="mention-menu" hidden></div>
             <div class="composer-attachments" id="composer-attachments" hidden></div>
             <form class="composer-box" id="composer-form">
+              <div class="composer-mention-layer" id="composer-mention-layer" aria-hidden="true"></div>
               <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything… (/ commands · @ files · images)" title="Enter to send, Shift+Enter for newline · / commands · @ files · paste or drop images"></textarea>
               <div class="composer-hint" id="composer-hint"><kbd>/</kbd> commands&nbsp;&nbsp;·&nbsp;&nbsp;<kbd>@</kbd> tag files&nbsp;&nbsp;·&nbsp;&nbsp;paste / drop / attach images</div>
               <input type="file" id="composer-image-input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple hidden>
@@ -244,6 +245,9 @@
                   </label>
                 </div>
                 <div class="composer-actions">
+                  <button type="button" class="icon-btn composer-redo-btn" id="btn-redo" title="Redo the last undone turn" aria-label="Redo the last undone turn" hidden>
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h4"/></svg>
+                  </button>
                   <button type="button" class="icon-btn composer-attach-btn" id="btn-attach-image" title="Attach images (sent as workspace paths for &look)" aria-label="Attach images">
                     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21.4 11.6 12 21a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
                   </button>
@@ -285,7 +289,9 @@
                   <span class="muted-text" id="prompt-meta">0 chars</span>
                 </div>
                 <div class="page-actions">
-                  <button class="btn-ghost" id="btn-copy-prompt">Copy</button>
+                  <button class="btn-ghost icon-btn" id="btn-copy-prompt" title="Copy system prompt" aria-label="Copy system prompt">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
                   <button class="btn-ghost" id="btn-close-prompt">Hide</button>
                 </div>
               </div>
@@ -752,7 +758,7 @@
           </div>
           <div class="editor-toolbar-right">
             <button type="button" class="chip-btn" id="btn-pi-validate" title="Validate syntax and manifest">Validate</button>
-            <button type="button" class="chip-btn" id="btn-pi-copy" title="Copy editor code">Copy</button>
+            <button type="button" class="chip-btn" id="btn-pi-copy" title="Copy editor code" aria-label="Copy editor code"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
             <button type="button" class="chip-btn" id="btn-pi-clear" title="Clear editor">Clear</button>
             <button type="button" class="chip-btn" id="btn-pack-browse-file">Load File…</button>
             <button type="button" class="chip-btn" id="btn-pi-source-toggle">Path / URL</button>
@@ -782,7 +788,7 @@
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="pi-ai-model-badge">Active model</span>
-                <button type="button" class="chip-btn" id="btn-pi-ai-undo" hidden title="Revert editor to before last AI edit">Undo AI</button>
+                <button type="button" class="chip-btn" id="btn-pi-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
                 <button type="button" class="chip-btn" id="btn-pi-ai-reset" title="Clear AI conversation">Reset</button>
               </div>
             </div>
@@ -1065,7 +1071,7 @@
         <div class="editor-toolbar">
           <span class="muted-text" style="font-size:11.5px">Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide</span>
           <div class="editor-toolbar-right">
-            <button type="button" class="chip-btn" id="btn-sk-copy" title="Copy skill Markdown">Copy</button>
+            <button type="button" class="chip-btn" id="btn-sk-copy" title="Copy skill Markdown" aria-label="Copy skill Markdown"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
             <button type="button" class="chip-btn" id="btn-sk-clear" title="Clear editor">Clear</button>
           </div>
         </div>
@@ -1086,7 +1092,7 @@
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="sk-ai-model-badge">Active model</span>
-                <button type="button" class="chip-btn" id="btn-sk-ai-undo" hidden title="Revert editor to before last AI edit">Undo AI</button>
+                <button type="button" class="chip-btn" id="btn-sk-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
                 <button type="button" class="chip-btn" id="btn-sk-ai-reset" title="Clear AI conversation">Reset</button>
               </div>
             </div>
