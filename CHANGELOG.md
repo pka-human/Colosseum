@@ -2,6 +2,24 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.8.0] - 2026-12-22
+
+### Added
+- **Persistent redo & per-message undo:** `/undo` and `/redo` archive and restore conversation turns plus workspace files (SQLite redo batches with snapshot backups), exposed in the TUI, WebUI and HTTP API; a new turn or `&ask` answer invalidates the redo stack. WebUI Copy/Undo controls are icon-only with a copied check state. Gladius undo coordination now covers WebUI undos, multi-message undo, and `/redo` reconciliation of Arena's 1-message undo limit.
+- **`@file` mentions:** `@` tags autocomplete workspace paths, highlight in the composer and rendered messages, and accept arbitrary paths (quoted, absolute, `../`). Before reaching the model they are normalized to workspace-relative paths inside the workspace and absolute forward-slash paths outside it. The displayed turn keeps the original tags while the agent, compaction and `/btw` receive the normalized text only; `/undo` restores the tagged prompt.
+- **Trusted Lua packs:** `timeout=0` disables pack and watchdog deadlines, and `colo.wait` can block on subagent, timer or user events.
+
+### Changed
+- **Compaction summaries:** the internal `&handover` command was removed from the protocol, packs and prompt. Compaction now asks the model for a plain-Markdown 7-section summary (warm-cache pass and stateless summarizer), starts the new epoch with `§compact`, and labels the result as a compaction summary in the TUI and WebUI. Compaction no longer depends on packs or personas.
+- **Gladius Stop:** stopping a generation now calls Arena's native `/stop` endpoint instead of only aborting the local stream. A stopped turn cannot be undone (not even with `/undo force`); resend the prompt to replace it or start a new chat with `/new`.
+- **WebUI composer polish:** the `/ commands · @ tag files · paste/drop images` hint moved into the gray placeholder instead of a separate row, the Stop and Expand-composer buttons swapped order, and `running`/meta chips are right-aligned.
+
+### Fixed
+- **Chat auto-scroll:** the TUI and WebUI stay pinned to the bottom while thoughts, tools and streamed replies grow when the user is already at the bottom (expanded thoughts follow their newest text), and preserve the reading position when scrolled up.
+- **Shell & read output:** a CR run ending in LF (Windows `\r\r\n`) is treated as a line ending, `&read` strips the trailing CR from CRLF lines, and the `&bash` prompt polls timed-out background jobs with `&bglog` instead of sleeping.
+- **WebUI type-check:** removed an unused `@mention` replace callback parameter.
+- **GitHub Pages:** the deploy workflow is split into build/deploy jobs with one deploy retry to survive artifact-visibility races.
+
 ## [1.7.4] - 2026-12-20
 
 ### Fixed

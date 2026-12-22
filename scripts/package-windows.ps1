@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.7.4",
+  [string]$Version = "1.8.0",
   [string]$Tag = "",
   [string]$BuildDir = "build-release",
   [switch]$SkipTests,
