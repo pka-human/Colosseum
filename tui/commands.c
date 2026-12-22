@@ -26,7 +26,7 @@ const Command commands[] = {
     {"/dir", "Change active workspace directory (alias for /cd)", true},
     {"/undo", "Undo last turn & restore modified workspace files", false},
     {"/redo", "Redo the last undone turn (conversation + files)", false},
-    {"/compact", "Compact conversation context into a new epoch (/compact [new])", false},
+    {"/compact", "Compact conversation context into a new epoch (/compact [new | fast])", false},
     {"/subagents", "Inspect active and completed subagents", false},
     {"/agents", "Inspect active and completed subagents", false},
     {"/copy", "Copy the last assistant reply to clipboard", false},
@@ -2350,9 +2350,9 @@ static void dispatch_user_message(UI *u, const char *s) {
         start_local_turn(u, s);
         return;
     }
+    // Keep @file tags in the stored/displayed turn; the model gets normalized paths only.
     g_autofree char *normalized = normalize_mentions_for_model(u, s);
-    s = normalized;
-    if (!session_note(u->session, s)) {
+    if (!session_note_ex(u->session, s, normalized)) {
         notice(u, u->session->error);
         refresh(u);
         return;
@@ -2364,9 +2364,9 @@ static void dispatch_user_message(UI *u, const char *s) {
                 g_atomic_int_set(&u->title_work->cancel, 1);
             }
         } else {
-            maybe_start_auto_title(u, s, NULL);
+            maybe_start_auto_title(u, normalized, NULL);
         }
-        start_agent_turn(u, WORK_AGENT_USER, s, NULL);
+        start_agent_turn(u, WORK_AGENT_USER, normalized, NULL);
     } else {
         notice(u, "Saved to journal. Run /connect to configure an OpenAI provider.");
     }
@@ -2409,7 +2409,7 @@ void submit(UI *u) {
     // Queue a single non-slash message cleanly while a turn is running!
     if (u->work && *s != '/') {
         g_autofree char *queued = *s == '&' ? NULL : normalize_mentions_for_model(u, s);
-        if (!agent_queue_try_push_single(u->agent, queued ? queued : s)) {
+        if (!agent_queue_try_push_single_ex(u->agent, s, queued ? queued : s)) {
             u->copy_message = "1 message already queued — click it or press Esc/Up to edit";
             u->copied_until = g_get_monotonic_time() + 2200000;
             u->dirty = true;

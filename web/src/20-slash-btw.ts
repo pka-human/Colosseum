@@ -12,7 +12,7 @@
     { name: "/btw", hint: "Ask a side-channel question without interrupting the agent", arg: true },
     { name: "/new", hint: "Start a new draft session" },
     { name: "/clear", hint: "Start a new draft session" },
-    { name: "/compact", hint: "Compact context (fast = programmatic, new = separate handover)", arg: true },
+    { name: "/compact", hint: "Compact context (fast = mechanical, new = separate summary)", arg: true },
     { name: "/stats", hint: "Open the compact stats panel" },
     { name: "/status", hint: "Quick provider / model / context status" },
     { name: "/diff", hint: "Open the workspace diff file list" },

@@ -1189,9 +1189,17 @@ char *session_export_markdown(Session *s) {
     }
     return g_string_free(md, false);
 }
-bool session_note(Session *s, const char *text) {
-    size_t len = strlen(text);
-    if (len > MESSAGE_LIMIT || !g_utf8_validate(text, len, NULL)) {
+bool session_note_ex(Session *s, const char *display, const char *model_text) {
+    if (!display) {
+        display = "";
+    }
+    if (!model_text) {
+        model_text = display;
+    }
+    size_t len = strlen(display);
+    size_t mlen = strlen(model_text);
+    if (len > MESSAGE_LIMIT || mlen > MESSAGE_LIMIT || !g_utf8_validate(display, len, NULL) ||
+        !g_utf8_validate(model_text, mlen, NULL)) {
         return fail(s, "Expected UTF-8 text, up to 256 KiB");
     }
     g_mutex_lock(&s->lock);
@@ -1199,14 +1207,30 @@ bool session_note(Session *s, const char *text) {
         g_mutex_unlock(&s->lock);
         return false;
     }
-    int turn = start_turn(s, "user", text, len, "complete");
-    bool ok = finish_turn(s, turn && event(s, turn, "user", text) &&
-                                 record_time(s, turn, g_get_real_time(), 0));
+    int turn = start_turn(s, "user", display, len, "complete");
+    bool ok = turn && event(s, turn, "user", display);
+    if (ok && strcmp(display, model_text) != 0) {
+        ok = event(s, turn, "user_model", model_text);
+    }
+    ok = finish_turn(s, ok && record_time(s, turn, g_get_real_time(), 0));
     if (ok) {
         s->last_turn = turn;
     }
     g_mutex_unlock(&s->lock);
     return ok;
+}
+bool session_note(Session *s, const char *text) {
+    return session_note_ex(s, text, text);
+}
+GHashTable *session_model_texts(GPtrArray *events) {
+    GHashTable *map = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    for (guint i = 0; events && i < events->len; i++) {
+        const Event *e = events->pdata[i];
+        if (e && g_str_equal(e->kind, "user_model") && e->body && *e->body) {
+            g_hash_table_replace(map, GINT_TO_POINTER(e->turn), g_strdup(e->body));
+        }
+    }
+    return map;
 }
 bool session_compact_note(Session *s, const char *summary) {
     if (!summary || !*summary) {
@@ -1391,7 +1415,7 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
                 status_id = (int)sqlite3_last_insert_rowid(s->db);
             } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "plan") ||
                        g_str_equal(block->name, "todo") || g_str_equal(block->name, "say") ||
-                       g_str_equal(block->name, "final") || g_str_equal(block->name, "handover")) {
+                       g_str_equal(block->name, "final")) {
                 const char *ekind = g_str_equal(block->name, "final") ? "say" : block->name;
                 ok = event(s, turn, ekind, block->body->str);
             }
@@ -1498,7 +1522,8 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
               "ELSE substr(body,1,160) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
-              "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN ('plan','todo') "
+              "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
+              "('plan','todo','user_model') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id"
             : "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
               "('say','user','partial','status','ask','compact') THEN body "
@@ -1508,7 +1533,7 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
-              "('thoughts','reasoning','plan','todo') "
+              "('thoughts','reasoning','plan','todo','user_model') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id";
     g_mutex_lock(&s->lock);
     GPtrArray *out = collect(s, q, s->id, turn_limit);
@@ -1579,7 +1604,7 @@ static bool is_valid_cmd_slug(const char *s, size_t len) {
 }
 static bool is_meta_cmd_name(const char *name) {
     static const char *const metas[] = {"thoughts", "status", "plan", "todo", "say",
-                                        "final",    "ask",    "end",  "report", "handover"};
+                                        "final",    "ask",    "end",  "report"};
     for (size_t i = 0; i < G_N_ELEMENTS(metas); i++) {
         if (!strcmp(name, metas[i])) {
             return true;
@@ -1613,7 +1638,7 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd,
         "thoughts", "status", "plan",  "todo",   "say",     "final",  "ask",    "end",
         "read",     "write",  "edit",  "patch",  "find",    "grep",   "mv",     "rm",
         "bash",     "bg",     "bglog", "bgkill", "timer",   "wait",   "web",    "fetch",
-        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report", "handover",
+        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report",
         "mcp"};
     for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
         if (!strcmp(name, cmds[i])) {

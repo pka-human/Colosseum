@@ -90,7 +90,7 @@ In **`custom`** mode (or via CLI flags / `.ini` profile files), you control ever
 - `web` — `&web`, `&fetch`
 - `vision` — `&look`
 - `subagents` — `&sub`, `&submsg`, `&subfree`, `&report`
-- `skills` — `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`, `&handover`
+- `skills` — `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`
 - `mcp` — `&mcp`
 
 ### Mixing Individual Commands (Example: Timers Without Shell Access)
@@ -169,7 +169,7 @@ How multi-week autonomy works under the hood:
 2. **Self-scheduled `&timer` wakeups:** The agent can arm timers up to 7 days (`&timer 900 check-funding` or `&timer 2026-12-20T09:00:00Z daily-open`), finish its turn, go to sleep, and wake itself automatically when the timer fires.
 3. **Periodic schedules (`--wake-every` / `wake_interval`):** Optional fallback heartbeat wakeups.
 4. **Live user & webhook injection:** Type directly into stdin (or POST to `/api/event`) at any time — if the agent is asleep it wakes immediately; if mid-turn it receives the message cleanly as steering.
-5. **Automatic compaction:** When context grows over days or weeks, Colosseum automatically compacts the session into a fresh epoch with a structured handover so the agent never hits context overflow.
+5. **Automatic compaction:** When context grows over days or weeks, Colosseum automatically compacts the session into a fresh epoch with a structured compact summary so the agent never hits context overflow.
 
 ---
 

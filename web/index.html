@@ -128,7 +128,7 @@
             <span class="cache-sep" id="topbar-cache-sep" hidden>·</span>
             <span id="topbar-cache-text" title="Warm KV-cache hit rate" hidden>0% cache</span>
           </div>
-          <button class="btn-ghost" id="btn-compact" title="Compact context into a warm handover epoch">Compact</button>
+          <button class="btn-ghost" id="btn-compact" title="Compact context into a new epoch">Compact</button>
           <button class="btn-ghost" id="btn-export" title="Export session as Markdown">Export</button>
           <span class="topbar-sep" aria-hidden="true"></span>
           <button class="icon-btn" id="btn-inspector-toggle" title="Toggle right inspector panel">
@@ -224,8 +224,7 @@
             <div class="composer-attachments" id="composer-attachments" hidden></div>
             <form class="composer-box" id="composer-form">
               <div class="composer-mention-layer" id="composer-mention-layer" aria-hidden="true"></div>
-              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything… (/ commands · @ files · images)" title="Enter to send, Shift+Enter for newline · / commands · @ files · paste or drop images"></textarea>
-              <div class="composer-hint" id="composer-hint"><kbd>/</kbd> commands&nbsp;&nbsp;·&nbsp;&nbsp;<kbd>@</kbd> tag files&nbsp;&nbsp;·&nbsp;&nbsp;paste / drop / attach images</div>
+              <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything… · / commands · @ tag files · paste / drop images" title="Enter to send, Shift+Enter for newline · / commands · @ files · paste or drop images"></textarea>
               <input type="file" id="composer-image-input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple hidden>
               <div class="composer-bar">
                 <div class="composer-meta">
@@ -251,11 +250,11 @@
                   <button type="button" class="icon-btn composer-attach-btn" id="btn-attach-image" title="Attach images (sent as workspace paths for &look)" aria-label="Attach images">
                     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21.4 11.6 12 21a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
                   </button>
-                  <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
                   <button type="button" class="icon-btn composer-fullscreen-btn" id="btn-composer-fullscreen" title="Expand composer (fullscreen)" aria-label="Expand composer">
                     <svg class="ico-expand" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M16 21h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
                     <svg class="ico-collapse" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M16 21v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
                   </button>
+                  <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
                   <button type="submit" class="btn-primary" id="btn-send">
                     <span>Send</span>
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>

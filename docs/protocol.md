@@ -19,7 +19,7 @@ verify_token
 The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
-- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&final`, `&report`, and `&handover`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
+- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
 - **No silent thinking bloat:** Provider `reasoning_content` streams natively into the UI (hidden by default; toggleable via `/thinking`), while protocol `&thoughts` is off by default (`--with-thoughts` enables it).
 
 ---
@@ -75,7 +75,6 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: full persona manifest (`persona = true`); validate and save only — never activates live. |
 | `&mcp_save <name> [scope=global\|workspace] [enable=true\|false]` | Body: JSON for one MCP server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON; validate, install, reload, optionally enable live. |
 | `&mcp_enable <name> [off]` | Enable or disable an installed MCP server live. |
-| `&handover` | Emit a structured handover during compaction (`§compact`). |
 
 ### Subagents & Critique (`subagents`)
 
@@ -92,7 +91,7 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 Colosseum keeps the prefix strictly append-only across each epoch:
 
 1. A static 3-turn calibration primer and stable `prompt_cache_key` warm the provider's prompt cache (typically 80–95%+ cache hit rate across multi-step sessions).
-2. When context grows large (or when you run `/compact`), the harness runs warm-cache compaction (`§compact` → `&handover`) with a mechanical fallback, starting a fresh epoch with the handover summary while keeping the system prefix identical.
+2. When context grows large (or when you run `/compact`), the harness runs warm-cache compaction (`§compact` with a plain-Markdown summary prompt) with a mechanical fallback, starting a fresh epoch with the compact summary while keeping the system prefix identical. Compaction never depends on a pack command.
 
 ---
 

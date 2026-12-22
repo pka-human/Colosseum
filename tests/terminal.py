@@ -1026,7 +1026,7 @@ def keyboard_only_workflow(exe, root, env):
 
 
 def subagent_ui_and_compact_expand(exe, root, env):
-    """Verify subagent cards, sidebar, /subagents inspector modal, and expandable LLM handover."""
+    """Verify subagent cards, sidebar, /subagents inspector modal, and expandable LLM summary."""
     import re
     state = pathlib.Path(env['XDG_STATE_HOME'], 'subagent-ui')
     env = {**env, 'XDG_STATE_HOME': str(state)}
@@ -1053,8 +1053,8 @@ def subagent_ui_and_compact_expand(exe, root, env):
         db.execute("INSERT INTO timing(turn,started,elapsed,cycle) VALUES(?,2000,150000,150000)", (t2,))
 
         ho_note = (
-            "Compacted to epoch 2 (LLM handover) · ~9000 → ~2100 tokens\n"
-            "## State\nHANDOVER_DETAIL_MARKER"
+            "Compacted to epoch 2 (LLM summary) · ~9000 → ~2100 tokens\n"
+            "## State\nCOMPACT_DETAIL_MARKER"
         )
         t3 = db.execute("INSERT INTO turns(sid,role,raw,finish) VALUES(1,'system','compact','complete')").lastrowid
         db.execute("INSERT INTO events(turn,kind,body) VALUES(?,'compact',?)", (t3, ho_note))
@@ -1085,20 +1085,20 @@ def subagent_ui_and_compact_expand(exe, root, env):
         return int(pos[-1]) if pos else None
 
     try:
-        # Top bar pill, sidebar section, improved subagent label, and folded handover row render cleanly.
+        # Top bar pill, sidebar section, improved subagent label, and folded summary row render cleanly.
         until('agents:1')
         wait_row = until('Subagent critic finished (revise')
-        compact_row = until('Compacted to epoch 2 (LLM handover)')
-        until('inspect handover)')
+        compact_row = until('Compacted to epoch 2 (LLM summary)')
+        until('inspect summary)')
         until('Subagents  1')
         assert wait_row is not None and compact_row is not None
-        assert b'HANDOVER_DETAIL_MARKER' not in seen
+        assert b'COMPACT_DETAIL_MARKER' not in seen
         assert b'Waited for subagent' not in seen
 
-        # 1. Click compact row to expand LLM handover details, then click again to fold.
+        # 1. Click compact row to expand the LLM summary details, then click again to fold.
         pending.clear()
         os.write(master, f'\x1b[<0;14;{compact_row}M\x1b[<0;14;{compact_row}m'.encode())
-        until('HANDOVER_DETAIL_MARKER')
+        until('COMPACT_DETAIL_MARKER')
         pending.clear()
         os.write(master, f'\x1b[<0;14;{compact_row}M\x1b[<0;14;{compact_row}m'.encode())
         until('inspect')

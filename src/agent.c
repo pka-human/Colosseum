@@ -258,7 +258,7 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     ProtocolProfile *p = profile_new_default();
     // Arena.ai is a stateful chat protocol where hidden reasoning frames may not be
     // carried between turns; enabling protocol &thoughts keeps reasoning visible
-    // across turns and populates §handover section H for /compact.
+    // across turns and populates the recent-thoughts section for /compact.
     if (cfg && (cfg->thoughts_protocol || config_is_gladius(cfg))) {
         profile_set_thoughts(p, THOUGHTS_REQUIRED);
     } else {
@@ -645,6 +645,28 @@ static void agent_on_before_mutate(const char *abs_path, void *userdata) {
 static char *agent_lua_wait(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
                             const char **kind);
 
+typedef struct {
+    char *display; // shown in the UI and stored on the user turn
+    char *model;   // normalized text replayed to the model
+} QueuedUser;
+
+static void queued_user_free(gpointer data) {
+    QueuedUser *qu = data;
+    if (!qu) {
+        return;
+    }
+    g_free(qu->display);
+    g_free(qu->model);
+    g_free(qu);
+}
+
+static void queue_push_locked(Agent *a, const char *display, const char *model) {
+    QueuedUser *qu = g_new0(QueuedUser, 1);
+    qu->display = g_strdup(display);
+    qu->model = g_strdup((model && *model) ? model : display);
+    g_ptr_array_add(a->queued_users, qu);
+}
+
 Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile) {
     Agent *a = g_new0(Agent, 1);
     a->session = session;
@@ -655,7 +677,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     g_mutex_init(&a->undo_lock);
     g_mutex_init(&a->queue_lock);
     g_cond_init(&a->async_cond);
-    a->queued_users = g_ptr_array_new_with_free_func(g_free);
+    a->queued_users = g_ptr_array_new_with_free_func(queued_user_free);
     a->undo_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     a->tools = tool_context_new(session->root, session->path);
     a->tools->hash_lock = &a->hash_lock;
@@ -734,7 +756,7 @@ void agent_free(Agent *a) {
     g_mutex_clear(&a->swarm_lock);
     g_mutex_clear(&a->hash_lock);
     g_free(a->cache_key);
-    g_free(a->last_handover);
+    g_free(a->last_compact_summary);
     g_free(a->last_error);
     agent_clear_gladius_session(a);
     g_free(a);
@@ -812,6 +834,14 @@ bool agent_undo_gladius_prepare(Agent *a, bool force, int from_turn, char **msg_
         !*a->gladius_session_id) {
         return true;
     }
+    if (a->gladius_stopped) {
+        if (msg_out) {
+            *msg_out = g_strdup(
+                "The last Arena.ai turn was stopped. A stopped turn cannot be undone; resend "
+                "the prompt to replace it (Gladius rerun) or start a new chat with /new.");
+        }
+        return false;
+    }
     bool is_battle = a->gladius_prepared ||
                      (a->gladius_mode && (g_str_equal(a->gladius_mode, "battle") ||
                                           g_str_equal(a->gladius_mode, "prepared") ||
@@ -835,6 +865,14 @@ bool agent_undo_gladius_prepare(Agent *a, bool force, int from_turn, char **msg_
             return true;
         }
         bool is_limit = ecode && g_str_equal(ecode, "undo_limit");
+        if (is_limit && err && strstr(err, "stopped")) {
+            if (msg_out) {
+                *msg_out = g_strdup(
+                    "The latest Arena.ai turn was stopped and cannot be undone; resend the "
+                    "prompt to replace it or start a new chat with /new.");
+            }
+            return false;
+        }
         if (!is_limit && !force) {
             if (msg_out) {
                 *msg_out = g_strdup_printf(
@@ -924,7 +962,7 @@ void agent_reset(Agent *a) {
     }
     g_mutex_unlock(&a->swarm_lock);
     g_atomic_int_inc(&a->swarm_seq);
-    g_clear_pointer(&a->last_handover, g_free);
+    g_clear_pointer(&a->last_compact_summary, g_free);
     tool_context_reset_epoch(a->tools);
     g_ptr_array_set_size(a->user_requests, 0);
     g_ptr_array_set_size(a->recent_actions, 0);
@@ -939,6 +977,7 @@ void agent_reset(Agent *a) {
     a->stats = (AgentStats){.epoch = 1};
     a->epoch_started = false;
     agent_clear_gladius_session(a);
+    a->gladius_stopped = false;
     g_free(a->cache_key);
     a->cache_key = make_cache_key(a->session, a->stats.epoch);
     g_clear_pointer(&a->last_error, g_free);
@@ -1001,16 +1040,24 @@ void agent_rebuild_from_session(Agent *a) {
     a->gladius_undone_once = keep_undone;
     a->gladius_remote_undone = keep_remote;
     g_autoptr(GPtrArray) evs = session_events(a->session, 200);
+    g_autoptr(GHashTable) model_texts = session_model_texts(evs);
     bool have_any = false;
     for (guint i = 0; i < evs->len; i++) {
         Event *e = evs->pdata[i];
+        if (g_str_equal(e->kind, "user_model")) {
+            continue;
+        }
         if (g_str_equal(e->kind, "user")) {
-            g_ptr_array_add(a->user_requests, g_strdup(e->body));
+            const char *body = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
+            if (!body || !*body) {
+                body = e->body;
+            }
+            g_ptr_array_add(a->user_requests, g_strdup(body));
             if (a->profile && a->profile->plain_chat) {
                 a->epoch_started = true;
-                append_message(a, "user", e->body, NULL);
+                append_message(a, "user", body, NULL);
             } else {
-                g_autofree char *esc = tools_escape_sigils(e->body);
+                g_autofree char *esc = tools_escape_sigils(body);
                 if (!a->epoch_started) {
                     a->epoch_started = true;
                     g_autofree char *env = build_env_section(a);
@@ -1070,12 +1117,12 @@ void agent_cancel(Agent *a) {
     g_mutex_unlock(&a->swarm_lock);
 }
 
-void agent_queue_push(Agent *a, const char *text) {
-    if (!a || !text || !*text) {
+void agent_queue_push_ex(Agent *a, const char *display, const char *model) {
+    if (!a || !display || !*display) {
         return;
     }
     g_mutex_lock(&a->queue_lock);
-    g_ptr_array_add(a->queued_users, g_strdup(text));
+    queue_push_locked(a, display, model);
     g_mutex_unlock(&a->queue_lock);
 
     g_mutex_lock(&a->swarm_lock);
@@ -1083,8 +1130,12 @@ void agent_queue_push(Agent *a, const char *text) {
     g_mutex_unlock(&a->swarm_lock);
 }
 
-bool agent_queue_try_push_single(Agent *a, const char *text) {
-    if (!a || !text || !*text) {
+void agent_queue_push(Agent *a, const char *text) {
+    agent_queue_push_ex(a, text, text);
+}
+
+bool agent_queue_try_push_single_ex(Agent *a, const char *display, const char *model) {
+    if (!a || !display || !*display) {
         return false;
     }
     g_mutex_lock(&a->queue_lock);
@@ -1092,13 +1143,17 @@ bool agent_queue_try_push_single(Agent *a, const char *text) {
         g_mutex_unlock(&a->queue_lock);
         return false;
     }
-    g_ptr_array_add(a->queued_users, g_strdup(text));
+    queue_push_locked(a, display, model);
     g_mutex_unlock(&a->queue_lock);
 
     g_mutex_lock(&a->swarm_lock);
     g_cond_broadcast(&a->async_cond);
     g_mutex_unlock(&a->swarm_lock);
     return true;
+}
+
+bool agent_queue_try_push_single(Agent *a, const char *text) {
+    return agent_queue_try_push_single_ex(a, text, text);
 }
 
 guint agent_queue_len(Agent *a) {
@@ -1116,7 +1171,8 @@ char *agent_queue_peek_first(Agent *a) {
         return NULL;
     }
     g_mutex_lock(&a->queue_lock);
-    char *res = a->queued_users->len > 0 ? g_strdup(a->queued_users->pdata[0]) : NULL;
+    QueuedUser *qu = a->queued_users->len > 0 ? a->queued_users->pdata[0] : NULL;
+    char *res = qu ? g_strdup(qu->display) : NULL;
     g_mutex_unlock(&a->queue_lock);
     return res;
 }
@@ -1128,7 +1184,8 @@ char *agent_queue_pop_first(Agent *a) {
     g_mutex_lock(&a->queue_lock);
     char *res = NULL;
     if (a->queued_users->len > 0) {
-        res = g_strdup(a->queued_users->pdata[0]);
+        QueuedUser *qu = a->queued_users->pdata[0];
+        res = g_strdup(qu->display);
         g_ptr_array_remove_index(a->queued_users, 0);
     }
     g_mutex_unlock(&a->queue_lock);
@@ -1143,7 +1200,8 @@ char *agent_queue_pop_last(Agent *a) {
     char *res = NULL;
     if (a->queued_users->len > 0) {
         guint last = a->queued_users->len - 1;
-        res = g_strdup(a->queued_users->pdata[last]);
+        QueuedUser *qu = a->queued_users->pdata[last];
+        res = g_strdup(qu->display);
         g_ptr_array_remove_index(a->queued_users, last);
     }
     g_mutex_unlock(&a->queue_lock);
@@ -1163,7 +1221,7 @@ static int drain_queued_users(Agent *a, GString *reply) {
     if (!a || !reply) {
         return 0;
     }
-    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(queued_user_free);
     g_mutex_lock(&a->queue_lock);
     for (guint i = 0; i < a->queued_users->len; i++) {
         g_ptr_array_add(items, g_steal_pointer(&a->queued_users->pdata[i]));
@@ -1172,10 +1230,10 @@ static int drain_queued_users(Agent *a, GString *reply) {
     g_mutex_unlock(&a->queue_lock);
 
     for (guint i = 0; i < items->len; i++) {
-        const char *q = items->pdata[i];
-        session_note(a->session, q);
-        g_ptr_array_add(a->user_requests, g_strdup(q));
-        g_autofree char *esc = tools_escape_sigils(q);
+        QueuedUser *qu = items->pdata[i];
+        session_note_ex(a->session, qu->display, qu->model);
+        g_ptr_array_add(a->user_requests, g_strdup(qu->model));
+        g_autofree char *esc = tools_escape_sigils(qu->model);
         g_string_append_printf(reply, "§user\n%s\n", esc);
     }
     return (int)items->len;
@@ -4121,7 +4179,7 @@ static char *shorten_tail_content(const char *text) {
     return g_string_free(s, false);
 }
 
-static const char *const HANDOVER_SECTIONS[7] = {
+static const char *const COMPACT_SECTIONS[7] = {
     "State", "Decisions", "Code map", "Facts", "Dead ends", "In flight", "Open questions"};
 
 static int count_words_ascii(const char *s) {
@@ -4142,7 +4200,7 @@ static int count_words_ascii(const char *s) {
     return n;
 }
 
-static int match_handover_section_line(const char *line) {
+static int match_compact_section_line(const char *line) {
     if (!line) {
         return -1;
     }
@@ -4162,7 +4220,7 @@ static int match_handover_section_line(const char *line) {
         }
     }
     for (int i = 0; i < 7; i++) {
-        const char *sec = HANDOVER_SECTIONS[i];
+        const char *sec = COMPACT_SECTIONS[i];
         size_t slen = strlen(sec);
         if (g_ascii_strncasecmp(p, sec, slen) == 0) {
             char after = p[slen];
@@ -4175,7 +4233,7 @@ static int match_handover_section_line(const char *line) {
     return -1;
 }
 
-static int count_handover_sections(const char *text, bool found_out[7]) {
+static int count_compact_sections(const char *text, bool found_out[7]) {
     for (int i = 0; i < 7; i++) {
         found_out[i] = false;
     }
@@ -4184,7 +4242,7 @@ static int count_handover_sections(const char *text, bool found_out[7]) {
     }
     g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
     for (char **lp = lines; *lp; lp++) {
-        int idx = match_handover_section_line(*lp);
+        int idx = match_compact_section_line(*lp);
         if (idx >= 0) {
             found_out[idx] = true;
         }
@@ -4198,9 +4256,10 @@ static int count_handover_sections(const char *text, bool found_out[7]) {
     return count;
 }
 
-bool agent_validate_handover(const char *text, int min_words, char **missing_out, int *words_out) {
+bool agent_validate_compact_summary(const char *text, int min_words, char **missing_out,
+                                    int *words_out) {
     bool found[7];
-    int present = count_handover_sections(text, found);
+    int present = count_compact_sections(text, found);
     int words = count_words_ascii(text);
     if (words_out) {
         *words_out = words;
@@ -4212,7 +4271,7 @@ bool agent_validate_handover(const char *text, int min_words, char **missing_out
                 if (m->len) {
                     g_string_append(m, ", ");
                 }
-                g_string_append(m, HANDOVER_SECTIONS[i]);
+                g_string_append(m, COMPACT_SECTIONS[i]);
             }
         }
         *missing_out = m->len ? g_string_free(m, false) : g_string_free(m, true);
@@ -4220,59 +4279,13 @@ bool agent_validate_handover(const char *text, int min_words, char **missing_out
     return present == 7 && words >= min_words;
 }
 
-char *agent_extract_handover(const char *raw, Finish finish, const ProtocolProfile *prof) {
+// Pull the plain-Markdown compact summary out of a model reply. The model may wrap it in a
+// code fence or chat around it with protocol blocks; keep the Markdown body that starts at the
+// first recognized section heading and stop before trailing protocol lines.
+char *agent_extract_compact_summary(const char *raw) {
     if (!raw || !*raw) {
         return NULL;
     }
-    if (prof) {
-        Batch *b = protocol_parse_with_profile(raw, strlen(raw), finish, prof);
-        char *found = NULL;
-        for (guint i = 0; i < b->blocks->len; i++) {
-            Block *blk = b->blocks->pdata[i];
-            if (g_str_equal(blk->name, "handover") && blk->body->len > 20) {
-                found = g_strstrip(g_strdup(blk->body->str));
-                break;
-            }
-        }
-        batch_free(b);
-        if (found && *found) {
-            return found;
-        }
-        g_free(found);
-    }
-
-    // Manual column-0 &handover fallback (tolerates missing &end or truncated response).
-    const char *p = raw;
-    while (p && *p) {
-        if (g_str_has_prefix(p, "&handover") &&
-            (p[9] == '\0' || p[9] == '\n' || p[9] == '\r' || p[9] == ' ' || p[9] == '\t')) {
-            const char *nl = strchr(p, '\n');
-            if (!nl) {
-                break;
-            }
-            const char *body_start = nl + 1;
-            const char *body_end = body_start + strlen(body_start);
-            for (const char *q = body_start; q && *q;) {
-                if (g_str_has_prefix(q, "&end") &&
-                    (q[4] == '\0' || q[4] == '\n' || q[4] == '\r' || q[4] == ' ')) {
-                    body_end = q;
-                    break;
-                }
-                const char *qnl = strchr(q, '\n');
-                q = qnl ? qnl + 1 : NULL;
-            }
-            g_autofree char *sub = g_strndup(body_start, (size_t)(body_end - body_start));
-            g_strstrip(sub);
-            if (strlen(sub) > 20) {
-                return g_steal_pointer(&sub);
-            }
-            break;
-        }
-        const char *nl = strchr(p, '\n');
-        p = nl ? nl + 1 : NULL;
-    }
-
-    // Raw Markdown fallback (used by §8.10 summarizer or non-protocol compliant reply).
     g_autofree char *clean = g_strstrip(g_strdup(raw));
     if (g_str_has_prefix(clean, "```")) {
         const char *nl = strchr(clean, '\n');
@@ -4283,14 +4296,43 @@ char *agent_extract_handover(const char *raw, Finish finish, const ProtocolProfi
                 *fence = '\0';
             }
             g_free(clean);
-            clean = g_strstrip(g_strdup(inner));
+            clean = g_strstrip(inner);
+            inner = NULL;
         }
     }
-    bool sec[7];
-    if (count_handover_sections(clean, sec) >= 3 && strlen(clean) > 40) {
-        return g_steal_pointer(&clean);
+    g_auto(GStrv) lines = g_strsplit(clean, "\n", -1);
+    GString *out = g_string_new(NULL);
+    bool started = false;
+    for (char **lp = lines; *lp; lp++) {
+        const char *line = *lp;
+        if (!started) {
+            if (match_compact_section_line(line) < 0) {
+                continue;
+            }
+            started = true;
+        }
+        const char *t = line;
+        while (*t == ' ' || *t == '\t') {
+            t++;
+        }
+        if (g_str_has_prefix(t, "&end") || g_str_has_prefix(t, "§err")) {
+            break;
+        }
+        g_string_append(out, line);
+        g_string_append_c(out, '\n');
     }
-    return NULL;
+    if (!started) {
+        g_string_free(out, true);
+        return NULL;
+    }
+    char *res = g_string_free(out, false);
+    g_strstrip(res);
+    bool sec[7];
+    if (count_compact_sections(res, sec) < 3 || strlen(res) <= 40) {
+        g_free(res);
+        return NULL;
+    }
+    return res;
 }
 
 typedef struct {
@@ -4420,21 +4462,21 @@ GPtrArray *agent_pop_fired_timers(Agent *a) {
 }
 
 static char *call_separate_summarizer(Agent *a, const char *transcript_chunk,
-                                      const char *prev_handover, bool *cancelled_out) {
+                                      const char *prev_summary, bool *cancelled_out) {
     static const char *SEPARATE_SYS =
         "You summarize a coding-agent session that has to continue in a new context.\n"
-        "Below is its transcript, shortened by the harness, and the previous handover\n"
-        "if there was one. Write the handover for an AI model that has the same tools\n"
-        "and no memory of this session. English, dense, at most 1500 words, with\n"
+        "Below is its transcript, shortened by the harness, and the previous compact\n"
+        "summary if there was one. Write the summary for an AI model that has the same\n"
+        "tools and no memory of this session. English, dense, at most 1500 words, with\n"
         "exact Markdown headings:\n"
         "## State\n## Decisions\n## Code map\n## Facts\n## Dead ends\n## In flight\n"
         "## Open questions\n"
-        "Keep what is still true from the previous handover and drop what is obsolete.\n"
+        "Keep what is still true from the previous summary and drop what is obsolete.\n"
         "Mark guesses as ASSUMPTION. Do not invent results the transcript does not show.";
 
     GString *usr = g_string_new(NULL);
-    if (prev_handover && *prev_handover) {
-        g_string_append_printf(usr, "## Previous handover\n%s\n\n", prev_handover);
+    if (prev_summary && *prev_summary) {
+        g_string_append_printf(usr, "## Previous compact summary\n%s\n\n", prev_summary);
     }
     g_string_append_printf(usr, "## Session transcript\n%s", transcript_chunk);
 
@@ -4455,7 +4497,7 @@ static char *call_separate_summarizer(Agent *a, const char *transcript_chunk,
     char *res = NULL;
     if (!resp->error && resp->content && *resp->content) {
         record_usage(a, &resp->usage);
-        res = agent_extract_handover(resp->content, resp->finish, a->profile);
+        res = agent_extract_compact_summary(resp->content);
         if (!res && strlen(resp->content) > 60) {
             res = g_strstrip(g_strdup(resp->content));
         }
@@ -4478,12 +4520,17 @@ static GPtrArray *build_transcript_items(Agent *a, guint prefix_end) {
     }
     // Resumed session fallback: reconstruct transcript from persisted SQLite events.
     g_autoptr(GPtrArray) evs = session_events(a->session, 400);
+    g_autoptr(GHashTable) model_texts = session_model_texts(evs);
     for (guint i = 0; i < evs->len; i++) {
         const Event *e = evs->pdata[i];
+        if (g_str_equal(e->kind, "user_model")) {
+            continue;
+        }
         TranscriptItem *it = g_new0(TranscriptItem, 1);
         if (g_str_equal(e->kind, "user")) {
+            const char *body = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
             it->role_tag = g_strdup("USER");
-            it->text = g_strdup_printf("§user\n%s", e->body);
+            it->text = g_strdup_printf("§user\n%s", (body && *body) ? body : e->body);
         } else if (g_str_equal(e->kind, "say") || g_str_equal(e->kind, "plan") ||
                    g_str_equal(e->kind, "todo") || g_str_equal(e->kind, "cmd")) {
             it->role_tag = g_strdup("ASSISTANT");
@@ -4512,7 +4559,7 @@ static char *render_items_range(GPtrArray *items, guint lo, guint hi, int pass) 
     return g_string_free(s, false);
 }
 
-static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_handover,
+static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_summary,
                                   bool *cancelled_out) {
     *cancelled_out = false;
     g_autoptr(GPtrArray) items = build_transcript_items(a, prefix_end);
@@ -4526,11 +4573,11 @@ static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_h
     for (int pass = 0; pass <= 3; pass++) {
         g_autofree char *rendered = render_items_range(items, 0, items->len, pass);
         if (strlen(rendered) <= budget_chars) {
-            return call_separate_summarizer(a, rendered, prev_handover, cancelled_out);
+            return call_separate_summarizer(a, rendered, prev_summary, cancelled_out);
         }
     }
 
-    // Pass 4: split compressed items into <= 3 chunks and merge partial handovers (Spec §8.10).
+    // Pass 4: split compressed items into <= 3 chunks and merge partial summaries (Spec §8.10).
     guint n_chunks = 3;
     guint step = MAX(1u, (items->len + n_chunks - 1) / n_chunks);
     GString *merged = g_string_new(NULL);
@@ -4541,23 +4588,23 @@ static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_h
         if (strlen(chunk) > budget_chars) {
             chunk[budget_chars] = '\0';
         }
-        g_autofree char *part = call_separate_summarizer(a, chunk, prev_handover, cancelled_out);
+        g_autofree char *part = call_separate_summarizer(a, chunk, prev_summary, cancelled_out);
         if (*cancelled_out) {
             g_string_free(merged, true);
             return NULL;
         }
         if (part && *part) {
             chunk_idx++;
-            g_string_append_printf(merged, "### Partial handover %d\n%s\n\n", chunk_idx, part);
+            g_string_append_printf(merged, "### Partial summary %d\n%s\n\n", chunk_idx, part);
         }
     }
     if (!merged->len) {
         g_string_free(merged, true);
         return NULL;
     }
-    char *final_ho = call_separate_summarizer(a, merged->str, prev_handover, cancelled_out);
+    char *final_summary = call_separate_summarizer(a, merged->str, prev_summary, cancelled_out);
     g_string_free(merged, true);
-    return final_ho;
+    return final_summary;
 }
 
 static char *describe_agents_section(Agent *a) {
@@ -4622,10 +4669,12 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     }
     if (a->user_requests->len == 0) {
         g_autoptr(GPtrArray) evs = session_events(a->session, 200);
+        g_autoptr(GHashTable) model_texts = session_model_texts(evs);
         for (guint i = 0; i < evs->len; i++) {
             const Event *e = evs->pdata[i];
             if (g_str_equal(e->kind, "user") && e->body && *e->body) {
-                g_ptr_array_add(a->user_requests, g_strdup(e->body));
+                const char *body = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
+                g_ptr_array_add(a->user_requests, g_strdup((body && *body) ? body : e->body));
             }
         }
     }
@@ -4636,7 +4685,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         g_atomic_int_set(&a->cancel, 0);
     }
     // "mechanical"/"fast" and Gladius auto/overflow compactions are programmatic: skip every
-    // neural handover pass and immediately build the new epoch from the local transcript. Arena
+    // neural summary pass and immediately build the new epoch from the local transcript. Arena
     // exposes no exact context window, and a stateful Gladius chat cannot be compacted in-place
     // after a context_too_long error, so speed and reliability matter more than a written summary.
     bool mechanical_only = g_str_equal(why, "mechanical") || g_str_equal(why, "fast") ||
@@ -4651,14 +4700,15 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
                        g_str_equal(why, "separate") || g_str_equal(why, "new") ||
                        !a->epoch_started || a->history->len <= prefix_end;
 
-    g_autofree char *model_handover = NULL;
+    g_autofree char *model_summary = NULL;
     const char *compact_mode = mechanical_only ? "mechanical (programmatic)" : "mechanical";
     bool cancelled = false;
 
-    // Phase 1: Warm-cache §compact -> &handover (Spec §8.5 & §10.7).
+    // Phase 1: Warm-cache compact summary. The model is asked for plain Markdown, not a
+    // protocol & command, so compaction does not depend on packs or personas.
     if (!skip_phase1 && config_is_connected(a->config)) {
         if (cb && cb->on_status) {
-            cb->on_status("Compacting context (handover)", cb->userdata);
+            cb->on_status("Compacting context (summary)", cb->userdata);
         }
         g_autoptr(GPtrArray) probe = g_ptr_array_new_with_free_func(llm_message_free);
         for (guint i = 0; i < a->history->len; i++) {
@@ -4667,13 +4717,14 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         }
         static const char *compact_prompt =
             "§compact\n"
-            "Context is nearly full and will be replaced. Reply ONLY with &thoughts and\n"
-            "&handover followed by &end. Do not run commands.\n\n"
-            "&handover is what another AI model will have besides the user's requests, the\n"
-            "latest &plan and &todo, the file registry and the last few steps. That model\n"
-            "has the same tools and rules as you and no memory of this session. Write it so\n"
-            "it can continue the work seamlessly. English, dense, at most 1500 words,\n"
-            "with these exact 7 sections:\n\n"
+            "Context is nearly full and will be replaced. Write a compact summary for\n"
+            "the next model now. Reply with plain Markdown only: no & commands, no tool\n"
+            "calls, no preamble.\n\n"
+            "The summary is what another AI model will have besides the user's requests,\n"
+            "the latest &plan and &todo, the file registry and the last few steps. That\n"
+            "model has the same tools and rules as you and no memory of this session.\n"
+            "Write it so it can continue the work seamlessly. English, dense, at most\n"
+            "1500 words, with these exact 7 sections:\n\n"
             "## State\nWhat the user wants, what is done, what is left.\n"
             "## Decisions\nDecisions made and WHY: chosen approaches, rejected alternatives, user\n"
             "preferences and constraints.\n"
@@ -4686,14 +4737,12 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             "send, with arguments. Unfinished edits. What must be re-checked before relying on\n"
             "it.\n"
             "## Open questions\nAnything the user still has to decide.\n\n"
-            "If a previous handover is visible at the top of this conversation, merge it\n"
+            "If a previous summary is visible at the top of this conversation, merge it\n"
             "into yours: keep what is still true, drop what is obsolete, never just append.\n"
             "Do not repeat the latest &plan, &todo, file registry or recent &thoughts: the\n"
             "harness keeps them.\n";
         append_message_to(probe, "user", compact_prompt, NULL);
 
-        bool prev_handover = profile_has_command(a->profile, "handover");
-        profile_set_command_enabled(a->profile, "handover", true);
         LlmCallbacks lcb = {.should_cancel = agent_should_cancel, .max_retries = 2, .userdata = a};
         int min_words = before_tokens >= 4000 ? 120 : 25;
 
@@ -4715,22 +4764,22 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         } else if (!resp->error && resp->content && *resp->content) {
             record_usage(a, &resp->usage);
             g_autofree char *raw_reply = g_strdup(resp->content);
-            g_autofree char *cand = agent_extract_handover(raw_reply, resp->finish, a->profile);
+            g_autofree char *cand = agent_extract_compact_summary(raw_reply);
             llm_response_free(resp);
 
             g_autofree char *missing = NULL;
             int words = 0;
-            if (cand && agent_validate_handover(cand, min_words, &missing, &words)) {
-                model_handover = g_steal_pointer(&cand);
-                compact_mode = "LLM handover";
+            if (cand && agent_validate_compact_summary(cand, min_words, &missing, &words)) {
+                model_summary = g_steal_pointer(&cand);
+                compact_mode = "LLM summary";
             } else {
-                // One §8.5 correction pass if sections missing or too brief.
+                // One correction pass if sections are missing or the summary is too brief.
                 append_message_to(probe, "assistant", raw_reply, NULL);
                 g_autofree char *fix = g_strdup_printf(
-                    "§err handover: %s%s (words=%d, min=%d). Rewrite the complete &handover block "
-                    "followed by &end with all 7 headings: ## State, ## Decisions, ## Code map, "
+                    "§err compact: %s%s (words=%d, min=%d). Rewrite the complete summary in "
+                    "plain Markdown with all 7 headings: ## State, ## Decisions, ## Code map, "
                     "## Facts, ## Dead ends, ## In flight, ## Open questions.",
-                    missing ? "missing sections: " : "handover too brief",
+                    missing ? "missing sections: " : "summary too brief",
                     missing ? missing : "", words, min_words);
                 append_message_to(probe, "user", fix, NULL);
                 LlmResponse *r2 = NULL;
@@ -4749,15 +4798,14 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
                     cancelled = true;
                 } else if (!r2->error && r2->content && *r2->content) {
                     record_usage(a, &r2->usage);
-                    g_autofree char *cand2 =
-                        agent_extract_handover(r2->content, r2->finish, a->profile);
+                    g_autofree char *cand2 = agent_extract_compact_summary(r2->content);
                     if (cand2) {
                         bool sec[7];
-                        int present = count_handover_sections(cand2, sec);
+                        int present = count_compact_sections(cand2, sec);
                         int w2 = count_words_ascii(cand2);
                         if (present == 7 || (present >= 5 && w2 >= 30)) {
-                            model_handover = g_steal_pointer(&cand2);
-                            compact_mode = "LLM handover";
+                            model_summary = g_steal_pointer(&cand2);
+                            compact_mode = "LLM summary";
                         }
                     }
                 }
@@ -4765,9 +4813,6 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             }
         } else {
             llm_response_free(resp);
-        }
-        if (!prev_handover) {
-            profile_set_command_enabled(a->profile, "handover", false);
         }
         if (cancelled) {
             if (summary_out) {
@@ -4779,19 +4824,19 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
 
     // Phase 1.5 (§8.10): Separate stateless compaction if Phase 1 was skipped or did not yield one.
     // Programmatic/fast compactions deliberately avoid the extra model call.
-    if (!mechanical_only && !model_handover && config_is_connected(a->config)) {
+    if (!mechanical_only && !model_summary && config_is_connected(a->config)) {
         if (cb && cb->on_status) {
-            cb->on_status("Compacting context (separate handover)", cb->userdata);
+            cb->on_status("Compacting context (separate summary)", cb->userdata);
         }
-        model_handover = run_separate_compact(a, prefix_end, a->last_handover, &cancelled);
+        model_summary = run_separate_compact(a, prefix_end, a->last_compact_summary, &cancelled);
         if (cancelled) {
             if (summary_out) {
                 *summary_out = g_strdup("Compaction cancelled.");
             }
             return false;
         }
-        if (model_handover && *model_handover) {
-            compact_mode = "separate handover";
+        if (model_summary && *model_summary) {
+            compact_mode = "separate summary";
         }
     }
 
@@ -4863,11 +4908,11 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     }
     g_string_append_printf(
         ho,
-        "\n§handover epoch=%d reason=%s\n"
+        "\n§compact epoch=%d reason=%s\n"
         "This session continues earlier work. You are the same engineer: the plan,\n"
         "decisions and state below are yours. Continue exactly where the transcript\n"
         "below stops. Do not restart the task, do not redo finished work, and do not\n"
-        "mention this handover or any context reset to the user unless they ask. You do\n"
+        "mention this summary or any context reset to the user unless they ask. You do\n"
         "not remember file contents from before: re-read the range you are about to edit.\n",
         a->stats.epoch, why);
 
@@ -4925,13 +4970,13 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         }
     }
 
-    if (model_handover && *model_handover) {
-        g_autofree char *eh = tools_escape_sigils(model_handover);
-        g_string_append_printf(ho, "\n## G. Handover from the previous context\n%s\n", eh);
-        g_free(a->last_handover);
-        a->last_handover = g_strdup(model_handover);
+    if (model_summary && *model_summary) {
+        g_autofree char *eh = tools_escape_sigils(model_summary);
+        g_string_append_printf(ho, "\n## G. Compact summary from the previous context\n%s\n", eh);
+        g_free(a->last_compact_summary);
+        a->last_compact_summary = g_strdup(model_summary);
     } else {
-        g_string_append(ho, "\n## G. Handover (mechanical fallback)\n"
+        g_string_append(ho, "\n## G. Compact summary (mechanical fallback)\n"
                             "Previous transcript was compacted mechanically; rely on the workspace "
                             "state, plan, todo, and recent tail below.\n");
     }
@@ -4952,7 +4997,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
                     "are shortened). Keep user-facing blocks (`&say`, `&status`, `&todo`, "
                     "`&ask`) in the user's language from section A.");
 
-    // Glue first tail message onto §handover if its role is "user" to maintain strict alternation.
+    // Glue first tail message onto §compact if its role is "user" to maintain strict alternation.
     if (tail->len > 0) {
         const LlmMessage *first_tail = tail->pdata[0];
         if (g_str_equal(first_tail->role, "user")) {
@@ -4977,8 +5022,8 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         "Compacted to epoch %d (%s) · ~%d → ~%d tokens", a->stats.epoch, compact_mode,
         before_tokens, after_tokens);
     g_autofree char *note_body =
-        (model_handover && *model_handover)
-            ? g_strdup_printf("%s\n%s", msg, model_handover)
+        (model_summary && *model_summary)
+            ? g_strdup_printf("%s\n%s", msg, model_summary)
             : g_strdup(msg);
     session_compact_note(a->session, note_body);
     if (cb && cb->on_step_done) {
@@ -5039,7 +5084,7 @@ static bool is_meta_command(const char *name) {
     return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
            g_str_equal(name, "plan") || g_str_equal(name, "todo") ||
            g_str_equal(name, "say") || g_str_equal(name, "final") || g_str_equal(name, "ask") ||
-           g_str_equal(name, "handover") || g_str_equal(name, "report") ||
+           g_str_equal(name, "report") ||
            g_str_equal(name, "end");
 }
 
@@ -5123,6 +5168,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 agent_record_gladius_meta(a, resp);
                 a->gladius_last_turn_steps++;
                 a->gladius_undone_once = false;
+                a->gladius_stopped = false;
             } else if (resp && resp->gladius_session_id && *resp->gladius_session_id &&
                        !a->gladius_session_id) {
                 // Record accepted session even if a late stream error happened.
@@ -5150,6 +5196,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             return AGENT_ERROR;
         }
         if (resp->cancelled || g_atomic_int_get(&a->cancel)) {
+            if (config_is_gladius(a->config)) {
+                a->gladius_stopped = true;
+            }
             llm_response_free(resp);
             return AGENT_CANCELLED;
         }
@@ -5663,12 +5712,16 @@ static AgentOutcome run_plain_chat_turn(Agent *a, const AgentCallbacks *cb) {
         if (resp && !resp->error && !resp->cancelled) {
             agent_record_gladius_meta(a, resp);
             a->gladius_last_turn_steps++;
+            a->gladius_stopped = false;
         }
     } else {
         resp = llm_chat_stream(a->config, a->history, a->cache_key, &lcb);
     }
     gint64 elapsed = MAX(1, g_get_monotonic_time() - t0);
     if (!resp || resp->cancelled || g_atomic_int_get(&a->cancel)) {
+        if (config_is_gladius(a->config)) {
+            a->gladius_stopped = true;
+        }
         g_string_free(ps.content, true);
         g_string_free(ps.reasoning, true);
         llm_response_free(resp);

@@ -360,7 +360,7 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                     bool open = u->expanded_cmds &&
                                 g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(cp_key));
                     g_autofree char *hdr = g_strdup_printf(
-                        "%s  (click to %s handover)", first, open ? "hide" : "inspect");
+                        "%s  (click to %s summary)", first, open ? "hide" : "inspect");
                     wrap(rows, hdr, width,
                          (Style){.mark = open ? "▾" : "▸",
                                  .color = ACCENT,
@@ -1997,7 +1997,7 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/sessions  ·  /new", "Switch, delete, or start a new session", width);
     help_item(rows, "/rename <title>", "Rename the active session", width);
     help_item(rows, "/undo  ·  /redo", "Roll back or redo turns (conversation + files)", width);
-    help_item(rows, "/compact [new|fast]", "Compact into a warm epoch (fast = no LLM handover)", width);
+    help_item(rows, "/compact [new|fast]", "Compact into a new epoch (fast = mechanical, no LLM summary)", width);
     help_item(rows, "/stats  ·  /status", "Open the compact stats table or quick status notice", width);
     help_item(rows, "/reset confirm", "Delete all sessions & every SQLite session file", width);
     help_item(rows, "/thinking", "Toggle visibility of model reasoning & thoughts", width);

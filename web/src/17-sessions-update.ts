@@ -62,7 +62,7 @@
       ? "1 message queued — click it above to edit or remove before queuing another"
       : busy
       ? "Agent is running — send a message to steer mid-turn..."
-      : "Ask Colosseum anything…";
+      : "Ask Colosseum anything… · / commands · @ tag files · paste / drop images";
   }
 
   function updateQueueUI(qlen: any, qtext = "") {
@@ -96,7 +96,6 @@
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
-        syncComposerHint();
         syncComposerSendState();
         toast("Returned queued message to input");
       }

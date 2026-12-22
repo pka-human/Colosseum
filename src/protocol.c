@@ -410,8 +410,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         bool singleton = g_str_equal(block->name, "thoughts") ||
                          g_str_equal(block->name, "status") ||
                          g_str_equal(block->name, "plan") || g_str_equal(block->name, "todo") ||
-                         g_str_equal(block->name, "final") || g_str_equal(block->name, "report") ||
-                         g_str_equal(block->name, "handover");
+                         g_str_equal(block->name, "final") || g_str_equal(block->name, "report");
         g_autofree char *dup = NULL;
         if (!err && singleton && g_hash_table_contains(seen_singleton, block->name)) {
             if (g_str_equal(block->name, "status")) {

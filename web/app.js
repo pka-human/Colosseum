@@ -2339,7 +2339,7 @@
           ch += `
             <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
               <summary class="think-head">
-                <span class="think-title">Handover summary</span>
+                <span class="think-title">Compaction summary</span>
                 <span class="think-preview">${esc(lastNonEmptyLine(rest))}</span>
                 <span class="chev" aria-hidden="true"></span>
               </summary>
@@ -5862,7 +5862,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
     const blockedByQueue = busy && state.queueLen > 0;
     btn.disabled = !ta.value.trim() && !state.attachments.length || blockedByQueue;
     btn.title = blockedByQueue ? "1 message already queued \u2014 click the queued bar above to edit or remove it" : "";
-    ta.placeholder = blockedByQueue ? "1 message queued \u2014 click it above to edit or remove before queuing another" : busy ? "Agent is running \u2014 send a message to steer mid-turn..." : "Ask Colosseum anything\u2026";
+    ta.placeholder = blockedByQueue ? "1 message queued \u2014 click it above to edit or remove before queuing another" : busy ? "Agent is running \u2014 send a message to steer mid-turn..." : "Ask Colosseum anything\u2026 \xB7 / commands \xB7 @ tag files \xB7 paste / drop images";
   }
   function updateQueueUI(qlen, qtext = "") {
     state.queueLen = Math.max(0, Number(qlen) || 0);
@@ -5895,7 +5895,6 @@ ${cur}` : text;
           ta.focus();
           ta.setSelectionRange(ta.value.length, ta.value.length);
         }
-        syncComposerHint();
         syncComposerSendState();
         toast("Returned queued message to input");
       }
@@ -6564,7 +6563,6 @@ ${cur}` : text;
         ta.value = "";
         hideSlashMenu();
         hideMentionMenu();
-        syncComposerHint();
         syncComposerHeight();
         updateMentionHighlight();
         syncSendState();
@@ -6573,6 +6571,7 @@ ${cur}` : text;
         return;
       }
       const text = composeComposerMessage(rawText);
+      const displayText = rawText || "Attached images";
       if (state.draftSession) {
         try {
           const s = await api("/api/sessions", { method: "POST" });
@@ -6608,10 +6607,10 @@ ${cur}` : text;
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
           method: "POST",
-          body: { text }
+          body: { text: displayText, model_text: text }
         });
         if (res.queued) {
-          updateQueueUI(res.queue_len || 1, res.queued_text || text);
+          updateQueueUI(res.queue_len || 1, res.queued_text || displayText);
           toast("Queued message to steer active turn");
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });
@@ -7639,7 +7638,7 @@ ${cur}` : text;
     { name: "/btw", hint: "Ask a side-channel question without interrupting the agent", arg: true },
     { name: "/new", hint: "Start a new draft session" },
     { name: "/clear", hint: "Start a new draft session" },
-    { name: "/compact", hint: "Compact context (fast = programmatic, new = separate handover)", arg: true },
+    { name: "/compact", hint: "Compact context (fast = mechanical, new = separate summary)", arg: true },
     { name: "/stats", hint: "Open the compact stats panel" },
     { name: "/status", hint: "Quick provider / model / context status" },
     { name: "/diff", hint: "Open the workspace diff file list" },
@@ -8306,16 +8305,8 @@ ${cur}` : text;
     layer.innerHTML = mentionHighlightMarkup(String(ta.value || "")) + "\u200B";
     layer.style.transform = `translateY(${-ta.scrollTop}px)`;
   }
-  function syncComposerHint() {
-    const hint = $("composer-hint");
-    if (!hint) return;
-    const ta = $("composer-input");
-    const hasText = !!(ta && String(ta.value || "").trim().length);
-    hint.hidden = hasText || state.attachments.length > 0;
-  }
   function renderComposerAttachments() {
     const box = $("composer-attachments");
-    syncComposerHint();
     if (!box) return;
     if (!state.attachments.length) {
       box.hidden = true;
@@ -8543,7 +8534,6 @@ ${block}` : block;
     }
     if (ta) {
       ta.addEventListener("input", () => {
-        syncComposerHint();
         updateMentionHighlight();
         updateMentionMenu();
       });
@@ -8587,7 +8577,6 @@ ${block}` : block;
       }
     });
     renderComposerAttachments();
-    syncComposerHint();
     updateMentionHighlight();
   }
   initEvents();

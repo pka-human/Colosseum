@@ -1299,6 +1299,24 @@ static bool gladius_recover_turn_stream(const char *base_url, const char *token,
     return false;
 }
 
+// Aborting the local curl does not stop Arena's generation: ask the server to stop the turn.
+// A stopped turn cannot be undone afterwards (Gladius returns undo_limit); it can only be
+// replaced by resending/rerunning the prompt.
+static void gladius_stop_aborted_turn(const ColoConfig *cfg, const LlmResponse *resp,
+                                      const char *arena_sid, bool is_aux) {
+    if (is_aux) {
+        return;
+    }
+    const char *sid = (resp && resp->gladius_session_id && *resp->gladius_session_id)
+                          ? resp->gladius_session_id
+                          : arena_sid;
+    if (!sid || !*sid) {
+        return;
+    }
+    g_autofree char *err = NULL;
+    gladius_session_stop(cfg, sid, &err);
+}
+
 LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                                  const GladiusTurnOpts *opts, const LlmCallbacks *cb) {
     ensure_curl_global();
@@ -1475,6 +1493,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             resp->error_kind = LLM_ERR_CANCELLED;
             g_free(resp->error);
             resp->error = g_strdup("Cancelled");
+            gladius_stop_aborted_turn(cfg, resp, arena_sid, is_aux);
             return resp;
         }
 
@@ -1515,6 +1534,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                 if (!sleep_cancellable(cb, attempt + 1, max_retries, 1500, resp->error)) {
                     resp->cancelled = true;
                     resp->error_kind = LLM_ERR_CANCELLED;
+                    gladius_stop_aborted_turn(cfg, resp, arena_sid, is_aux);
                     return resp;
                 }
                 continue;
@@ -1604,6 +1624,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             resp->error_kind = LLM_ERR_CANCELLED;
             g_free(resp->error);
             resp->error = g_strdup("Cancelled");
+            gladius_stop_aborted_turn(cfg, resp, arena_sid, is_aux);
             return resp;
         }
     }

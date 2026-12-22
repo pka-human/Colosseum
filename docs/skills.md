@@ -13,7 +13,7 @@ A **skill** is a markdown note the model can load on demand with `&skill <name>`
 
 **Precedence:** Workspace > Global > Addon > Built-in. A workspace skill overrides a global skill with the same name, and a global skill can override an addon or built-in skill.
 
-The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`, `&handover`.
+The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, and `&digest`.
 
 ## One unified format everywhere (Claude `SKILL.md` protocol)
 

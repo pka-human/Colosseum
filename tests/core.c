@@ -264,6 +264,49 @@ static void activity(void) {
     g_assert_nonnull(strstr(((Event *)wdet->pdata[0])->body, "&write demo.c\nint main(void)"));
     session_close(&s);
 }
+static void mention_display_model_split(void) {
+    Session s;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    const char *display = "review @src/main.c and @\"docs/a b.md\"";
+    const char *model = "review src/main.c and \"docs/a b.md\"";
+    g_assert_true(session_note_ex(&s, display, model));
+    int turn = s.last_turn;
+
+    g_autoptr(GPtrArray) evs = session_events(&s, 100);
+    g_autoptr(GHashTable) models = session_model_texts(evs);
+    const char *stored = g_hash_table_lookup(models, GINT_TO_POINTER(turn));
+    g_assert_cmpstr(stored, ==, model);
+    // Identical text is stored once: no redundant user_model event.
+    g_assert_true(session_note_ex(&s, "plain", "plain"));
+    g_autoptr(GPtrArray) evs2 = session_events(&s, 100);
+    g_autoptr(GHashTable) models2 = session_model_texts(evs2);
+    g_assert_null(g_hash_table_lookup(models2, GINT_TO_POINTER(s.last_turn)));
+
+    // The chat projection shows the display text (with @ tags) and never the model-only event.
+    g_autoptr(GPtrArray) chat = session_chat(&s, 10);
+    guint users = 0;
+    for (guint i = 0; i < chat->len; i++) {
+        const Event *e = chat->pdata[i];
+        g_assert_cmpstr(e->kind, !=, "user_model");
+        if (g_str_equal(e->kind, "user")) {
+            users++;
+            if (e->turn == turn) {
+                g_assert_cmpstr(e->body, ==, display);
+            }
+        }
+    }
+    g_assert_cmpuint(users, ==, 2);
+
+    // Undo restores the raw display prompt so @ tags return to the composer.
+    g_autofree char *prompt = NULL;
+    g_autoptr(GPtrArray) entries = NULL;
+    int removed = 0;
+    g_assert_true(session_undo_from_turn(&s, 0, &prompt, &entries, &removed));
+    g_assert_cmpstr(prompt, ==, "plain");
+    g_assert_true(session_undo_from_turn(&s, 0, &prompt, &entries, &removed));
+    g_assert_cmpstr(prompt, ==, display);
+    session_close(&s);
+}
 static void deletion(void) {
     Session s;
     g_assert_true(session_open(&s, ".", ":memory:"));
@@ -1216,11 +1259,8 @@ static void steering_queue(void) {
     rmdir(dir);
 }
 
-static void handover_validation(void) {
-    ProtocolProfile *prof = profile_new_default();
-    profile_set_command_enabled(prof, "handover", true);
-
-    const char *full_handover =
+static void compact_summary_validation(void) {
+    const char *full_summary =
         "## State\nImplement user login and session refresh.\n"
         "## Decisions\nUse HS256 JWT with short expiry.\n"
         "## Code map\nsrc/auth.c handles verification and signing.\n"
@@ -1229,36 +1269,38 @@ static void handover_validation(void) {
         "## In flight\nAdd refresh rotation test in tests/core.c.\n"
         "## Open questions\nConfirm token TTL with product team.\n";
 
-    g_autofree char *raw_block = g_strdup_printf("&thoughts\nReady.\n&handover\n%s&end\n",
-                                                full_handover);
-    g_autofree char *ext1 = agent_extract_handover(raw_block, COMPLETE, prof);
+    // Protocol chatter around a plain-Markdown summary is dropped: extraction starts at the
+    // first recognized section heading and stops before trailing & commands.
+    g_autofree char *wrapped =
+        g_strdup_printf("&thoughts\nReady.\n%s&end\n", full_summary);
+    g_autofree char *ext1 = agent_extract_compact_summary(wrapped);
     g_assert_nonnull(ext1);
     g_assert_nonnull(strstr(ext1, "src/auth.c"));
+    g_assert_null(strstr(ext1, "&thoughts"));
+    g_assert_null(strstr(ext1, "&end"));
 
-    // Truncated without &end still extracts via manual fallback.
-    g_autofree char *trunc_block = g_strdup_printf("&handover\n%s", full_handover);
-    g_autofree char *ext2 = agent_extract_handover(trunc_block, LENGTH, prof);
+    // A fenced reply is unwrapped.
+    g_autofree char *fenced = g_strdup_printf("```markdown\n%s```\n", full_summary);
+    g_autofree char *ext2 = agent_extract_compact_summary(fenced);
     g_assert_nonnull(ext2);
     g_assert_nonnull(strstr(ext2, "## Facts"));
 
-    // Raw Markdown 7-section reply (§8.10 summarizer format) extracts cleanly too.
-    g_autofree char *ext3 = agent_extract_handover(full_handover, COMPLETE, prof);
+    // Raw Markdown 7-section reply extracts cleanly too.
+    g_autofree char *ext3 = agent_extract_compact_summary(full_summary);
     g_assert_nonnull(ext3);
 
     g_autofree char *missing = NULL;
     int words = 0;
-    g_assert_true(agent_validate_handover(ext1, 20, &missing, &words));
+    g_assert_true(agent_validate_compact_summary(ext1, 20, &missing, &words));
     g_assert_null(missing);
     g_assert_cmpint(words, >=, 40);
 
     const char *partial = "## State\nShort summary.\n## Facts\nBuilds ok.\n";
-    g_assert_false(agent_validate_handover(partial, 5, &missing, &words));
+    g_assert_false(agent_validate_compact_summary(partial, 5, &missing, &words));
     g_assert_nonnull(missing);
     g_assert_nonnull(strstr(missing, "Decisions"));
     g_assert_nonnull(strstr(missing, "Code map"));
     g_assert_nonnull(strstr(missing, "In flight"));
-
-    profile_free(prof);
 }
 
 typedef struct {
@@ -1429,26 +1471,23 @@ static void compact_llm_spec(void) {
     g_mutex_init(&srv.lock);
 
     const char *valid_ho =
-        "&thoughts\nPrepared full handover.\n"
-        "&handover\n"
         "## State\nBuild feature X for user session; initial file inspected and skill loaded.\n"
         "## Decisions\nKeep plain-text & protocol with append-only epochs for high KV cache.\n"
         "## Code map\nfile note.txt read into registry; helper functions in src/agent.c.\n"
         "## Facts\nAll tests pass; verified local file note.txt exists in workspace.\n"
-        "## Dead ends\nNone so far; earlier draft handover missed sections and was retried.\n"
+        "## Dead ends\nNone so far; earlier draft summary missed sections and was retried.\n"
         "## In flight\nContinue editing note.txt after re-reading it with &read.\n"
-        "## Open questions\nNone pending.\n"
-        "&end\n";
+        "## Open questions\nNone pending.\n";
     const char *sep_md =
-        "## State\nContinued epoch 2 handover for overflow recovery and merged facts.\n"
+        "## State\nContinued epoch 2 summary for overflow recovery and merged facts.\n"
         "## Decisions\nStateless separate §8.10 summarizer preserves strict epoch structure.\n"
         "## Code map\nnote.txt tracked in workspace; design-review skill loaded previously.\n"
-        "## Facts\nLoopback test mock confirmed previous handover included cleanly.\n"
+        "## Facts\nLoopback test mock confirmed previous summary included cleanly.\n"
         "## Dead ends\nSimulated context overflow and HTTP 400 Phase-1 failure handled.\n"
         "## In flight\nProceed directly with next user-requested change after reading note.txt.\n"
         "## Open questions\nNone.\n";
 
-    MockReply r1 = {200, "&handover\n## State\nOnly state section here.\n&end\n"};
+    MockReply r1 = {200, "## State\nOnly state section here.\n"};
     MockReply r2 = {200, (char *)valid_ho};
     MockReply r3 = {200, (char *)sep_md};
     MockReply r4 = {400, "phase 1 intentionally rejected"};
@@ -1500,13 +1539,13 @@ static void compact_llm_spec(void) {
     g_ptr_array_add(a->history, llm_message_new("assistant", "&read note.txt\n&end"));
     g_ptr_array_add(a->history, llm_message_new("user", "§out read note.txt lines=1-2/2\n1\thello"));
 
-    // 1. Phase 1 warm-cache compaction (reply 1 missing sections -> §err handover retry -> reply 2).
+    // 1. Phase 1 warm-cache compaction (reply 1 missing sections -> §err compact retry -> reply 2).
     g_autofree char *sum1 = NULL;
     g_assert_true(agent_compact(a, "manual", NULL, &sum1));
     g_assert_nonnull(sum1);
-    g_assert_nonnull(strstr(sum1, "LLM handover"));
+    g_assert_nonnull(strstr(sum1, "LLM summary"));
     g_assert_cmpint(a->stats.epoch, ==, 2);
-    g_assert_nonnull(a->last_handover);
+    g_assert_nonnull(a->last_compact_summary);
 
     g_mutex_lock(&srv.lock);
     g_assert_cmpuint(srv.requests->len, ==, 2);
@@ -1516,10 +1555,10 @@ static void compact_llm_spec(void) {
     assert_strict_alternation_json(req1);
     assert_strict_alternation_json(req2);
     g_assert_nonnull(strstr(req1, "compact"));
-    g_assert_nonnull(strstr(req2, "handover:"));
+    g_assert_nonnull(strstr(req2, "compact:"));
 
-    // Verify new epoch §handover structure & strict role alternation in a->history.
-    bool saw_handover = false;
+    // Verify new epoch §compact structure & strict role alternation in a->history.
+    bool saw_compact = false;
     const char *prev_r = NULL;
     for (guint i = 0; i < a->history->len; i++) {
         const LlmMessage *m = a->history->pdata[i];
@@ -1527,36 +1566,36 @@ static void compact_llm_spec(void) {
             g_assert_cmpstr(prev_r, !=, m->role);
         }
         prev_r = m->role;
-        if (strstr(m->content, "§handover epoch=2 reason=manual")) {
-            saw_handover = true;
+        if (strstr(m->content, "§compact epoch=2 reason=manual")) {
+            saw_compact = true;
             g_assert_nonnull(strstr(m->content, "## A. User requests"));
             g_assert_nonnull(strstr(m->content, "## D. Agents"));
             g_assert_nonnull(strstr(m->content, "worker(role=work"));
             g_assert_nonnull(strstr(m->content, "design-review"));
             g_assert_nonnull(strstr(m->content, "## E. Workspace"));
             g_assert_nonnull(strstr(m->content, "note.txt (hash "));
-            g_assert_nonnull(strstr(m->content, "## G. Handover from the previous context"));
+            g_assert_nonnull(strstr(m->content, "## G. Compact summary from the previous context"));
             g_assert_nonnull(strstr(m->content, "## I. Continue"));
         }
     }
-    g_assert_true(saw_handover);
+    g_assert_true(saw_compact);
 
-    // Check compact note persisted in SQLite includes both summary header and handover body.
+    // Check compact note persisted in SQLite includes both summary header and body.
     g_autoptr(GPtrArray) chat = session_chat(&s, 20);
     bool saw_compact_ev = false;
     for (guint i = 0; i < chat->len; i++) {
         const Event *ev = chat->pdata[i];
         if (g_str_equal(ev->kind, "compact") && strstr(ev->body, "## State") &&
-            strstr(ev->body, "LLM handover")) {
+            strstr(ev->body, "LLM summary")) {
             saw_compact_ev = true;
         }
     }
     g_assert_true(saw_compact_ev);
 
-    // 2. Spec §8.10 Separate Compact (overflow triggers stateless summarizer + Previous handover).
+    // 2. Spec §8.10 Separate Compact (overflow triggers stateless summarizer + previous summary).
     g_autofree char *sum2 = NULL;
     g_assert_true(agent_compact(a, "overflow", NULL, &sum2));
-    g_assert_nonnull(strstr(sum2, "separate handover"));
+    g_assert_nonnull(strstr(sum2, "separate summary"));
     g_assert_cmpint(a->stats.epoch, ==, 3);
 
     g_mutex_lock(&srv.lock);
@@ -1564,12 +1603,12 @@ static void compact_llm_spec(void) {
     const char *req3 = srv.requests->pdata[2];
     g_mutex_unlock(&srv.lock);
     g_assert_nonnull(strstr(req3, "You summarize a coding-agent session"));
-    g_assert_nonnull(strstr(req3, "Previous handover"));
+    g_assert_nonnull(strstr(req3, "Previous compact summary"));
 
     // 3. Phase 1 error (HTTP 400) -> falls back to §8.10 separate compact, NOT mechanical.
     g_autofree char *sum3 = NULL;
     g_assert_true(agent_compact(a, "manual", NULL, &sum3));
-    g_assert_nonnull(strstr(sum3, "separate handover"));
+    g_assert_nonnull(strstr(sum3, "separate summary"));
     g_assert_cmpint(a->stats.epoch, ==, 4);
 
     g_atomic_int_set(&srv.stop, 1);
@@ -2323,6 +2362,14 @@ static void gladius_native_http_and_undo(void) {
     agent_rebuild_from_session(a);
     g_assert_cmpstr(a->gladius_session_id, ==, "11111111-2222-3333-4444-555555555555");
     g_assert_nonnull(a->gladius_pending_notice);
+
+    // A stopped turn cannot be undone (not even with force): resend to replace it.
+    a->gladius_stopped = true;
+    g_autofree char *umsg_stop = NULL;
+    g_assert_false(agent_undo_gladius_prepare(a, true, 0, &umsg_stop));
+    g_assert_nonnull(umsg_stop);
+    g_assert_nonnull(strstr(umsg_stop, "stopped"));
+    a->gladius_stopped = false;
 
     // On direct mode (not prepared/battle), 2nd undo cleanly resets Arena session!
     a->gladius_prepared = false;
@@ -4640,10 +4687,11 @@ int main(int argc, char **argv) {
     g_test_add_func("/swarm/snapshots", swarm_snapshots);
     g_test_add_func("/swarm/empty-report-nudge", swarm_empty_report_nudge);
     g_test_add_func("/agent/steering-queue", steering_queue);
-    g_test_add_func("/agent/handover-validation", handover_validation);
+    g_test_add_func("/agent/compact-summary-validation", compact_summary_validation);
     g_test_add_func("/agent/compact-llm-spec", compact_llm_spec);
     g_test_add_func("/session/journal", journal);
     g_test_add_func("/session/activity", activity);
+    g_test_add_func("/session/mention-display-model-split", mention_display_model_split);
     g_test_add_func("/session/delete", deletion);
     g_test_add_func("/session/ask-and-timing", ask_and_timing);
     g_test_add_func("/packs/custom-and-handlers", packs_custom_and_handlers);

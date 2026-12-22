@@ -2058,6 +2058,7 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     g_mutex_unlock(&srv->lock);
 
     g_autoptr(GPtrArray) events = session_events(srv->session, 400);
+    g_autoptr(GHashTable) model_texts = session_model_texts(events);
     g_autofree char *plan = session_latest(srv->session, "plan");
     g_autofree char *todo = session_latest(srv->session, "todo");
 
@@ -2139,7 +2140,14 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         } else {
             continue; // status/plan/todo/thoughts/reasoning are noise for a side-channel Q&A
         }
-        btw_append_context_block(context, role, e->body, max_chars, &used, context_budget,
+        const char *body = e->body;
+        if (g_str_equal(e->kind, "user")) {
+            const char *mt = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
+            if (mt && *mt) {
+                body = mt;
+            }
+        }
+        btw_append_context_block(context, role, body, max_chars, &used, context_budget,
                                  &truncated);
     }
     if (truncated) {
@@ -3254,7 +3262,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
             "7. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
             "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
             "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
-            "`status`, `plan`, `todo`, `ask`, `thoughts`, `handover`, `end`).\n"
+            "`status`, `plan`, `todo`, `ask`, `thoughts`, `end`).\n"
             "8. Packs and Personas are separate concepts:\n"
             "   - A **Pack** (`persona = false` or omitted) provides reusable `&commands`, optional "
             "`instructions`, and optional `skills`.\n"
@@ -5985,6 +5993,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 400, "Missing 'text' or 'prompt'");
                 return;
             }
+            // The UI sends the raw display text (with @file tags) plus the normalized model
+            // text; older clients only send one string, used for both.
+            const char *model_text = obj ? jstr(obj, "model_text") : NULL;
+            if (!model_text || !*model_text) {
+                model_text = text;
+            }
             bool wait_sync = query_has_true(req->query, "wait") || jbool(obj, "wait", false);
 
             g_mutex_lock(&srv->lock);
@@ -6012,7 +6026,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             }
             if (srv->busy) {
                 // Single-slot mid-turn steering queue (max 1 queued message at a time).
-                if (!agent_queue_try_push_single(srv->agent, text)) {
+                if (!agent_queue_try_push_single_ex(srv->agent, text, model_text)) {
                     g_mutex_unlock(&srv->lock);
                     g_object_unref(parser);
                     send_json_error(
@@ -6047,14 +6061,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
             }
-            session_note(srv->session, text);
+            session_note_ex(srv->session, text, model_text);
             srv->busy = true;
             srv->pending_ask_id = 0;
             g_clear_pointer(&srv->pending_ask_question, g_free);
             g_clear_pointer(&srv->pending_ask_body, g_free);
             TurnJob *job = g_new0(TurnJob, 1);
             job->srv = srv;
-            job->prompt = g_strdup(text);
+            job->prompt = g_strdup(model_text);
             srv->turn_thread = g_thread_new("colo-srv-turn", run_turn_thread, job);
 
             if (wait_sync) {

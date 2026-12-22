@@ -24,8 +24,8 @@ static const BuiltinPackDef builtin_packs[] = {
     {"subagents", "Multi-agent delegation & critique (&sub, &submsg, &subfree, &report)",
      PACK_SUBAGENTS},
     {"skills",
-     "Reusable skills, self-authoring commands, log digestion & compaction handover (&skill, "
-     "&skill_save, &pack_save, &persona_save, &mcp_save, &mcp_enable, &digest, &handover)",
+     "Reusable skills, self-authoring commands & log digestion (&skill, &skill_save, "
+     "&pack_save, &persona_save, &mcp_save, &mcp_enable, &digest)",
      PACK_SKILLS},
     {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
      PACK_MCP},
@@ -160,8 +160,6 @@ static const BuiltinCmd builtins[] = {
     {"mcp_enable", "&mcp_enable <name> [off]",
      "Enable (or disable with off) an installed MCP server live in the current workspace.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
-    {"handover", "&handover", "Compact handover summary when requested by §compact.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", false, true},
     {"mcp",
      "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
      "prompts <srv> | prompt <srv> <name>",
@@ -901,12 +899,6 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
         p->vision = VISION_NONE;
     } else if (p->vision == VISION_NONE) {
         p->vision = VISION_NATIVE;
-    }
-    // &handover is an internal compaction-only block. agent_compact() enables it temporarily
-    // around §compact and restores it afterwards; it must not appear in the normal toolset.
-    CommandSpec *handover = find_mut(p, "handover");
-    if (handover) {
-        handover->enabled = false;
     }
     sync_flags(p);
 }

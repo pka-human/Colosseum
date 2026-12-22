@@ -92,10 +92,10 @@ typedef struct {
     int review_rounds;         // role=review launches in current user turn (max 3)
     int review_plateau_streak; // consecutive review rounds with better=0 (after round 1)
     GPtrArray *history;        // LlmMessage* (append-only inside an epoch)
-    GPtrArray *user_requests;  // char* (for §handover section A)
-    GPtrArray *recent_actions; // char* (for §handover section E)
-    GPtrArray *recent_thoughts;// char* (for §handover section G)
-    char *last_handover;       // previous LLM &handover text (for merging on repeat compact)
+    GPtrArray *user_requests;  // char* (for §compact section A)
+    GPtrArray *recent_actions; // char* (for §compact section E)
+    GPtrArray *recent_thoughts;// char* (for §compact section G)
+    char *last_compact_summary; // previous LLM summary (for merging on repeat compact)
     char *cache_key;
     bool epoch_started;
     AgentStats stats;
@@ -114,6 +114,7 @@ typedef struct {
     int gladius_last_turn_steps;  // Arena turns used in the latest user prompt
     bool gladius_undone_once;     // Arena allows at most 1 undo on the latest turn
     bool gladius_remote_undone;   // the 1-message Arena undo was actually applied remotely
+    bool gladius_stopped;        // latest Arena turn was stopped; it cannot be undone, only replaced
     bool gladius_config_dirty;    // true when a one-shot prepared:* rolled over to frontier
     bool gladius_active;          // tracks whether profile defaults were synced for Gladius
     char *gladius_pending_notice; // optional §undo notice prepended on next prompt
@@ -146,8 +147,12 @@ void agent_rebuild_from_session(Agent *a);
 void agent_cancel(Agent *a);
 
 // Thread-safe mid-turn user steering queue (delivered at next harness reply, waking &wait).
+// The _ex variants keep the UI display text (with @ file tags) separate from the text sent to
+// the model; plain variants use the same string for both.
 void agent_queue_push(Agent *a, const char *text);
+void agent_queue_push_ex(Agent *a, const char *display, const char *model);
 bool agent_queue_try_push_single(Agent *a, const char *text);
+bool agent_queue_try_push_single_ex(Agent *a, const char *display, const char *model);
 guint agent_queue_len(Agent *a);
 char *agent_queue_peek_first(Agent *a);
 char *agent_queue_pop_first(Agent *a);
@@ -180,8 +185,8 @@ GPtrArray *agent_pop_fired_timers(Agent *a);
 AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *answer,
                               const AgentCallbacks *cb);
 
-// Run context compaction (Phase 1 warm-cache §compact -> &handover, §8.10 separate compact,
-// fallback mechanical -> Phase 2 new epoch). Writes summary into *summary_out if non-NULL.
+// Run context compaction (Phase 1 warm-cache §compact summary, Phase 1.5 separate stateless
+// summary, fallback mechanical -> Phase 2 new epoch). Writes summary into *summary_out.
 bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char **summary_out);
 
 // Subagent telemetry & control for TUI/runtime/WebUI.
@@ -191,9 +196,10 @@ GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session);
 guint agent_working_subagent_count(Agent *a);
 bool agent_stop_subagent(Agent *a, const char *name, char **msg_out);
 
-// Exposed compaction handover extraction & 7-section validator (used by agent_compact & tests).
-char *agent_extract_handover(const char *raw, Finish finish, const ProtocolProfile *prof);
-bool agent_validate_handover(const char *text, int min_words, char **missing_out, int *words_out);
+// Exposed compact-summary extraction & 7-section validator (used by agent_compact & tests).
+char *agent_extract_compact_summary(const char *raw);
+bool agent_validate_compact_summary(const char *text, int min_words, char **missing_out,
+                                    int *words_out);
 
 // Ask the configured model for a concise 2-6 word session title (returns NULL on failure/cancel).
 char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,

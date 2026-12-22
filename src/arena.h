@@ -90,6 +90,11 @@ bool session_apply(Session *s, const char *raw, size_t size, Finish finish, bool
 bool session_apply_batch(Session *s, const char *raw, const Batch *batch, Finish finish,
                          bool *accepted);
 bool session_note(Session *s, const char *text);
+// Store a user turn: `display` is what the UI shows (keeps @file tags), `model_text` is the
+// normalized text replayed to the model (stored as a user_model event when it differs).
+bool session_note_ex(Session *s, const char *display, const char *model_text);
+// Map turn id -> model text from user_model events (keys are GINT_TO_POINTER(turn)).
+GHashTable *session_model_texts(GPtrArray *events);
 bool session_compact_note(Session *s, const char *summary);
 bool session_answer(Session *s, int question, const char *answer);
 GPtrArray *session_events(Session *s, int limit);

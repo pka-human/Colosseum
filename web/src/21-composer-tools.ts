@@ -97,17 +97,8 @@
     layer.style.transform = `translateY(${-ta.scrollTop}px)`;
   }
 
-  function syncComposerHint() {
-    const hint = $("composer-hint");
-    if (!hint) return;
-    const ta = $("composer-input");
-    const hasText = !!(ta && String(ta.value || "").trim().length);
-    hint.hidden = hasText || state.attachments.length > 0;
-  }
-
   function renderComposerAttachments() {
     const box = $("composer-attachments");
-    syncComposerHint();
     if (!box) return;
     if (!state.attachments.length) {
       box.hidden = true;
@@ -351,7 +342,6 @@
     }
     if (ta) {
       ta.addEventListener("input", () => {
-        syncComposerHint();
         updateMentionHighlight();
         updateMentionMenu();
       });
@@ -395,7 +385,6 @@
       }
     });
     renderComposerAttachments();
-    syncComposerHint();
     updateMentionHighlight();
   }
 

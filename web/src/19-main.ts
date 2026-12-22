@@ -346,7 +346,6 @@
         ta.value = "";
         hideSlashMenu();
         hideMentionMenu();
-        syncComposerHint();
         syncComposerHeight();
         updateMentionHighlight();
         syncSendState();
@@ -354,7 +353,9 @@
         runSlashCommand(rawText);
         return;
       }
+      // Display keeps the raw @file tags; the model gets normalized paths + attachment block.
       const text = composeComposerMessage(rawText);
+      const displayText = rawText || "Attached images";
       if (state.draftSession) {
         try {
           const s = await api("/api/sessions", { method: "POST" });
@@ -390,10 +391,10 @@
       try {
         const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
           method: "POST",
-          body: { text },
+          body: { text: displayText, model_text: text },
         });
         if (res.queued) {
-          updateQueueUI(res.queue_len || 1, res.queued_text || text);
+          updateQueueUI(res.queue_len || 1, res.queued_text || displayText);
           toast("Queued message to steer active turn");
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });

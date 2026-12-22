@@ -84,7 +84,7 @@
           ch += `
             <details class="think" data-key="${ck}"${state.openKeys.has(ck) ? " open" : ""}>
               <summary class="think-head">
-                <span class="think-title">Handover summary</span>
+                <span class="think-title">Compaction summary</span>
                 <span class="think-preview">${esc(lastNonEmptyLine(rest))}</span>
                 <span class="chev" aria-hidden="true"></span>
               </summary>

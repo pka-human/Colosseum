@@ -132,7 +132,7 @@ char *prompt_build(const ProtocolProfile *p) {
     if (p->enable_say || p->enable_status || p->enable_todo || p->enable_ask) {
         g_string_append(out, "- **Languages:** Internal blocks (");
         bool first_en = true;
-        const char *en_cmds[] = {"thoughts", "plan", "handover", "report", "sub", "submsg"};
+        const char *en_cmds[] = {"thoughts", "plan", "report", "sub", "submsg"};
         for (size_t i = 0; i < G_N_ELEMENTS(en_cmds); i++) {
             if (profile_has_command(p, en_cmds[i])) {
                 g_string_append_printf(out, "%s`&%s`", first_en ? "" : ", ", en_cmds[i]);
@@ -230,7 +230,7 @@ char *prompt_build(const ProtocolProfile *p) {
         "resend only the named dropped command in a smaller batch.\n");
     {
         static const char *const singleton_cmds[] = {"thoughts", "status", "plan",   "todo",
-                                                     "final",    "report", "handover"};
+                                                     "final",    "report"};
         GString *sing = g_string_new(NULL);
         for (size_t i = 0; i < G_N_ELEMENTS(singleton_cmds); i++) {
             if (profile_has_command(p, singleton_cmds[i])) {
@@ -283,7 +283,7 @@ char *prompt_build(const ProtocolProfile *p) {
             "inspect first with read-only commands if needed, then batch `&plan`/`&todo` with the "
             "first actions in one kickoff message. Write `&plan` in English as a **detailed, "
             "actionable execution blueprint for yourself** (it guides your work and carries into "
-            "compaction handovers): specify the goal and design approach, exact files and symbols "
+            "compaction summaries): specify the goal and design approach, exact files and symbols "
             "to inspect or modify, ordered concrete implementation steps, key invariants/edge "
             "cases to preserve, and exact verification/test commands to run. Update `&plan` "
             "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
