@@ -1,8 +1,14 @@
   function scrollChatBottom(force = false) {
     const sc = $("chat-scroll");
+    if (!sc) return;
     if (force) state.stick = true;
     if (!state.stick) return;
+    // Jump instantly: the CSS smooth scroll would fire intermediate scroll events whose
+    // large bottom gap would flip `stick` off and stop following new content.
+    const prev = sc.style.scrollBehavior;
+    sc.style.scrollBehavior = "auto";
     sc.scrollTop = sc.scrollHeight;
+    sc.style.scrollBehavior = prev;
   }
 
   // Copy controls are icon-only: flash a check glyph and restore the original icon/title.
@@ -62,6 +68,9 @@
             state.openKeys.add(`closed:${d.dataset.key}`);
           }
         }
+        // Expanding/collapsing changes the content height: stay pinned to the bottom when the
+        // user was already there, otherwise leave the reading position untouched.
+        scrollChatBottom();
       },
       true
     );

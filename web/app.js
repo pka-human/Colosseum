@@ -2121,6 +2121,7 @@
       if (detailEl && entry && state.activeSession && state.activeSession.id === sid) {
         detailEl.innerHTML = renderActivityDetails(sid, entry);
       }
+      scrollChatBottom();
       return;
     }
     missing.forEach((t) => state.activityLoading.add(`${sid}:${t}`));
@@ -2152,6 +2153,7 @@
         fresh || { turns, allTurns: turns, events: [], turnThoughts: /* @__PURE__ */ new Map() }
       );
     }
+    scrollChatBottom();
   }
   function renderThoughtRow(ev) {
     const key = `th-${ev.id}`;
@@ -2384,6 +2386,7 @@
     renderLiveRegion();
     renderAskBanner();
     updateColosseumArt();
+    scrollChatBottom();
   }
   function liveToolRowHtml(t, idx) {
     const key = `live-${idx}`;
@@ -2579,8 +2582,9 @@
           const hintStr = state.liveThinkOpen ? "fold" : "expand";
           if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
           if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
-          if (tWin.textContent !== state.streamReasoning) tWin.textContent = state.streamReasoning;
-          if (!state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+          const thinkChanged = tWin.textContent !== state.streamReasoning;
+          if (thinkChanged) tWin.textContent = state.streamReasoning;
+          if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
         }
         const toolsEl = qsel(el, "[data-live-tools]");
         toolsEl.hidden = actCount === 0;
@@ -2684,9 +2688,13 @@
   }
   function scrollChatBottom(force = false) {
     const sc = $("chat-scroll");
+    if (!sc) return;
     if (force) state.stick = true;
     if (!state.stick) return;
+    const prev = sc.style.scrollBehavior;
+    sc.style.scrollBehavior = "auto";
     sc.scrollTop = sc.scrollHeight;
+    sc.style.scrollBehavior = prev;
   }
   function flashCopied(btn) {
     if (!btn) return;
@@ -2741,6 +2749,7 @@
             state.openKeys.add(`closed:${d.dataset.key}`);
           }
         }
+        scrollChatBottom();
       },
       true
     );

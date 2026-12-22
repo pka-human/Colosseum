@@ -4937,9 +4937,17 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         } else {
                             g_hash_table_add(u->expanded_cmds, key);
                         }
-                        u->anchor_cmd = hit.arg;
-                        u->anchor_y = hit.y;
-                        u->anchor_turn = 0;
+                        if (u->chat_scroll == 0) {
+                            // Pinned to the bottom: let the new content push the view down
+                            // instead of anchoring the clicked row and getting stuck.
+                            u->anchor_cmd = 0;
+                            u->anchor_turn = 0;
+                            u->chat_scroll = 0;
+                        } else {
+                            u->anchor_cmd = hit.arg;
+                            u->anchor_y = hit.y;
+                            u->anchor_turn = 0;
+                        }
                         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
                         break;
                     }

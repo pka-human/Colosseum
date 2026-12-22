@@ -136,6 +136,9 @@
     renderLiveRegion();
     renderAskBanner();
     updateColosseumArt();
+    // renderLiveRegion returns early when idle; a full chat rebuild must still follow the
+    // bottom when the user is pinned there.
+    scrollChatBottom();
   }
 
   function liveToolRowHtml(t: any, idx: number) {
@@ -390,8 +393,11 @@
           const hintStr = state.liveThinkOpen ? "fold" : "expand";
           if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
           if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
-          if (tWin.textContent !== state.streamReasoning) tWin.textContent = state.streamReasoning;
-          if (!state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+          const thinkChanged = tWin.textContent !== state.streamReasoning;
+          if (thinkChanged) tWin.textContent = state.streamReasoning;
+          // Follow the newest reasoning whether folded or expanded; when the user expands
+          // the thoughts, catch up to the end immediately.
+          if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
         }
 
         const toolsEl = qsel(el, "[data-live-tools]");

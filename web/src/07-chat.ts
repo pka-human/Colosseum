@@ -352,6 +352,7 @@
       if (detailEl && entry && state.activeSession && state.activeSession.id === sid) {
         detailEl.innerHTML = renderActivityDetails(sid, entry);
       }
+      scrollChatBottom();
       return;
     }
     missing.forEach((t) => state.activityLoading.add(`${sid}:${t}`));
@@ -384,6 +385,7 @@
         fresh || { turns, allTurns: turns, events: [], turnThoughts: new Map() }
       );
     }
+    scrollChatBottom();
   }
 
   function renderThoughtRow(ev: any) {

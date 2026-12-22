@@ -434,9 +434,16 @@ bool toggle_activity(UI *u, int turn, int screen_y) {
             u->reveal_turn = e->turn;
             u->reveal_start = g_get_monotonic_time();
         }
-        u->anchor_turn = e->turn;
-        u->anchor_cmd = 0;
-        u->anchor_y = screen_y;
+        if (u->chat_scroll == 0) {
+            // Was pinned to the bottom: keep following the growing activity/details.
+            u->anchor_turn = 0;
+            u->anchor_cmd = 0;
+            u->chat_scroll = 0;
+        } else {
+            u->anchor_turn = e->turn;
+            u->anchor_cmd = 0;
+            u->anchor_y = screen_y;
+        }
         g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
         u->dirty = true;
         return true;
