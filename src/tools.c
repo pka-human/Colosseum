@@ -179,6 +179,109 @@ static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
     "  followed by metrics, criterion comparisons, and up to 10 prioritized defects (with place + "
     "fix), then `&end`.\n";
 
+static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART1 =
+    "---\n"
+    "name: lua-runtime\n"
+    "description: Complete reference for built-in &lua (LuaJIT) colo.* API helpers, return shapes, "
+    "sandbox rules, and batching recipes\n"
+    "---\n"
+    "\n"
+    "# `&lua` Runtime & `colo.*` API Reference\n"
+    "\n"
+    "Colosseum embeds LuaJIT 2.1 (`&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]`). "
+    "Use it to batch multi-file analysis, PCRE2 regex, JSON transforms, SQLite queries, hashing, "
+    "and parallel HTTP requests in a single round-trip with zero Python/Node/jq dependencies.\n"
+    "\n"
+    "## Runtime Rules & LuaJIT Caveats\n"
+    "- **Globals:** `colo` library, `ctx` (`command`, `pack`, `arg`, `body`, `root`), `arg` "
+    "(CLI-style extra header tokens).\n"
+    "- **Output:** `print(...)` is captured into the tool reply. Returning a table JSON-encodes "
+    "it; returning `colo.ok(msg)` / `colo.err(msg)` sets tool status explicitly.\n"
+    "- **Sandbox:** `ffi` is disabled; `os.exit(code)` exits only the script; `colo.write` and "
+    "`colo.sqlite` respect `read_only`, `review_mode`, `owns=`, `.git`, `.env`, reserved "
+    "`.colosseum/`, and trigger `/undo` snapshots.\n"
+    "- **Cooperative stop:** Watchdog hooks, `colo.http_batch`, `colo.glob`, `colo.sqlite`, and "
+    "`colo.sleep_ms` abort cleanly on Esc, incoming user message (`should_yield`), or timeout.\n"
+    "- **1-based indices & JSON `{}`:** Lua arrays start at `1`. Wrap empty or dynamic lists in "
+    "`colo.json_array(t)` so `colo.json_encode` emits `[]` instead of `{}`.\n"
+    "\n"
+    "## `colo.*` Functions\n"
+    "\n"
+    "### Result & JSON\n"
+    "- `colo.ok(msg)` / `colo.err(msg)` -> `{ok=bool, output=msg}`\n"
+    "- `colo.json_decode(str)` -> Lua value (empty JSON arrays are tagged for round-trip) or `nil, err`\n"
+    "- `colo.json_encode(val [, opts])` -> JSON string (`opts = true` or `{pretty=true, indent=2}`)\n"
+    "- `colo.json_array([tbl])` -> tags `tbl` (or `{}`) as a JSON array\n"
+    "\n"
+    "### Filesystem\n"
+    "- `colo.read(path)` -> string or `nil, err`\n"
+    "- `colo.write(path, data)` -> `true` or `nil, err` (creates parent dirs; undo-safe)\n"
+    "- `colo.exists(path)` -> bool\n"
+    "- `colo.list_dir(path)` -> array of entry names or `nil, err`\n"
+    "- `colo.stat(path)` -> `{exists, is_file, is_dir, size, mtime}`\n"
+    "- `colo.glob(pattern [, dir, opts])` -> sorted array of relative paths (`opts = "
+    "{include_ignored=false, dirs=false, max_results=2000}`; skips `.git`, `node_modules`, "
+    "`.venv`, `build`, `build-*`, `dist`, `target`, `.colosseum`, symlinks; supports `**`)\n";
+
+static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
+    "\n"
+    "### PCRE2 Regex (GLib `GRegex`)\n"
+    "Flags string: `i` (caseless), `m` (multiline), `s` (dotall), `u` (ungreedy), `x` (extended).\n"
+    "- `colo.regex_match(str, pat [, flags])` -> `{match, start, stop, groups}` (1-based bytes) "
+    "or `nil` (or `nil, err`)\n"
+    "- `colo.regex_find_all(str, pat [, flags])` -> array of match tables or `nil, err`\n"
+    "- `colo.regex_replace(str, pat, repl [, flags])` -> replaced string or `nil, err`\n"
+    "\n"
+    "### HTTP, Process & Events\n"
+    "- `colo.http(method, url [, body, headers, timeout])` -> `{ok, status, body, error?}` "
+    "(default timeout 25s)\n"
+    "- `colo.http_batch(reqs)` -> parallel requests (max 32) via `curl_multi`; each item is "
+    "`{method?, url, body?, headers?, timeout?}`; returns ordered array of `{ok, status, body, error?}`\n"
+    "- `colo.exec(cmd)` -> `{ok, exit_code, output, stdout, stderr}` (blocked in `read_only`)\n"
+    "- `colo.env(name)` -> string or `nil`\n"
+    "- `colo.wait{timeout=600, all=false, from=...}` -> `{ok, timed_out, interrupted, text, events}`\n"
+    "\n"
+    "### SQLite, Encoding, Hash & Time\n"
+    "- `colo.sqlite(path, sql [, params])` -> `SELECT`: array of column-keyed row tables (max 10k); "
+    "writes: `{ok, changes, last_insert_rowid}`; supports `\":memory:\"` and bound `params` array\n"
+    "- `colo.base64_encode(str)` / `colo.base64_decode(str)` -> string (or `nil, err`)\n"
+    "- `colo.hash(algo, str)` -> lowercase hex (`sha256`, `sha512`, `sha384`, `sha1`, `md5`)\n"
+    "- `colo.now_ms()` -> Unix epoch milliseconds\n"
+    "- `colo.sleep_ms(ms)` -> cancellable/yieldable sleep (`0..300000` ms)\n"
+    "\n"
+    "### State & Vision\n"
+    "- `colo.state_get(key)` / `colo.state_set(key, val)` -> persistent addon JSON state (`nil` deletes)\n"
+    "- `colo.attach_image(path_or_url [, detail])` / `colo.attach_image_bytes(bytes, mime [, detail])`\n"
+    "\n"
+    "## Batching Recipes\n"
+    "\n"
+    "1. **Scan source files with PCRE2:**\n"
+    "   ```lua\n"
+    "   local out = colo.json_array()\n"
+    "   for _, f in ipairs(colo.glob('src/**/*.c')) do\n"
+    "     local s = colo.read(f) or ''\n"
+    "     local hits = colo.regex_find_all(s, 'TODO\\\\b.*')\n"
+    "     if hits and #hits > 0 then out[#out+1] = {file=f, count=#hits} end\n"
+    "   end\n"
+    "   return out\n"
+    "   ```\n"
+    "2. **Parallel HTTP fetch:**\n"
+    "   ```lua\n"
+    "   local rs = colo.http_batch({\n"
+    "     {url='https://api.example.com/a'},\n"
+    "     {url='https://api.example.com/b'},\n"
+    "   })\n"
+    "   for i, r in ipairs(rs) do print(i, r.status, #r.body) end\n"
+    "   ```\n"
+    "3. **Inspect SQLite without CLI `sqlite3`:**\n"
+    "   ```lua\n"
+    "   return colo.sqlite('data.db', 'SELECT id, name FROM items WHERE active = ?', {1})\n"
+    "   ```\n";
+
+static char *builtin_lua_runtime_skill_text(void) {
+    return g_strconcat(BUILTIN_LUA_RUNTIME_SKILL_PART1, BUILTIN_LUA_RUNTIME_SKILL_PART2, NULL);
+}
+
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "---\n"
     "name: colosseum-authoring\n"
@@ -323,7 +426,8 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART2 =
     "For companion files in a skill folder, use the filesystem tools to create "
     "`.colosseum/skills/<slug>/SKILL.md` and sibling files.\n"
     "- Built-in `colosseum-authoring` (this guide) is always listed and loadable anywhere with "
-    "`&skill colosseum-authoring`; `design-review` is the other built-in skill.\n"
+    "`&skill colosseum-authoring`; `design-review` and `lua-runtime` are the other built-in "
+    "skills.\n"
     "\n"
     "## 2. Packs (INI or Lua)\n"
     "\n"
@@ -417,9 +521,12 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART3 =
     "- `ctx` fields: `ctx.command`, `ctx.pack`, `ctx.arg`, `ctx.body`, `ctx.root`.\n"
     "- Return `colo.ok(text)`, `colo.err(text)`, a plain string (success), "
     "`{ ok = true, output = '...', images = { ... } }`, or `nil` (empty success).\n"
-    "- `colo` helpers: `http(method, url, body, headers)`, `json_encode/decode`, `read`, `write`, "
-    "`exists`, `list_dir`, `exec(cmd)`, `env(name)`, `state_get/set(key, value)`, "
-    "`attach_image(path_or_url, detail)`, `attach_image_bytes(bytes, mime, detail)`.\n"
+    "- `colo` helpers: `ok`, `err`, `http(method, url, body, headers, timeout)`, "
+    "`http_batch(reqs)`, `wait`, `json_encode(v, opts)`, `json_decode`, `json_array`, "
+    "`regex_match/find_all/replace`, `read`, `write`, `exists`, `list_dir`, `stat`, `glob`, "
+    "`sqlite(path, sql, params)`, `base64_encode/decode`, `hash(algo, s)`, `now_ms`, `sleep_ms`, "
+    "`exec(cmd)`, `env(name)`, `state_get/set(key, value)`, `attach_image(path_or_url, detail)`, "
+    "`attach_image_bytes(bytes, mime, detail)`. Load `&skill lua-runtime` for full signatures.\n"
     "- Never hardcode secrets or API keys in addon files; read them with `colo.env(name)`.\n"
     "- Do not reuse a built-in pack name (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, "
     "`skills`, `mcp`) or a built-in command name (`read`, `bash`, `say`, etc.).\n"
@@ -783,6 +890,26 @@ void tool_context_set_owns(ToolContext *tc, const char *csv_globs) {
     }
 }
 
+static bool glob_match_spec(const char *pattern, const char *path) {
+    GPatternSpec *spec = g_pattern_spec_new(pattern);
+    bool m = g_pattern_spec_match_string(spec, path);
+    g_pattern_spec_free(spec);
+    if (m) {
+        return true;
+    }
+    // Allow zero-segment "**/" so "src/**/*.c" also matches "src/a.c".
+    const char *ds = strstr(pattern, "/**/");
+    if (ds) {
+        g_autofree char *collapsed =
+            g_strdup_printf("%.*s/%s", (int)(ds - pattern), pattern, ds + 4);
+        return glob_match_spec(collapsed, path);
+    }
+    if (g_str_has_prefix(pattern, "**/")) {
+        return glob_match_spec(pattern + 3, path);
+    }
+    return false;
+}
+
 bool tools_glob_match(const char *pattern, const char *path) {
     if (!pattern || !path) {
         return false;
@@ -798,10 +925,7 @@ bool tools_glob_match(const char *pattern, const char *path) {
     if (g_str_equal(pattern, "**") || g_str_equal(pattern, "*")) {
         return true;
     }
-    GPatternSpec *spec = g_pattern_spec_new(pattern);
-    bool m = g_pattern_spec_match_string(spec, path);
-    g_pattern_spec_free(spec);
-    return m;
+    return glob_match_spec(pattern, path);
 }
 
 GPtrArray *tool_context_take_images(ToolContext *tc) {
@@ -3862,6 +3986,24 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         g_ptr_array_add(out, sk);
     }
 
+    // 6. Built-in lua-runtime skill (when &lua is available)
+    if ((!prof || profile_has_command(prof, "lua")) && !g_hash_table_contains(seen, "lua-runtime")) {
+        g_autofree char *lua_doc = builtin_lua_runtime_skill_text();
+        g_autofree char *bi_name = NULL;
+        g_autofree char *bi_desc = NULL;
+        profile_parse_skill_markdown(lua_doc, &bi_name, &bi_desc);
+        SkillInfo *sk = g_new0(SkillInfo, 1);
+        sk->name = g_strdup((bi_name && *bi_name) ? bi_name : "lua-runtime");
+        sk->description = g_strdup(
+            (bi_desc && *bi_desc)
+                ? bi_desc
+                : "Complete reference for built-in &lua (LuaJIT) colo.* API helpers and recipes");
+        sk->source = g_strdup("builtin");
+        sk->path = g_strdup("");
+        sk->size_bytes = strlen(lua_doc);
+        g_ptr_array_add(out, sk);
+    }
+
     return out;
 }
 
@@ -3952,6 +4094,13 @@ static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *
             *kind = "out";
             return g_strdup_printf("skill colosseum-authoring\n%s",
                                    body ? body : authoring);
+        } else if (g_str_equal(sk->source, "builtin") &&
+                   g_ascii_strcasecmp(sk->name, "lua-runtime") == 0) {
+            g_autofree char *lua_doc = builtin_lua_runtime_skill_text();
+            const char *body = profile_parse_skill_markdown(lua_doc, NULL, NULL);
+            record_loaded_skill(tc, "lua-runtime");
+            *kind = "out";
+            return g_strdup_printf("skill lua-runtime\n%s", body ? body : lua_doc);
         }
     }
 

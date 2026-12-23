@@ -1108,9 +1108,34 @@ static void context_window_inference_test(void) {
     g_assert_cmpint(models_db_context_window("DEEPSEEK/deepseek-v4.1-flash-1214:thinking"), ==,
                     1048576);
     g_assert_cmpint(models_db_context_window("no-such-model-xyz"), ==, 0);
-    llm_remember_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214", 1048576);
-    g_assert_cmpint(llm_lookup_model_context("https://tokenharbor.ai/v1", "deepseek-v4.1-flash-1214"),
+    llm_remember_model_context("https://api.example.com/v1", "deepseek-v4.1-flash-1214", 1048576);
+    g_assert_cmpint(llm_lookup_model_context("https://api.example.com/v1", "deepseek-v4.1-flash-1214"),
                     ==, 1048576);
+    // Extended models_db capabilities from models.dev.
+    const ModelDbEntry *gpt63 = models_db_lookup("gpt-6.3-astra");
+    g_assert_nonnull(gpt63);
+    g_assert_cmpuint(gpt63->context_window, ==, 1050000u);
+    g_assert_true((gpt63->flags & MODEL_FLAG_EFFORT_MAX) != 0);
+    g_assert_true((gpt63->flags & MODEL_FLAG_EFFORT_NONE) == 0);
+    const ModelDbEntry *op56 = models_db_lookup("claude-opus-5-6");
+    g_assert_nonnull(op56);
+    g_assert_cmpuint(op56->context_window, ==, 1000000u);
+    g_assert_true((op56->flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
+    g_assert_true((op56->flags & MODEL_FLAG_BUDGET_TOKENS) == 0);
+    const ModelDbEntry *hk45 = models_db_lookup("claude-haiku-4-5");
+    g_assert_nonnull(hk45);
+    g_assert_true((hk45->flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
+    g_assert_true((hk45->flags & MODEL_FLAG_ANY_EFFORT) == 0);
+    const ModelDbEntry *g4n = models_db_lookup("gemini-4-neon");
+    g_assert_nonnull(g4n);
+    g_assert_true((g4n->flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
+    const ModelDbEntry *ghel = models_db_lookup("gemini-helium");
+    g_assert_nonnull(ghel);
+    g_assert_true((ghel->flags & MODEL_FLAG_EFFORT_MINIMAL) != 0);
+    const ModelDbEntry *g25p = models_db_lookup("gemini-2.5-pro");
+    g_assert_nonnull(g25p);
+    g_assert_true((g25p->flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
+    g_assert_true((g25p->flags & MODEL_FLAG_ANY_EFFORT) == 0);
 }
 
 static void llm_error_classification(void) {
@@ -4763,7 +4788,8 @@ static void effort_levels_and_downgrade_test(void) {
     cfg->model = g_strdup("gpt-5.2-codex");
     g_autoptr(GPtrArray) gpt_eff = llm_supported_effort_levels(cfg);
     g_assert_true(str_arr_has(gpt_eff, "xhigh"));
-    g_assert_true(str_arr_has(gpt_eff, "minimal"));
+    g_assert_true(str_arr_has(gpt_eff, "low"));
+    g_assert_false(str_arr_has(gpt_eff, "minimal"));
 
     // Custom provider-advertised list overrides family heuristic.
     g_autoptr(GPtrArray) custom = g_ptr_array_new_with_free_func(g_free);
@@ -4813,7 +4839,229 @@ static void effort_levels_and_downgrade_test(void) {
     g_atomic_int_set(&ms.stop, 1);
     g_thread_join(th);
     test_sock_close(lfd);
+
+    // Check models_db-driven effort lists for current-gen models.
+    g_free(cfg->provider_kind);
+    g_free(cfg->base_url);
+    g_free(cfg->model);
+    cfg->provider_kind = g_strdup("anthropic");
+    cfg->base_url = g_strdup("https://api.anthropic.com/v1");
+    cfg->model = g_strdup("claude-opus-5-6");
+    g_autoptr(GPtrArray) op56_eff = llm_supported_effort_levels(cfg);
+    g_assert_true(str_arr_has(op56_eff, "xhigh"));
+    g_assert_true(str_arr_has(op56_eff, "max"));
+    g_assert_false(str_arr_has(op56_eff, "minimal"));
+
+    g_free(cfg->provider_kind);
+    g_free(cfg->base_url);
+    g_free(cfg->model);
+    cfg->provider_kind = g_strdup("google");
+    cfg->base_url = g_strdup("https://generativelanguage.googleapis.com/v1beta");
+    cfg->model = g_strdup("gemini-4-neon");
+    g_autoptr(GPtrArray) g4n_eff = llm_supported_effort_levels(cfg);
+    g_assert_true(str_arr_has(g4n_eff, "xhigh"));
+    g_assert_false(str_arr_has(g4n_eff, "max"));
+    g_assert_false(str_arr_has(g4n_eff, "minimal"));
+
     config_free(cfg);
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+    int ant_adaptive_seen;
+    int ant_legacy_seen;
+    int goo_level_xhigh_seen;
+    int goo_budget_seen;
+    int oai_max_tokens_rejected;
+    int oai_max_completion_seen;
+    int oai_effort_none_rejected;
+    int oai_effort_none_dropped_seen;
+} MockProtoSrv;
+
+static gpointer mock_proto_thread(gpointer data) {
+    MockProtoSrv *ms = data;
+    while (!g_atomic_int_get(&ms->stop)) {
+        struct pollfd pfd = {.fd = ms->lfd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) continue;
+        test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) continue;
+        char buf[32768] = {0};
+        size_t used = 0, need_total = 0;
+        while (used < sizeof buf - 1) {
+            ssize_t n = test_sock_read(cfd, buf + used, sizeof buf - 1 - used);
+            if (n <= 0) break;
+            used += (size_t)n;
+            buf[used] = '\0';
+            char *hdr_end = strstr(buf, "\r\n\r\n");
+            if (hdr_end) {
+                if (!need_total) {
+                    size_t clen = 0;
+                    const char *cl = strstr(buf, "Content-Length:");
+                    if (!cl) cl = strstr(buf, "content-length:");
+                    if (cl && cl < hdr_end) clen = (size_t)strtoul(cl + 15, NULL, 10);
+                    need_total = (size_t)(hdr_end - buf) + 4 + clen;
+                }
+                if (used >= need_total) break;
+            }
+        }
+        buf[used] = '\0';
+        g_autofree char *http = NULL;
+        if (g_str_has_prefix(buf, "POST /v1/messages ")) {
+            if (strstr(buf, "\"type\":\"adaptive\"") &&
+                strstr(buf, "\"output_config\":{\"effort\":\"xhigh\"}")) {
+                g_atomic_int_inc(&ms->ant_adaptive_seen);
+                const char *err = "{\"error\":{\"message\":\"adaptive output_config unsupported\"}}";
+                http = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(err), err);
+            } else if (strstr(buf, "\"budget_tokens\"")) {
+                g_atomic_int_inc(&ms->ant_legacy_seen);
+                const char *sse =
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n"
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ant-ok\"}}\n\n"
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                http = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(sse), sse);
+            }
+        } else if (strstr(buf, "gemini-4-neon:streamGenerateContent")) {
+            if (strstr(buf, "\"thinkingLevel\":\"XHIGH\"")) {
+                g_atomic_int_inc(&ms->goo_level_xhigh_seen);
+            }
+            const char *sse =
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"g4-ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+            http = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(sse), sse);
+        } else if (strstr(buf, "gemini-2.5-pro:streamGenerateContent")) {
+            if (strstr(buf, "\"thinkingBudget\"")) {
+                g_atomic_int_inc(&ms->goo_budget_seen);
+            }
+            const char *sse =
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"g25-ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+            http = g_strdup_printf(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(sse), sse);
+        } else if (g_str_has_prefix(buf, "POST /v1/chat/completions ")) {
+            if (strstr(buf, "\"reasoning_effort\":\"none\"")) {
+                g_atomic_int_inc(&ms->oai_effort_none_rejected);
+                const char *err = "{\"error\":{\"message\":\"reasoning_effort none not supported\"}}";
+                http = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(err), err);
+            } else if (strstr(buf, "\"max_tokens\":")) {
+                g_atomic_int_inc(&ms->oai_max_tokens_rejected);
+                const char *err = "{\"error\":{\"message\":\"Use max_completion_tokens instead\"}}";
+                http = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(err), err);
+            } else {
+                if (strstr(buf, "\"max_completion_tokens\":")) {
+                    g_atomic_int_inc(&ms->oai_max_completion_seen);
+                } else if (!strstr(buf, "\"reasoning_effort\"")) {
+                    g_atomic_int_inc(&ms->oai_effort_none_dropped_seen);
+                }
+                const char *sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"oai-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                http = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(sse), sse);
+            }
+        }
+        if (!http) {
+            http = g_strdup("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        test_sock_write_all(cfd, http, strlen(http));
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void reasoning_protocol_fallbacks_test(void) {
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 8), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockProtoSrv ms = {.lfd = lfd, .stop = 0};
+    GThread *th = g_thread_new("mock-proto", mock_proto_thread, &ms);
+    g_autoptr(GPtrArray) msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("user", "hi"));
+
+    // 1. Anthropic claude-opus-5-6 tries adaptive+output_config then falls back to budget_tokens.
+    ColoConfig *ant = g_new0(ColoConfig, 1);
+    ant->provider_kind = g_strdup("anthropic");
+    ant->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", port);
+    ant->api_key = g_strdup("sk-ant");
+    ant->model = g_strdup("claude-opus-5-6");
+    ant->effort = g_strdup("xhigh");
+    ant->max_tokens = 8192;
+    LlmResponse *ar = llm_chat_stream(ant, msgs, NULL, NULL);
+    g_assert_null(ar->error);
+    g_assert_cmpstr(ar->content, ==, "ant-ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.ant_adaptive_seen), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.ant_legacy_seen), ==, 1);
+    llm_response_free(ar);
+    config_free(ant);
+
+    // 2. Google gemini-4-neon sends thinkingLevel:XHIGH; gemini-2.5-pro sends thinkingBudget.
+    ColoConfig *goo = g_new0(ColoConfig, 1);
+    goo->provider_kind = g_strdup("google");
+    goo->base_url = g_strdup_printf("http://127.0.0.1:%d/v1beta", port);
+    goo->api_key = g_strdup("AIza");
+    goo->model = g_strdup("gemini-4-neon");
+    goo->effort = g_strdup("xhigh");
+    goo->max_tokens = 8192;
+    LlmResponse *gr1 = llm_chat_stream(goo, msgs, NULL, NULL);
+    g_assert_null(gr1->error);
+    g_assert_cmpint(g_atomic_int_get(&ms.goo_level_xhigh_seen), ==, 1);
+    llm_response_free(gr1);
+
+    g_free(goo->model);
+    goo->model = g_strdup("gemini-2.5-pro");
+    g_free(goo->effort);
+    goo->effort = g_strdup("medium");
+    LlmResponse *gr2 = llm_chat_stream(goo, msgs, NULL, NULL);
+    g_assert_null(gr2->error);
+    g_assert_cmpint(g_atomic_int_get(&ms.goo_budget_seen), ==, 1);
+    llm_response_free(gr2);
+    config_free(goo);
+
+    // 3. OpenAI max_tokens -> max_completion_tokens + effort_none fallback.
+    ColoConfig *oai = g_new0(ColoConfig, 1);
+    oai->provider_kind = g_strdup("openai");
+    oai->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", port);
+    oai->api_key = g_strdup("sk-oai");
+    oai->model = g_strdup("gpt-6-luna");
+    oai->effort = g_strdup("off");
+    oai->max_tokens = 4096;
+    LlmResponse *or1 = llm_chat_stream(oai, msgs, NULL, NULL);
+    g_assert_null(or1->error);
+    g_assert_cmpstr(or1->content, ==, "oai-ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_effort_none_rejected), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_max_tokens_rejected), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_max_completion_seen), ==, 1);
+    llm_response_free(or1);
+    config_free(oai);
+
+    g_atomic_int_set(&ms.stop, 1);
+    g_thread_join(th);
+    test_sock_close(lfd);
 }
 
 static volatile gint g_yield_test_flag = 0;
@@ -4946,6 +5194,122 @@ static void lua_runtime_tool_test(void) {
         lua_run_tool(tc, "", "local r = colo.exec('echo hi')\nif not r.ok then return colo.err(r.output) end", &kind);
     g_assert_cmpstr(kind, ==, "err");
     g_assert_nonnull(strstr(r9, "read-only"));
+    tc->read_only = false;
+
+    // 6. Extended colo.* helpers: regex, json_array/pretty, stat/glob, base64/hash, time/sleep.
+    g_autofree char *r10 = lua_run_tool(
+        tc, "",
+        "local m = colo.regex_match('foo=42 bar=99', '(\\\\w+)=(\\\\d+)')\n"
+        "assert(m and m.match == 'foo=42' and m.groups[1] == 'foo' and m.groups[2] == '42')\n"
+        "local all = colo.regex_find_all('a1 b2 c3', '[a-z](\\\\d)')\n"
+        "assert(#all == 3 and all[3].groups[1] == '3')\n"
+        "assert(colo.regex_replace('hi 123', '\\\\d+', 'NUM') == 'hi NUM')\n"
+        "local ea = colo.json_encode(colo.json_array())\n"
+        "assert(ea == '[]', 'expected [] got ' .. ea)\n"
+        "local rt = colo.json_decode('[]')\n"
+        "assert(colo.json_encode(rt) == '[]')\n"
+        "local pretty = colo.json_encode({a=1}, {pretty=true, indent=2})\n"
+        "assert(pretty:find('\\n') ~= nil)\n"
+        "local b64 = colo.base64_encode('hello')\n"
+        "assert(b64 == 'aGVsbG8=' and colo.base64_decode(b64) == 'hello')\n"
+        "assert(colo.hash('sha256', 'abc') == 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')\n"
+        "assert(colo.now_ms() > 1700000000000)\n"
+        "assert(colo.sleep_ms(10) == true)\n"
+        "assert(colo.write('src/a.c', 'int a;'))\n"
+        "assert(colo.write('src/sub/b.c', 'int b;'))\n"
+        "assert(colo.write('node_modules/skip.c', 'x'))\n"
+        "local st = colo.stat('src/a.c')\n"
+        "assert(st.exists and st.is_file and not st.is_dir and st.size == 6)\n"
+        "local files = colo.glob('src/**/*.c')\n"
+        "assert(#files == 2 and files[1] == 'src/a.c' and files[2] == 'src/sub/b.c')\n"
+        "return 'ext-ok'",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r10, "ext-ok"));
+
+    // 7. Cooperative yield interrupts colo.sleep_ms.
+    g_atomic_int_set(&g_yield_test_flag, 0);
+    tc->should_yield = yield_test_cb;
+    GThread *yth = g_thread_new("lua-yield", flip_yield_after_delay, NULL);
+    g_autofree char *r11 = lua_run_tool(tc, "", "colo.sleep_ms(5000); return 'never'", &kind);
+    g_thread_join(yth);
+    tc->should_yield = NULL;
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r11, "interrupted"));
+
+    // 8. colo.http_batch parallel requests against local mock HTTP server.
+    test_sock_t hfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(hfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in haddr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(hfd, (struct sockaddr *)&haddr, sizeof haddr), ==, 0);
+    g_assert_cmpint(listen(hfd, 8), ==, 0);
+    socklen_t halen = sizeof haddr;
+    getsockname(hfd, (struct sockaddr *)&haddr, &halen);
+    int hport = ntohs(haddr.sin_port);
+    MockWebhookServer hsrv = {.listen_fd = hfd, .port = hport, .stop = 0};
+    hsrv.thread = g_thread_new("lua-http-batch", mock_webhook_thread, &hsrv);
+    g_autofree char *batch_lua = g_strdup_printf(
+        "local rs = colo.http_batch({\n"
+        "  {url='http://127.0.0.1:%d/a'},\n"
+        "  {method='POST', url='http://127.0.0.1:%d/b', body='hi'},\n"
+        "})\n"
+        "assert(#rs == 2 and rs[1].ok and rs[2].ok)\n"
+        "assert(rs[1].body:find('webhook-pong-42', 1, true) and rs[2].body:find('webhook-pong-42', 1, true))\n"
+        "return 'batch-ok'",
+        hport, hport);
+    g_autofree char *r12 = lua_run_tool(tc, "", batch_lua, &kind);
+    g_atomic_int_set(&hsrv.stop, 1);
+    g_thread_join(hsrv.thread);
+    test_sock_close(hfd);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r12, "batch-ok"));
+
+    // 9. colo.sqlite create/insert/select + read_only write denial.
+    g_autofree char *r13 = lua_run_tool(
+        tc, "",
+        "local r, err = colo.sqlite('test.db', 'CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)')\n"
+        "assert(r and r.ok, err)\n"
+        "local ins = colo.sqlite('test.db', 'INSERT INTO items(name) VALUES(?)', {'alpha'})\n"
+        "assert(ins and ins.changes == 1 and ins.last_insert_rowid == 1)\n"
+        "local rows = colo.sqlite('test.db', 'SELECT id, name FROM items WHERE id = ?', {1})\n"
+        "assert(#rows == 1 and rows[1].name == 'alpha')\n"
+        "return rows",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r13, "alpha"));
+
+    tc->read_only = true;
+    g_autofree char *r14 = lua_run_tool(
+        tc, "",
+        "local ok, err = colo.sqlite('test.db', 'INSERT INTO items(name) VALUES(?)', {'beta'})\n"
+        "if not ok then return colo.err(err) end\nreturn 'bad'",
+        &kind);
+    tc->read_only = false;
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r14, "readonly"));
+
+    // 10. Built-in &skill lua-runtime is listed and loads cleanly.
+    ProtocolProfile *prof = profile_new_default();
+    g_autoptr(GPtrArray) skills = tools_collect_skills(dir, prof);
+    bool found_lua_skill = false;
+    for (guint i = 0; i < skills->len; i++) {
+        const SkillInfo *sk = skills->pdata[i];
+        if (sk && g_strcmp0(sk->name, "lua-runtime") == 0) {
+            found_lua_skill = true;
+            break;
+        }
+    }
+    g_assert_true(found_lua_skill);
+    Block sk_blk = {.name = "skill", .argument = g_strdup("lua-runtime"), .body = g_string_new("")};
+    g_autofree char *sk_out = tool_execute(tc, &sk_blk, &kind);
+    g_free(sk_blk.argument);
+    g_string_free(sk_blk.body, true);
+    profile_free(prof);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sk_out, "colo.regex_match"));
+    g_assert_nonnull(strstr(sk_out, "colo.http_batch"));
+    g_assert_nonnull(strstr(sk_out, "colo.sqlite"));
 
     g_clear_pointer(&g_undo_hook_last_path, g_free);
     tool_context_free(tc);
@@ -5142,6 +5506,7 @@ int main(int argc, char **argv) {
                     v163_global_skills_and_frontmatter_test);
     g_test_add_func("/v167/agent-self-modification", self_modification_test);
     g_test_add_func("/llm/effort-levels-and-downgrade", effort_levels_and_downgrade_test);
+    g_test_add_func("/llm/reasoning-protocol-fallbacks", reasoning_protocol_fallbacks_test);
     g_test_add_func("/agent/queue-grouping-and-interrupts", queue_grouping_and_interrupts_test);
     g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);

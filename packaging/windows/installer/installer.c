@@ -1575,15 +1575,30 @@ static void draw_colosseum_mark_animated(GpGraphics *g, float x, float y, float 
                                          float outer_sweep, float inner_sweep, uint8_t tile_alpha) {
     if (sz < 2.0f) return;
     float s = sz / 500.0f;
-    float r = 108.0f * s;
-    float d = r * 2.0f;
+    float rim_w = 14.0f * s;
+    if (rim_w < 1.0f) rim_w = 1.0f;
+    float rim_pad = rim_w * 0.5f;
+    float rim_d = 77.0f * s * 2.0f;
 
+    GpPath *rim_path = NULL;
+    GdipCreatePath(0, &rim_path);
+    GdipAddPathArc(rim_path, x + rim_pad, y + rim_pad, rim_d, rim_d, 180.0f, 90.0f);
+    GdipAddPathArc(rim_path, x + sz - rim_pad - rim_d, y + rim_pad, rim_d, rim_d, 270.0f, 90.0f);
+    GdipAddPathArc(rim_path, x + sz - rim_pad - rim_d, y + sz - rim_pad - rim_d, rim_d, rim_d, 0.0f,
+                   90.0f);
+    GdipAddPathArc(rim_path, x + rim_pad, y + sz - rim_pad - rim_d, rim_d, rim_d, 90.0f, 90.0f);
+    GdipClosePathFigure(rim_path);
+
+    float tile_in = rim_w - 0.5f * s;
+    float tile_r = 70.5f * s;
+    float tile_d = tile_r * 2.0f;
     GpPath *tile = NULL;
     GdipCreatePath(0, &tile);
-    GdipAddPathArc(tile, x, y, d, d, 180.0f, 90.0f);
-    GdipAddPathArc(tile, x + sz - d, y, d, d, 270.0f, 90.0f);
-    GdipAddPathArc(tile, x + sz - d, y + sz - d, d, d, 0.0f, 90.0f);
-    GdipAddPathArc(tile, x, y + sz - d, d, d, 90.0f, 90.0f);
+    GdipAddPathArc(tile, x + tile_in, y + tile_in, tile_d, tile_d, 180.0f, 90.0f);
+    GdipAddPathArc(tile, x + sz - tile_in - tile_d, y + tile_in, tile_d, tile_d, 270.0f, 90.0f);
+    GdipAddPathArc(tile, x + sz - tile_in - tile_d, y + sz - tile_in - tile_d, tile_d, tile_d, 0.0f,
+                   90.0f);
+    GdipAddPathArc(tile, x + tile_in, y + sz - tile_in - tile_d, tile_d, tile_d, 90.0f, 90.0f);
     GdipClosePathFigure(tile);
 
     GpSolidFill *bg = NULL;
@@ -1591,37 +1606,50 @@ static void draw_colosseum_mark_animated(GpGraphics *g, float x, float y, float 
     GdipFillPath(g, bg, tile);
     GdipDeleteBrush(bg);
 
-    GdipSetClipPath(g, tile, 0 /*CombineModeReplace*/);
+    // Clip strictly inside the dark tile so (Co) never touches the outer border.
+    GpPath *co_clip = NULL;
+    float cx0 = x + 48.0f * s, cy0 = y + 48.0f * s;
+    float cx1 = cx0 + 402.0f * s, cy1 = cy0 + 404.0f * s;
+    GdipCreatePath(0, &co_clip);
+    GdipAddPathLine(co_clip, cx0, cy0, cx1, cy0);
+    GdipAddPathLine(co_clip, cx1, cy0, cx1, cy1);
+    GdipAddPathLine(co_clip, cx1, cy1, cx0, cy1);
+    GdipClosePathFigure(co_clip);
+    GdipSetClipPath(g, co_clip, 0 /*CombineModeReplace*/);
     GpPen *ring = NULL;
-    GdipCreatePen1(color, 64.0f * s, 2 /*UnitPixel*/, &ring);
+    GdipCreatePen1(color, 54.0f * s, 2 /*UnitPixel*/, &ring);
     GdipSetPenStartCap(ring, 2 /*LineCapRound*/);
     GdipSetPenEndCap(ring, 2 /*LineCapRound*/);
+    float cx = 297.0f;
+    float cy = 250.0f;
     if (outer_sweep >= 359.5f) {
-        GdipDrawEllipse(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
-                        510.0f * s, 380.0f * s);
+        GdipDrawEllipse(g, ring, x + (cx - 215.3f) * s, y + (cy - 150.6f) * s, 430.6f * s,
+                        301.2f * s);
     } else if (outer_sweep > 0.5f) {
-        GdipDrawArc(g, ring, x + (310.0f - 255.0f) * s, y + (250.0f - 190.0f) * s,
-                    510.0f * s, 380.0f * s, -150.0f, outer_sweep);
+        GdipDrawArc(g, ring, x + (cx - 215.3f) * s, y + (cy - 150.6f) * s, 430.6f * s, 301.2f * s,
+                    -150.0f, outer_sweep);
     }
     if (inner_sweep >= 359.5f) {
-        GdipDrawEllipse(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
-                        270.0f * s, 180.0f * s);
+        GdipDrawEllipse(g, ring, x + (cx - 123.0f) * s, y + (cy - 85.9f) * s, 246.0f * s,
+                        171.8f * s);
     } else if (inner_sweep > 0.5f) {
-        GdipDrawArc(g, ring, x + (310.0f - 135.0f) * s, y + (250.0f - 90.0f) * s,
-                    270.0f * s, 180.0f * s, 30.0f, -inner_sweep);
+        GdipDrawArc(g, ring, x + (cx - 123.0f) * s, y + (cy - 85.9f) * s, 246.0f * s, 171.8f * s,
+                    30.0f, -inner_sweep);
     }
     GdipDeletePen(ring);
     GdipResetClip(g);
+    GdipDeletePath(co_clip);
 
-    uint8_t rim_a = (uint8_t)((46u * (unsigned)tile_alpha) / 255u);
+    uint8_t rim_a = (uint8_t)((56u * (unsigned)tile_alpha) / 255u);
     GpPen *rim = NULL;
-    GdipCreatePen1(argb(rim_a, V_TEXT), 1.0f, 2 /*UnitPixel*/, &rim);
-    GdipDrawPath(g, rim, tile);
+    GdipCreatePen1(argb(rim_a, V_TEXT), rim_w, 2 /*UnitPixel*/, &rim);
+    GdipDrawPath(g, rim, rim_path);
     GdipDeletePen(rim);
     GdipDeletePath(tile);
+    GdipDeletePath(rim_path);
 }
 
-// Anti-aliased Colosseum Emblem matching web/mark.svg (obsidian rounded tile + two cropped rings).
+// Anti-aliased Colosseum Emblem matching web/mark.svg (obsidian tile, inset Co, outer rim).
 static void draw_colosseum_mark(GpGraphics *g, float x, float y, float sz, ARGB color) {
     draw_colosseum_mark_animated(g, x, y, sz, color, 360.0f, 360.0f, 255);
 }

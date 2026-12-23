@@ -92,7 +92,7 @@ Rather than assigning a synthetic numeric score, every generated implementation 
 ## Methodology & Reproducibility
 
 - **Date:** 2026-12-15 (UTC)
-- **Model & Provider:** Identical `deepseek-v4.1-flash` endpoint on TokenHarbor (`https://tokenharbor.ai/v1`), effort `low`.
+- **Model & Provider:** Identical `deepseek-v4.1-flash` on an OpenAI-compatible endpoint, effort `low`.
 - **Isolation:** Fresh copy of each task staged in an isolated temporary directory (outside any git repository containing `bench/graders/`) using `colo --memory --json` and `opencode run --standalone --auto --format json`.
 - **Fair Token Normalization:**
   - OpenAI-style `usage` (Colosseum): `prompt_tokens` includes `cached_tokens`, so `uncached_input = prompt_tokens - cached_tokens`.

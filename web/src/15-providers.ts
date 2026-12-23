@@ -223,10 +223,10 @@
     $("prov-model").placeholder = isGladius
       ? "e.g. frontier"
       : kind === "anthropic"
-      ? "e.g. claude-opus-5.5"
+      ? "e.g. claude-opus-5-6"
       : kind === "google"
-      ? "e.g. gemini-3.5-pro"
-      : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
+      ? "e.g. gemini-4-neon"
+      : "e.g. gpt-6.3-astra";
   }
 
   function editProviderInForm(p: any) {

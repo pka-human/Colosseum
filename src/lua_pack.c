@@ -8,6 +8,7 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,7 @@ typedef struct {
 } LuaExecCtx;
 
 static const char REG_CTX_KEY = 'C';
+static const char REG_JSON_ARRAY_MT[] = "colo.json_array";
 static const char LUA_EXIT_SENTINEL[] = "__COLO_LUA_EXIT__";
 static const char LUA_YIELD_SENTINEL[] = "__COLO_LUA_YIELD__";
 static const char LUA_CANCEL_SENTINEL[] = "__COLO_LUA_CANCEL__";
@@ -137,6 +139,14 @@ static void push_json_node(lua_State *L, JsonNode *node) {
             push_json_node(L, json_array_get_element(arr, i));
             lua_rawseti(L, -2, (int)(i + 1));
         }
+        if (n == 0) {
+            luaL_getmetatable(L, REG_JSON_ARRAY_MT);
+            if (lua_istable(L, -1)) {
+                lua_setmetatable(L, -2);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
         return;
     }
     if (JSON_NODE_HOLDS_OBJECT(node)) {
@@ -210,8 +220,19 @@ static void lua_to_json_builder(lua_State *L, int idx, JsonBuilder *b, int depth
             lua_pop(L, 1);
         }
         if (count == 0) {
-            json_builder_begin_object(b);
-            json_builder_end_object(b);
+            bool tagged_array = false;
+            if (lua_getmetatable(L, idx)) {
+                luaL_getmetatable(L, REG_JSON_ARRAY_MT);
+                tagged_array = lua_rawequal(L, -1, -2) != 0;
+                lua_pop(L, 2);
+            }
+            if (tagged_array) {
+                json_builder_begin_array(b);
+                json_builder_end_array(b);
+            } else {
+                json_builder_begin_object(b);
+                json_builder_end_object(b);
+            }
             return;
         }
         if (is_array && max_k == count) {
@@ -896,12 +917,855 @@ static JsonNode *lua_value_to_json_node(lua_State *L, int idx) {
     return json_node_copy(json_array_get_element(arr, 0));
 }
 
+static void tag_json_array(lua_State *L, int idx) {
+    if (idx < 0) {
+        idx = lua_gettop(L) + idx + 1;
+    }
+    luaL_getmetatable(L, REG_JSON_ARRAY_MT);
+    if (lua_istable(L, -1)) {
+        lua_setmetatable(L, idx);
+    } else {
+        lua_pop(L, 1);
+    }
+}
+
+static int l_colo_json_array(lua_State *L) {
+    if (lua_isnoneornil(L, 1)) {
+        lua_newtable(L);
+    } else {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_pushvalue(L, 1);
+    }
+    tag_json_array(L, -1);
+    return 1;
+}
+
 static int l_colo_json_encode(lua_State *L) {
     g_autoptr(JsonGenerator) gen = json_generator_new();
     g_autoptr(JsonNode) root = lua_value_to_json_node(L, 1);
+    bool pretty = false;
+    guint indent = 2;
+    if (lua_isboolean(L, 2)) {
+        pretty = lua_toboolean(L, 2) != 0;
+    } else if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "pretty");
+        pretty = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "indent");
+        if (lua_isnumber(L, -1)) {
+            indent = (guint)CLAMP(lua_tointeger(L, -1), 0, 8);
+        }
+        lua_pop(L, 1);
+    }
+    if (pretty) {
+        json_generator_set_pretty(gen, TRUE);
+        json_generator_set_indent(gen, indent);
+    }
     json_generator_set_root(gen, root);
     g_autofree char *s = json_generator_to_data(gen, NULL);
     lua_pushstring(L, s ? s : "null");
+    return 1;
+}
+
+static GRegexCompileFlags parse_regex_flags(const char *flags) {
+    GRegexCompileFlags f = 0;
+    for (const char *p = flags ? flags : ""; *p; p++) {
+        switch (*p) {
+        case 'i':
+            f |= G_REGEX_CASELESS;
+            break;
+        case 'm':
+            f |= G_REGEX_MULTILINE;
+            break;
+        case 's':
+            f |= G_REGEX_DOTALL;
+            break;
+        case 'u':
+            f |= G_REGEX_UNGREEDY;
+            break;
+        case 'x':
+            f |= G_REGEX_EXTENDED;
+            break;
+        default:
+            break;
+        }
+    }
+    return f;
+}
+
+static void push_regex_match_table(lua_State *L, GMatchInfo *mi) {
+    gint s = 0, e = 0;
+    g_match_info_fetch_pos(mi, 0, &s, &e);
+    g_autofree char *full = g_match_info_fetch(mi, 0);
+    gint cnt = g_match_info_get_match_count(mi);
+
+    lua_createtable(L, 0, 4);
+    lua_pushstring(L, full ? full : "");
+    lua_setfield(L, -2, "match");
+    lua_pushinteger(L, (lua_Integer)(s + 1));
+    lua_setfield(L, -2, "start");
+    lua_pushinteger(L, (lua_Integer)e);
+    lua_setfield(L, -2, "stop");
+
+    lua_createtable(L, cnt > 1 ? cnt - 1 : 0, 0);
+    for (gint i = 1; i < cnt; i++) {
+        g_autofree char *grp = g_match_info_fetch(mi, i);
+        if (grp) {
+            lua_pushstring(L, grp);
+        } else {
+            lua_pushnil(L);
+        }
+        lua_rawseti(L, -2, i);
+    }
+    tag_json_array(L, -1);
+    lua_setfield(L, -2, "groups");
+}
+
+static int l_colo_regex_match(lua_State *L) {
+    size_t slen = 0;
+    const char *str = luaL_checklstring(L, 1, &slen);
+    const char *pat = luaL_checkstring(L, 2);
+    const char *flags = luaL_optstring(L, 3, "");
+
+    g_autoptr(GError) gerr = NULL;
+    g_autoptr(GRegex) re = g_regex_new(pat, parse_regex_flags(flags), 0, &gerr);
+    if (!re) {
+        lua_pushnil(L);
+        lua_pushstring(L, gerr ? gerr->message : "invalid regex");
+        return 2;
+    }
+    g_autoptr(GMatchInfo) mi = NULL;
+    if (!g_regex_match_full(re, str, (gssize)slen, 0, 0, &mi, &gerr)) {
+        if (gerr) {
+            lua_pushnil(L);
+            lua_pushstring(L, gerr->message);
+            return 2;
+        }
+        lua_pushnil(L);
+        return 1;
+    }
+    push_regex_match_table(L, mi);
+    return 1;
+}
+
+static int l_colo_regex_find_all(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    size_t slen = 0;
+    const char *str = luaL_checklstring(L, 1, &slen);
+    const char *pat = luaL_checkstring(L, 2);
+    const char *flags = luaL_optstring(L, 3, "");
+
+    g_autoptr(GError) gerr = NULL;
+    g_autoptr(GRegex) re = g_regex_new(pat, parse_regex_flags(flags), 0, &gerr);
+    if (!re) {
+        lua_pushnil(L);
+        lua_pushstring(L, gerr ? gerr->message : "invalid regex");
+        return 2;
+    }
+    g_autoptr(GMatchInfo) mi = NULL;
+    lua_newtable(L);
+    tag_json_array(L, -1);
+    int idx = 1;
+    g_regex_match_full(re, str, (gssize)slen, 0, 0, &mi, &gerr);
+    while (mi && g_match_info_matches(mi) && idx <= 50000) {
+        if ((idx & 255) == 0) {
+            if (lua_ctx_cancelled(ctx)) {
+                ctx->cancelled = true;
+                luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+            }
+            if (lua_ctx_yielded(ctx)) {
+                ctx->yielded = true;
+                luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+            }
+            if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+                ctx->timed_out = true;
+                luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+            }
+        }
+        push_regex_match_table(L, mi);
+        lua_rawseti(L, -2, idx++);
+        if (!g_match_info_next(mi, &gerr)) {
+            break;
+        }
+    }
+    if (gerr) {
+        lua_pushnil(L);
+        lua_pushstring(L, gerr->message);
+        return 2;
+    }
+    return 1;
+}
+
+static int l_colo_regex_replace(lua_State *L) {
+    size_t slen = 0;
+    const char *str = luaL_checklstring(L, 1, &slen);
+    const char *pat = luaL_checkstring(L, 2);
+    const char *repl = luaL_checkstring(L, 3);
+    const char *flags = luaL_optstring(L, 4, "");
+
+    g_autoptr(GError) gerr = NULL;
+    g_autoptr(GRegex) re = g_regex_new(pat, parse_regex_flags(flags), 0, &gerr);
+    if (!re) {
+        lua_pushnil(L);
+        lua_pushstring(L, gerr ? gerr->message : "invalid regex");
+        return 2;
+    }
+    g_autofree char *out = g_regex_replace(re, str, (gssize)slen, 0, repl, 0, &gerr);
+    if (!out) {
+        lua_pushnil(L);
+        lua_pushstring(L, gerr ? gerr->message : "regex replace failed");
+        return 2;
+    }
+    lua_pushstring(L, out);
+    return 1;
+}
+
+static int l_colo_stat(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *path = luaL_checkstring(L, 1);
+    g_autofree char *full = resolve_lua_path(ctx, path);
+    GStatBuf st;
+    lua_createtable(L, 0, 5);
+    if (g_stat(full, &st) != 0) {
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "exists");
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "is_file");
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "is_dir");
+        lua_pushinteger(L, 0);
+        lua_setfield(L, -2, "size");
+        lua_pushinteger(L, 0);
+        lua_setfield(L, -2, "mtime");
+        return 1;
+    }
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "exists");
+    lua_pushboolean(L, g_file_test(full, G_FILE_TEST_IS_REGULAR) ? 1 : 0);
+    lua_setfield(L, -2, "is_file");
+    lua_pushboolean(L, g_file_test(full, G_FILE_TEST_IS_DIR) ? 1 : 0);
+    lua_setfield(L, -2, "is_dir");
+    lua_pushnumber(L, (lua_Number)st.st_size);
+    lua_setfield(L, -2, "size");
+    lua_pushnumber(L, (lua_Number)st.st_mtime);
+    lua_setfield(L, -2, "mtime");
+    return 1;
+}
+
+static bool lua_glob_skip_dir(const char *name) {
+    if (!name || !*name) {
+        return true;
+    }
+    return g_str_equal(name, ".git") || g_str_equal(name, "node_modules") ||
+           g_str_equal(name, ".venv") || g_str_equal(name, "__pycache__") ||
+           g_str_equal(name, ".pytest_cache") || g_str_equal(name, ".colosseum") ||
+           g_str_equal(name, "build") || g_str_has_prefix(name, "build-") ||
+           g_str_equal(name, "dist") || g_str_equal(name, "target");
+}
+
+static void lua_glob_walk(LuaExecCtx *ctx, const char *abs_dir, const char *rel_prefix,
+                          const char *pattern, bool match_full, bool include_ignored,
+                          bool include_dirs, int max_results, int depth, GPtrArray *results,
+                          int *stop_reason) {
+    if (*stop_reason != 0 || depth > 32 || (int)results->len >= max_results) {
+        return;
+    }
+    if (lua_ctx_cancelled(ctx)) {
+        *stop_reason = 1;
+        return;
+    }
+    if (lua_ctx_yielded(ctx)) {
+        *stop_reason = 2;
+        return;
+    }
+    if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+        *stop_reason = 3;
+        return;
+    }
+    GDir *d = g_dir_open(abs_dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (*stop_reason != 0 || (int)results->len >= max_results) {
+            break;
+        }
+        g_autofree char *child_abs = g_build_filename(abs_dir, ent, NULL);
+        if (g_file_test(child_abs, G_FILE_TEST_IS_SYMLINK)) {
+            continue;
+        }
+        g_autofree char *child_rel =
+            (rel_prefix && *rel_prefix) ? g_strdup_printf("%s/%s", rel_prefix, ent) : g_strdup(ent);
+        bool is_dir = g_file_test(child_abs, G_FILE_TEST_IS_DIR);
+        if (is_dir) {
+            if (!include_ignored && lua_glob_skip_dir(ent)) {
+                continue;
+            }
+            if (include_dirs) {
+                const char *target = match_full ? child_rel : ent;
+                if (tools_glob_match(pattern, target)) {
+                    g_ptr_array_add(results, g_strconcat(child_rel, "/", NULL));
+                }
+            }
+            lua_glob_walk(ctx, child_abs, child_rel, pattern, match_full, include_ignored,
+                          include_dirs, max_results, depth + 1, results, stop_reason);
+        } else if (g_file_test(child_abs, G_FILE_TEST_IS_REGULAR)) {
+            const char *target = match_full ? child_rel : ent;
+            if (tools_glob_match(pattern, target)) {
+                g_ptr_array_add(results, g_steal_pointer(&child_rel));
+            }
+        }
+    }
+    g_dir_close(d);
+}
+
+static gint lua_cmp_str_ptr(gconstpointer a, gconstpointer b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int l_colo_glob(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *raw_pat = luaL_checkstring(L, 1);
+    const char *dir = luaL_optstring(L, 2, ".");
+    bool include_ignored = false;
+    bool include_dirs = false;
+    int max_results = 2000;
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "include_ignored");
+        include_ignored = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "dirs");
+        include_dirs = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "max_results");
+        if (lua_isnumber(L, -1)) {
+            max_results = CLAMP((int)lua_tointeger(L, -1), 1, 20000);
+        }
+        lua_pop(L, 1);
+    }
+
+    g_autofree char *pattern = lua_norm_slashes(raw_pat);
+    g_autofree char *full_dir = resolve_lua_path(ctx, dir);
+    if (!g_file_test(full_dir, G_FILE_TEST_IS_DIR)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "directory not found");
+        return 2;
+    }
+    bool match_full = strchr(pattern, '/') != NULL || strstr(pattern, "**") != NULL;
+    g_autoptr(GPtrArray) results = g_ptr_array_new_with_free_func(g_free);
+    int stop_reason = 0;
+    lua_glob_walk(ctx, full_dir, "", pattern, match_full, include_ignored, include_dirs,
+                  max_results, 0, results, &stop_reason);
+    if (stop_reason == 1) {
+        ctx->cancelled = true;
+        luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+    }
+    if (stop_reason == 2) {
+        ctx->yielded = true;
+        luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+    }
+    if (stop_reason == 3) {
+        ctx->timed_out = true;
+        luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+    }
+    g_ptr_array_sort(results, lua_cmp_str_ptr);
+    lua_createtable(L, (int)results->len, 0);
+    for (guint i = 0; i < results->len; i++) {
+        lua_pushstring(L, (const char *)results->pdata[i]);
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    tag_json_array(L, -1);
+    return 1;
+}
+
+typedef struct {
+    CURL *easy;
+    struct curl_slist *hdrs;
+    GString *resp;
+    char *method;
+    char *url;
+    char *body;
+    size_t body_len;
+    long status;
+    CURLcode rc;
+    bool finished;
+} HttpBatchItem;
+
+static void http_batch_item_clear(HttpBatchItem *it) {
+    if (!it) {
+        return;
+    }
+    if (it->hdrs) {
+        curl_slist_free_all(it->hdrs);
+        it->hdrs = NULL;
+    }
+    if (it->resp) {
+        g_string_free(it->resp, true);
+        it->resp = NULL;
+    }
+    g_clear_pointer(&it->method, g_free);
+    g_clear_pointer(&it->url, g_free);
+    g_clear_pointer(&it->body, g_free);
+}
+
+static int l_colo_http_batch(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    int n = (int)lua_objlen(L, 1);
+    if (n <= 0) {
+        lua_newtable(L);
+        tag_json_array(L, -1);
+        return 1;
+    }
+    if (n > 32) {
+        lua_pushnil(L);
+        lua_pushstring(L, "http_batch supports at most 32 requests per call");
+        return 2;
+    }
+
+    CURLM *multi = curl_multi_init();
+    if (!multi) {
+        lua_pushnil(L);
+        lua_pushstring(L, "curl_multi_init failed");
+        return 2;
+    }
+
+    HttpBatchItem *items = g_new0(HttpBatchItem, (size_t)n);
+    for (int i = 0; i < n; i++) {
+        lua_rawgeti(L, 1, i + 1);
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            items[i].rc = CURLE_URL_MALFORMAT;
+            items[i].finished = true;
+            items[i].resp = g_string_new(NULL);
+            continue;
+        }
+        lua_getfield(L, -1, "method");
+        items[i].method = g_strdup(lua_isstring(L, -1) ? lua_tostring(L, -1) : "GET");
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "url");
+        items[i].url = lua_isstring(L, -1) ? g_strdup(lua_tostring(L, -1)) : NULL;
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "body");
+        if (lua_isstring(L, -1)) {
+            size_t bl = 0;
+            const char *bp = lua_tolstring(L, -1, &bl);
+            items[i].body = g_memdup2(bp, bl);
+            items[i].body_len = bl;
+        }
+        lua_pop(L, 1);
+
+        long req_timeout = 25;
+        lua_getfield(L, -1, "timeout");
+        if (lua_isnumber(L, -1)) {
+            req_timeout = (long)MAX(0, lua_tointeger(L, -1));
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "headers");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TSTRING) {
+                    g_autofree char *line =
+                        g_strdup_printf("%s: %s", lua_tostring(L, -2), lua_tostring(L, -1));
+                    items[i].hdrs = curl_slist_append(items[i].hdrs, line);
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        lua_pop(L, 1); // pop request table
+
+        items[i].resp = g_string_new(NULL);
+        if (!items[i].url || !*items[i].url) {
+            items[i].rc = CURLE_URL_MALFORMAT;
+            items[i].finished = true;
+            continue;
+        }
+
+        CURL *easy = curl_easy_init();
+        if (!easy) {
+            items[i].rc = CURLE_OUT_OF_MEMORY;
+            items[i].finished = true;
+            continue;
+        }
+        llm_configure_curl_ssl(easy);
+        curl_easy_setopt(easy, CURLOPT_URL, items[i].url);
+        curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, items[i].method);
+        curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(easy, CURLOPT_TIMEOUT, req_timeout);
+        curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, lua_curl_write_cb);
+        curl_easy_setopt(easy, CURLOPT_WRITEDATA, items[i].resp);
+        curl_easy_setopt(easy, CURLOPT_PRIVATE, &items[i]);
+        if (items[i].hdrs) {
+            curl_easy_setopt(easy, CURLOPT_HTTPHEADER, items[i].hdrs);
+        }
+        if (items[i].body) {
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDS, items[i].body);
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)items[i].body_len);
+        }
+        items[i].easy = easy;
+        curl_multi_add_handle(multi, easy);
+    }
+
+    int stop_reason = 0;
+    int still_running = 1;
+    while (still_running > 0) {
+        if (lua_ctx_cancelled(ctx)) {
+            stop_reason = 1;
+            break;
+        }
+        if (lua_ctx_yielded(ctx)) {
+            stop_reason = 2;
+            break;
+        }
+        if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+            stop_reason = 3;
+            break;
+        }
+        curl_multi_perform(multi, &still_running);
+        int msgs_left = 0;
+        CURLMsg *msg;
+        while ((msg = curl_multi_info_read(multi, &msgs_left)) != NULL) {
+            if (msg->msg == CURLMSG_DONE) {
+                HttpBatchItem *it = NULL;
+                curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &it);
+                if (it) {
+                    it->rc = msg->data.result;
+                    curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &it->status);
+                    it->finished = true;
+                }
+            }
+        }
+        if (still_running > 0) {
+            curl_multi_poll(multi, NULL, 0, 50, NULL);
+        }
+    }
+
+    // Drain any final completed messages and clean up handles before returning/throwing.
+    for (int i = 0; i < n; i++) {
+        if (items[i].easy) {
+            if (!items[i].finished) {
+                curl_easy_getinfo(items[i].easy, CURLINFO_RESPONSE_CODE, &items[i].status);
+            }
+            curl_multi_remove_handle(multi, items[i].easy);
+            curl_easy_cleanup(items[i].easy);
+            items[i].easy = NULL;
+        }
+    }
+    curl_multi_cleanup(multi);
+
+    if (stop_reason != 0) {
+        for (int i = 0; i < n; i++) {
+            http_batch_item_clear(&items[i]);
+        }
+        g_free(items);
+        if (stop_reason == 1) {
+            ctx->cancelled = true;
+            luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+        }
+        if (stop_reason == 2) {
+            ctx->yielded = true;
+            luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+        }
+        ctx->timed_out = true;
+        luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+    }
+
+    lua_createtable(L, n, 0);
+    for (int i = 0; i < n; i++) {
+        lua_createtable(L, 0, 4);
+        lua_pushinteger(L, (lua_Integer)items[i].status);
+        lua_setfield(L, -2, "status");
+        bool ok = items[i].finished && items[i].rc == CURLE_OK && items[i].status >= 200 &&
+                  items[i].status < 300;
+        lua_pushboolean(L, ok ? 1 : 0);
+        lua_setfield(L, -2, "ok");
+        lua_pushlstring(L, items[i].resp ? items[i].resp->str : "",
+                        items[i].resp ? items[i].resp->len : 0);
+        lua_setfield(L, -2, "body");
+        if (items[i].rc != CURLE_OK) {
+            lua_pushstring(L, curl_easy_strerror(items[i].rc));
+            lua_setfield(L, -2, "error");
+        }
+        lua_rawseti(L, -2, i + 1);
+        http_batch_item_clear(&items[i]);
+    }
+    tag_json_array(L, -1);
+    g_free(items);
+    return 1;
+}
+
+static int l_colo_base64_encode(lua_State *L) {
+    size_t len = 0;
+    const char *data = luaL_checklstring(L, 1, &len);
+    g_autofree char *enc = g_base64_encode((const guchar *)data, len);
+    lua_pushstring(L, enc ? enc : "");
+    return 1;
+}
+
+static int l_colo_base64_decode(lua_State *L) {
+    const char *str = luaL_checkstring(L, 1);
+    gsize out_len = 0;
+    g_autofree guchar *dec = g_base64_decode(str, &out_len);
+    if (!dec) {
+        lua_pushnil(L);
+        lua_pushstring(L, "invalid base64");
+        return 2;
+    }
+    lua_pushlstring(L, (const char *)dec, out_len);
+    return 1;
+}
+
+static int l_colo_hash(lua_State *L) {
+    const char *algo = luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char *data = luaL_checklstring(L, 2, &len);
+    GChecksumType ct;
+    if (g_ascii_strcasecmp(algo, "sha256") == 0) {
+        ct = G_CHECKSUM_SHA256;
+    } else if (g_ascii_strcasecmp(algo, "sha512") == 0) {
+        ct = G_CHECKSUM_SHA512;
+    } else if (g_ascii_strcasecmp(algo, "sha384") == 0) {
+        ct = G_CHECKSUM_SHA384;
+    } else if (g_ascii_strcasecmp(algo, "sha1") == 0) {
+        ct = G_CHECKSUM_SHA1;
+    } else if (g_ascii_strcasecmp(algo, "md5") == 0) {
+        ct = G_CHECKSUM_MD5;
+    } else {
+        lua_pushnil(L);
+        lua_pushstring(L, "unsupported hash algorithm (use sha256, sha512, sha384, sha1, md5)");
+        return 2;
+    }
+    g_autofree char *hex = g_compute_checksum_for_data(ct, (const guchar *)data, len);
+    lua_pushstring(L, hex ? hex : "");
+    return 1;
+}
+
+static int l_colo_now_ms(lua_State *L) {
+    lua_pushnumber(L, (lua_Number)(g_get_real_time() / 1000));
+    return 1;
+}
+
+static int l_colo_sleep_ms(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    gint64 ms = CLAMP((gint64)luaL_checkinteger(L, 1), 0, 300000);
+    gint64 end_us = g_get_monotonic_time() + ms * 1000;
+    for (;;) {
+        if (lua_ctx_cancelled(ctx)) {
+            ctx->cancelled = true;
+            luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+        }
+        if (lua_ctx_yielded(ctx)) {
+            ctx->yielded = true;
+            luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+        }
+        if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+            ctx->timed_out = true;
+            luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+        }
+        gint64 rem = end_us - g_get_monotonic_time();
+        if (rem <= 0) {
+            break;
+        }
+        g_usleep((gulong)MIN(rem, 20000));
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_colo_sqlite(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *path = luaL_checkstring(L, 1);
+    const char *sql = luaL_checkstring(L, 2);
+    bool is_mem = g_str_equal(path, ":memory:");
+    g_autofree char *full = is_mem ? g_strdup(":memory:") : resolve_lua_path(ctx, path);
+
+    int open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    if (!is_mem && ctx && ctx->sandbox_tool) {
+        if (ctx->read_only) {
+            open_flags = SQLITE_OPEN_READONLY;
+        } else {
+            const char *deny_reason = NULL;
+            if (lua_is_blocked_write_path(ctx, full, &deny_reason)) {
+                if (g_file_test(full, G_FILE_TEST_EXISTS)) {
+                    open_flags = SQLITE_OPEN_READONLY;
+                } else {
+                    lua_pushnil(L);
+                    lua_pushstring(L, deny_reason ? deny_reason : "write denied by workspace policy");
+                    return 2;
+                }
+            } else if (ctx->tc && ctx->tc->on_before_mutate && !strstr(full, "/.colosseum/") &&
+                       !strstr(full, "\\.colosseum\\") && g_file_test(full, G_FILE_TEST_EXISTS)) {
+                g_autofree char *norm = lua_norm_slashes(full);
+                ctx->tc->on_before_mutate(norm, ctx->tc->mutate_userdata);
+            }
+        }
+    }
+
+    if (!is_mem && (open_flags & SQLITE_OPEN_CREATE)) {
+        g_autofree char *dir = g_path_get_dirname(full);
+        if (dir && *dir) {
+            g_mkdir_with_parents(dir, 0755);
+        }
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(full, &db, open_flags, NULL);
+    if (rc != SQLITE_OK) {
+        g_autofree char *msg =
+            g_strdup(db ? sqlite3_errmsg(db) : "failed to open sqlite database");
+        if (db) {
+            sqlite3_close(db);
+        }
+        lua_pushnil(L);
+        lua_pushstring(L, msg);
+        return 2;
+    }
+    sqlite3_busy_timeout(db, 3000);
+
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK || !stmt) {
+        g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
+        if (stmt) {
+            sqlite3_finalize(stmt);
+        }
+        sqlite3_close(db);
+        lua_pushnil(L);
+        lua_pushstring(L, msg ? msg : "sqlite prepare failed");
+        return 2;
+    }
+
+    if (lua_istable(L, 3)) {
+        int nparams = (int)lua_objlen(L, 3);
+        for (int i = 1; i <= nparams; i++) {
+            lua_rawgeti(L, 3, i);
+            int t = lua_type(L, -1);
+            if (t == LUA_TNIL) {
+                sqlite3_bind_null(stmt, i);
+            } else if (t == LUA_TBOOLEAN) {
+                sqlite3_bind_int(stmt, i, lua_toboolean(L, -1) ? 1 : 0);
+            } else if (t == LUA_TNUMBER) {
+                double d = lua_tonumber(L, -1);
+                gint64 iv = (gint64)d;
+                if ((double)iv == d) {
+                    sqlite3_bind_int64(stmt, i, (sqlite3_int64)iv);
+                } else {
+                    sqlite3_bind_double(stmt, i, d);
+                }
+            } else if (t == LUA_TSTRING) {
+                size_t sl = 0;
+                const char *sp = lua_tolstring(L, -1, &sl);
+                sqlite3_bind_text(stmt, i, sp, (int)sl, SQLITE_TRANSIENT);
+            } else {
+                lua_pop(L, 1);
+                sqlite3_finalize(stmt);
+                sqlite3_close(db);
+                lua_pushnil(L);
+                lua_pushstring(L, "unsupported sqlite parameter type");
+                return 2;
+            }
+            lua_pop(L, 1);
+        }
+    }
+
+    int ncols = sqlite3_column_count(stmt);
+    if (ncols > 0) {
+        lua_newtable(L);
+        tag_json_array(L, -1);
+        int row_idx = 1;
+        while (row_idx <= 10000) {
+            if ((row_idx & 63) == 0) {
+                int stop = 0;
+                if (lua_ctx_cancelled(ctx)) {
+                    stop = 1;
+                } else if (lua_ctx_yielded(ctx)) {
+                    stop = 2;
+                } else if (ctx && ctx->deadline_us > 0 &&
+                           g_get_monotonic_time() >= ctx->deadline_us) {
+                    stop = 3;
+                }
+                if (stop != 0) {
+                    sqlite3_finalize(stmt);
+                    sqlite3_close(db);
+                    if (stop == 1) {
+                        ctx->cancelled = true;
+                        luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+                    }
+                    if (stop == 2) {
+                        ctx->yielded = true;
+                        luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+                    }
+                    ctx->timed_out = true;
+                    luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+                }
+            }
+            rc = sqlite3_step(stmt);
+            if (rc == SQLITE_DONE) {
+                break;
+            }
+            if (rc != SQLITE_ROW) {
+                g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                sqlite3_close(db);
+                lua_pushnil(L);
+                lua_pushstring(L, msg ? msg : "sqlite step failed");
+                return 2;
+            }
+            lua_createtable(L, 0, ncols);
+            for (int c = 0; c < ncols; c++) {
+                const char *cname = sqlite3_column_name(stmt, c);
+                int ct = sqlite3_column_type(stmt, c);
+                if (ct == SQLITE_NULL) {
+                    lua_pushnil(L);
+                } else if (ct == SQLITE_INTEGER) {
+                    lua_pushnumber(L, (lua_Number)sqlite3_column_int64(stmt, c));
+                } else if (ct == SQLITE_FLOAT) {
+                    lua_pushnumber(L, (lua_Number)sqlite3_column_double(stmt, c));
+                } else if (ct == SQLITE_BLOB) {
+                    const void *bp = sqlite3_column_blob(stmt, c);
+                    int bl = sqlite3_column_bytes(stmt, c);
+                    lua_pushlstring(L, bp ? (const char *)bp : "", (size_t)MAX(0, bl));
+                } else {
+                    const unsigned char *tp = sqlite3_column_text(stmt, c);
+                    int tl = sqlite3_column_bytes(stmt, c);
+                    lua_pushlstring(L, tp ? (const char *)tp : "", (size_t)MAX(0, tl));
+                }
+                lua_setfield(L, -2, cname ? cname : "");
+            }
+            lua_rawseti(L, -2, row_idx++);
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        return 1;
+    }
+
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        lua_pushnil(L);
+        lua_pushstring(L, msg ? msg : "sqlite execution failed");
+        return 2;
+    }
+    int changes = sqlite3_changes(db);
+    sqlite3_int64 last_id = sqlite3_last_insert_rowid(db);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    lua_createtable(L, 0, 3);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "ok");
+    lua_pushinteger(L, (lua_Integer)changes);
+    lua_setfield(L, -2, "changes");
+    lua_pushnumber(L, (lua_Number)last_id);
+    lua_setfield(L, -2, "last_insert_rowid");
     return 1;
 }
 
@@ -1055,6 +1919,12 @@ static void register_colo_lib(lua_State *L, LuaExecCtx *ctx) {
     lua_pushlightuserdata(L, ctx);
     lua_rawset(L, LUA_REGISTRYINDEX);
 
+    if (luaL_newmetatable(L, REG_JSON_ARRAY_MT)) {
+        lua_pop(L, 1);
+    } else {
+        lua_pop(L, 1);
+    }
+
     static const luaL_Reg funcs[] = {
         {"ok", l_colo_ok},
         {"err", l_colo_err},
@@ -1062,12 +1932,25 @@ static void register_colo_lib(lua_State *L, LuaExecCtx *ctx) {
         {"write", l_colo_write},
         {"exists", l_colo_exists},
         {"list_dir", l_colo_list_dir},
+        {"stat", l_colo_stat},
+        {"glob", l_colo_glob},
         {"env", l_colo_env},
         {"exec", l_colo_exec},
         {"http", l_colo_http},
+        {"http_batch", l_colo_http_batch},
         {"wait", l_colo_wait},
         {"json_encode", l_colo_json_encode},
         {"json_decode", l_colo_json_decode},
+        {"json_array", l_colo_json_array},
+        {"regex_match", l_colo_regex_match},
+        {"regex_find_all", l_colo_regex_find_all},
+        {"regex_replace", l_colo_regex_replace},
+        {"base64_encode", l_colo_base64_encode},
+        {"base64_decode", l_colo_base64_decode},
+        {"hash", l_colo_hash},
+        {"now_ms", l_colo_now_ms},
+        {"sleep_ms", l_colo_sleep_ms},
+        {"sqlite", l_colo_sqlite},
         {"state_get", l_colo_state_get},
         {"state_set", l_colo_state_set},
         {"attach_image", l_colo_attach_image},

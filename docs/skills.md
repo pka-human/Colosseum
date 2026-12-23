@@ -9,7 +9,7 @@ A **skill** is a markdown note the model can load on demand with `&skill <name>`
 | **Workspace skill** | `<workspace>/.colosseum/skills/<name>.md` or `<name>/SKILL.md` | Project-local skill. Available when workspace file access (`fs`) is enabled. |
 | **Global skill** | `<config>/colosseum/skills/<name>.md` or `<name>/SKILL.md` | Available across **every** workspace and in any mode where `&skill` is enabled (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` on Linux/macOS). |
 | **Addon-bundled skill** | Inside a pack or persona: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` (INI) | Shipped with a persona/pack (persona skills only load while that persona is active). |
-| **Built-in** | `design-review`, `colosseum-authoring` | Ship with Colosseum. `colosseum-authoring` is always listed/loadable with `&skill colosseum-authoring`. |
+| **Built-in** | `design-review`, `colosseum-authoring`, `lua-runtime` | Ship with Colosseum. `colosseum-authoring` is always listed/loadable; `lua-runtime` appears whenever `&lua` is enabled. |
 
 **Precedence:** Workspace > Global > Addon > Built-in. A workspace skill overrides a global skill with the same name, and a global skill can override an addon or built-in skill.
 

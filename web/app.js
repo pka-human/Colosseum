@@ -5474,7 +5474,7 @@ body = |
     const kind = $("prov-kind").value;
     const isGladius = kind === "gladius";
     $("prov-url").placeholder = isGladius ? "Optional \u2014 blank uses managed local gladius serve" : kind === "anthropic" ? "https://api.anthropic.com/v1" : kind === "google" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1";
-    $("prov-model").placeholder = isGladius ? "e.g. frontier" : kind === "anthropic" ? "e.g. claude-opus-5.5" : kind === "google" ? "e.g. gemini-3.5-pro" : "e.g. claude-opus-5.5 or deepseek-v4.1-flash";
+    $("prov-model").placeholder = isGladius ? "e.g. frontier" : kind === "anthropic" ? "e.g. claude-opus-5-6" : kind === "google" ? "e.g. gemini-4-neon" : "e.g. gpt-6.3-astra";
   }
   function editProviderInForm(p) {
     if (!p) return;
@@ -7400,9 +7400,9 @@ ${cur}` : text;
       }
     });
     const presets = {
-      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-5.2" },
-      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5.5" },
-      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-pro" },
+      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-6.3-astra" },
+      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5-6" },
+      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-4-neon" },
       local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen3-coder" },
       gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" }
     };

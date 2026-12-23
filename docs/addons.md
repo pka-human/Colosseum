@@ -238,11 +238,22 @@ return {
 | --- | --- |
 | `colo.ok(s)`, `colo.err(s)` | Build a result. |
 | `colo.http(method, url, body, headers, timeout)` | HTTP(S) request. Returns `{ ok=bool, status=int, body=string, error=string }`. `headers` is a table `{["Authorization"]="Bearer …"}`. `timeout` seconds, default 25; `0` = no limit. |
+| `colo.http_batch(requests)` | Run up to 32 HTTP(S) requests in parallel via `curl_multi`. Each item is `{ method?, url, body?, headers?, timeout? }`. Returns an ordered array of `{ ok, status, body, error? }`. |
 | `colo.wait{ timeout=600, all=false, from="name" }` | Block on model events: async subagent reports, timers, or an incoming user message. `timeout=0` waits without a deadline, `all=true` waits for every subagent, `from` limits to named subagent(s). Returns `{ ok, timed_out, interrupted, text, events }`. |
-| `colo.json_encode(v)` / `colo.json_decode(s)` | Any Lua value ⇄ JSON (scalars, arrays, objects). |
+| `colo.json_encode(v [, opts])` / `colo.json_decode(s)` | Any Lua value ⇄ JSON (`opts = true` or `{ pretty=true, indent=2 }`). |
+| `colo.json_array([t])` | Tag a table (including empty `{}`) so `json_encode` emits a JSON array `[]`. Decoded empty JSON arrays carry this tag automatically. |
+| `colo.regex_match(s, pat [, flags])` | PCRE2 match (`GLib GRegex`). Flags: `i`, `m`, `s`, `u`, `x`. Returns `{ match, start, stop, groups }` (1-based bytes), `nil`, or `nil, err`. |
+| `colo.regex_find_all(s, pat [, flags])` | Array of all PCRE2 matches (up to 50,000), or `nil, err`. |
+| `colo.regex_replace(s, pat, repl [, flags])` | Replace PCRE2 matches, or `nil, err`. |
 | `colo.read(path)` | File contents, or `nil, err`. |
 | `colo.write(path, data)` | Write file (creates parent folders), `true` or `nil, err`. |
-| `colo.exists(path)`, `colo.list_dir(path)` | Check / list. |
+| `colo.exists(path)`, `colo.list_dir(path)` | Check / list directory entries. |
+| `colo.stat(path)` | File metadata: `{ exists, is_file, is_dir, size, mtime }`. |
+| `colo.glob(pattern [, dir, opts])` | Sorted recursive glob match (`**` supported). `opts = { include_ignored=false, dirs=false, max_results=2000 }`. |
+| `colo.sqlite(path, sql [, params])` | Execute SQLite query (`":memory:"` or file path; respects `read_only`/policy/`/undo`). `SELECT` returns array of row tables; writes return `{ ok, changes, last_insert_rowid }`. |
+| `colo.base64_encode(s)` / `colo.base64_decode(s)` | Base64 encode/decode (`decode` returns `nil, err` on invalid input). |
+| `colo.hash(algo, s)` | Lowercase hex digest (`sha256`, `sha512`, `sha384`, `sha1`, `md5`). |
+| `colo.now_ms()` / `colo.sleep_ms(ms)` | Unix epoch ms / cancellable & yieldable sleep (`0..300000` ms). |
 | `colo.exec(cmd)` | Run a shell command; `{ ok, exit_code, output, stdout, stderr }`. |
 | `colo.env(name)` | Environment variable or `nil`. Put API keys here, **not** in the addon file. |
 | `colo.state_get(key)` / `colo.state_set(key, value)` | Persistent per-addon storage (any JSON value, `nil` deletes). Survives restarts. |

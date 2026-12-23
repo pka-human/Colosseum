@@ -1180,9 +1180,9 @@
 
     // Providers presets, auto model fetch, combobox & unsaved changes guard
     const presets: Record<string, any> = {
-      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-5.2" },
-      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5.5" },
-      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-pro" },
+      openai: { name: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", model: "gpt-6.3-astra" },
+      anthropic: { name: "Anthropic", kind: "anthropic", url: "https://api.anthropic.com/v1", model: "claude-opus-5-6" },
+      google: { name: "Google Gemini", kind: "google", url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-4-neon" },
       local: { name: "Ollama Local", kind: "openai", url: "http://127.0.0.1:11434/v1", model: "qwen3-coder" },
       gladius: { name: "Gladius", kind: "gladius", url: "", model: "frontier" },
     };

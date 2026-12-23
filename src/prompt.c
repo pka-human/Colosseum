@@ -363,18 +363,13 @@ char *prompt_build(const ProtocolProfile *p) {
             if (has_lua) {
                 g_string_append(
                     out,
-                    "- **Batch aggressively with `&lua` (built-in LuaJIT):** Whenever you need to "
-                    "read/scan/aggregate multiple files, parse JSON/CSV/logs, compute statistics, "
-                    "make several HTTP requests, or transform data in one round-trip, use `&lua` "
-                    "(inline code in body, or `&lua file=<path.lua>`) instead of chaining many "
-                    "`&read`/`&bash` calls. It starts in <1 ms on every OS with zero Python/Node/jq "
-                    "dependencies and zero PowerShell quoting bugs. `print()` output is captured "
-                    "(tables returned from the chunk are JSON-encoded), and `colo.*` provides "
-                    "`read`, `write` (undo-safe, workspace-policy checked), `exists`, `list_dir`, "
-                    "`json_encode`/`json_decode`, `http`, `exec`, `env`, and "
-                    "`attach_image`/`attach_image_bytes`. Note: `ffi` is disabled and `os.exit` "
-                    "exits only the script. Use `&read`/`&edit` for direct source edits and "
-                    "`&bash` for builds, tests, git, and native CLI tools.\n");
+                    "- **Batch aggressively with `&lua` (built-in LuaJIT):** Use `&lua` (inline or "
+                    "`file=<path.lua>`) to scan/aggregate multiple files, run PCRE2 regex, parse "
+                    "JSON/logs, query SQLite, or send parallel HTTP requests in one round-trip "
+                    "(starts in <1 ms, no Python/Node/jq). `print()` is captured and returned "
+                    "tables are JSON-encoded; `ffi` is disabled and `os.exit` exits only the "
+                    "script. Load `&skill lua-runtime` for exact `colo.*` signatures, return "
+                    "shapes, and recipes.\n");
             }
             g_string_append(
                 out,

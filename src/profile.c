@@ -98,11 +98,9 @@ static const BuiltinCmd builtins[] = {
      "from=<jobN>, or stop with &bgkill.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"lua", "&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]",
-     "Run built-in LuaJIT (inline code in body, or script via file=). Built-in colo.* API "
-     "(read, write [undo-safe], exists, list_dir, json_encode/decode, http, exec, env, "
-     "attach_image/bytes); print() is captured and returned tables are JSON-encoded. Ideal for "
-     "fast cross-platform batching, parsing JSON/logs, multi-file analysis, math, and HTTP "
-     "without Python/Node/jq.",
+     "Run built-in LuaJIT (inline body or file=). Zero-dependency colo.* API covers FS/glob/stat, "
+     "PCRE2 regex, JSON, parallel HTTP, SQLite, hashing/base64, time, exec, and vision. "
+     "Load &skill lua-runtime for exact signatures, return shapes, and recipes.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "

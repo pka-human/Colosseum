@@ -779,19 +779,11 @@ static char *json_builder_finish_str(JsonBuilder *b) {
     return json_str;
 }
 
-static bool is_openrouter_url(const char *url) {
-    if (!url || !*url) {
-        return false;
-    }
-    g_autofree char *low = g_ascii_strdown(url, -1);
-    return strstr(low, "openrouter.ai") != NULL;
-}
-
 static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
                                   const char *prompt_cache_key, bool send_stream_opts,
                                   bool send_cache_key, bool send_effort,
-                                  const char *effort_override, bool send_disable_reasoning,
-                                  int max_tokens) {
+                                  const char *effort_override, bool send_effort_none,
+                                  bool use_max_completion_tokens, int max_tokens) {
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
 
@@ -802,7 +794,8 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
     json_builder_add_boolean_value(b, TRUE);
 
     if (max_tokens > 0) {
-        json_builder_set_member_name(b, "max_tokens");
+        json_builder_set_member_name(b, use_max_completion_tokens ? "max_completion_tokens"
+                                                                  : "max_tokens");
         json_builder_add_int_value(b, max_tokens);
     }
 
@@ -810,12 +803,9 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
     if (send_effort && eff && *eff && !g_str_equal(eff, "off")) {
         json_builder_set_member_name(b, "reasoning_effort");
         json_builder_add_string_value(b, eff);
-    } else if (send_disable_reasoning) {
-        json_builder_set_member_name(b, "reasoning");
-        json_builder_begin_object(b);
-        json_builder_set_member_name(b, "enabled");
-        json_builder_add_boolean_value(b, FALSE);
-        json_builder_end_object(b);
+    } else if (send_effort_none) {
+        json_builder_set_member_name(b, "reasoning_effort");
+        json_builder_add_string_value(b, "none");
     }
 
     if (send_cache_key && prompt_cache_key && *prompt_cache_key) {
@@ -877,7 +867,8 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
 
 static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
                                      bool send_cache_control, bool send_effort,
-                                     const char *effort_override, int max_tokens) {
+                                     const char *effort_override, bool use_adaptive,
+                                     int max_tokens) {
     g_autoptr(GString) sys = g_string_new(NULL);
     for (guint i = 0; i < messages->len; i++) {
         const LlmMessage *m = messages->pdata[i];
@@ -891,26 +882,44 @@ static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
 
     int eff_max = max_tokens > 0 ? max_tokens : 8192;
     int budget = 0;
+    const char *adaptive_effort = NULL;
     const char *eff = (effort_override && *effort_override) ? effort_override : cfg->effort;
     if (send_effort && eff && *eff && !g_str_equal(eff, "off")) {
-        if (g_str_equal(eff, "max")) {
-            budget = 32768;
-        } else if (g_str_equal(eff, "xhigh")) {
-            budget = 24576;
-        } else if (g_str_equal(eff, "high")) {
-            budget = 16384;
-        } else if (g_str_equal(eff, "medium")) {
-            budget = 8192;
-        } else if (g_str_equal(eff, "minimal")) {
-            budget = 1024;
-        } else {
-            budget = 2048;
-        }
-        if (eff_max <= budget) {
-            if (max_tokens > 0 && cfg->max_tokens <= 32768 && max_tokens == cfg->max_tokens) {
-                eff_max = budget + 8192;
+        if (use_adaptive) {
+            if (g_str_equal(eff, "minimal")) {
+                adaptive_effort = "low";
+            } else if (g_str_equal(eff, "low") || g_str_equal(eff, "medium") ||
+                       g_str_equal(eff, "high") || g_str_equal(eff, "xhigh") ||
+                       g_str_equal(eff, "max")) {
+                adaptive_effort = eff;
             } else {
-                budget = eff_max > 2048 ? eff_max / 2 : 0;
+                adaptive_effort = "medium";
+            }
+            if (eff_max <= 8192 &&
+                (g_str_equal(adaptive_effort, "high") || g_str_equal(adaptive_effort, "xhigh") ||
+                 g_str_equal(adaptive_effort, "max"))) {
+                eff_max = 16384;
+            }
+        } else {
+            if (g_str_equal(eff, "max")) {
+                budget = 32768;
+            } else if (g_str_equal(eff, "xhigh")) {
+                budget = 24576;
+            } else if (g_str_equal(eff, "high")) {
+                budget = 16384;
+            } else if (g_str_equal(eff, "medium")) {
+                budget = 8192;
+            } else if (g_str_equal(eff, "minimal")) {
+                budget = 1024;
+            } else {
+                budget = 2048;
+            }
+            if (eff_max <= budget) {
+                if (max_tokens > 0 && cfg->max_tokens <= 32768 && max_tokens == cfg->max_tokens) {
+                    eff_max = budget + 8192;
+                } else {
+                    budget = eff_max > 2048 ? eff_max / 2 : 0;
+                }
             }
         }
     }
@@ -927,7 +936,18 @@ static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
     json_builder_set_member_name(b, "max_tokens");
     json_builder_add_int_value(b, eff_max);
 
-    if (budget >= 1024) {
+    if (adaptive_effort) {
+        json_builder_set_member_name(b, "thinking");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "type");
+        json_builder_add_string_value(b, "adaptive");
+        json_builder_end_object(b);
+        json_builder_set_member_name(b, "output_config");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "effort");
+        json_builder_add_string_value(b, adaptive_effort);
+        json_builder_end_object(b);
+    } else if (budget >= 1024) {
         json_builder_set_member_name(b, "thinking");
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "type");
@@ -1109,7 +1129,8 @@ static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
 }
 
 static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bool send_effort,
-                                  const char *effort_override, int max_tokens) {
+                                  const char *effort_override, bool use_thinking_level,
+                                  int max_tokens) {
     g_autoptr(GString) sys = g_string_new(NULL);
     for (guint i = 0; i < messages->len; i++) {
         const LlmMessage *m = messages->pdata[i];
@@ -1236,12 +1257,12 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
             json_builder_add_int_value(b, max_tokens);
         }
         if (want_thinking) {
-            g_autofree char *low_m = g_ascii_strdown(cfg->model ? cfg->model : "", -1);
+            const ModelDbEntry *db = models_db_lookup(cfg->model);
             json_builder_set_member_name(b, "thinkingConfig");
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "includeThoughts");
             json_builder_add_boolean_value(b, TRUE);
-            if (strstr(low_m, "gemini-3")) {
+            if (use_thinking_level) {
                 const char *lvl = "MEDIUM";
                 if (g_str_equal(eff, "minimal")) {
                     lvl = "MINIMAL";
@@ -1249,6 +1270,10 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
                     lvl = "LOW";
                 } else if (g_str_equal(eff, "medium")) {
                     lvl = "MEDIUM";
+                } else if (g_str_equal(eff, "xhigh") || g_str_equal(eff, "max")) {
+                    bool high_only = db && (db->flags & MODEL_FLAG_EFFORT_HIGH) &&
+                                     !(db->flags & MODEL_FLAG_EFFORT_XHIGH);
+                    lvl = high_only ? "HIGH" : "XHIGH";
                 } else {
                     lvl = "HIGH";
                 }
@@ -1284,17 +1309,20 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
 static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray *messages,
                                 const char *prompt_cache_key, bool send_stream_opts,
                                 bool send_cache_key, bool send_effort,
-                                const char *effort_override, bool send_disable_reasoning,
-                                int max_tokens) {
+                                const char *effort_override, bool send_effort_none,
+                                bool use_adaptive, bool use_thinking_level,
+                                bool use_max_completion_tokens, int max_tokens) {
     if (proto == LLM_PROTO_ANTHROPIC) {
         return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, effort_override,
-                                       max_tokens);
+                                       use_adaptive, max_tokens);
     }
     if (proto == LLM_PROTO_GOOGLE) {
-        return build_google_payload(cfg, messages, send_effort, effort_override, max_tokens);
+        return build_google_payload(cfg, messages, send_effort, effort_override,
+                                    use_thinking_level, max_tokens);
     }
     return build_openai_payload(cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key,
-                                send_effort, effort_override, send_disable_reasoning, max_tokens);
+                                send_effort, effort_override, send_effort_none,
+                                use_max_completion_tokens, max_tokens);
 }
 
 typedef struct {
@@ -2050,59 +2078,124 @@ static bool err_mentions_ci(const LlmResponse *resp, const char *needle) {
 }
 
 static GMutex g_no_effort_lock;
-static GHashTable *g_no_effort_models = NULL;            // "url\nmodel" -> GINT_TO_POINTER(1)
-static GHashTable *g_no_disable_reasoning_models = NULL; // "url\nmodel" -> GINT_TO_POINTER(1)
+static GHashTable *g_no_effort_models = NULL;                // "url\nmodel" -> set
+static GHashTable *g_no_effort_none_models = NULL;           // "url\nmodel" -> set
+static GHashTable *g_anthropic_legacy_thinking_models = NULL;
+static GHashTable *g_anthropic_adaptive_thinking_models = NULL;
+static GHashTable *g_google_budget_thinking_models = NULL;
+static GHashTable *g_google_level_thinking_models = NULL;
+static GHashTable *g_openai_max_completion_models = NULL;
+static GHashTable *g_openai_legacy_max_tokens_models = NULL;
 
-static bool is_no_effort_model(const char *url, const char *model) {
+static bool proto_cache_has(GHashTable *tbl, const char *url, const char *model) {
     if (!url || !model) {
         return false;
     }
     g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
     g_mutex_lock(&g_no_effort_lock);
-    bool found = g_no_effort_models && g_hash_table_contains(g_no_effort_models, key);
+    bool found = tbl && g_hash_table_contains(tbl, key);
     g_mutex_unlock(&g_no_effort_lock);
     return found;
+}
+
+static void proto_cache_add(GHashTable **tbl_p, const char *url, const char *model) {
+    if (!url || !model) {
+        return;
+    }
+    g_mutex_lock(&g_no_effort_lock);
+    if (!*tbl_p) {
+        *tbl_p = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (g_hash_table_size(*tbl_p) < 256) {
+        g_hash_table_add(*tbl_p, g_strdup_printf("%s\n%s", url, model));
+    }
+    g_mutex_unlock(&g_no_effort_lock);
+}
+
+static bool is_no_effort_model(const char *url, const char *model) {
+    return proto_cache_has(g_no_effort_models, url, model);
 }
 
 static void remember_no_effort_model(const char *url, const char *model) {
-    if (!url || !model) {
-        return;
-    }
-    g_mutex_lock(&g_no_effort_lock);
-    if (!g_no_effort_models) {
-        g_no_effort_models = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    }
-    if (g_hash_table_size(g_no_effort_models) < 256) {
-        g_hash_table_add(g_no_effort_models, g_strdup_printf("%s\n%s", url, model));
-    }
-    g_mutex_unlock(&g_no_effort_lock);
+    proto_cache_add(&g_no_effort_models, url, model);
 }
 
-static bool is_no_disable_reasoning_model(const char *url, const char *model) {
-    if (!url || !model) {
+static bool is_official_openai_url(const char *url) {
+    if (!url || !*url) {
         return false;
     }
-    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
-    g_mutex_lock(&g_no_effort_lock);
-    bool found = g_no_disable_reasoning_models &&
-                 g_hash_table_contains(g_no_disable_reasoning_models, key);
-    g_mutex_unlock(&g_no_effort_lock);
-    return found;
+    g_autofree char *low = g_ascii_strdown(url, -1);
+    return strstr(low, "api.openai.com") != NULL;
 }
 
-static void remember_no_disable_reasoning_model(const char *url, const char *model) {
-    if (!url || !model) {
-        return;
+static bool initial_anthropic_adaptive(const char *url, const char *model) {
+    if (proto_cache_has(g_anthropic_adaptive_thinking_models, url, model)) {
+        return true;
     }
-    g_mutex_lock(&g_no_effort_lock);
-    if (!g_no_disable_reasoning_models) {
-        g_no_disable_reasoning_models =
-            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (proto_cache_has(g_anthropic_legacy_thinking_models, url, model)) {
+        return false;
     }
-    if (g_hash_table_size(g_no_disable_reasoning_models) < 256) {
-        g_hash_table_add(g_no_disable_reasoning_models, g_strdup_printf("%s\n%s", url, model));
+    const ModelDbEntry *db = models_db_lookup(model);
+    if (db) {
+        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
+            return true;
+        }
+        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+            return false;
+        }
     }
-    g_mutex_unlock(&g_no_effort_lock);
+    g_autofree char *low = g_ascii_strdown(model ? model : "", -1);
+    if (strstr(low, "claude-3") || strstr(low, "claude-4-0") || strstr(low, "claude-4-1") ||
+        strstr(low, "claude-4.1") || strstr(low, "claude-4-5") || strstr(low, "claude-4.5") ||
+        strstr(low, "claude-4-2025")) {
+        return false;
+    }
+    return true;
+}
+
+static bool initial_google_thinking_level(const char *url, const char *model) {
+    if (proto_cache_has(g_google_level_thinking_models, url, model)) {
+        return true;
+    }
+    if (proto_cache_has(g_google_budget_thinking_models, url, model)) {
+        return false;
+    }
+    const ModelDbEntry *db = models_db_lookup(model);
+    if (db) {
+        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
+            return true;
+        }
+        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+            return false;
+        }
+    }
+    g_autofree char *low = g_ascii_strdown(model ? model : "", -1);
+    if (strstr(low, "gemini-2.") || strstr(low, "gemini-1.")) {
+        return false;
+    }
+    return true;
+}
+
+static bool initial_openai_max_completion(const char *url, const char *model) {
+    if (proto_cache_has(g_openai_max_completion_models, url, model)) {
+        return true;
+    }
+    if (proto_cache_has(g_openai_legacy_max_tokens_models, url, model)) {
+        return false;
+    }
+    if (!is_official_openai_url(url)) {
+        return false;
+    }
+    const ModelDbEntry *db = models_db_lookup(model);
+    if (db && (db->flags & MODEL_FLAG_REASONING)) {
+        return true;
+    }
+    g_autofree char *low = g_ascii_strdown(model ? model : "", -1);
+    const char *slash = strrchr(low, '/');
+    const char *name = (slash && slash[1]) ? slash + 1 : low;
+    return strstr(name, "gpt-5") != NULL || strstr(name, "gpt-6") != NULL ||
+           g_str_has_prefix(name, "o1") || g_str_has_prefix(name, "o3") ||
+           g_str_has_prefix(name, "o4");
 }
 
 static bool err_mentions_effort_or_thinking(const LlmResponse *resp) {
@@ -2221,9 +2314,16 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         send_effort ? (proto == LLM_PROTO_OPENAI ? initial_openai_effort(cfg, url)
                                                  : g_strdup(cfg->effort))
                     : NULL;
-    bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && is_openrouter_url(url) &&
-                                  cfg->effort && g_str_equal(cfg->effort, "off") &&
-                                  !is_no_disable_reasoning_model(url, cfg->model);
+    const ModelDbEntry *db = models_db_lookup(cfg->model);
+    bool send_effort_none = (proto == LLM_PROTO_OPENAI) && cfg->effort &&
+                            g_str_equal(cfg->effort, "off") && db &&
+                            (db->flags & MODEL_FLAG_EFFORT_NONE) &&
+                            !proto_cache_has(g_no_effort_none_models, url, cfg->model);
+    bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
+    bool use_thinking_level =
+        (proto == LLM_PROTO_GOOGLE) && initial_google_thinking_level(url, cfg->model);
+    bool use_max_completion_tokens =
+        (proto == LLM_PROTO_OPENAI) && initial_openai_max_completion(url, cfg->model);
     int max_tokens = cfg->max_tokens > 0 ? cfg->max_tokens : 32768;
 
     int max_retries = 6;
@@ -2241,7 +2341,8 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     for (;;) {
         g_autofree char *payload = build_chat_payload(
             proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
-            cur_effort, send_disable_reasoning, max_tokens);
+            cur_effort, send_effort_none, use_adaptive, use_thinking_level,
+            use_max_completion_tokens, max_tokens);
         if (resp) {
             llm_response_free(resp);
         }
@@ -2251,14 +2352,13 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             return resp;
         }
 
-        // OpenRouter models with mandatory reasoning (e.g. meta/muse-ember) reject
-        // reasoning:{enabled:false} with HTTP 400/422. Drop it, remember, and retry immediately.
-        if (send_disable_reasoning &&
+        // OpenAI-compatible models that reject reasoning_effort:"none" with HTTP 400/422.
+        if (send_effort_none &&
             (resp->http_status == 400 || resp->http_status == 422 ||
              resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
-            param_fallbacks < 5) {
-            send_disable_reasoning = false;
-            remember_no_disable_reasoning_model(url, cfg->model);
+            param_fallbacks < 6) {
+            send_effort_none = false;
+            proto_cache_add(&g_no_effort_none_models, url, cfg->model);
             param_fallbacks++;
             continue;
         }
@@ -2266,6 +2366,50 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         // Targeted HTTP 400/422 fallback for incompatible optional parameters.
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
             (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 6) {
+            // Anthropic adaptive thinking <-> legacy budget_tokens fallback.
+            if (proto == LLM_PROTO_ANTHROPIC && send_effort) {
+                if (use_adaptive && (err_mentions_ci(resp, "adaptive") ||
+                                     err_mentions_ci(resp, "output_config"))) {
+                    use_adaptive = false;
+                    proto_cache_add(&g_anthropic_legacy_thinking_models, url, cfg->model);
+                    param_fallbacks++;
+                    continue;
+                }
+                if (!use_adaptive && (err_mentions_ci(resp, "budget_tokens") ||
+                                      err_mentions_ci(resp, "thinking.type"))) {
+                    use_adaptive = true;
+                    proto_cache_add(&g_anthropic_adaptive_thinking_models, url, cfg->model);
+                    param_fallbacks++;
+                    continue;
+                }
+            }
+            // Google Gemini thinkingLevel <-> thinkingBudget fallback.
+            if (proto == LLM_PROTO_GOOGLE && send_effort) {
+                if (use_thinking_level && err_mentions_ci(resp, "thinkingLevel")) {
+                    use_thinking_level = false;
+                    proto_cache_add(&g_google_budget_thinking_models, url, cfg->model);
+                    param_fallbacks++;
+                    continue;
+                }
+                if (!use_thinking_level && err_mentions_ci(resp, "thinkingBudget")) {
+                    use_thinking_level = true;
+                    proto_cache_add(&g_google_level_thinking_models, url, cfg->model);
+                    param_fallbacks++;
+                    continue;
+                }
+            }
+            // OpenAI max_completion_tokens <-> max_tokens fallback (before shrinking budget).
+            if (proto == LLM_PROTO_OPENAI && err_mentions_ci(resp, "max_completion_tokens")) {
+                if (!use_max_completion_tokens) {
+                    use_max_completion_tokens = true;
+                    proto_cache_add(&g_openai_max_completion_models, url, cfg->model);
+                } else {
+                    use_max_completion_tokens = false;
+                    proto_cache_add(&g_openai_legacy_max_tokens_models, url, cfg->model);
+                }
+                param_fallbacks++;
+                continue;
+            }
             // Check explicit parameter errors first (e.g. `"model" does not support thinking`)
             // before generic unknown-field fallbacks.
             if (send_effort && (err_mentions_effort_or_thinking(resp) ||
@@ -2598,42 +2742,64 @@ GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg) {
     }
 
     GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    add_unique_effort(out, "off");
+
+    // 2. Embedded models.dev capabilities catalog.
+    const ModelDbEntry *db = (cfg && cfg->model) ? models_db_lookup(cfg->model) : NULL;
+    if (db) {
+        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
+            if (db->flags & MODEL_FLAG_EFFORT_MINIMAL) add_unique_effort(out, "minimal");
+            if (db->flags & MODEL_FLAG_EFFORT_LOW) add_unique_effort(out, "low");
+            if (db->flags & MODEL_FLAG_EFFORT_MEDIUM) add_unique_effort(out, "medium");
+            if (db->flags & MODEL_FLAG_EFFORT_HIGH) add_unique_effort(out, "high");
+            if (db->flags & MODEL_FLAG_EFFORT_XHIGH) add_unique_effort(out, "xhigh");
+            if (db->flags & MODEL_FLAG_EFFORT_MAX) add_unique_effort(out, "max");
+            return out;
+        }
+        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+            add_unique_effort(out, "low");
+            add_unique_effort(out, "medium");
+            add_unique_effort(out, "high");
+            add_unique_effort(out, "max");
+            return out;
+        }
+    }
+
+    // 3. Forward-compatible family heuristics for brand-new models not yet in models_db.
     LlmProto proto = cfg ? proto_from_cfg(cfg) : LLM_PROTO_OPENAI;
     g_autofree char *low_m = g_ascii_strdown((cfg && cfg->model) ? cfg->model : "", -1);
-    const char *url = (cfg && cfg->base_url) ? cfg->base_url : "";
     bool is_claude = (proto == LLM_PROTO_ANTHROPIC) || strstr(low_m, "claude") != NULL;
-    bool is_gemini3 = strstr(low_m, "gemini-3") != NULL;
     bool is_gemini25 = strstr(low_m, "gemini-2.5") != NULL;
-    bool is_xhigh_openai = strstr(low_m, "gpt-5.2") != NULL || strstr(low_m, "gpt-5.3") != NULL ||
-                           strstr(low_m, "gpt-5.4") != NULL || strstr(low_m, "codex") != NULL ||
-                           strstr(low_m, "o3-pro") != NULL || strstr(low_m, "gpt-5-pro") != NULL;
-    bool is_openrouter = is_openrouter_url(url);
+    bool is_gemini = (proto == LLM_PROTO_GOOGLE) || strstr(low_m, "gemini") != NULL;
+    bool is_xhigh_openai = strstr(low_m, "gpt-6") != NULL || strstr(low_m, "gpt-5.2") != NULL ||
+                           strstr(low_m, "gpt-5.3") != NULL || strstr(low_m, "gpt-5.4") != NULL ||
+                           strstr(low_m, "codex") != NULL || strstr(low_m, "o3-pro") != NULL ||
+                           strstr(low_m, "gpt-5-pro") != NULL;
 
-    add_unique_effort(out, "off");
-    if (is_gemini3) {
-        add_unique_effort(out, "minimal");
-        add_unique_effort(out, "low");
-        add_unique_effort(out, "medium");
-        add_unique_effort(out, "high");
-    } else if (is_gemini25) {
+    if (is_gemini25) {
         add_unique_effort(out, "low");
         add_unique_effort(out, "medium");
         add_unique_effort(out, "high");
         add_unique_effort(out, "max");
-    } else if (is_claude && !is_openrouter) {
-        add_unique_effort(out, "low");
-        add_unique_effort(out, "medium");
-        add_unique_effort(out, "high");
-        add_unique_effort(out, "max");
-    } else if (is_xhigh_openai || is_openrouter) {
+    } else if (is_gemini) {
         add_unique_effort(out, "minimal");
         add_unique_effort(out, "low");
         add_unique_effort(out, "medium");
         add_unique_effort(out, "high");
         add_unique_effort(out, "xhigh");
-        if (is_claude) {
-            add_unique_effort(out, "max");
-        }
+    } else if (is_claude) {
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+        add_unique_effort(out, "xhigh");
+        add_unique_effort(out, "max");
+    } else if (is_xhigh_openai) {
+        add_unique_effort(out, "minimal");
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+        add_unique_effort(out, "xhigh");
+        add_unique_effort(out, "max");
     } else {
         add_unique_effort(out, "low");
         add_unique_effort(out, "medium");
@@ -2730,7 +2896,7 @@ int llm_infer_context_window(const char *model_id) {
     }
     g_autofree char *low = g_ascii_strdown(model_id, -1);
     g_strstrip(low);
-    // Strip provider prefix like "openai/gpt-4o" or "openrouter/..."
+    // Strip provider prefix like "openai/gpt-6"
     const char *slash = strrchr(low, '/');
     const char *name = (slash && slash[1]) ? slash + 1 : low;
 
@@ -2772,8 +2938,16 @@ int llm_infer_context_window(const char *model_id) {
     if (strstr(name, "gemini-")) {
         return 1000000;
     }
+    if (strstr(name, "claude-5") || strstr(name, "claude-4.6") || strstr(name, "claude-4-6") ||
+        strstr(name, "claude-4.7") || strstr(name, "claude-4-7") || strstr(name, "claude-4.8") ||
+        strstr(name, "claude-4-8")) {
+        return 1000000;
+    }
     if (strstr(name, "claude-")) {
         return 200000;
+    }
+    if (strstr(name, "gpt-6")) {
+        return 1050000;
     }
     if (strstr(name, "gpt-4.1")) {
         return 1000000;
