@@ -21,6 +21,7 @@
 #include <tlhelp32.h>
 #include <winhttp.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -253,6 +254,12 @@ typedef struct {
     bool opt_remove_settings;
     bool opt_launch_webui;
     bool self_delete;
+    bool console_mode;
+    bool silent_mode;
+    bool verbose_mode;
+    bool assume_yes;
+    bool con_attached;
+    int last_con_pct;
 
     // Progress & result (guarded by cs)
     CRITICAL_SECTION cs;
@@ -549,6 +556,122 @@ static bool detect_sfx_payload(AppState *st) {
     return ok;
 }
 
+static bool con_handle_valid(HANDLE h) {
+    return h != NULL && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+}
+
+static void con_init(void) {
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE he = GetStdHandle(STD_ERROR_HANDLE);
+    if (!con_handle_valid(ho) && !con_handle_valid(he)) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            g_app.con_attached = true;
+        }
+    }
+}
+
+static void con_write_raw(bool is_err, const wchar_t *text) {
+    if (!text || !*text) return;
+    HANDLE h = GetStdHandle(is_err ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    if (!con_handle_valid(h)) return;
+    DWORD mode = 0;
+    DWORD len = (DWORD)wcslen(text);
+    if (GetConsoleMode(h, &mode)) {
+        DWORD wr = 0;
+        WriteConsoleW(h, text, len, &wr, NULL);
+    } else {
+        int u8len = WideCharToMultiByte(CP_UTF8, 0, text, (int)len, NULL, 0, NULL, NULL);
+        if (u8len > 0) {
+            char *buf = (char *)malloc((size_t)u8len);
+            if (buf) {
+                WideCharToMultiByte(CP_UTF8, 0, text, (int)len, buf, u8len, NULL, NULL);
+                DWORD wr = 0;
+                WriteFile(h, buf, (DWORD)u8len, &wr, NULL);
+                free(buf);
+            }
+        }
+    }
+}
+
+static void con_printf(bool is_err, const wchar_t *fmt, ...) {
+    wchar_t buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(buf, 2048, fmt, ap);
+    va_end(ap);
+    buf[2047] = L'\0';
+    con_write_raw(is_err, buf);
+}
+
+static bool con_confirm_yes(const wchar_t *prompt) {
+    con_write_raw(false, prompt);
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+    if (!con_handle_valid(hi)) {
+        con_write_raw(false, L"\n");
+        return false;
+    }
+    DWORD mode = 0;
+    wchar_t ans[64] = {0};
+    if (GetConsoleMode(hi, &mode)) {
+        DWORD rd = 0;
+        if (!ReadConsoleW(hi, ans, 63, &rd, NULL)) return false;
+        ans[rd < 63 ? rd : 63] = L'\0';
+    } else {
+        char raw[64] = {0};
+        DWORD rd = 0;
+        if (!ReadFile(hi, raw, 63, &rd, NULL) || rd == 0) return false;
+        raw[rd < 63 ? rd : 63] = '\0';
+        MultiByteToWideChar(CP_UTF8, 0, raw, -1, ans, 64);
+    }
+    const wchar_t *p = ans;
+    while (*p == L' ' || *p == L'\t') p++;
+    return *p == L'y' || *p == L'Y';
+}
+
+static void con_print_usage(bool is_uninstaller) {
+    const wchar_t *ver = g_app.app_ver[0] ? g_app.app_ver : L"latest";
+    if (is_uninstaller) {
+        con_printf(false,
+                   L"Colosseum Uninstaller (%ls)\n\n"
+                   L"Usage:\n"
+                   L"  Uninstall.exe [options]\n\n"
+                   L"Options:\n"
+                   L"  --console, -c          Run uninstall in console mode\n"
+                   L"  --silent, --quiet, /S  Unattended uninstall (no GUI/prompts)\n"
+                   L"  --verbose, -v          Print step progress during silent uninstall\n"
+                   L"  --yes, -y              Skip confirmation prompt in console mode\n"
+                   L"  --purge, --remove-settings  Also delete config, providers & sessions\n"
+                   L"  --dir <path>, /D=<path>     Override installation directory\n"
+                   L"  --version, -V          Print version and exit\n"
+                   L"  --help, -h, /?         Show this help and exit\n",
+                   ver);
+    } else {
+        con_printf(false,
+                   L"Colosseum Setup (%ls)\n\n"
+                   L"Usage:\n"
+                   L"  colosseum-setup.exe [options]\n\n"
+                   L"Options:\n"
+                   L"  --console, -c          Run install/update/uninstall in console mode\n"
+                   L"  --silent, --quiet, /S  Unattended mode (no GUI/prompts)\n"
+                   L"  --verbose, -v          Print step progress during silent mode\n"
+                   L"  --yes, -y              Skip confirmation prompt in console uninstall\n"
+                   L"  --install              Force install/update mode\n"
+                   L"  --uninstall, -u        Run uninstaller mode\n"
+                   L"  --dir <path>, /D=<path>     Set install directory\n"
+                   L"  --no-path              Do not add bin directory to User PATH\n"
+                   L"  --no-startmenu         Do not create Start Menu shortcuts\n"
+                   L"  --desktop              Create Desktop shortcut for Web UI\n"
+                   L"  --no-desktop           Do not create Desktop shortcut\n"
+                   L"  --purge, --remove-settings  Remove config & sessions on uninstall\n"
+                   L"  --launch               Launch Colosseum Web UI after install\n"
+                   L"  --zip <path>           Install from a local ZIP archive\n"
+                   L"  --url <url>            Download archive from custom URL\n"
+                   L"  --version [ver]        Print version (standalone) or override version\n"
+                   L"  --help, -h, /?         Show this help and exit\n",
+                   ver);
+    }
+}
+
 static void set_progress(int pct, const wchar_t *msg) {
     EnterCriticalSection(&g_app.cs);
     g_app.progress_pct = pct;
@@ -556,7 +679,15 @@ static void set_progress(int pct, const wchar_t *msg) {
         wcsncpy(g_app.progress_text, msg, 255);
         g_app.progress_text[255] = L'\0';
     }
+    bool show_con = g_app.console_mode || (g_app.silent_mode && g_app.verbose_mode);
+    int prev_pct = g_app.last_con_pct;
+    if (show_con) {
+        g_app.last_con_pct = pct;
+    }
     LeaveCriticalSection(&g_app.cs);
+    if (show_con && (pct != prev_pct || pct == 100)) {
+        con_printf(false, L"[%3d%%] %ls\n", pct, msg ? msg : L"Working...");
+    }
     if (g_app.hwnd) {
         PostMessageW(g_app.hwnd, WM_APP_PROGRESS, (WPARAM)pct, 0);
     }
@@ -1241,7 +1372,8 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
                         NULL) != ERROR_SUCCESS) {
         return;
     }
-    wchar_t disp_name[128], disp_icon[MAX_PATH], uninst_cmd[MAX_PATH + 32];
+    wchar_t disp_name[128], disp_icon[MAX_PATH], uninst_cmd[MAX_PATH + 32],
+        quiet_cmd[MAX_PATH + 48];
     if (g_app.app_ver[0]) {
         _snwprintf(disp_name, 128, L"Colosseum %ls", g_app.app_ver);
     } else {
@@ -1250,6 +1382,7 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
     }
     _snwprintf(disp_icon, MAX_PATH, L"%ls\\bin\\colo.exe,0", dest_dir);
     _snwprintf(uninst_cmd, MAX_PATH + 32, L"\"%ls\\Uninstall.exe\" --uninstall", dest_dir);
+    _snwprintf(quiet_cmd, MAX_PATH + 48, L"\"%ls\\Uninstall.exe\" --uninstall --silent", dest_dir);
 
     RegSetValueExW(hk, L"DisplayName", 0, REG_SZ, (const BYTE *)disp_name,
                    (DWORD)((wcslen(disp_name) + 1) * sizeof(wchar_t)));
@@ -1266,6 +1399,8 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
                    (DWORD)((wcslen(dest_dir) + 1) * sizeof(wchar_t)));
     RegSetValueExW(hk, L"UninstallString", 0, REG_SZ, (const BYTE *)uninst_cmd,
                    (DWORD)((wcslen(uninst_cmd) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"QuietUninstallString", 0, REG_SZ, (const BYTE *)quiet_cmd,
+                   (DWORD)((wcslen(quiet_cmd) + 1) * sizeof(wchar_t)));
     const wchar_t *url = L"https://github.com/pka-human/Colosseum";
     RegSetValueExW(hk, L"URLInfoAbout", 0, REG_SZ, (const BYTE *)url,
                    (DWORD)((wcslen(url) + 1) * sizeof(wchar_t)));
@@ -2432,9 +2567,29 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void schedule_delete_path(const wchar_t *path, bool is_dir) {
+    if (!path || !*path) return;
+    wchar_t cmd[MAX_PATH * 2];
+    if (is_dir) {
+        _snwprintf(cmd, MAX_PATH * 2,
+                   L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"%ls\"", path);
+    } else {
+        _snwprintf(cmd, MAX_PATH * 2,
+                   L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%ls\"", path);
+    }
+    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE};
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 // If running Uninstall.exe from inside $INSTDIR, copy self to %TEMP% and relaunch so $INSTDIR can be deleted completely!
-static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool silent,
-                                                  bool remove_settings) {
+static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool console_mode,
+                                                  bool silent, bool verbose, bool assume_yes,
+                                                  bool remove_settings, int *exit_code_out) {
+    if (exit_code_out) *exit_code_out = 0;
     size_t dlen = wcslen(inst_dir);
     if (dlen == 0) return false;
     if (_wcsnicmp(g_app.exe_path, inst_dir, dlen) != 0) return false;
@@ -2446,13 +2601,46 @@ static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool s
                (unsigned long)GetCurrentProcessId());
     if (!CopyFileW(g_app.exe_path, tmp_exe, FALSE)) return false;
 
-    wchar_t cmd[MAX_PATH * 3];
-    _snwprintf(cmd, MAX_PATH * 3, L"\"%ls\" --uninstall --instdir \"%ls\" --self-delete%ls%ls",
-               tmp_exe, inst_dir, silent ? L" --silent" : L"",
-               remove_settings ? L" --remove-settings" : L"");
+    // In console/silent mode, move our own running image out of inst_dir on NTFS so the child can
+    // remove inst_dir completely without waiting on an open file handle.
+    bool sync_wait = console_mode || silent;
+    wchar_t parent_tmp[MAX_PATH] = {0};
+    bool moved_parent = false;
+    if (sync_wait) {
+        _snwprintf(parent_tmp, MAX_PATH, L"%ls\\colosseum-uninst-parent-%lu.exe", tmp_dir,
+                   (unsigned long)GetCurrentProcessId());
+        if (MoveFileExW(g_app.exe_path, parent_tmp, MOVEFILE_REPLACE_EXISTING)) {
+            moved_parent = true;
+        }
+    }
+
+    wchar_t cmd[MAX_PATH * 4];
+    _snwprintf(cmd, MAX_PATH * 4, L"\"%ls\" --uninstall --instdir \"%ls\" --self-delete%ls%ls%ls%ls%ls",
+               tmp_exe, inst_dir, console_mode ? L" --console" : L"",
+               silent ? L" --silent" : L"", verbose ? L" --verbose" : L"",
+               assume_yes ? L" --yes" : L"", remove_settings ? L" --remove-settings" : L"");
     STARTUPINFOW si = {.cb = sizeof si};
+    if (sync_wait) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
     PROCESS_INFORMATION pi = {0};
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, tmp_dir, &si, &pi)) {
+    if (CreateProcessW(NULL, cmd, NULL, NULL, sync_wait ? TRUE : FALSE, 0, NULL, tmp_dir, &si,
+                       &pi)) {
+        if (sync_wait) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD ec = 0;
+            if (GetExitCodeProcess(pi.hProcess, &ec) && exit_code_out) {
+                *exit_code_out = (int)ec;
+            }
+            if (moved_parent) {
+                schedule_delete_path(parent_tmp, false);
+            } else if (dir_exists(inst_dir)) {
+                schedule_delete_path(inst_dir, true);
+            }
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return true;
@@ -2461,15 +2649,7 @@ static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool s
 }
 
 static void schedule_self_delete(void) {
-    wchar_t cmd[MAX_PATH * 2];
-    _snwprintf(cmd, MAX_PATH * 2,
-               L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%ls\"", g_app.exe_path);
-    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE};
-    PROCESS_INFORMATION pi = {0};
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    schedule_delete_path(g_app.exe_path, false);
 }
 
 static bool pack_sfx_archive(const wchar_t *stub_path, const wchar_t *zip_path,
@@ -2537,67 +2717,155 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
 
     // Parse CLI flags
     bool cli_uninstall = false, cli_silent = false, cli_install = false;
-    bool cli_no_path = false, cli_no_sm = false, cli_desktop = false, cli_rm_settings = false;
+    bool cli_console = false, cli_verbose = false, cli_yes = false;
+    bool cli_help = false, cli_print_ver = false, cli_launch = false;
+    bool cli_no_path = false, cli_no_sm = false, cli_desktop = false, cli_no_desktop = false;
+    bool cli_rm_settings = false;
     wchar_t cli_dir[MAX_PATH] = {0};
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
-        if (_wcsicmp(argv[i], L"--uninstall") == 0 || _wcsicmp(argv[i], L"/uninstall") == 0) {
+        if (_wcsicmp(argv[i], L"--uninstall") == 0 || _wcsicmp(argv[i], L"/uninstall") == 0 ||
+            wcscmp(argv[i], L"-u") == 0) {
             cli_uninstall = true;
-        } else if (_wcsicmp(argv[i], L"--install") == 0) {
+        } else if (_wcsicmp(argv[i], L"--install") == 0 || _wcsicmp(argv[i], L"/install") == 0) {
             cli_install = true;
-        } else if (_wcsicmp(argv[i], L"--silent") == 0 || _wcsicmp(argv[i], L"/S") == 0) {
+        } else if (_wcsicmp(argv[i], L"--console") == 0 || _wcsicmp(argv[i], L"--cli") == 0 ||
+                   wcscmp(argv[i], L"-c") == 0) {
+            cli_console = true;
+        } else if (_wcsicmp(argv[i], L"--silent") == 0 || _wcsicmp(argv[i], L"--quiet") == 0 ||
+                   wcscmp(argv[i], L"-s") == 0 || wcscmp(argv[i], L"-q") == 0 ||
+                   _wcsicmp(argv[i], L"/S") == 0 || _wcsicmp(argv[i], L"/Q") == 0 ||
+                   _wcsicmp(argv[i], L"/quiet") == 0 || _wcsicmp(argv[i], L"/verysilent") == 0) {
             cli_silent = true;
+        } else if (_wcsicmp(argv[i], L"--verbose") == 0 || wcscmp(argv[i], L"-v") == 0) {
+            cli_verbose = true;
+        } else if (_wcsicmp(argv[i], L"--yes") == 0 || wcscmp(argv[i], L"-y") == 0) {
+            cli_yes = true;
+        } else if (_wcsicmp(argv[i], L"--help") == 0 || wcscmp(argv[i], L"-h") == 0 ||
+                   wcscmp(argv[i], L"/?") == 0) {
+            cli_help = true;
+        } else if (wcscmp(argv[i], L"-V") == 0) {
+            cli_print_ver = true;
+        } else if (_wcsicmp(argv[i], L"--launch") == 0) {
+            cli_launch = true;
         } else if (_wcsicmp(argv[i], L"--no-path") == 0) {
             cli_no_path = true;
         } else if (_wcsicmp(argv[i], L"--no-startmenu") == 0) {
             cli_no_sm = true;
         } else if (_wcsicmp(argv[i], L"--desktop") == 0) {
             cli_desktop = true;
-        } else if (_wcsicmp(argv[i], L"--remove-settings") == 0) {
+        } else if (_wcsicmp(argv[i], L"--no-desktop") == 0) {
+            cli_no_desktop = true;
+        } else if (_wcsicmp(argv[i], L"--remove-settings") == 0 ||
+                   _wcsicmp(argv[i], L"--purge") == 0) {
             cli_rm_settings = true;
         } else if (_wcsicmp(argv[i], L"--self-delete") == 0) {
             g_app.self_delete = true;
         } else if ((_wcsicmp(argv[i], L"--dir") == 0 || _wcsicmp(argv[i], L"--instdir") == 0) &&
                    i + 1 < argc) {
             wcsncpy(cli_dir, argv[++i], MAX_PATH - 1);
+        } else if (_wcsnicmp(argv[i], L"/D=", 3) == 0 && argv[i][3]) {
+            wcsncpy(cli_dir, argv[i] + 3, MAX_PATH - 1);
         } else if (_wcsicmp(argv[i], L"--zip") == 0 && i + 1 < argc) {
             wcsncpy(g_app.override_zip, argv[++i], MAX_PATH - 1);
         } else if (_wcsicmp(argv[i], L"--url") == 0 && i + 1 < argc) {
             wcsncpy(g_app.override_url, argv[++i], 1023);
-        } else if (_wcsicmp(argv[i], L"--version") == 0 && i + 1 < argc) {
-            wcsncpy(g_app.app_ver, argv[++i], 63);
+        } else if (_wcsicmp(argv[i], L"--version") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != L'-' && argv[i + 1][0] != L'/') {
+                wcsncpy(g_app.app_ver, argv[++i], 63);
+            } else {
+                cli_print_ver = true;
+            }
         }
     }
     if (argv) LocalFree(argv);
 
     // Auto-enter uninstall mode ONLY when launched as Uninstall.exe (unless --install was passed).
     const wchar_t *exe_leaf = wcsrchr(g_app.exe_path, L'\\');
-    if (exe_leaf && _wcsicmp(exe_leaf + 1, L"Uninstall.exe") == 0 && !cli_install) {
+    bool is_uninst_exe = exe_leaf && _wcsicmp(exe_leaf + 1, L"Uninstall.exe") == 0;
+    if (is_uninst_exe && !cli_install) {
         cli_uninstall = true;
+    }
+
+    if (cli_help) {
+        con_init();
+        con_print_usage(cli_uninstall || is_uninst_exe);
+        DeleteCriticalSection(&g_app.cs);
+        return 0;
+    }
+    if (cli_print_ver) {
+        con_init();
+        con_printf(false, L"%ls\n", g_app.app_ver[0] ? g_app.app_ver : L"latest");
+        DeleteCriticalSection(&g_app.cs);
+        return 0;
     }
 
     detect_existing_install(&g_app, cli_dir[0] ? cli_dir : NULL);
     if (cli_no_path) g_app.opt_path = false;
     if (cli_no_sm) g_app.opt_startmenu = false;
     if (cli_desktop) g_app.opt_desktop = true;
+    if (cli_no_desktop) g_app.opt_desktop = false;
     if (cli_rm_settings) g_app.opt_remove_settings = true;
+    g_app.console_mode = cli_console;
+    g_app.silent_mode = cli_silent;
+    g_app.verbose_mode = cli_verbose;
+    g_app.assume_yes = cli_yes;
+    g_app.last_con_pct = -1;
 
-    if (cli_uninstall && relaunch_from_temp_if_inside_instdir(g_app.install_dir, cli_silent,
-                                                               g_app.opt_remove_settings)) {
-        DeleteCriticalSection(&g_app.cs);
-        return 0;
+    if (cli_console || cli_silent) {
+        con_init();
     }
 
-    // Silent unattended mode (also used for automated E2E verification!)
-    if (cli_silent) {
+    int relaunch_ec = 0;
+    if (cli_uninstall && relaunch_from_temp_if_inside_instdir(
+                             g_app.install_dir, cli_console, cli_silent, cli_verbose, cli_yes,
+                             g_app.opt_remove_settings, &relaunch_ec)) {
+        DeleteCriticalSection(&g_app.cs);
+        return relaunch_ec;
+    }
+
+    // Console or silent unattended mode (no GUI window created)
+    if (cli_console || cli_silent) {
+        bool do_uninst = cli_uninstall && !cli_install;
+        if (cli_console && !cli_silent) {
+            if (do_uninst) {
+                con_printf(false, L"Colosseum Uninstaller\n  Directory: %ls\n  Settings:  %ls\n",
+                           g_app.install_dir,
+                           g_app.opt_remove_settings ? L"REMOVE (purge)" : L"Keep");
+                if (!cli_yes && !con_confirm_yes(L"Proceed with uninstall? [y/N]: ")) {
+                    con_printf(false, L"Cancelled.\n");
+                    DeleteCriticalSection(&g_app.cs);
+                    return 1;
+                }
+            } else {
+                con_printf(false,
+                           L"Colosseum Setup%ls%ls\n  Directory: %ls\n  PATH: %ls · Start Menu: %ls · Desktop: %ls\n",
+                           g_app.app_ver[0] ? L" v" : L"", g_app.app_ver, g_app.install_dir,
+                           g_app.opt_path ? L"yes" : L"no",
+                           g_app.opt_startmenu ? L"yes" : L"no",
+                           g_app.opt_desktop ? L"yes" : L"no");
+            }
+        }
         wchar_t err[512] = {0};
-        bool ok = false;
-        if (cli_uninstall && !cli_install) {
-            ok = run_uninstall(err, 512);
+        bool ok = do_uninst ? run_uninstall(err, 512) : run_install_or_update(err, 512);
+        if (!ok) {
+            con_printf(true, L"Error: %ls\n", err[0] ? err : L"Operation failed.");
         } else {
-            ok = run_install_or_update(err, 512);
+            if (!do_uninst && cli_launch) {
+                wchar_t colo_exe[MAX_PATH];
+                _snwprintf(colo_exe, MAX_PATH, L"%ls\\bin\\colo.exe", g_app.install_dir);
+                ShellExecuteW(NULL, L"open", colo_exe, L"serve --open", NULL, SW_SHOWNORMAL);
+            }
+            if (cli_console || cli_verbose) {
+                if (do_uninst) {
+                    con_printf(false, L"Colosseum uninstalled.\n");
+                } else {
+                    con_printf(false, L"Installed Colosseum%ls%ls to %ls\nRun: colo  |  colo web\n",
+                               g_app.app_ver[0] ? L" v" : L"", g_app.app_ver, g_app.install_dir);
+                }
+            }
         }
         if (g_app.self_delete) schedule_self_delete();
         DeleteCriticalSection(&g_app.cs);
