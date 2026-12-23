@@ -2385,7 +2385,6 @@ static void dispatch_user_message(UI *u, const char *s) {
             u->cursor = u->input->len;
         }
         open_page(u, CONNECT);
-        notice(u, "Connect a provider to send messages.");
         return;
     }
     open_page(u, CHAT);

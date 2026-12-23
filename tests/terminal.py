@@ -147,8 +147,10 @@ def exercise(exe, root, env):
         until('Click/Enter file')  # file list finished loading
         os.write(master, b'\r')  # open the first (only) changed file
         until('Diff · ')
-        until('+first')
-        until('+third')
+        until('1 + │')
+        until('first')
+        until('3 + │')
+        until('third')
         assert b'PRIVATE_SENTINEL' not in received
         escape()  # back to the file list
         escape()  # close the diff modal
@@ -314,11 +316,13 @@ def spinner(exe, root, env, reduced):
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
         # Once the turn finishes, the queued message auto-dispatches and opens Connect when offline!
         dispatched = collect(4, b'Add provider')
-        assert b'1 tool' in dispatched
-        # Close Add provider modal, then test /undo restores the local turn cleanly.
+        # Close Add provider modal, verify the finished tool summary is visible, clear restored draft, then /undo.
         os.write(master, b'\x1b')
-        collect(0.2)
-        os.write(master, b'\x1b')
+        after = dispatched + collect(0.3)
+        if b'1 tool' not in after:
+            after += collect(2, b'1 tool')
+        assert b'1 tool' in after
+        os.write(master, b'\x15')
         collect(0.15)
         os.write(master, b'/undo\r')
         collect(4, b'Undid 1 turn')
@@ -863,21 +867,16 @@ def editing_and_ctrl_keys(exe, root, env):
 
     try:
         until('Welcome aboard, Captain!')
-        # 1. Type words and delete backward with Kitty Ctrl+Backspace (\x1b[127;5u)
-        os.write(master, b'alpha beta gamma')
+        # 1. Type words and delete backward with Kitty Ctrl+Backspace (\x1b[127;5u) and legacy 0x08
+        os.write(master, b'&say alpha beta gamma')
         until('alpha beta gamma')
         os.write(master, b'\x1b[127;5u')
-        # Submit to journal via Enter? Even better: verify composer & test 0x08 next!
         os.write(master, b'\x08')  # legacy Ctrl+Backspace (0x08) -> deletes 'beta '
         os.write(master, b'END')
         until('END')
-        # Send message so exact resulting text appears cleanly in chat!
+        # Send local &say message so exact resulting text appears cleanly in chat offline!
         os.write(master, b'\r')
         until('alpha END')
-        until('Esc or click to close')
-        until('\x1b[?2026l')
-        pending.clear()
-        os.write(master, b'\x1b')
         until('\x1b[?2026l')
 
         # 2. Ctrl+Delete (\x1b[3;5~) deletes word forward
@@ -885,13 +884,20 @@ def editing_and_ctrl_keys(exe, root, env):
         until('first second')
         os.write(master, b'\x01')  # Ctrl+A -> start of line
         os.write(master, b'\x1b[3;5~')  # Ctrl+Delete -> deletes 'first '
-        os.write(master, b'\r')
-        until('second')
-        until('Esc or click to close')
+        os.write(master, b'&say ONLY_\r')
+        until('ONLY_second')
+        until('\x1b[?2026l')
+
+        # 2b. Plain message while disconnected opens Connect modal and restores draft on Esc
+        pending.clear()
+        os.write(master, b'offline draft\r')
+        until('Add provider')
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
+        os.write(master, b'\x15')
+        until('Message, @file, or /command')
 
         # 3. Ctrl+C clears typed message and NEVER exits!
         os.write(master, b'DO_NOT_SEND_THIS')

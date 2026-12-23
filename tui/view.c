@@ -648,8 +648,8 @@ static void formatted_numbered_lang(GPtrArray *rows, const char *s, int width,
         while (end < eff_bytes && buf[end] != '\n') {
             end++;
         }
-        Style st = {.ink = MUTED, .indent = digits + 3, .selectable = true};
-        g_snprintf(st.mark_buf, sizeof st.mark_buf, "   %*d │", digits, ln);
+        Style st = {.ink = MUTED, .indent = digits + 5, .selectable = true};
+        g_snprintf(st.mark_buf, sizeof st.mark_buf, "  %*d │", digits, ln);
         if (end == pos) {
             row(rows, st, "", 0, NULL);
         } else {
@@ -686,7 +686,7 @@ static void formatted_read_rows(GPtrArray *rows, const char *s, int width, const
         if (tab && tab > line && g_ascii_isdigit((guchar)line[0])) {
             int ln = atoi(line);
             const char *code = tab + 1;
-            Style st = {.ink = MUTED, .indent = 7, .selectable = true};
+            Style st = {.ink = MUTED, .indent = 9, .selectable = true};
             g_snprintf(st.mark_buf, sizeof st.mark_buf, "  %4d │", ln);
             if (!*code) {
                 row(rows, st, "", 0, NULL);
