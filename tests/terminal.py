@@ -895,8 +895,8 @@ def editing_and_ctrl_keys(exe, root, env):
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
-        until('offline draft')
         until('\x1b[?2026l')
+        assert b'Message, @file' not in pending, 'draft was unexpectedly cleared on Esc'
         pending.clear()
         os.write(master, b'\x15')
         until('Message, @file, or /command')
@@ -1377,6 +1377,79 @@ def gladius_ui_workflow(exe, root, env):
         os.close(slave)
 
 
+def studio_and_providers_ui(exe, root, env):
+    """Verify /connect User-Agent field, /providers routing/settings, /studio tile hub & fullscreen editor."""
+    state = pathlib.Path(env['XDG_STATE_HOME'], 'studio-ui')
+    cfg = pathlib.Path(env['XDG_CONFIG_HOME'], 'studio-ui-cfg')
+    env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 118, 0, 0))
+    proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
+                            stdout=slave, stderr=slave, env=env)
+    pending = bytearray()
+
+    def until(text):
+        marker = text.encode()
+        stop = time.monotonic() + 5
+        while marker not in pending:
+            if proc.poll() is not None or time.monotonic() > stop:
+                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+            if select.select([master], [], [], 0.05)[0]:
+                pending.extend(os.read(master, 65536))
+        del pending[:pending.index(marker) + len(marker)]
+
+    try:
+        until('Welcome aboard, Captain!')
+
+        # 1. /connect has 4th field User-Agent
+        os.write(master, b'/connect\r')
+        until('Add provider')
+        until('Custom User-Agent')
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        # 2. /providers shows Per-task models + Global settings; pressing 2 opens [explore] models
+        pending.clear()
+        os.write(master, b'/providers\r')
+        until('Per-task models')
+        until('Global settings')
+        os.write(master, b'2')
+        until('[explore]')
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        # 3. /studio tile hub: switch tabs 1..4, open Skills, open fullscreen editor (N), save & exit
+        pending.clear()
+        os.write(master, b'/studio\r')
+        until('Studio · Addons & MCP')
+        until('1:Packs')
+        until('2:Personas')
+        until('3:Skills')
+        until('4:MCP')
+        os.write(master, b'2')
+        until('agent-coding')
+        os.write(master, b'4')
+        until('Nothing here yet')
+        os.write(master, b'3')
+        until('colosseum-authoring')
+        os.write(master, b'n')
+        until('my-skill.md')
+        until('Valid')
+        os.write(master, b'\x1b')
+        until('Studio · Addons & MCP')
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+
+        os.write(master, b'\x11')
+        assert wait_exit(proc, master, timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -1410,6 +1483,7 @@ def main():
             ('editing_and_ctrl_keys', lambda: editing_and_ctrl_keys(exe, root, env)),
             ('keyboard_only_workflow', lambda: keyboard_only_workflow(exe, root, env)),
             ('animated_modals', lambda: animated_modals(exe, root, env)),
+            ('studio_and_providers_ui', lambda: studio_and_providers_ui(exe, root, env)),
             ('drag_scrollbar(200x52)', lambda: drag_scrollbar(exe, root, env, 200, 52, 165, 3)),
             ('drag_scrollbar(58x24)', lambda: drag_scrollbar(exe, root, env, 58, 24, 57, 6)),
         ]

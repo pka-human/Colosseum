@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "arena.h"
 #include "browser.h"
+#include "builder.h"
 #include "config.h"
 #include "gladius.h"
 #include "llm.h"
@@ -5618,6 +5619,60 @@ static void browser_cdp_test(void) {
     tool_context_free(tc);
 }
 
+static void studio_validation_and_templates_test(void) {
+    // 1. Templates exist and validate cleanly for every kind/format.
+    static const struct {
+        StudioKind kind;
+        bool ini;
+    } tpls[] = {
+        {STUDIO_KIND_PACK, false},
+        {STUDIO_KIND_PACK, true},
+        {STUDIO_KIND_PERSONA, false},
+        {STUDIO_KIND_PERSONA, true},
+        {STUDIO_KIND_SKILL, false},
+        {STUDIO_KIND_MCP, false},
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(tpls); i++) {
+        g_autofree char *fn = NULL;
+        g_autofree char *code = studio_template_for(tpls[i].kind, tpls[i].ini, &fn);
+        g_assert_nonnull(code);
+        g_assert_nonnull(fn);
+        StudioValidation *v = studio_validate_draft(tpls[i].kind, tpls[i].ini, fn, code);
+        g_assert_nonnull(v);
+        g_assert_true(v->valid);
+        studio_validation_free(v);
+    }
+
+    // 2. Pack rejects persona=true and invalid Lua syntax.
+    StudioValidation *bad_pack = studio_validate_draft(
+        STUDIO_KIND_PACK, false, "p.lua", "return { name = \"p\", persona = true }");
+    g_assert_false(bad_pack->valid);
+    studio_validation_free(bad_pack);
+
+    StudioValidation *bad_lua =
+        studio_validate_draft(STUDIO_KIND_PACK, false, "p.lua", "return { broken = ");
+    g_assert_false(bad_lua->valid);
+    studio_validation_free(bad_lua);
+
+    // 3. Persona rejects missing persona=true.
+    StudioValidation *bad_pers = studio_validate_draft(
+        STUDIO_KIND_PERSONA, false, "p.lua", "return { name = \"p\", description = \"no\" }");
+    g_assert_false(bad_pers->valid);
+    studio_validation_free(bad_pers);
+
+    // 4. Skill rejects missing YAML frontmatter.
+    StudioValidation *bad_sk =
+        studio_validate_draft(STUDIO_KIND_SKILL, false, "s.md", "# Just heading\nbody");
+    g_assert_false(bad_sk->valid);
+    studio_validation_free(bad_sk);
+
+    // 5. MCP rejects invalid JSON / missing command & url.
+    StudioValidation *bad_mcp =
+        studio_validate_draft(STUDIO_KIND_MCP, false, "mcp.json", "{\"mcpServers\":{\"x\":{}}}");
+    g_assert_false(bad_mcp->valid);
+    studio_validation_free(bad_mcp);
+}
+
 static bool has_skill_with_pack(GPtrArray *skills, const char *name, const char *want_pack) {
     for (guint i = 0; skills && i < skills->len; i++) {
         const SkillInfo *sk = skills->pdata[i];
@@ -6181,6 +6236,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);
     g_test_add_func("/tools/browser-readiness", browser_readiness_test);
     g_test_add_func("/skills/builtin-pack-gating", builtin_skills_pack_gating_test);
+    g_test_add_func("/studio/validation-and-templates", studio_validation_and_templates_test);
     g_test_add_func("/llm/models-db-live-cache", models_db_live_cache_test);
     return g_test_run();
 }

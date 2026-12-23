@@ -32,6 +32,9 @@ static const char *detect_lang_hint(const char *lang_or_path) {
     const char *dot = strrchr(base, '.');
     const char *key = (dot && dot[1]) ? dot + 1 : base;
     if (g_ascii_strcasecmp(key, "lua") == 0) return "lua";
+    if (g_ascii_strcasecmp(key, "ini") == 0 || g_ascii_strcasecmp(key, "conf") == 0 ||
+        g_ascii_strcasecmp(key, "cfg") == 0) return "ini";
+    if (g_ascii_strcasecmp(key, "md") == 0 || g_ascii_strcasecmp(key, "markdown") == 0) return "md";
     if (g_ascii_strcasecmp(key, "html") == 0 || g_ascii_strcasecmp(key, "htm") == 0 ||
         g_ascii_strcasecmp(key, "xml") == 0 || g_ascii_strcasecmp(key, "svg") == 0) return "html";
     if (g_ascii_strcasecmp(key, "css") == 0 || g_ascii_strcasecmp(key, "scss") == 0 ||
@@ -47,6 +50,9 @@ static void syntax_lang(RichText *r, const char *s, const char *lang_or_path) {
     static GRegex *tokens_gen;
     static GRegex *tokens_lua;
     static GRegex *tokens_html;
+    static GRegex *tokens_ini;
+    static GRegex *tokens_json;
+    static GRegex *tokens_md;
     const char *lang = detect_lang_hint(lang_or_path);
     GRegex *re = NULL;
     if (g_str_equal(lang, "lua")) {
@@ -62,6 +68,42 @@ static void syntax_lang(RichText *r, const char *s, const char *lang_or_path) {
                 G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
         }
         re = tokens_lua;
+    } else if (g_str_equal(lang, "ini")) {
+        if (!tokens_ini) {
+            tokens_ini = g_regex_new(
+                "([;#][^\n]*)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*')"
+                "|(\\b(?:true|false|yes|no|on|off|null|none)\\b)"
+                "|(\\b[0-9]+(?:\\.[0-9]+)?\\b)"
+                "|(^[A-Za-z_][A-Za-z0-9_.-]*(?=\\s*=))"
+                "|(^\\[[^\\]\n]+\\])",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_ini;
+    } else if (g_str_equal(lang, "json")) {
+        if (!tokens_json) {
+            tokens_json = g_regex_new(
+                "(//[^\n]*)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"(?!\\s*:))"
+                "|(\\b(?:true|false|null)\\b)"
+                "|(-?\\b[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\\b)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"(?=\\s*:))"
+                "|([\\{\\}\\[\\]])",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_json;
+    } else if (g_str_equal(lang, "md")) {
+        if (!tokens_md) {
+            tokens_md = g_regex_new(
+                "(<!--[^\n]*-->)"
+                "|(`[^`\n]+`)"
+                "|(\\*\\*[^*\n]+\\*\\*)"
+                "|(\\b[0-9]+\\b)"
+                "|(^[A-Za-z_][A-Za-z0-9_-]*(?=\\s*:)|^\\s*[-*+]\\s)"
+                "|(^(?:---|\\.\\.\\.)\\s*$|^#{1,6}\\s[^\n]*)",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_md;
     } else if (g_str_equal(lang, "html")) {
         if (!tokens_html) {
             tokens_html = g_regex_new(

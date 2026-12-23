@@ -85,6 +85,7 @@ if(NOT COLOSSEUM_ONLY_SERVER)
     COMMENT "Embedding web UI assets and addon/skill reference docs into web_assets.h")
 
   add_library(arena_core
+    src/builder.c
     src/updater.c
     src/server.c
     "${WEB_ASSETS_HEADER}")
@@ -103,7 +104,8 @@ if(NOT COLOSSEUM_ONLY_SERVER)
     tui/diff.c
     tui/selection.c
     tui/rich.c
-    tui/image.c)
+    tui/image.c
+    tui/studio.c)
   if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/colosseum.rc")
     list(APPEND COLO_SOURCES packaging/windows/colosseum.rc)
   endif()

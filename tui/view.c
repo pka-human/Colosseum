@@ -2143,8 +2143,8 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "Hover clipped row", "Smoothly marquee-scroll truncated text", width);
 
     help_section(rows, "Models & Providers", width);
-    help_item(rows, "/providers", "Switch, edit, or delete LLM providers", width);
-    help_item(rows, "/connect", "Add OpenAI, Anthropic, Google, or custom API", width);
+    help_item(rows, "/providers", "Switch, edit providers, per-role models, UA & settings", width);
+    help_item(rows, "/connect", "Add OpenAI, Anthropic, Google, or custom API (+ User-Agent)", width);
     help_item(rows, "/model", "Pick models per role (Main/Explore/Work/Review/Title)", width);
     if (u->gladius_available) {
         help_item(rows, "/gladius", "Arena.ai native API dashboard & accounts", width);
@@ -2157,7 +2157,9 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/cd <dir>", "Change active workspace directory", width);
     help_item(rows, "/plan  ·  /todo", "View agent execution blueprint or task list", width);
     help_item(rows, "/diff  ·  /activity", "Inspect Git diff or latest tool outputs", width);
-    help_item(rows, "/packs  ·  /mcp", "Toggle packs, install LuaJIT addons, manage MCP", width);
+    help_item(rows, "/studio  ·  /packs", "Tile hub for Packs, Personas, Skills & MCP + Lua/INI editor", width);
+    help_item(rows, "/personas  ·  /skills", "Open Studio directly on Personas or Skills tab", width);
+    help_item(rows, "/mcp", "Manage & test MCP servers in Studio (or CLI args)", width);
     help_item(rows, "/subagents", "Inspect live or completed subagents & reports", width);
     help_item(rows, "/read <path>", "Quick-read a workspace file or directory", width);
 
@@ -2369,7 +2371,7 @@ static void modal(UI *u, gint64 now) {
     g_autofree char *heading = NULL;
 
     if (u->page == CONNECT) {
-        count = 12;
+        count = 13;
         title = u->connect_edit_id ? "Edit provider" : "Add provider";
         hint = u->gladius_available
                    ? "Tab/↑↓ field   Alt+1..4 preset   Ctrl+V paste   Enter save"
@@ -2400,9 +2402,11 @@ static void modal(UI *u, gint64 now) {
                    : "M models   P prepare +1   F frontier   B battle:a   R refresh   X prune   Esc close";
     } else if (u->page == PROVIDERS) {
         int np = u->config->providers ? (int)u->config->providers->len : 0;
-        count = CLAMP(np + 1, 2, 12);
+        count = CLAMP(np + 1, 2, 10) + 5;
         title = "Providers";
-        hint = "Click/Enter use   A add   E edit   M models   D delete";
+        hint = u->prov_inline_edit
+                   ? "Type value   Enter save   Esc cancel"
+                   : "Click/Enter use   A add   E edit   M models   1..5 role   U UA   X ctx   F effort   T thoughts   D del";
     } else if (u->page == PACKS) {
         ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
         if (u->pack_detail_name && prof) {
@@ -2620,18 +2624,19 @@ static void modal(UI *u, gint64 now) {
                 px += plen + 1;
             }
         }
-        static const char *const labels[3] = {
+        static const char *const labels[4] = {
             "Provider Name (e.g. OpenAI, Anthropic, Google, Local)",
             "Base URL (OpenAI-compatible, Anthropic, or Google API)",
-            "API Key (optional for local servers; Ctrl+V to paste)"};
-        for (int f = 0; f < 3; f++) {
-            int fy = y + 4 + f * 3;
+            "API Key (optional for local servers; Ctrl+V to paste)",
+            "Custom User-Agent (optional override, e.g. Claude-Code/2.1.0)"};
+        int fstep = (content_bottom - (y + 3) >= 12) ? 3 : 2;
+        for (int f = 0; f < 4; f++) {
+            int fy = y + 3 + f * fstep;
             if (fy + 1 >= content_bottom) {
                 break;
             }
             bool active = u->connect_focus == f;
             label(c, x + 3, fy, body, active ? ACCENT : MUTED, active, labels[f]);
-            // Clean single input field — subtle › marker + slim beam cursor (no double sticks!).
             rect(c, x + 3, fy + 1, body, 1, active ? RAISED : INK);
             add_hit(u, x + 3, fy + 1, body, HIT_CONNECT_FIELD, f, NULL, false, true);
             label(c, x + 3, fy + 1, 2, active ? ACCENT : BORDER, active, active ? "›" : " ");
@@ -2643,12 +2648,12 @@ static void modal(UI *u, gint64 now) {
                     f == 2 ? mask_api_key(u->connect_fields[2]->str)
                            : g_strdup(u->connect_fields[f]->str);
                 label(c, x + 5, fy + 1, body - 3, *disp ? TEXT : MUTED, false,
-                      *disp ? disp : "(empty)");
+                      *disp ? disp : (f == 3 ? "(inherit global)" : "(empty)"));
             }
         }
         // Clickable Save / Cancel buttons row
-        int by = y + 13;
-        if (by < content_bottom) {
+        int by = MIN(content_bottom - 1, y + 3 + 4 * fstep);
+        if (by >= y + 2 && by < content_bottom) {
             const char *save_lbl = " Save & pick model ";
             int sw = (int)strlen(save_lbl);
             bool shov = hovered(u, x + 3, by, sw);
@@ -3056,7 +3061,8 @@ static void modal(UI *u, gint64 now) {
         int np = u->config->providers ? (int)u->config->providers->len : 0;
         int total_rows = np + 1;
         ProviderConfig *act = config_active_provider(u->config);
-        int list_h = MAX(0, content_bottom - (y + 2));
+        int extra_h = (content_bottom - (y + 2) >= 7) ? 5 : 0;
+        int list_h = MAX(1, content_bottom - (y + 2) - extra_h);
         int first = MAX(0, u->picked - MAX(1, list_h) + 1);
         for (int i = first; i < MIN(total_rows, first + list_h); i++) {
             int line = y + 2 + i - first;
@@ -3067,7 +3073,6 @@ static void modal(UI *u, gint64 now) {
             if (i < np) {
                 ProviderConfig *p = u->config->providers->pdata[i];
                 bool is_act = (p == act);
-                // Main row click selects provider; inline buttons right-aligned!
                 int btn_zone = w >= 62 ? 22 : 0;
                 bool rhov = hovered(u, x + 1, line, w - 2 - btn_zone);
                 add_hit(u, x + 1, line, w - 2 - btn_zone, HIT_MODAL_PICK, i, NULL, !selected, true);
@@ -3098,6 +3103,82 @@ static void modal(UI *u, gint64 now) {
                 add_hit(u, x + 1, line, w - 2, HIT_PROVIDER_ADD, 0, NULL, !selected, true);
                 label(c, x + 2, line, 1, ADDED, true, "+");
                 label(c, x + 4, line, body - 2, ADDED, selected, "Add new provider");
+            }
+        }
+        if (extra_h) {
+            int ry = content_bottom - extra_h;
+            // Separator
+            g_autoptr(GString) sep = g_string_sized_new(3 * (size_t)body);
+            for (int si = 0; si < body; si++) g_string_append(sep, "─");
+            label(c, x + 3, ry, body, BORDER, false, sep->str);
+
+            // Per-task model routing strip
+            static const char *const slot_lbls[MODEL_SLOT_COUNT] = {
+                "1:Main", "2:Explore", "3:Work", "4:Review", "5:Title"};
+            label(c, x + 3, ry + 1, body, MUTED, true, "Per-task models (click or press 1..5):");
+            int rx = x + 3;
+            for (int sl = 0; sl < MODEL_SLOT_COUNT; sl++) {
+                const char *sval = config_get_slot_model(u->config, (ModelSlot)sl);
+                g_autofree char *short_v =
+                    (sval && *sval) ? g_strndup(sval, 12) : g_strdup("inherit");
+                g_autofree char *chip =
+                    (sl == MODEL_SLOT_MAIN && (!sval || !*sval))
+                        ? g_strdup_printf(" %s:none ", slot_lbls[sl])
+                        : g_strdup_printf(" %s:%s ", slot_lbls[sl], short_v);
+                int cw = (int)strlen(chip);
+                if (rx + cw >= x + w - 2) break;
+                bool hov = hovered(u, rx, ry + 2, cw);
+                rect(c, rx, ry + 2, cw, 1, hov ? BORDER : RAISED);
+                add_hit(u, rx, ry + 2, cw, HIT_PROV_ROLE, sl, NULL, false, true);
+                label(c, rx, ry + 2, cw,
+                      (sval && *sval) ? ACCENT : (hov ? ACCENT : TEXT), hov, chip);
+                rx += cw + 1;
+            }
+
+            // Global settings strip / inline editor
+            int sy = ry + 3;
+            if (u->prov_inline_edit) {
+                const char *lbl = u->prov_inline_edit == 1
+                                      ? "Global User-Agent (blank = default):"
+                                      : "Context Window (auto or 4096..20000000):";
+                label(c, x + 3, sy, body, ACCENT, true, lbl);
+                rect(c, x + 3, sy + 1, body, 1, RAISED);
+                label(c, x + 3, sy + 1, 2, ACCENT, true, "›");
+                editor_line(u, x + 5, sy + 1, body - 3, u->prov_edit_buf->str, u->prov_edit_cursor);
+            } else {
+                label(c, x + 3, sy, body, MUTED, true, "Global settings:");
+                int sx = x + 3;
+                const char *eff = (u->config->effort && *u->config->effort) ? u->config->effort : "medium";
+                const char *gua = (u->config->user_agent && *u->config->user_agent) ? u->config->user_agent : "default";
+                g_autofree char *ua_short = g_strndup(gua, 14);
+                bool cw_auto = !u->config->context_window_manual || u->config->context_window <= 0;
+                g_autofree char *cw_txt = cw_auto ? g_strdup("auto")
+                                                  : compact_token_count(u->config->context_window);
+                g_autofree char *b_eff = g_strdup_printf(" Effort:%s [F] ", eff);
+                g_autofree char *b_ua = g_strdup_printf(" UA:%s [U] ", ua_short);
+                g_autofree char *b_ctx = g_strdup_printf(" Ctx:%s [X] ", cw_txt);
+                g_autofree char *b_th = g_strdup_printf(" Thoughts:%s [T] ", u->config->show_thoughts ? "on" : "off");
+                g_autofree char *b_at = g_strdup_printf(" Title:%s ", u->config->auto_title ? "on" : "off");
+                struct {
+                    const char *t;
+                    HitAction a;
+                    int fg;
+                } pills[] = {
+                    {b_eff, HIT_PROV_EFFORT, ACCENT},
+                    {b_ua, HIT_PROV_UA, TEXT},
+                    {b_ctx, HIT_PROV_CTX, TEXT},
+                    {b_th, HIT_PROV_THOUGHTS, u->config->show_thoughts ? ADDED : MUTED},
+                    {b_at, HIT_PROV_AUTOTITLE, u->config->auto_title ? ADDED : MUTED},
+                };
+                for (size_t pi = 0; pi < G_N_ELEMENTS(pills); pi++) {
+                    int pw = (int)strlen(pills[pi].t);
+                    if (sx + pw >= x + w - 2) break;
+                    bool hov = hovered(u, sx, sy + 1, pw);
+                    rect(c, sx, sy + 1, pw, 1, hov ? BORDER : RAISED);
+                    add_hit(u, sx, sy + 1, pw, pills[pi].a, 0, NULL, false, true);
+                    label(c, sx, sy + 1, pw, hov ? ACCENT : pills[pi].fg, hov, pills[pi].t);
+                    sx += pw + 1;
+                }
             }
         }
     } else if (u->page == PACKS) {
@@ -3659,7 +3740,7 @@ void view(UI *u, gint64 now) {
         g_autofree char *pk_lbl = g_strdup_printf("packs:%u/%u", en_p, total_p);
         int pw = (int)strlen(pk_lbl);
         right_x -= pw;
-        add_hit(u, right_x, 0, pw, HIT_OPEN_PAGE, PACKS, NULL, true, false);
+        add_hit(u, right_x, 0, pw, HIT_OPEN_PAGE, STUDIO, NULL, true, false);
         label(c, right_x, 0, pw, en_p < total_p ? ACCENT : MUTED, false, pk_lbl);
         right_x -= 2;
     }
@@ -3831,12 +3912,34 @@ void view(UI *u, gint64 now) {
               width < 60 ? "/ commands   @ file   Ctrl+V paste"
                          : "/ commands     @ files     Ctrl+V paste     Shift+Enter newline     Ctrl+Q quit");
     }
-    if (u->page != CHAT) {
+    if (u->page == STUDIO) {
+        studio_render(u, now);
+    } else if (u->page == EDITOR) {
+        editor_render(u, now);
+    } else if (u->page != CHAT) {
         modal(u, now);
     } else {
         overlays(u, dx, asking ? h - 4 : base, width, now);
     }
     selection_paint(u);
+}
+
+void ui_add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const char *cmd,
+                bool hover_bg, bool modal_hit) {
+    add_hit(u, x, y, w, action, arg, cmd, hover_bg, modal_hit);
+}
+
+bool ui_hovered(const UI *u, int x, int y, int w) {
+    return hovered(u, x, y, w);
+}
+
+void ui_label_marquee(UI *u, int x, int y, int w, int color, bool bold, const char *text,
+                      bool active, gint64 now) {
+    label_marquee(u, x, y, w, color, bold, text, active, now);
+}
+
+void ui_editor_line(UI *u, int x, int y, int w, const char *text, size_t cursor) {
+    editor_line(u, x, y, w, text, cursor);
 }
 
 void exit_frame(UI *u, gint64 now) {

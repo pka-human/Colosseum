@@ -18,8 +18,12 @@ const Command commands[] = {
     {"/ua", "Set custom HTTP User-Agent (/ua [provider] <value|clear>)", true},
     {"/user-agent", "Set custom HTTP User-Agent (alias for /ua)", true},
     {"/context", "Show or set context window (/context [auto|<tokens>])", true},
-    {"/packs", "List, enable, disable, install, or reload command packs", false},
-    {"/mode", "Switch mode: agent-coding, chat (no protocol), custom, or <persona>", false},
+    {"/packs", "Open Studio Packs tab (or install/reload via CLI args)", false},
+    {"/studio", "Open Studio tile hub (Packs, Personas, Skills, MCP + Lua/INI editor)", false},
+    {"/addons", "Open Studio tile hub (alias for /studio)", false},
+    {"/personas", "Open Studio Personas tab", false},
+    {"/skills", "Open Studio Skills tab", false},
+    {"/mode", "Open Studio Personas tab (or /mode <name>)", false},
     {"/prompt", "Set or clear custom system prompt (/prompt <text|clear>)", false},
     {"/mcp", "Manage & test Model Context Protocol (MCP) servers", false},
     {"/cd", "Change active workspace directory", true},
@@ -2053,7 +2057,8 @@ static void open_connect_modal(UI *u, const ProviderConfig *edit) {
     g_string_assign(u->connect_fields[0], edit && edit->name ? edit->name : "");
     g_string_assign(u->connect_fields[1], edit && edit->base_url ? edit->base_url : "");
     g_string_assign(u->connect_fields[2], edit && edit->api_key ? edit->api_key : "");
-    for (int i = 0; i < 3; i++) {
+    g_string_assign(u->connect_fields[3], edit && edit->user_agent ? edit->user_agent : "");
+    for (int i = 0; i < 4; i++) {
         u->connect_cursor[i] = u->connect_fields[i]->len;
     }
     u->connect_focus = edit ? 1 : 0;
@@ -2076,6 +2081,7 @@ static void open_page(UI *u, Page page) {
     }
     u->pending_delete = 0;
     g_clear_pointer(&u->pending_delete_provider, g_free);
+    u->prov_inline_edit = 0;
     u->picked = 0;
     g_clear_pointer(&u->sessions, g_ptr_array_unref);
     if (u->page == DIFF) {
@@ -3221,7 +3227,9 @@ void submit(UI *u) {
                 }
             }
         } else if (!strcmp(copy, "/mcp")) {
-            if (!arg || !*arg || g_ascii_strcasecmp(arg, "list") == 0) {
+            if (!arg || !*arg) {
+                studio_open(u, 3);
+            } else if (g_ascii_strcasecmp(arg, "list") == 0) {
                 g_autoptr(GPtrArray) list = mcp_snapshot_servers();
                 g_autofree char *upath = mcp_user_config_path();
                 g_autoptr(GString) msg = g_string_new("MCP Servers");
@@ -3325,24 +3333,18 @@ void submit(UI *u) {
                            "| add <name> stdio <cmd> [args...] | add <name> http <url>]");
                 }
             }
+        } else if (!strcmp(copy, "/studio") || !strcmp(copy, "/addons")) {
+            studio_open(u, 0);
+        } else if (!strcmp(copy, "/personas")) {
+            studio_open(u, 1);
+        } else if (!strcmp(copy, "/skills")) {
+            studio_open(u, 2);
         } else if (!strcmp(copy, "/mode")) {
             ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
             if (!prof) {
                 notice(u, "No active profile.");
             } else if (!arg || !*arg) {
-                g_autoptr(GString) msg = g_string_new(NULL);
-                g_string_append_printf(msg, "Mode: %s (options: agent-coding, chat, custom",
-                                       (prof->active_mode && *prof->active_mode)
-                                           ? prof->active_mode
-                                           : "agent-coding");
-                for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
-                    const PackInfo *pk = prof->packs->pdata[i];
-                    if (!pk->builtin && pk->is_persona) {
-                        g_string_append_printf(msg, ", %s", pk->name);
-                    }
-                }
-                g_string_append(msg, "). Use /mode <name>.");
-                notice(u, msg->str);
+                studio_open(u, 1);
             } else {
                 bool prev_plain = prof->plain_chat;
                 if (!profile_set_mode(prof, arg)) {
@@ -3415,7 +3417,7 @@ void submit(UI *u) {
             if (!prof) {
                 notice(u, "No active profile.");
             } else if (!arg || !*arg) {
-                open_page(u, PACKS);
+                studio_open(u, 0);
             } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
                 profile_load_default_packs(prof, u->session ? u->session->path : ".");
                 agent_refresh_system_prompt(u->agent);
@@ -3871,7 +3873,16 @@ void paste_deliver(UI *u, const char *raw, size_t len) {
         return;
     }
     g_autofree char *clean = strip_ansi_and_normalize(raw, len);
-    bool single_line = u->page == CONNECT || u->page == MODELS;
+    if (u->page == EDITOR) {
+        editor_paste(u, clean, strlen(clean));
+        return;
+    }
+    if (u->page == STUDIO) {
+        studio_paste(u, clean, strlen(clean));
+        return;
+    }
+    bool single_line = u->page == CONNECT || u->page == MODELS ||
+                       (u->page == PROVIDERS && u->prov_inline_edit != 0);
     if (single_line) {
         char *to = clean;
         for (const char *from = clean; *from; from++) {
@@ -3880,10 +3891,12 @@ void paste_deliver(UI *u, const char *raw, size_t len) {
             }
         }
         *to = '\0';
-        GString *target =
-            u->page == CONNECT ? u->connect_fields[u->connect_focus] : u->model_filter;
-        size_t *tcur =
-            u->page == CONNECT ? &u->connect_cursor[u->connect_focus] : &u->model_filter_cursor;
+        GString *target = u->page == CONNECT
+                              ? u->connect_fields[u->connect_focus]
+                              : (u->page == PROVIDERS ? u->prov_edit_buf : u->model_filter);
+        size_t *tcur = u->page == CONNECT
+                           ? &u->connect_cursor[u->connect_focus]
+                           : (u->page == PROVIDERS ? &u->prov_edit_cursor : &u->model_filter_cursor);
         insert(u, target, tcur, clean, strlen(clean));
         if (u->page == MODELS) {
             rebuild_filtered_models(u);
@@ -4199,6 +4212,7 @@ static void connect_save_form(UI *u) {
     g_autofree char *name = g_strstrip(g_strdup(u->connect_fields[0]->str));
     g_autofree char *url = g_strstrip(g_strdup(u->connect_fields[1]->str));
     g_autofree char *key = g_strstrip(g_strdup(u->connect_fields[2]->str));
+    g_autofree char *ua = g_strstrip(g_strdup(u->connect_fields[3]->str));
     ProviderConfig *existing =
         u->connect_edit_id ? config_find_provider(u->config, u->connect_edit_id) : NULL;
     bool editing_gladius =
@@ -4215,6 +4229,7 @@ static void connect_save_form(UI *u) {
                                     existing->gladius_account, !*url)
             : config_upsert_provider(u->config, u->connect_edit_id, name, url, key, keep_model);
     if (p) {
+        config_set_provider_user_agent(u->config, p->id, ua);
         config_select_provider(u->config, p->id);
         agent_clear_gladius_session(u->agent);
         agent_sync_profile(u->agent);
@@ -4247,11 +4262,11 @@ static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         return;
     }
     if ((e.code == OT_INPUT_KEY_TAB && shift) || e.code == OT_INPUT_KEY_UP) {
-        u->connect_focus = (u->connect_focus + 2) % 3;
+        u->connect_focus = (u->connect_focus + 3) % 4;
         return;
     }
     if (e.code == OT_INPUT_KEY_TAB || e.code == OT_INPUT_KEY_DOWN) {
-        u->connect_focus = (u->connect_focus + 1) % 3;
+        u->connect_focus = (u->connect_focus + 1) % 4;
         return;
     }
     if (e.code == OT_INPUT_KEY_ENTER) {
@@ -4625,8 +4640,70 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         pick(u, u->picked + delta);
         return;
     }
+    if (u->page == PROVIDERS && u->prov_inline_edit) {
+        if (code == OT_INPUT_KEY_ESCAPE) {
+            u->prov_inline_edit = 0;
+            return;
+        }
+        if (code == OT_INPUT_KEY_ENTER) {
+            g_autofree char *val = g_strstrip(g_strdup(u->prov_edit_buf->str));
+            if (u->prov_inline_edit == 1) {
+                config_set_user_agent(u->config, val);
+                save_config_with_notice(u, *val ? "Updated global User-Agent."
+                                                : "Reset global User-Agent to default.");
+            } else if (u->prov_inline_edit == 2) {
+                if (!*val || g_ascii_strcasecmp(val, "auto") == 0 || strcmp(val, "0") == 0) {
+                    config_set_context_window(u->config, 0);
+                    save_config_with_notice(u, "Context window set to auto-detect.");
+                } else {
+                    int cw = atoi(val);
+                    if (cw >= 4096 && cw <= 20000000) {
+                        config_set_context_window(u->config, cw);
+                        save_config_with_notice(u, "Updated context window.");
+                    } else {
+                        notice(u, "Expected 'auto' or 4096..20000000.");
+                    }
+                }
+            }
+            u->prov_inline_edit = 0;
+            return;
+        }
+        edit_key(u, u->prov_edit_buf, &u->prov_edit_cursor, e, payload);
+        return;
+    }
     if (u->page == PROVIDERS) {
         int n = u->config->providers ? (int)u->config->providers->len : 0;
+        if (code >= '1' && code <= '5') {
+            ui_open_models_slot(u, (ModelSlot)(code - '1'));
+            return;
+        }
+        if (lkey == 'u') {
+            u->prov_inline_edit = 1;
+            g_string_assign(u->prov_edit_buf,
+                            u->config->user_agent ? u->config->user_agent : "");
+            u->prov_edit_cursor = u->prov_edit_buf->len;
+            return;
+        }
+        if (lkey == 'x') {
+            u->prov_inline_edit = 2;
+            if (!u->config->context_window_manual || u->config->context_window <= 0) {
+                g_string_assign(u->prov_edit_buf, "auto");
+            } else {
+                g_string_printf(u->prov_edit_buf, "%d", u->config->context_window);
+            }
+            u->prov_edit_cursor = u->prov_edit_buf->len;
+            return;
+        }
+        if (lkey == 'f') {
+            open_page(u, EFFORT);
+            return;
+        }
+        if (lkey == 't') {
+            u->config->show_thoughts = !u->config->show_thoughts;
+            save_config_with_notice(u, u->config->show_thoughts ? "Thoughts shown."
+                                                                : "Thoughts hidden.");
+            return;
+        }
         if (lkey == 'a' || code == '+') {
             open_page(u, CONNECT);
             return;
@@ -4851,6 +4928,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 u->chat_scroll = CLAMP(u->chat_scroll - delta, 0, u->max_scroll);
                 u->anchor_turn = 0;
                 u->anchor_cmd = 0;
+            } else if (u->page == STUDIO) {
+                studio_scroll(u, delta);
+            } else if (u->page == EDITOR) {
+                editor_scroll(u, delta);
             } else if (u->page == THEMES || u->page == SESSIONS || u->page == MODELS ||
                        u->page == EFFORT || u->page == PROVIDERS || u->page == PACKS ||
                        (u->page == DIFF && !u->diff_file) ||
@@ -4869,7 +4950,11 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                     handled = true;
                     switch (hit.action) {
                     case HIT_OPEN_PAGE:
-                        open_page(u, (Page)hit.arg);
+                        if ((Page)hit.arg == STUDIO) {
+                            studio_open(u, 0);
+                        } else {
+                            open_page(u, (Page)hit.arg);
+                        }
                         break;
                     case HIT_RUN_CMD:
                         if (hit.cmd) {
@@ -4898,7 +4983,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         }
                         break;
                     case HIT_CONNECT_FIELD:
-                        u->connect_focus = CLAMP(hit.arg, 0, 2);
+                        u->connect_focus = CLAMP(hit.arg, 0, 3);
                         position_cursor_in_line_at(u->connect_fields[u->connect_focus],
                                                    &u->connect_cursor[u->connect_focus], 0,
                                                    MAX(0, e.x - hit.x - 2));
@@ -5108,8 +5193,44 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         u->picked = 0;
                         rebuild_filtered_models(u);
                         break;
+                    case HIT_PROV_ROLE:
+                        ui_open_models_slot(u, (ModelSlot)CLAMP(hit.arg, 0, MODEL_SLOT_COUNT - 1));
+                        break;
+                    case HIT_PROV_EFFORT:
+                        open_page(u, EFFORT);
+                        break;
+                    case HIT_PROV_UA:
+                        u->prov_inline_edit = 1;
+                        g_string_assign(u->prov_edit_buf,
+                                        u->config->user_agent ? u->config->user_agent : "");
+                        u->prov_edit_cursor = u->prov_edit_buf->len;
+                        break;
+                    case HIT_PROV_CTX:
+                        u->prov_inline_edit = 2;
+                        if (!u->config->context_window_manual || u->config->context_window <= 0) {
+                            g_string_assign(u->prov_edit_buf, "auto");
+                        } else {
+                            g_string_printf(u->prov_edit_buf, "%d", u->config->context_window);
+                        }
+                        u->prov_edit_cursor = u->prov_edit_buf->len;
+                        break;
+                    case HIT_PROV_THOUGHTS:
+                        u->config->show_thoughts = !u->config->show_thoughts;
+                        save_config_with_notice(u, u->config->show_thoughts ? "Thoughts shown."
+                                                                            : "Thoughts hidden.");
+                        break;
+                    case HIT_PROV_AUTOTITLE:
+                        u->config->auto_title = !u->config->auto_title;
+                        save_config_with_notice(u, u->config->auto_title ? "Auto-title enabled."
+                                                                         : "Auto-title disabled.");
+                        break;
                     case HIT_UPDATE_APPLY:
                         update_apply_start(u);
+                        break;
+                    default:
+                        if (!studio_handle_hit(u, hit, e)) {
+                            editor_handle_hit(u, hit, e);
+                        }
                         break;
                     case HIT_UPDATE_DISMISS:
                         u->update_status.dismissed = true;
@@ -5133,7 +5254,8 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (e.kind == OT_INPUT_PASTE) {
         u->selected = (TextSelection){0};
-        if (u->page != CHAT && u->page != CONNECT && u->page != MODELS) {
+        if (u->page != CHAT && u->page != CONNECT && u->page != MODELS &&
+            u->page != EDITOR && u->page != STUDIO && u->page != PROVIDERS) {
             return;
         }
         if (e.flags & OT_INPUT_PASTE_START) {
@@ -5172,6 +5294,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (ctrl && ckey == 'q') {
         u->quit = true;
+    } else if (u->page == STUDIO) {
+        studio_key(u, e, payload);
+    } else if (u->page == EDITOR) {
+        editor_key(u, e, payload);
     } else if (ctrl && ckey == 'c') {
         // Ctrl+C clears the active input (never exits — use Ctrl+Q or /quit to exit!).
         if (u->page == CONNECT) {
@@ -5340,4 +5466,48 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         u->mention_dismissed = false;
         edit_key(u, u->input, &u->cursor, e, payload);
     }
+}
+
+void ui_open_page(UI *u, Page page) {
+    open_page(u, page);
+}
+
+void ui_notice(UI *u, const char *msg) {
+    notice(u, msg);
+}
+
+void ui_save_config_with_notice(UI *u, const char *msg) {
+    save_config_with_notice(u, msg);
+}
+
+void ui_edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e, const uint8_t *payload) {
+    edit_key(u, input, cursor, e, payload);
+}
+
+void ui_open_models_slot(UI *u, ModelSlot slot) {
+    u->model_slot = (ModelSlot)CLAMP(slot, 0, MODEL_SLOT_COUNT - 1);
+    open_page(u, MODELS);
+}
+
+void ui_persist_pack_and_cmd_toggles(UI *u) {
+    if (!u || !u->config || !u->agent || !u->agent->profile) {
+        return;
+    }
+    ProtocolProfile *prof = u->agent->profile;
+    g_autoptr(GString) dis_packs = g_string_new(NULL);
+    for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
+        const PackInfo *pk = prof->packs->pdata[i];
+        if (pk->builtin && !pk->enabled) {
+            if (config_is_gladius(u->config) && g_str_equal(pk->name, "vision")) {
+                continue;
+            }
+            g_string_append_printf(dis_packs, "%s%s", dis_packs->len ? "," : "", pk->name);
+        }
+    }
+    config_set_disabled_packs(u->config, dis_packs->str);
+    config_save(u->config, NULL);
+}
+
+void ui_insert_text(UI *u, GString *target, size_t *cursor, const char *text, size_t len) {
+    insert(u, target, cursor, text, len);
 }

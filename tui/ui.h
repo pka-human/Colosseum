@@ -33,6 +33,8 @@ typedef enum {
     SUBAGENTS,
     GLADIUS,
     PACKS,
+    STUDIO,
+    EDITOR,
     STATS,
     HELP,
     UPDATE
@@ -77,6 +79,35 @@ typedef enum {
     HIT_PACK_EXPAND,
     HIT_PACK_BACK,
     HIT_PACK_RELOAD,
+    HIT_PROV_ROLE,
+    HIT_PROV_EFFORT,
+    HIT_PROV_UA,
+    HIT_PROV_CTX,
+    HIT_PROV_THOUGHTS,
+    HIT_PROV_AUTOTITLE,
+    HIT_STUDIO_TAB,
+    HIT_STUDIO_CARD,
+    HIT_STUDIO_TOGGLE,
+    HIT_STUDIO_CMDS,
+    HIT_STUDIO_EDIT,
+    HIT_STUDIO_DEL,
+    HIT_STUDIO_DEL_CONFIRM,
+    HIT_STUDIO_NEW,
+    HIT_STUDIO_RELOAD,
+    HIT_STUDIO_TEST_MCP,
+    HIT_STUDIO_BACK,
+    HIT_STUDIO_CMD_TOGGLE,
+    HIT_EDITOR_SAVE,
+    HIT_EDITOR_VALIDATE,
+    HIT_EDITOR_AI_TOGGLE,
+    HIT_EDITOR_FMT,
+    HIT_EDITOR_SCOPE,
+    HIT_EDITOR_FILENAME,
+    HIT_EDITOR_LINE,
+    HIT_EDITOR_AI_SEND,
+    HIT_EDITOR_AI_STOP,
+    HIT_EDITOR_AI_FOCUS,
+    HIT_EDITOR_DISCARD_CONFIRM,
     HIT_UPDATE_APPLY,
     HIT_UPDATE_DISMISS,
     HIT_UPDATE_CHECK
@@ -121,6 +152,7 @@ typedef struct TitleWork TitleWork;
 typedef struct PrepareWork PrepareWork;
 typedef struct GladiusInfoJob GladiusInfoJob;
 typedef struct UpdateWork UpdateWork;
+typedef struct StudioState StudioState;
 typedef struct {
     const Event *message;
     const char *status;
@@ -218,12 +250,16 @@ typedef struct {
     int mention_sel;
     size_t mention_start; // byte offset of '@' in u->input
     bool mention_dismissed;
-    // /connect modal state (Name, Base URL, API Key)
-    GString *connect_fields[3]; // 0: name, 1: base_url, 2: api_key
-    size_t connect_cursor[3];
+    // /connect modal state (Name, Base URL, API Key, User-Agent)
+    GString *connect_fields[4]; // 0: name, 1: base_url, 2: api_key, 3: user_agent
+    size_t connect_cursor[4];
     int connect_focus;
     char *connect_edit_id; // NULL when adding new provider, else ProviderConfig.id
     char *pending_delete_provider;
+    int prov_inline_edit; // 0=none, 1=global UA, 2=context window
+    GString *prov_edit_buf;
+    size_t prov_edit_cursor;
+    StudioState *studio;
     // /model modal state
     ModelSlot model_slot;
     GString *model_filter;
@@ -312,4 +348,35 @@ void rect(Canvas *c, int x, int y, int w, int h, int color);
 void rect_rgb(Canvas *c, int x, int y, int w, int h, int rgb);
 void label(Canvas *c, int x, int y, int w, int color, bool bold, const char *text);
 void label_rgb(Canvas *c, int x, int y, int w, int rgb, bool bold, const char *text);
+// Shared helpers exposed for tui/studio.c
+void ui_add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const char *cmd,
+                bool hover_bg, bool modal_hit);
+bool ui_hovered(const UI *u, int x, int y, int w);
+void ui_label_marquee(UI *u, int x, int y, int w, int color, bool bold, const char *text,
+                      bool active, gint64 now);
+void ui_editor_line(UI *u, int x, int y, int w, const char *text, size_t cursor);
+void ui_open_page(UI *u, Page page);
+void ui_notice(UI *u, const char *msg);
+void ui_save_config_with_notice(UI *u, const char *msg);
+void ui_edit_key(UI *u, GString *input, size_t *cursor, ot_input_event e, const uint8_t *payload);
+void ui_open_models_slot(UI *u, ModelSlot slot);
+void ui_persist_pack_and_cmd_toggles(UI *u);
+void ui_insert_text(UI *u, GString *target, size_t *cursor, const char *text, size_t len);
+// Studio tile hub & fullscreen code/AI editor (tui/studio.c)
+void studio_init(UI *u);
+void studio_free(UI *u);
+void studio_open(UI *u, int tab);
+void studio_open_editor_new(UI *u, int tab);
+bool studio_is_busy(const UI *u);
+bool studio_tick(UI *u, gint64 now);
+void studio_render(UI *u, gint64 now);
+void studio_key(UI *u, ot_input_event e, const uint8_t *payload);
+void studio_paste(UI *u, const char *clean, size_t len);
+void studio_scroll(UI *u, int delta);
+bool studio_handle_hit(UI *u, Hit hit, ot_input_event e);
+void editor_render(UI *u, gint64 now);
+void editor_key(UI *u, ot_input_event e, const uint8_t *payload);
+void editor_paste(UI *u, const char *clean, size_t len);
+void editor_scroll(UI *u, int delta);
+bool editor_handle_hit(UI *u, Hit hit, ot_input_event e);
 int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool motion);

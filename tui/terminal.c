@@ -293,12 +293,16 @@ static ot_status loop(UI *u) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
             u->dirty = true;
         }
+        if (studio_tick(u, now)) {
+            u->dirty = true;
+        }
         bool reveal = u->palette_opened && now < u->palette_opened + 250000;
         bool modal_anim = u->modal_opened && now < u->modal_opened + 220000;
         bool notice_anim = u->notice_opened && now < u->notice_opened + 190000;
         bool moving = u->motion && (u->art_moving || u->sidebar_moving || u->marquee_active ||
                                     u->work || u->model_fetch || u->prepare_work ||
                                     u->gladius_info_job || u->update_work || u->diff.pid ||
+                                    studio_is_busy(u) ||
                                     reveal || modal_anim || notice_anim || u->animating ||
                                     u->closing);
         if (phase == OT_TERMINAL_ACTIVE && (u->dirty || moving)) {
@@ -528,7 +532,9 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .input = g_string_new(NULL),
             .custom = g_string_new(NULL),
             .model_filter = g_string_new(NULL),
-            .connect_fields = {g_string_new(NULL), g_string_new(NULL), g_string_new(NULL)},
+            .connect_fields = {g_string_new(NULL), g_string_new(NULL), g_string_new(NULL),
+                               g_string_new(NULL)},
+            .prov_edit_buf = g_string_new(NULL),
             .history = g_ptr_array_new_with_free_func(g_free),
             .paste = g_byte_array_new(),
             .pasted_chunks = g_ptr_array_new_with_free_func(pasted_chunk_free),
@@ -541,6 +547,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
             .project = g_filename_display_name(name)};
     g_array_set_clear_func(u.visible_images, clear_visible_image);
     u.gladius_available = gladius_is_available(config);
+    studio_init(&u);
     theme_reload(session->path);
     u.canvas.theme = u.saved_theme = theme_load();
     refresh(&u);
@@ -611,9 +618,11 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_string_free(u.input, true);
     g_string_free(u.custom, true);
     g_string_free(u.model_filter, true);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         g_string_free(u.connect_fields[i], true);
     }
+    g_string_free(u.prov_edit_buf, true);
+    studio_free(&u);
     g_free(u.connect_edit_id);
     g_free(u.pending_delete_provider);
     g_free(u.pack_detail_name);
