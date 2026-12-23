@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ matrix.target }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
@@ -42,14 +42,14 @@ jobs:
             ccache-${{ matrix.target }}-
 
       - name: Cache OpenTUI native archive
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/opentui-cache
           key: opentui-${{ matrix.target }}-${{ hashFiles('cmake/OpenTUI.cmake') }}
 
       - name: Cache Homebrew downloads (macOS)
         if: runner.os == 'macOS'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Library/Caches/Homebrew
           key: brew-v1-${{ matrix.target }}-cmake-ninja-pkg-config-glib-sqlite-curl-json-glib-cmark-luajit-ccache
