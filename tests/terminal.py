@@ -1398,45 +1398,59 @@ def studio_and_providers_ui(exe, root, env):
                 pending.extend(os.read(master, 65536))
         del pending[:pending.index(marker) + len(marker)]
 
+    def escape():
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'\x1b')
+        until('\x1b[?2026l')
+        pending.clear()
+
     try:
         until('Welcome aboard, Captain!')
+        until('\x1b[?2026l')
+        pending.clear()
 
         # 1. /connect has 4th field User-Agent
         os.write(master, b'/connect\r')
         until('Add provider')
         until('Custom User-Agent')
-        os.write(master, b'\x1b')
-        until('\x1b[?2026l')
+        escape()
 
         # 2. /providers shows Per-task models + Global settings; pressing 2 opens [explore] models
-        pending.clear()
         os.write(master, b'/providers\r')
         until('Per-task models')
         until('Global settings')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'2')
         until('[explore]')
-        os.write(master, b'\x1b')
-        until('\x1b[?2026l')
+        escape()
 
-        # 3. /studio tile hub: switch tabs 1..4, open Skills, open fullscreen editor (N), save & exit
-        pending.clear()
+        # 3. /studio tile hub: switch tabs 1..4, open Skills, open fullscreen editor (N), close & exit
         os.write(master, b'/studio\r')
         until('Studio · Addons & MCP')
         until('1:Packs')
         until('2:Personas')
         until('3:Skills')
         until('4:MCP')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'2')
         until('agent-coding')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'4')
         until('Nothing here yet')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'3')
         until('colosseum-authoring')
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'n')
         until('my-skill.md')
         until('Valid')
-        os.write(master, b'\x1b')
-        until('Studio · Addons & MCP')
+        escape()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
 
