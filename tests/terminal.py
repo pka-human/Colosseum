@@ -1,4 +1,5 @@
 """Exercise the actual native transport; no terminal emulator or third-party Python modules."""
+import codecs
 import fcntl
 import os
 import pathlib
@@ -12,7 +13,167 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 import zlib
+
+
+class ScreenTracker:
+    """Minimal zero-dependency ANSI screen buffer for asserting OpenTUI cell-diff output."""
+
+    def __init__(self, rows, cols):
+        self.rows = rows
+        self.cols = cols
+        self.grid = [[' '] * cols for _ in range(rows)]
+        self.r = 0
+        self.c = 0
+        self._dec = codecs.getincrementaldecoder('utf-8')('replace')
+        self._esc = ''
+
+    def _clear(self):
+        for r in range(self.rows):
+            self.grid[r] = [' '] * self.cols
+
+    @staticmethod
+    def _parse_params(raw):
+        clean = raw.lstrip('?><=')
+        if not clean:
+            return []
+        out = []
+        for part in clean.split(';'):
+            try:
+                out.append(int(part) if part else 0)
+            except ValueError:
+                out.append(0)
+        return out
+
+    def feed(self, data):
+        s = self._esc + self._dec.decode(data, False)
+        self._esc = ''
+        n = len(s)
+        i = 0
+        while i < n:
+            ch = s[i]
+            if ch == '\x1b':
+                if i + 1 >= n:
+                    self._esc = s[i:]
+                    break
+                nxt = s[i + 1]
+                if nxt == '[':
+                    j = i + 2
+                    while j < n and not (0x40 <= ord(s[j]) <= 0x7e):
+                        j += 1
+                    if j >= n:
+                        self._esc = s[i:]
+                        break
+                    raw = s[i + 2:j]
+                    cmd = s[j]
+                    nums = self._parse_params(raw)
+                    if cmd in ('H', 'f'):
+                        row = (nums[0] if nums and nums[0] > 0 else 1) - 1
+                        col = (nums[1] if len(nums) > 1 and nums[1] > 0 else 1) - 1
+                        self.r = max(0, min(self.rows - 1, row))
+                        self.c = max(0, min(self.cols - 1, col))
+                    elif cmd == 'A':
+                        self.r = max(0, self.r - (nums[0] if nums and nums[0] > 0 else 1))
+                    elif cmd == 'B':
+                        self.r = min(self.rows - 1, self.r + (nums[0] if nums and nums[0] > 0 else 1))
+                    elif cmd == 'C':
+                        self.c = min(self.cols - 1, self.c + (nums[0] if nums and nums[0] > 0 else 1))
+                    elif cmd == 'D':
+                        self.c = max(0, self.c - (nums[0] if nums and nums[0] > 0 else 1))
+                    elif cmd == 'G':
+                        col = (nums[0] if nums and nums[0] > 0 else 1) - 1
+                        self.c = max(0, min(self.cols - 1, col))
+                    elif cmd == 'd':
+                        row = (nums[0] if nums and nums[0] > 0 else 1) - 1
+                        self.r = max(0, min(self.rows - 1, row))
+                    elif cmd == 'J':
+                        mode = nums[0] if nums else 0
+                        if mode in (2, 3):
+                            self._clear()
+                        elif mode == 0:
+                            for cc in range(self.c, self.cols):
+                                self.grid[self.r][cc] = ' '
+                            for rr in range(self.r + 1, self.rows):
+                                self.grid[rr] = [' '] * self.cols
+                        elif mode == 1:
+                            for rr in range(0, self.r):
+                                self.grid[rr] = [' '] * self.cols
+                            for cc in range(0, min(self.c + 1, self.cols)):
+                                self.grid[self.r][cc] = ' '
+                    elif cmd == 'K':
+                        mode = nums[0] if nums else 0
+                        if mode == 2:
+                            self.grid[self.r] = [' '] * self.cols
+                        elif mode == 0:
+                            for cc in range(self.c, self.cols):
+                                self.grid[self.r][cc] = ' '
+                        elif mode == 1:
+                            for cc in range(0, min(self.c + 1, self.cols)):
+                                self.grid[self.r][cc] = ' '
+                    elif cmd == 'X':
+                        cnt = nums[0] if nums and nums[0] > 0 else 1
+                        for cc in range(self.c, min(self.cols, self.c + cnt)):
+                            self.grid[self.r][cc] = ' '
+                    elif raw.startswith('?') and cmd in ('h', 'l') and any(p in (47, 1049) for p in nums):
+                        self._clear()
+                        self.r = 0
+                        self.c = 0
+                    i = j + 1
+                elif nxt == ']':
+                    bel = s.find('\x07', i + 2)
+                    st = s.find('\x1b\\', i + 2)
+                    if bel == -1 and st == -1:
+                        self._esc = s[i:]
+                        break
+                    if bel != -1 and (st == -1 or bel < st):
+                        i = bel + 1
+                    else:
+                        i = st + 2
+                elif nxt in ('_', 'P', '^'):
+                    st = s.find('\x1b\\', i + 2)
+                    if st == -1:
+                        self._esc = s[i:]
+                        break
+                    i = st + 2
+                elif nxt in ('(', ')', '*', '+'):
+                    if i + 2 >= n:
+                        self._esc = s[i:]
+                        break
+                    i += 3
+                else:
+                    i += 2
+            elif ch == '\r':
+                self.c = 0
+                i += 1
+            elif ch == '\n':
+                self.r = min(self.rows - 1, self.r + 1)
+                i += 1
+            elif ch == '\b':
+                self.c = max(0, self.c - 1)
+                i += 1
+            elif ord(ch) < 0x20 or ord(ch) == 0x7f:
+                i += 1
+            else:
+                if not unicodedata.combining(ch):
+                    w = 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+                    if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
+                        self.grid[self.r][self.c] = ch
+                        if w == 2 and self.c + 1 < self.cols:
+                            self.grid[self.r][self.c + 1] = ''
+                        self.c = min(self.cols, self.c + w)
+                i += 1
+
+    def text(self):
+        return '\n'.join(''.join(row) for row in self.grid)
+
+    def summary(self):
+        lines = []
+        for idx, row in enumerate(self.grid):
+            line = ''.join(row).rstrip()
+            if line:
+                lines.append(f'{idx + 1}: {line}')
+        return '\n'.join(lines)
 
 
 def wait_exit(proc, master, timeout=4):
@@ -1387,16 +1548,32 @@ def studio_and_providers_ui(exe, root, env):
     proc = subprocess.Popen([exe, '--root', root, '--no-motion'], stdin=slave,
                             stdout=slave, stderr=slave, env=env)
     pending = bytearray()
+    screen = ScreenTracker(34, 118)
 
     def until(text):
         marker = text.encode()
+        is_esc = text.startswith('\x1b')
         stop = time.monotonic() + 5
-        while marker not in pending:
+        while True:
+            if is_esc:
+                if marker in pending:
+                    del pending[:pending.index(marker) + len(marker)]
+                    return
+            else:
+                if text in screen.text() or marker in pending:
+                    last_start = pending.rfind(b'\x1b[?2026h')
+                    if last_start > 0:
+                        del pending[:last_start]
+                    return
             if proc.poll() is not None or time.monotonic() > stop:
-                raise AssertionError(f'missing {text!r}, exit={proc.poll()}, tail={pending[-350:]!r}')
+                raise AssertionError(
+                    f'missing {text!r}, exit={proc.poll()}, '
+                    f'screen={screen.summary()[:500]!r}, tail={pending[-350:]!r}'
+                )
             if select.select([master], [], [], 0.05)[0]:
-                pending.extend(os.read(master, 65536))
-        del pending[:pending.index(marker) + len(marker)]
+                chunk = os.read(master, 65536)
+                pending.extend(chunk)
+                screen.feed(chunk)
 
     def escape():
         until('\x1b[?2026l')
@@ -1455,8 +1632,7 @@ def studio_and_providers_ui(exe, root, env):
         until('\x1b[?2026l')
         pending.clear()
         # Toggle packs repeatedly to catch use-after-free on StudioCard.name.
-        # Alternate between 'core' and 'fs' (different lengths) so every cell after
-        # "Pack '" changes and OpenTUI's cell-diff renderer emits the full name+state.
+        # ScreenTracker reconstructs the grid across OpenTUI's cell-diff updates.
         os.write(master, b' ')
         until("Pack 'core' disabled.")
         until('\x1b[?2026l')
@@ -1465,21 +1641,21 @@ def studio_and_providers_ui(exe, root, env):
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b' ')
-        until("fs' disabled.")
+        until("Pack 'fs' disabled.")
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'h')
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b' ')
-        until("core' enabled.")
+        until("Pack 'core' enabled.")
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'l')
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b' ')
-        until("fs' enabled.")
+        until("Pack 'fs' enabled.")
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'4')
@@ -1500,8 +1676,6 @@ def studio_and_providers_ui(exe, root, env):
         pending.clear()
         os.write(master, b'\x02')
         until('AI editor and editing are disabled')
-        until('\x1b[?2026l')
-        pending.clear()
         escape()
         os.write(master, b'n')
         until('my-skill.md')
