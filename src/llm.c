@@ -783,7 +783,8 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
                                   const char *prompt_cache_key, bool send_stream_opts,
                                   bool send_cache_key, bool send_effort,
                                   const char *effort_override, bool send_effort_none,
-                                  bool use_max_completion_tokens, int max_tokens) {
+                                  bool send_disable_reasoning, bool use_max_completion_tokens,
+                                  int max_tokens) {
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
 
@@ -806,6 +807,12 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
     } else if (send_effort_none) {
         json_builder_set_member_name(b, "reasoning_effort");
         json_builder_add_string_value(b, "none");
+    } else if (send_disable_reasoning) {
+        json_builder_set_member_name(b, "reasoning");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "enabled");
+        json_builder_add_boolean_value(b, FALSE);
+        json_builder_end_object(b);
     }
 
     if (send_cache_key && prompt_cache_key && *prompt_cache_key) {
@@ -1310,8 +1317,9 @@ static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray
                                 const char *prompt_cache_key, bool send_stream_opts,
                                 bool send_cache_key, bool send_effort,
                                 const char *effort_override, bool send_effort_none,
-                                bool use_adaptive, bool use_thinking_level,
-                                bool use_max_completion_tokens, int max_tokens) {
+                                bool send_disable_reasoning, bool use_adaptive,
+                                bool use_thinking_level, bool use_max_completion_tokens,
+                                int max_tokens) {
     if (proto == LLM_PROTO_ANTHROPIC) {
         return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, effort_override,
                                        use_adaptive, max_tokens);
@@ -1322,7 +1330,7 @@ static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray
     }
     return build_openai_payload(cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key,
                                 send_effort, effort_override, send_effort_none,
-                                use_max_completion_tokens, max_tokens);
+                                send_disable_reasoning, use_max_completion_tokens, max_tokens);
 }
 
 typedef struct {
@@ -2080,6 +2088,7 @@ static bool err_mentions_ci(const LlmResponse *resp, const char *needle) {
 static GMutex g_no_effort_lock;
 static GHashTable *g_no_effort_models = NULL;                // "url\nmodel" -> set
 static GHashTable *g_no_effort_none_models = NULL;           // "url\nmodel" -> set
+static GHashTable *g_no_disable_reasoning_models = NULL;     // "url\nmodel" -> set
 static GHashTable *g_anthropic_legacy_thinking_models = NULL;
 static GHashTable *g_anthropic_adaptive_thinking_models = NULL;
 static GHashTable *g_google_budget_thinking_models = NULL;
@@ -2216,21 +2225,40 @@ static bool array_has_str_ci(GPtrArray *arr, const char *needle) {
     return false;
 }
 
-static bool model_has_cached_effort(const char *base_url, const char *model_id, const char *level);
-
-static char *initial_openai_effort(const ColoConfig *cfg, const char *url) {
+static char *resolve_initial_effort(const ColoConfig *cfg) {
     if (!cfg || !cfg->effort || !*cfg->effort || g_str_equal(cfg->effort, "off")) {
         return NULL;
     }
-    if (g_str_equal(cfg->effort, "max") && !model_has_cached_effort(url, cfg->model, "max")) {
-        g_autoptr(GPtrArray) levels = llm_supported_effort_levels(cfg);
-        if (array_has_str_ci(levels, "max")) {
-            return g_strdup("max");
+    g_autoptr(GPtrArray) levels = llm_supported_effort_levels(cfg);
+    if (array_has_str_ci(levels, cfg->effort)) {
+        return g_strdup(cfg->effort);
+    }
+    static const char *const fb_max[] = {"xhigh", "high", "medium", "low", NULL};
+    static const char *const fb_xhigh[] = {"high", "max", "medium", "low", NULL};
+    static const char *const fb_high[] = {"max", "xhigh", "medium", "low", NULL};
+    static const char *const fb_medium[] = {"high", "low", "minimal", "max", NULL};
+    static const char *const fb_minimal[] = {"low", "medium", "high", NULL};
+    static const char *const fb_low[] = {"minimal", "medium", "high", NULL};
+    const char *const *cands = NULL;
+    if (g_str_equal(cfg->effort, "max")) {
+        cands = fb_max;
+    } else if (g_str_equal(cfg->effort, "xhigh")) {
+        cands = fb_xhigh;
+    } else if (g_str_equal(cfg->effort, "high")) {
+        cands = fb_high;
+    } else if (g_str_equal(cfg->effort, "medium")) {
+        cands = fb_medium;
+    } else if (g_str_equal(cfg->effort, "minimal")) {
+        cands = fb_minimal;
+    } else if (g_str_equal(cfg->effort, "low")) {
+        cands = fb_low;
+    }
+    if (cands) {
+        for (size_t i = 0; cands[i]; i++) {
+            if (array_has_str_ci(levels, cands[i])) {
+                return g_strdup(cands[i]);
+            }
         }
-        if (array_has_str_ci(levels, "xhigh")) {
-            return g_strdup("xhigh");
-        }
-        return g_strdup("high");
     }
     return g_strdup(cfg->effort);
 }
@@ -2244,6 +2272,9 @@ static const char *downgrade_effort_level(const char *cur) {
     }
     if (g_str_equal(cur, "xhigh")) {
         return "high";
+    }
+    if (g_str_equal(cur, "medium")) {
+        return "low";
     }
     if (g_str_equal(cur, "minimal")) {
         return "low";
@@ -2310,15 +2341,16 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                           (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
     bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
                        !is_no_effort_model(url, cfg->model);
-    g_autofree char *cur_effort =
-        send_effort ? (proto == LLM_PROTO_OPENAI ? initial_openai_effort(cfg, url)
-                                                 : g_strdup(cfg->effort))
-                    : NULL;
+    g_autofree char *cur_effort = send_effort ? resolve_initial_effort(cfg) : NULL;
     const ModelDbEntry *db = models_db_lookup(cfg->model);
     bool send_effort_none = (proto == LLM_PROTO_OPENAI) && cfg->effort &&
                             g_str_equal(cfg->effort, "off") && db &&
                             (db->flags & MODEL_FLAG_EFFORT_NONE) &&
                             !proto_cache_has(g_no_effort_none_models, url, cfg->model);
+    bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && !is_official_openai_url(url) &&
+                                  cfg->effort && g_str_equal(cfg->effort, "off") &&
+                                  !send_effort_none && db && (db->flags & MODEL_FLAG_TOGGLE) &&
+                                  !proto_cache_has(g_no_disable_reasoning_models, url, cfg->model);
     bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
     bool use_thinking_level =
         (proto == LLM_PROTO_GOOGLE) && initial_google_thinking_level(url, cfg->model);
@@ -2341,7 +2373,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     for (;;) {
         g_autofree char *payload = build_chat_payload(
             proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
-            cur_effort, send_effort_none, use_adaptive, use_thinking_level,
+            cur_effort, send_effort_none, send_disable_reasoning, use_adaptive, use_thinking_level,
             use_max_completion_tokens, max_tokens);
         if (resp) {
             llm_response_free(resp);
@@ -2359,6 +2391,17 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             param_fallbacks < 6) {
             send_effort_none = false;
             proto_cache_add(&g_no_effort_none_models, url, cfg->model);
+            param_fallbacks++;
+            continue;
+        }
+
+        // OpenAI-compatible toggle-reasoning models that reject reasoning:{enabled:false}.
+        if (send_disable_reasoning &&
+            (resp->http_status == 400 || resp->http_status == 422 ||
+             resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
+            param_fallbacks < 6) {
+            send_disable_reasoning = false;
+            proto_cache_add(&g_no_disable_reasoning_models, url, cfg->model);
             param_fallbacks++;
             continue;
         }
@@ -2708,21 +2751,6 @@ void llm_remember_model_efforts(const char *base_url, const char *model_id, GPtr
     g_hash_table_replace(g_effort_cache, ctx_cache_key(base_url, model_id),
                          copy_effort_array(levels));
     g_mutex_unlock(&g_effort_cache_lock);
-}
-
-static bool model_has_cached_effort(const char *base_url, const char *model_id, const char *level) {
-    if (!model_id || !*model_id || !level) {
-        return false;
-    }
-    bool found = false;
-    g_mutex_lock(&g_effort_cache_lock);
-    if (g_effort_cache) {
-        g_autofree char *k = ctx_cache_key(base_url, model_id);
-        GPtrArray *arr = g_hash_table_lookup(g_effort_cache, k);
-        found = array_has_str_ci(arr, level);
-    }
-    g_mutex_unlock(&g_effort_cache_lock);
-    return found;
 }
 
 GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg) {

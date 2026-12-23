@@ -67,7 +67,7 @@ let svg = fs.readFileSync(markSvgPath, "utf8");
 svg = svg.replace(/<style>[\s\S]*?<\/style>/, "");
 svg = svg.replace(
   /<rect class="rim"([^/]*)\/>/,
-  '<rect$1 stroke="#464646" stroke-opacity="1"/>'
+  (_, attrs) => `<rect${attrs.replace(/\sstroke="[^"]*"/, "")} stroke="#4A4A4A"/>`
 );
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "colosseum-icons-"));

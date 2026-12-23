@@ -143,7 +143,9 @@ static bool bg_job_poll_locked(BgJob *j) {
 static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
     "---\n"
     "name: design-review\n"
-    "description: 3-layer UI/design critique rubric (measurements, conventions, taste)\n"
+    "description: Load when reviewing UI/web/visual work (especially in role=review critique "
+    "subagents). Provides the 3-layer Colosseum design rubric (measurements via &browser, "
+    "conventions, comparative taste) and verdict format.\n"
     "---\n"
     "\n"
     "# Design & UI Review Skill (Colosseum Rubric)\n"
@@ -182,8 +184,9 @@ static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
 static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART1 =
     "---\n"
     "name: lua-runtime\n"
-    "description: Complete reference for built-in &lua (LuaJIT) colo.* API helpers, return shapes, "
-    "sandbox rules, and batching recipes\n"
+    "description: Load before writing &lua (LuaJIT) scripts or using extended colo.* helpers "
+    "(PCRE2 regex, glob/stat, parallel http_batch, SQLite, json_array/pretty, base64/hash, "
+    "sleep_ms). Documents exact signatures, return shapes, sandbox rules, and batching recipes.\n"
     "---\n"
     "\n"
     "# `&lua` Runtime & `colo.*` API Reference\n"
@@ -285,8 +288,9 @@ static char *builtin_lua_runtime_skill_text(void) {
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "---\n"
     "name: colosseum-authoring\n"
-    "description: Author Colosseum skills, packs, personas, and MCP servers (SKILL.md, INI/Lua "
-    "manifests, mcp.json, validation, scope, live activation rules)\n"
+    "description: Load before creating or updating Colosseum skills, packs, personas, or MCP "
+    "servers (&skill_save, &pack_save, &persona_save, &mcp_save). Documents SKILL.md, INI/Lua "
+    "manifests, mcp.json, scopes, and activation rules.\n"
     "---\n"
     "\n"
     "# Colosseum Authoring Skill\n"
@@ -3960,7 +3964,8 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->description = g_strdup(
             (bi_desc && *bi_desc)
                 ? bi_desc
-                : "3-layer UI/design critique rubric (measurements, conventions, taste)");
+                : "Load when reviewing UI/web/visual work (especially in role=review critique "
+                  "subagents). Provides the 3-layer Colosseum design rubric and verdict format.");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
         sk->size_bytes = strlen(BUILTIN_DESIGN_REVIEW_SKILL);
@@ -3979,7 +3984,8 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->description = g_strdup(
             (bi_desc && *bi_desc)
                 ? bi_desc
-                : "Author Colosseum skills, packs, personas, and MCP servers (SKILL.md, INI/Lua, mcp.json)");
+                : "Load before creating or updating Colosseum skills, packs, personas, or MCP "
+                  "servers (&skill_save, &pack_save, &persona_save, &mcp_save).");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
         sk->size_bytes = strlen(authoring);
@@ -3997,7 +4003,9 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->description = g_strdup(
             (bi_desc && *bi_desc)
                 ? bi_desc
-                : "Complete reference for built-in &lua (LuaJIT) colo.* API helpers and recipes");
+                : "Load before writing &lua (LuaJIT) scripts or using extended colo.* helpers "
+                  "(PCRE2 regex, glob/stat, parallel http_batch, SQLite, json_array/pretty, "
+                  "base64/hash, sleep_ms).");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
         sk->size_bytes = strlen(lua_doc);

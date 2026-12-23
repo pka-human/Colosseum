@@ -4877,6 +4877,10 @@ typedef struct {
     int oai_max_completion_seen;
     int oai_effort_none_rejected;
     int oai_effort_none_dropped_seen;
+    int oai_deepseek_high_seen;
+    int oai_deepseek_medium_seen;
+    int oai_disable_reasoning_rejected;
+    int oai_disable_reasoning_dropped_seen;
 } MockProtoSrv;
 
 static gpointer mock_proto_thread(gpointer data) {
@@ -4949,7 +4953,33 @@ static gpointer mock_proto_thread(gpointer data) {
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(sse), sse);
         } else if (g_str_has_prefix(buf, "POST /v1/chat/completions ")) {
-            if (strstr(buf, "\"reasoning_effort\":\"none\"")) {
+            if (strstr(buf, "\"model\":\"deepseek-v4.1-flash:free\"")) {
+                if (strstr(buf, "\"reasoning_effort\":\"medium\"")) {
+                    g_atomic_int_inc(&ms->oai_deepseek_medium_seen);
+                }
+                if (strstr(buf, "\"reasoning_effort\":\"high\"")) {
+                    g_atomic_int_inc(&ms->oai_deepseek_high_seen);
+                }
+                if (strstr(buf, "\"reasoning\":{\"enabled\":false}")) {
+                    g_atomic_int_inc(&ms->oai_disable_reasoning_rejected);
+                    const char *err = "{\"error\":{\"message\":\"reasoning disable not supported\"}}";
+                    http = g_strdup_printf(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(err), err);
+                } else {
+                    if (!strstr(buf, "\"reasoning\"")) {
+                        g_atomic_int_inc(&ms->oai_disable_reasoning_dropped_seen);
+                    }
+                    const char *sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ds-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    http = g_strdup_printf(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(sse), sse);
+                }
+            } else if (strstr(buf, "\"reasoning_effort\":\"none\"")) {
                 g_atomic_int_inc(&ms->oai_effort_none_rejected);
                 const char *err = "{\"error\":{\"message\":\"reasoning_effort none not supported\"}}";
                 http = g_strdup_printf(
@@ -5058,6 +5088,42 @@ static void reasoning_protocol_fallbacks_test(void) {
     g_assert_cmpint(g_atomic_int_get(&ms.oai_max_completion_seen), ==, 1);
     llm_response_free(or1);
     config_free(oai);
+
+    // 4. deepseek-v4.1-flash:free (low/high/max + TOGGLE, no medium):
+    //    - medium snaps to high automatically
+    //    - off sends reasoning:{enabled:false} on non-api.openai.com and falls back on HTTP 400.
+    const ModelDbEntry *ds = models_db_lookup("deepseek-v4.1-flash:free");
+    g_assert_nonnull(ds);
+    g_assert_cmpuint(ds->context_window, ==, 1048576u);
+    g_assert_true((ds->flags & MODEL_FLAG_TOGGLE) != 0);
+    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_LOW) != 0);
+    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_HIGH) != 0);
+    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_MAX) != 0);
+    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_MEDIUM) == 0);
+
+    ColoConfig *dsc = g_new0(ColoConfig, 1);
+    dsc->provider_kind = g_strdup("openai");
+    dsc->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", port);
+    dsc->api_key = g_strdup("sk-ds");
+    dsc->model = g_strdup("deepseek-v4.1-flash:free");
+    dsc->effort = g_strdup("medium");
+    dsc->max_tokens = 4096;
+    LlmResponse *dsr1 = llm_chat_stream(dsc, msgs, NULL, NULL);
+    g_assert_null(dsr1->error);
+    g_assert_cmpstr(dsr1->content, ==, "ds-ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_deepseek_medium_seen), ==, 0);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_deepseek_high_seen), ==, 1);
+    llm_response_free(dsr1);
+
+    g_free(dsc->effort);
+    dsc->effort = g_strdup("off");
+    LlmResponse *dsr2 = llm_chat_stream(dsc, msgs, NULL, NULL);
+    g_assert_null(dsr2->error);
+    g_assert_cmpstr(dsr2->content, ==, "ds-ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_rejected), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_dropped_seen), ==, 2);
+    llm_response_free(dsr2);
+    config_free(dsc);
 
     g_atomic_int_set(&ms.stop, 1);
     g_thread_join(th);
