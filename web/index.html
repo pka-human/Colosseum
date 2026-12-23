@@ -1055,6 +1055,7 @@
           <h3 id="skill-modal-title">New Global Skill</h3>
           <span class="pack-kind">SKILL.md</span>
           <span class="pack-kind">MD</span>
+          <span class="pack-kind" id="sk-readonly-badge" hidden>read-only</span>
         </div>
         <div class="editor-hdr-actions">
           <button type="button" class="chip-btn" id="btn-sk-ai-toggle" title="Open sandboxed AI Skill Builder">✦ AI Builder</button>
@@ -1063,7 +1064,7 @@
         </div>
       </div>
       <form id="skill-editor-form" class="modal-body editor-modal-body">
-        <div class="editor-meta-row skill-meta-row">
+        <div class="editor-meta-row skill-meta-row" id="sk-meta-row">
           <label class="editor-fn-field">
             <span class="editor-field-lbl">Filename <span class="muted-text field-hint-inline">(optional — auto from <code>name:</code>)</span></span>
             <input class="field-input mono-input" id="sk-filename" placeholder="auto from frontmatter name (e.g. frontend-design.md)">
@@ -1077,7 +1078,7 @@
           </label>
         </div>
         <div class="editor-toolbar">
-          <span class="muted-text" style="font-size:11.5px">Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide</span>
+          <span class="muted-text" id="sk-toolbar-hint" style="font-size:11.5px">Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide</span>
           <div class="editor-toolbar-right">
             <button type="button" class="chip-btn" id="btn-sk-copy" title="Copy skill Markdown" aria-label="Copy skill Markdown"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
             <button type="button" class="chip-btn" id="btn-sk-clear" title="Clear editor">Clear</button>
@@ -1131,9 +1132,9 @@
           <span class="code-editor-ref">Frontmatter: --- name: &lt;slug&gt; / description: &lt;when to load&gt; ---</span>
         </div>
         <div class="modal-footer">
-          <span class="muted-text" style="font-size:11.5px;margin-right:auto">Tab indents · Ctrl+S saves · Drop .md / SKILL.md onto editor</span>
+          <span class="muted-text" id="sk-footer-hint" style="font-size:11.5px;margin-right:auto">Tab indents · Ctrl+S saves · Drop .md / SKILL.md onto editor</span>
           <button type="button" class="btn-ghost" id="skill-modal-cancel">Cancel</button>
-          <button type="submit" class="btn-primary">Save Skill</button>
+          <button type="submit" class="btn-primary" id="btn-sk-save">Save Skill</button>
         </div>
       </form>
     </div>

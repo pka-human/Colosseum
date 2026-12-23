@@ -4403,6 +4403,141 @@ static bool find_disk_skill_by_name(const char *root_path, const char *name,
     return false;
 }
 
+bool tools_read_skill_source_for_profile(const char *root_path, const ProtocolProfile *prof,
+                                         const char *name, const char *scope_or_null,
+                                         char **content_out, char **path_out, char **source_out,
+                                         bool *readonly_out, char *err, size_t err_size) {
+    if (content_out) {
+        *content_out = NULL;
+    }
+    if (path_out) {
+        *path_out = NULL;
+    }
+    if (source_out) {
+        *source_out = NULL;
+    }
+    if (readonly_out) {
+        *readonly_out = false;
+    }
+    if (!name || !*name) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Skill name is empty");
+        }
+        return false;
+    }
+    bool explicit_disk = scope_or_null && *scope_or_null &&
+                         (g_ascii_strcasecmp(scope_or_null, "global") == 0 ||
+                          g_ascii_strcasecmp(scope_or_null, "workspace") == 0);
+    bool allow_disk = !scope_or_null || !*scope_or_null || explicit_disk;
+    if (allow_disk) {
+        SkillInfo *sk = NULL;
+        if (find_disk_skill_by_name(root_path, name, explicit_disk ? scope_or_null : NULL, &sk) &&
+            sk && sk->path) {
+            g_autofree char *data = NULL;
+            g_autoptr(GError) gerr = NULL;
+            if (!g_file_get_contents(sk->path, &data, NULL, &gerr)) {
+                if (err && err_size) {
+                    snprintf(err, err_size, "%s",
+                             gerr ? gerr->message : "Failed to read skill file");
+                }
+                skill_info_free(sk);
+                return false;
+            }
+            if (content_out) {
+                *content_out = g_steal_pointer(&data);
+            }
+            if (path_out) {
+                *path_out = g_strdup(sk->path);
+            }
+            if (source_out) {
+                *source_out = g_strdup(sk->source);
+            }
+            if (readonly_out) {
+                *readonly_out = false;
+            }
+            skill_info_free(sk);
+            return true;
+        }
+        skill_info_free(sk);
+        if (explicit_disk) {
+            if (err && err_size) {
+                snprintf(err, err_size, "Skill '%s' not found on disk", name);
+            }
+            return false;
+        }
+    }
+
+    bool allow_addon =
+        !scope_or_null || !*scope_or_null || g_ascii_strcasecmp(scope_or_null, "addon") == 0;
+    if (allow_addon && prof) {
+        const AddonSkill *ask = profile_find_addon_skill(prof, name);
+        if (ask && ask->body) {
+            const char *raw = ask->body;
+            char *doc = NULL;
+            if (g_str_has_prefix(raw, "---\n") || g_str_has_prefix(raw, "---\r\n")) {
+                doc = g_strdup(raw);
+            } else {
+                doc = g_strdup_printf("---\nname: %s\ndescription: %s\n---\n\n%s",
+                                      ask->name ? ask->name : name,
+                                      (ask->summary && *ask->summary) ? ask->summary : "Addon skill",
+                                      raw);
+            }
+            if (content_out) {
+                *content_out = doc;
+            } else {
+                g_free(doc);
+            }
+            if (path_out) {
+                *path_out = g_strdup(ask->pack_name ? ask->pack_name : "");
+            }
+            if (source_out) {
+                *source_out = g_strdup("addon");
+            }
+            if (readonly_out) {
+                *readonly_out = true;
+            }
+            return true;
+        }
+    }
+
+    bool allow_builtin =
+        !scope_or_null || !*scope_or_null || g_ascii_strcasecmp(scope_or_null, "builtin") == 0;
+    if (allow_builtin) {
+        char *doc = NULL;
+        if (g_ascii_strcasecmp(name, "design-review") == 0) {
+            doc = g_strdup(BUILTIN_DESIGN_REVIEW_SKILL);
+        } else if (g_ascii_strcasecmp(name, "colosseum-authoring") == 0) {
+            doc = builtin_authoring_skill_text();
+        } else if (g_ascii_strcasecmp(name, "lua-runtime") == 0) {
+            doc = builtin_lua_runtime_skill_text();
+        } else if (g_ascii_strcasecmp(name, "browser") == 0) {
+            doc = builtin_browser_skill_text();
+        }
+        if (doc) {
+            if (content_out) {
+                *content_out = doc;
+            } else {
+                g_free(doc);
+            }
+            if (path_out) {
+                *path_out = g_strdup("");
+            }
+            if (source_out) {
+                *source_out = g_strdup("builtin");
+            }
+            if (readonly_out) {
+                *readonly_out = true;
+            }
+            return true;
+        }
+    }
+
+    if (err && err_size) {
+        snprintf(err, err_size, "Skill '%s' not found", name);
+    }
+    return false;
+}
+
 bool tools_read_skill_source(const char *root_path, const char *name, const char *scope_or_null,
                              char **content_out, char **path_out, char **source_out, char *err,
                              size_t err_size) {

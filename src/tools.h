@@ -123,6 +123,12 @@ bool tools_install_skill_content(const char *filename, const char *content,
 bool tools_read_skill_source(const char *root_path, const char *name, const char *scope_or_null,
                              char **content_out, char **path_out, char **source_out, char *err,
                              size_t err_size);
+// Read raw Markdown source of any skill (workspace, global, addon-bundled, or built-in).
+// Sets `*readonly_out` to true for built-in and addon-bundled skills, false for disk skills.
+bool tools_read_skill_source_for_profile(const char *root_path, const ProtocolProfile *prof,
+                                         const char *name, const char *scope_or_null,
+                                         char **content_out, char **path_out, char **source_out,
+                                         bool *readonly_out, char *err, size_t err_size);
 // Delete an installed global or workspace skill (flat .md file or <slug>/SKILL.md folder).
 bool tools_delete_skill(const char *root_path, const char *name, const char *scope_or_null,
                         char *err, size_t err_size);

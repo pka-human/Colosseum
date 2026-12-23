@@ -19,6 +19,7 @@
     editorKind: "pack",
     editorFullscreen: false,
     skillEditorFullscreen: false,
+    skillEditorReadonly: false,
     skillAiOpen: false,
     skillAiBusy: false,
     skillAiHistory: [] as any[],
@@ -156,6 +157,7 @@
     content?: string;
     fullscreen?: boolean;
     openAI?: boolean;
+    readonly?: boolean;
   }
 
   interface PackInstallOptions {

@@ -21,6 +21,7 @@
     editorKind: "pack",
     editorFullscreen: false,
     skillEditorFullscreen: false,
+    skillEditorReadonly: false,
     skillAiOpen: false,
     skillAiBusy: false,
     skillAiHistory: [],
@@ -3595,7 +3596,12 @@
                     <button type="button" class="chip-btn edit-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="white-space:nowrap">Edit</button>
                     <button type="button" class="chip-btn del-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="color:var(--removed);white-space:nowrap">Delete</button>
                   </div>
-                </div>` : ""}
+                </div>` : `<div class="pack-card-foot">
+                  <span class="muted-text" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${sk.source === "addon" ? `Bundled in pack '${esc(sk.pack_name || "")}' \xB7 read-only` : "Built-in skill \xB7 read-only"}</span>
+                  <div style="display:flex;gap:6px;flex-shrink:0">
+                    <button type="button" class="chip-btn view-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="white-space:nowrap">View</button>
+                  </div>
+                </div>`}
         </div>`;
     }).join("");
     qselAll(grid, ".copy-skill-invoke").forEach((b) => {
@@ -3614,7 +3620,26 @@
             title: `Edit ${scope === "workspace" ? "Workspace" : "Global"} Skill: ${name}`,
             filename: `${name}.md`,
             scope: src.source || scope,
-            content: src.content || ""
+            content: src.content || "",
+            readonly: !!src.readonly
+          });
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      });
+    });
+    qselAll(grid, ".view-skill-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.skill;
+        const scope = b.dataset.scope || "builtin";
+        try {
+          const src = await api(`/api/skills/${encodeURIComponent(name)}/source?scope=${encodeURIComponent(scope)}`);
+          openSkillEditorModal({
+            title: `${scope === "addon" ? "Addon" : "Built-in"} Skill: ${name}`,
+            filename: `${name}.md`,
+            scope: src.source || scope,
+            content: src.content || "",
+            readonly: true
           });
         } catch (e) {
           toast(e.message, "err");
@@ -3703,7 +3728,7 @@
     }
   }
   function setSkillAiOpen(on) {
-    state.skillAiOpen = !!on;
+    state.skillAiOpen = state.skillEditorReadonly ? false : !!on;
     const pane = $("sk-ai-pane");
     const btn = $("btn-sk-ai-toggle");
     setDockPane(pane, state.skillAiOpen);
@@ -4174,6 +4199,8 @@
   function openSkillEditorModal(opts = {}) {
     const modal = $("skill-editor-modal");
     if (!modal) return;
+    const ro = !!opts.readonly;
+    state.skillEditorReadonly = ro;
     const defaultSkillMd = `---
 name: my-skill
 description: Describe when the agent should load this skill
@@ -4184,9 +4211,23 @@ description: Describe when the agent should load this skill
 `;
     $("skill-modal-title").textContent = opts.title || "New Global Skill";
     $("sk-filename").value = opts.filename || "";
-    $("sk-scope").value = opts.scope || "global";
-    $("sk-content").value = opts.content !== void 0 ? opts.content : opts.openAI ? "" : defaultSkillMd;
-    $("sk-content").scrollTop = 0;
+    $("sk-scope").value = ro ? "global" : opts.scope || "global";
+    const ta = $("sk-content");
+    ta.value = opts.content !== void 0 ? opts.content : opts.openAI ? "" : defaultSkillMd;
+    ta.readOnly = ro;
+    ta.scrollTop = 0;
+    if ($("sk-readonly-badge")) $("sk-readonly-badge").hidden = !ro;
+    if ($("sk-meta-row")) $("sk-meta-row").hidden = ro;
+    if ($("btn-sk-ai-toggle")) $("btn-sk-ai-toggle").hidden = ro;
+    if ($("btn-sk-clear")) $("btn-sk-clear").hidden = ro;
+    if ($("btn-sk-save")) $("btn-sk-save").hidden = ro;
+    if ($("skill-modal-cancel")) $("skill-modal-cancel").textContent = ro ? "Close" : "Cancel";
+    if ($("sk-toolbar-hint")) {
+      $("sk-toolbar-hint").innerHTML = ro ? "Built-in / addon skill (read-only) \u2014 copy or view fullscreen; create a custom skill with <strong>+ New Skill</strong> to override." : "Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide";
+    }
+    if ($("sk-footer-hint")) {
+      $("sk-footer-hint").textContent = ro ? "Read-only preview \xB7 Esc closes \xB7 Copy button copies full Markdown" : "Tab indents \xB7 Ctrl+S saves \xB7 Drop .md / SKILL.md onto editor";
+    }
     state.skillAiHistory = [];
     state.skillAiPendingAsk = null;
     state.skillAiPrevCode = null;
@@ -4194,12 +4235,12 @@ description: Describe when the agent should load this skill
     if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = true;
     renderSkillAiLog();
     setSkillEditorFullscreen(!!opts.fullscreen);
-    setSkillAiOpen(!!opts.openAI);
+    setSkillAiOpen(!ro && !!opts.openAI);
     modal.hidden = false;
     syncSkillEditorView();
     requestAnimationFrame(() => {
-      if (opts.openAI && $("sk-ai-prompt")) $("sk-ai-prompt").focus();
-      else $("sk-content").focus();
+      if (!ro && opts.openAI && $("sk-ai-prompt")) $("sk-ai-prompt").focus();
+      else ta.focus();
     });
   }
   async function uploadSkillFiles(fileList) {
@@ -6964,6 +7005,7 @@ ${cur}` : d.restored_prompt;
     }
     if ($("btn-sk-clear")) {
       $("btn-sk-clear").addEventListener("click", () => {
+        if (state.skillEditorReadonly) return;
         if ($("sk-content")) {
           $("sk-content").value = "";
           syncSkillEditorView();
@@ -6986,10 +7028,12 @@ ${cur}` : d.restored_prompt;
       skTa.addEventListener("keydown", (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
+          if (state.skillEditorReadonly) return;
           if ($("skill-editor-form")) $("skill-editor-form").requestSubmit();
           return;
         }
         if (e.key === "Tab") {
+          if (state.skillEditorReadonly) return;
           e.preventDefault();
           const s = skTa.selectionStart;
           const end = skTa.selectionEnd;
@@ -7014,11 +7058,13 @@ ${cur}` : d.restored_prompt;
     const skDrop = $("skill-drop-zone");
     if (skDrop) {
       skDrop.addEventListener("dragover", (e) => {
+        if (state.skillEditorReadonly) return;
         e.preventDefault();
         skDrop.classList.add("dragover");
       });
       skDrop.addEventListener("dragleave", () => skDrop.classList.remove("dragover"));
       skDrop.addEventListener("drop", async (e) => {
+        if (state.skillEditorReadonly) return;
         e.preventDefault();
         skDrop.classList.remove("dragover");
         const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -7040,6 +7086,7 @@ ${cur}` : d.restored_prompt;
     if ($("skill-editor-form")) {
       $("skill-editor-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (state.skillEditorReadonly) return;
         const filename = ($("sk-filename").value || "").trim() || "skill.md";
         const content = $("sk-content").value || "";
         const scope = $("sk-scope").value || "global";

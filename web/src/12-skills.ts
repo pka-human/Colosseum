@@ -60,7 +60,12 @@
                     <button type="button" class="chip-btn del-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="color:var(--removed);white-space:nowrap">Delete</button>
                   </div>
                 </div>`
-              : ""
+              : `<div class="pack-card-foot">
+                  <span class="muted-text" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${sk.source === "addon" ? `Bundled in pack '${esc(sk.pack_name || "")}' · read-only` : "Built-in skill · read-only"}</span>
+                  <div style="display:flex;gap:6px;flex-shrink:0">
+                    <button type="button" class="chip-btn view-skill-btn" data-skill="${esc(sk.name)}" data-scope="${esc(sk.source)}" style="white-space:nowrap">View</button>
+                  </div>
+                </div>`
           }
         </div>`;
       })
@@ -83,6 +88,25 @@
             filename: `${name}.md`,
             scope: src.source || scope,
             content: src.content || "",
+            readonly: !!src.readonly,
+          });
+        } catch (e: any) {
+          toast(e.message, "err");
+        }
+      });
+    });
+    qselAll(grid, ".view-skill-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.skill;
+        const scope = b.dataset.scope || "builtin";
+        try {
+          const src = await api(`/api/skills/${encodeURIComponent(name)}/source?scope=${encodeURIComponent(scope)}`);
+          openSkillEditorModal({
+            title: `${scope === "addon" ? "Addon" : "Built-in"} Skill: ${name}`,
+            filename: `${name}.md`,
+            scope: src.source || scope,
+            content: src.content || "",
+            readonly: true,
           });
         } catch (e: any) {
           toast(e.message, "err");
@@ -180,7 +204,7 @@
   }
 
   function setSkillAiOpen(on: any) {
-    state.skillAiOpen = !!on;
+    state.skillAiOpen = state.skillEditorReadonly ? false : !!on;
     const pane = $("sk-ai-pane");
     const btn = $("btn-sk-ai-toggle");
     setDockPane(pane, state.skillAiOpen);
@@ -723,12 +747,34 @@
   function openSkillEditorModal(opts: SkillEditorOptions = {}) {
     const modal = $("skill-editor-modal");
     if (!modal) return;
+    const ro = !!opts.readonly;
+    state.skillEditorReadonly = ro;
     const defaultSkillMd = `---\nname: my-skill\ndescription: Describe when the agent should load this skill\n---\n\n# My Skill\n\n`;
     $("skill-modal-title").textContent = opts.title || "New Global Skill";
     $("sk-filename").value = opts.filename || "";
-    $("sk-scope").value = opts.scope || "global";
-    $("sk-content").value = opts.content !== undefined ? opts.content : opts.openAI ? "" : defaultSkillMd;
-    $("sk-content").scrollTop = 0;
+    $("sk-scope").value = ro ? "global" : opts.scope || "global";
+    const ta = $("sk-content");
+    ta.value = opts.content !== undefined ? opts.content : opts.openAI ? "" : defaultSkillMd;
+    ta.readOnly = ro;
+    ta.scrollTop = 0;
+
+    if ($("sk-readonly-badge")) $("sk-readonly-badge").hidden = !ro;
+    if ($("sk-meta-row")) $("sk-meta-row").hidden = ro;
+    if ($("btn-sk-ai-toggle")) $("btn-sk-ai-toggle").hidden = ro;
+    if ($("btn-sk-clear")) $("btn-sk-clear").hidden = ro;
+    if ($("btn-sk-save")) $("btn-sk-save").hidden = ro;
+    if ($("skill-modal-cancel")) $("skill-modal-cancel").textContent = ro ? "Close" : "Cancel";
+    if ($("sk-toolbar-hint")) {
+      $("sk-toolbar-hint").innerHTML = ro
+        ? "Built-in / addon skill (read-only) — copy or view fullscreen; create a custom skill with <strong>+ New Skill</strong> to override."
+        : "Claude <code>SKILL.md</code> format: <code>name:</code> + <code>description:</code> YAML frontmatter + multi-line Markdown guide";
+    }
+    if ($("sk-footer-hint")) {
+      $("sk-footer-hint").textContent = ro
+        ? "Read-only preview · Esc closes · Copy button copies full Markdown"
+        : "Tab indents · Ctrl+S saves · Drop .md / SKILL.md onto editor";
+    }
+
     state.skillAiHistory = [];
     state.skillAiPendingAsk = null;
     state.skillAiPrevCode = null;
@@ -736,12 +782,12 @@
     if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = true;
     renderSkillAiLog();
     setSkillEditorFullscreen(!!opts.fullscreen);
-    setSkillAiOpen(!!opts.openAI);
+    setSkillAiOpen(!ro && !!opts.openAI);
     modal.hidden = false;
     syncSkillEditorView();
     requestAnimationFrame(() => {
-      if (opts.openAI && $("sk-ai-prompt")) $("sk-ai-prompt").focus();
-      else $("sk-content").focus();
+      if (!ro && opts.openAI && $("sk-ai-prompt")) $("sk-ai-prompt").focus();
+      else ta.focus();
     });
   }
 

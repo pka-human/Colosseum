@@ -4365,6 +4365,23 @@ static void v163_global_skills_and_frontmatter_test(void) {
         g_strdup_printf("http://127.0.0.1:%d/api/skills/ui-craft/source?scope=global", port);
     g_assert_cmpint(test_http_call("GET", u_src, NULL, NULL, &r), ==, 200);
     g_assert_nonnull(strstr(r, "Craft crisp UIs"));
+    g_assert_nonnull(strstr(r, "\"readonly\":false"));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_bi = g_strdup_printf(
+        "http://127.0.0.1:%d/api/skills/colosseum-authoring/source?scope=builtin", port);
+    g_assert_cmpint(test_http_call("GET", u_bi, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"source\":\"builtin\""));
+    g_assert_nonnull(strstr(r, "\"readonly\":true"));
+    g_assert_nonnull(strstr(r, "colosseum-authoring"));
+    g_clear_pointer(&r, g_free);
+
+    g_autofree char *u_br =
+        g_strdup_printf("http://127.0.0.1:%d/api/skills/browser/source?scope=builtin", port);
+    g_assert_cmpint(test_http_call("GET", u_br, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"source\":\"builtin\""));
+    g_assert_nonnull(strstr(r, "\"readonly\":true"));
+    g_assert_nonnull(strstr(r, "Headless CDP"));
     g_clear_pointer(&r, g_free);
 
     g_autofree char *u_del_flat =

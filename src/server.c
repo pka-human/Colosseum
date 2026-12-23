@@ -4615,9 +4615,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_autofree char *content = NULL;
             g_autofree char *spath = NULL;
             g_autofree char *src = NULL;
+            bool readonly = false;
             char serr[256] = {0};
-            bool ok = tools_read_skill_source(srv->session->path, sk_name, scope_q, &content,
-                                              &spath, &src, serr, sizeof serr);
+            bool ok = tools_read_skill_source_for_profile(srv->session->path, srv->prof, sk_name,
+                                                          scope_q, &content, &spath, &src,
+                                                          &readonly, serr, sizeof serr);
             g_mutex_unlock(&srv->lock);
             if (!ok) {
                 send_json_error(srv, fd, 404, serr[0] ? serr : "Skill not found");
@@ -4633,6 +4635,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_add_string_value(b, src ? src : "");
             json_builder_set_member_name(b, "path");
             json_builder_add_string_value(b, spath ? spath : "");
+            json_builder_set_member_name(b, "readonly");
+            json_builder_add_boolean_value(b, readonly);
             json_builder_set_member_name(b, "content");
             json_builder_add_string_value(b, content ? content : "");
             json_builder_end_object(b);

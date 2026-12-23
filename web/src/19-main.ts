@@ -570,6 +570,7 @@
     }
     if ($("btn-sk-clear")) {
       $("btn-sk-clear").addEventListener("click", () => {
+        if (state.skillEditorReadonly) return;
         if ($("sk-content")) {
           $("sk-content").value = "";
           syncSkillEditorView();
@@ -592,10 +593,12 @@
       skTa.addEventListener("keydown", (e: any) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
+          if (state.skillEditorReadonly) return;
           if ($("skill-editor-form")) $("skill-editor-form").requestSubmit();
           return;
         }
         if (e.key === "Tab") {
+          if (state.skillEditorReadonly) return;
           e.preventDefault();
           const s = skTa.selectionStart;
           const end = skTa.selectionEnd;
@@ -620,11 +623,13 @@
     const skDrop = $("skill-drop-zone");
     if (skDrop) {
       skDrop.addEventListener("dragover", (e: any) => {
+        if (state.skillEditorReadonly) return;
         e.preventDefault();
         skDrop.classList.add("dragover");
       });
       skDrop.addEventListener("dragleave", () => skDrop.classList.remove("dragover"));
       skDrop.addEventListener("drop", async (e: any) => {
+        if (state.skillEditorReadonly) return;
         e.preventDefault();
         skDrop.classList.remove("dragover");
         const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
@@ -646,6 +651,7 @@
     if ($("skill-editor-form")) {
       $("skill-editor-form").addEventListener("submit", async (e: any) => {
         e.preventDefault();
+        if (state.skillEditorReadonly) return;
         const filename = ($("sk-filename").value || "").trim() || "skill.md";
         const content = $("sk-content").value || "";
         const scope = $("sk-scope").value || "global";
