@@ -1435,6 +1435,28 @@ def studio_and_providers_ui(exe, root, env):
         until('4:MCP')
         until('\x1b[?2026l')
         pending.clear()
+        # Toggle packs repeatedly to catch use-after-free on StudioCard.name
+        os.write(master, b' ')
+        until("Pack 'core' disabled.")
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b' ')
+        until("Pack 'core' enabled.")
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'l')
+        until('\x1b[?2026l')
+        pending.clear()
+        for expected in (
+            "Pack 'fs' disabled.",
+            "Pack 'fs' enabled.",
+            "Pack 'fs' disabled.",
+            "Pack 'fs' enabled.",
+        ):
+            os.write(master, b' ')
+            until(expected)
+            until('\x1b[?2026l')
+            pending.clear()
         os.write(master, b'2')
         until('agent-coding')
         until('\x1b[?2026l')

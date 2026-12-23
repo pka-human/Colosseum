@@ -229,14 +229,16 @@ static void ai_job_free(StudioAiJob *j) {
 }
 
 static void studio_set_status(StudioState *st, const char *msg, bool err) {
+    char *copy = g_strdup(msg);
     g_free(st->status_msg);
-    st->status_msg = g_strdup(msg);
+    st->status_msg = copy;
     st->status_err = err;
 }
 
 static void editor_set_banner(StudioState *st, const char *msg, bool err) {
+    char *copy = g_strdup(msg);
     g_free(st->ed_banner);
-    st->ed_banner = g_strdup(msg);
+    st->ed_banner = copy;
     st->ed_banner_err = err;
 }
 
@@ -506,7 +508,11 @@ void studio_open(UI *u, int tab) {
         studio_init(u);
     }
     StudioState *st = u->studio;
-    st->tab = (StudioTab)CLAMP(tab, 0, ST_TAB_COUNT - 1);
+    StudioTab next_tab = (StudioTab)CLAMP(tab, 0, ST_TAB_COUNT - 1);
+    if (u->page != STUDIO || st->tab != next_tab) {
+        studio_set_status(st, NULL, false);
+    }
+    st->tab = next_tab;
     st->sel = 0;
     st->scroll_row = 0;
     g_clear_pointer(&st->drill_pack, g_free);
@@ -671,6 +677,10 @@ static void studio_edit_card(UI *u, int idx) {
             return;
         }
         // Built-in or addon skill: load via &skill so user can read or fork it!
+        if (!u->agent || !u->agent->tools || !u->agent->profile) {
+            studio_set_status(st, "Agent tools unavailable — cannot load skill.", true);
+            return;
+        }
         const char *k = NULL;
         Block b = {.name = "skill", .argument = c->name, .body = g_string_new("")};
         g_autofree char *txt = tool_execute_with_profile(u->agent->tools, u->agent->profile, &b, &k);
@@ -771,18 +781,23 @@ static void studio_primary_action(UI *u, int idx) {
         return;
     }
     const StudioCard *c = st->cards->pdata[idx];
+    StudioTab kind = c->kind;
+    int forced_state = c->forced_state;
+    bool was_enabled = c->enabled;
+    g_autofree char *card_name = g_strdup(c->name ? c->name : "");
+    c = NULL; // studio_rebuild_cards() frees st->cards and all StudioCard pointers.
     ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
 
-    if (c->kind == ST_TAB_PACKS && prof) {
-        if (c->forced_state != 0) {
+    if (kind == ST_TAB_PACKS && prof) {
+        if (forced_state != 0) {
             studio_set_status(st,
-                              c->forced_state > 0
+                              forced_state > 0
                                   ? "Pack is forced ON by active persona."
                                   : "Pack is forced OFF by active persona.",
                               false);
             return;
         }
-        PackInfo *pk = profile_find_pack(prof, c->name);
+        PackInfo *pk = profile_find_pack(prof, card_name);
         if (!pk) return;
         bool next_en = !pk->enabled;
         profile_set_pack_enabled(prof, pk->name, next_en);
@@ -797,15 +812,16 @@ static void studio_primary_action(UI *u, int idx) {
             profile_save_pack_file(prof, pk->name, pk->source_path, serr, sizeof serr);
         }
         studio_rebuild_cards(u);
-        g_autofree char *msg = g_strdup_printf("Pack '%s' %s.", c->name, next_en ? "enabled" : "disabled");
+        g_autofree char *msg =
+            g_strdup_printf("Pack '%s' %s.", card_name, next_en ? "enabled" : "disabled");
         studio_set_status(st, msg, false);
         u->dirty = true;
         return;
     }
 
-    if (c->kind == ST_TAB_PERSONAS && prof) {
+    if (kind == ST_TAB_PERSONAS && prof) {
         bool prev_plain = prof->plain_chat;
-        if (!profile_set_mode(prof, c->name)) {
+        if (!profile_set_mode(prof, card_name)) {
             studio_set_status(st, "Failed to activate persona/mode.", true);
             return;
         }
@@ -835,19 +851,19 @@ static void studio_primary_action(UI *u, int idx) {
         return;
     }
 
-    if (c->kind == ST_TAB_SKILLS) {
+    if (kind == ST_TAB_SKILLS) {
         studio_edit_card(u, idx);
         return;
     }
 
-    if (c->kind == ST_TAB_MCP) {
+    if (kind == ST_TAB_MCP) {
         char merr[256] = {0};
-        bool next_en = !c->enabled;
-        if (mcp_set_enabled(c->name, next_en, merr, sizeof merr)) {
+        bool next_en = !was_enabled;
+        if (mcp_set_enabled(card_name, next_en, merr, sizeof merr)) {
             agent_refresh_system_prompt(u->agent);
             studio_rebuild_cards(u);
             g_autofree char *msg =
-                g_strdup_printf("MCP '%s' %s.", c->name, next_en ? "enabled" : "disabled");
+                g_strdup_printf("MCP '%s' %s.", card_name, next_en ? "enabled" : "disabled");
             studio_set_status(st, msg, false);
         } else {
             studio_set_status(st, merr[0] ? merr : "Failed to toggle MCP server.", true);
@@ -1646,8 +1662,10 @@ bool studio_handle_hit(UI *u, Hit hit, ot_input_event e) {
         }
         return true;
     case HIT_STUDIO_TOGGLE:
-        st->sel = hit.arg;
-        studio_primary_action(u, hit.arg);
+        if (hit.arg >= 0 && hit.arg < (int)st->cards->len) {
+            st->sel = hit.arg;
+            studio_primary_action(u, hit.arg);
+        }
         return true;
     case HIT_STUDIO_CMDS:
         if (hit.arg >= 0 && hit.arg < (int)st->cards->len) {
@@ -1659,12 +1677,16 @@ bool studio_handle_hit(UI *u, Hit hit, ot_input_event e) {
         }
         return true;
     case HIT_STUDIO_EDIT:
-        st->sel = hit.arg;
-        studio_edit_card(u, hit.arg);
+        if (hit.arg >= 0 && hit.arg < (int)st->cards->len) {
+            st->sel = hit.arg;
+            studio_edit_card(u, hit.arg);
+        }
         return true;
     case HIT_STUDIO_TEST_MCP:
-        st->sel = hit.arg;
-        studio_start_mcp_test(u, hit.arg);
+        if (hit.arg >= 0 && hit.arg < (int)st->cards->len) {
+            st->sel = hit.arg;
+            studio_start_mcp_test(u, hit.arg);
+        }
         return true;
     case HIT_STUDIO_DEL:
         if (hit.arg >= 0 && hit.arg < (int)st->cards->len) {
@@ -2206,6 +2228,7 @@ bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
             g_autofree char *tpl = studio_template_for(st->ed_kind, st->ed_prefer_ini, &fn);
             if (!st->ed_dirty && fn && tpl) {
                 g_string_assign(st->ed_filename, fn);
+                st->ed_filename_cursor = st->ed_filename->len;
                 g_string_assign(st->ed_buf, tpl);
                 st->ed_cursor = 0;
             }
