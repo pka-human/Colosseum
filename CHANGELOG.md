@@ -2,6 +2,14 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.2] - 2026-12-23
+
+### Fixed
+- **TUI UTF-8 chat message corruption:** Fixed `normalize_mentions_for_model()` in `tui/commands.c` appending only the first byte of multi-byte UTF-8 characters (Cyrillic, CJK, emoji, etc.), which caused `session_note_ex()` to fail with `Expected UTF-8 text, up to 256 KiB`; also preserved user composer input on `session_note_ex()` failure.
+- **Windows PowerShell `colo update` mojibake & formatting:** Replaced UTF-8 ellipsis/em-dash in `src/updater.c` and `src/main.c` with clean ASCII (`...`, `-`), enabled/restored `CP_UTF8` console code pages on Windows CLI startup, eliminated duplicate `(100%)` progress output and extra blank lines between update stages, and aligned version prefix formatting.
+- **Read-only viewer for built-in/addon skills in TUI Studio:** Marked built-in/addon skills as non-editable in `tui/studio.c` (`[View]` instead of `[Edit]`), blocked `e` from opening the editor, and enforced strict read-only viewing (`ed_readonly_view = true`) with AI Builder (`^B`), saving (`^S`), and editing completely disabled. Extended `studio_and_providers_ui` in `tests/terminal.py`.
+- **Windows installer compiler warning:** Fixed `-Wformat-truncation` warning in `packaging/windows/installer/installer.c`.
+
 ## [1.10.1] - 2026-12-23
 
 ### Fixed
