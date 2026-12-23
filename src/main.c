@@ -997,13 +997,60 @@ static ProtocolProfile *build_profile_from_cli(
     return prof;
 }
 
+#ifdef _WIN32
+static UINT g_win_orig_in_cp = 0;
+static UINT g_win_orig_out_cp = 0;
+static bool g_win_cp_saved = false;
+
+static void win_restore_console_cp(void) {
+    if (!g_win_cp_saved) {
+        return;
+    }
+    if (g_win_orig_in_cp) {
+        SetConsoleCP(g_win_orig_in_cp);
+    }
+    if (g_win_orig_out_cp) {
+        SetConsoleOutputCP(g_win_orig_out_cp);
+    }
+    g_win_cp_saved = false;
+}
+
+static void win_enable_utf8_console(void) {
+    UINT in_cp = GetConsoleCP();
+    UINT out_cp = GetConsoleOutputCP();
+    if (in_cp || out_cp) {
+        g_win_orig_in_cp = in_cp;
+        g_win_orig_out_cp = out_cp;
+        g_win_cp_saved = true;
+        SetConsoleCP(CP_UTF8);
+        SetConsoleOutputCP(CP_UTF8);
+        atexit(win_restore_console_cp);
+    }
+}
+#endif
+
+typedef struct {
+    bool on_progress_line;
+} CliUpdateProgressCtx;
+
 static void cli_update_progress(UpdateState st, int pct, const char *msg, void *ud) {
-    (void)st;
-    (void)ud;
+    CliUpdateProgressCtx *ctx = ud;
+    const char *text = msg ? msg : "";
     if (st == UPDATE_DOWNLOADING) {
-        fprintf(stderr, "\r  %s (%d%%)   ", msg ? msg : "Downloading...", pct);
+        if (strchr(text, '%')) {
+            fprintf(stderr, "\r  %s   ", text);
+        } else {
+            fprintf(stderr, "\r  %s (%d%%)   ", text, pct);
+        }
+        if (ctx) {
+            ctx->on_progress_line = true;
+        }
     } else {
-        fprintf(stderr, "\n  %s\n", msg ? msg : "");
+        if (ctx && ctx->on_progress_line) {
+            fputc('\n', stderr);
+            ctx->on_progress_line = false;
+        }
+        fprintf(stderr, "  %s\n", text);
     }
     fflush(stderr);
 }
@@ -1024,7 +1071,9 @@ static int run_cli_update(bool check_only) {
         update_status_clear(&st);
         return 0;
     }
-    printf("New version available: %s -> %s\n", COLOSSEUM_VERSION, st.tag_name);
+    const char *tag = st.tag_name ? st.tag_name : "";
+    printf("New version available: v%s -> %s%s\n", COLOSSEUM_VERSION,
+           (tag[0] == 'v' || tag[0] == 'V') ? "" : "v", tag);
     if (st.release_url && *st.release_url) {
         printf("Release: %s\n", st.release_url);
     }
@@ -1033,13 +1082,20 @@ static int run_cli_update(bool check_only) {
         return 0;
     }
     g_autofree char *stage_dir = NULL;
-    if (!updater_prepare_sync(&st, cli_update_progress, NULL, &stage_dir, &err)) {
-        fprintf(stderr, "\nUpdate failed: %s\n", err ? err : "unknown error");
+    CliUpdateProgressCtx prog_ctx = {0};
+    if (!updater_prepare_sync(&st, cli_update_progress, &prog_ctx, &stage_dir, &err)) {
+        if (prog_ctx.on_progress_line) {
+            fputc('\n', stderr);
+        }
+        fprintf(stderr, "Update failed: %s\n", err ? err : "unknown error");
         update_status_clear(&st);
         return 1;
     }
-    printf("\nUpdate ready — launching Colosseum %s...\n", st.tag_name);
+    printf("Update ready - launching Colosseum %s...\n", st.tag_name);
     fflush(stdout);
+#ifdef _WIN32
+    win_restore_console_cp();
+#endif
     // For CLI `colo update`, relaunch with `--version` so user sees the updated binary verify itself.
     char *ver_argv[] = {(char *)"colo", (char *)"--version", NULL};
     updater_set_launch_args(2, ver_argv);
@@ -1053,6 +1109,9 @@ static int run_cli_update(bool check_only) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    win_enable_utf8_console();
+#endif
     setlocale(LC_ALL, "");
     umask(0077);
     updater_cleanup_old_binaries();
@@ -1604,7 +1663,7 @@ int main(int argc, char **argv) {
             return 0;
         case 'h':
 #ifdef COLOSSEUM_SERVER_ONLY
-            puts("Colosseum Server (colo-server) " COLOSSEUM_VERSION " — lightweight headless API server (no WebUI, no TUI)\n\n"
+            puts("Colosseum Server (colo-server) " COLOSSEUM_VERSION " - lightweight headless API server (no WebUI, no TUI)\n\n"
                  "HTTP/SSE API Server (default mode):\n"
                  "  colo-server [--host|--bind 127.0.0.1|0.0.0.0|::|IP] [--port 4096]\n"
                  "              [--token|--access-key KEY[,KEY2,...] | --no-auth] [--cors ORIGIN]\n"

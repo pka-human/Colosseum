@@ -485,7 +485,7 @@ static int download_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t d
         int pct = (int)CLAMP((dlnow * 100) / dltotal, 0, 100);
         if (pct != ctx->last_pct) {
             ctx->last_pct = pct;
-            g_autofree char *msg = g_strdup_printf("Downloading update… %d%%", pct);
+            g_autofree char *msg = g_strdup_printf("Downloading update... %d%%", pct);
             ctx->cb(UPDATE_DOWNLOADING, pct, msg, ctx->userdata);
         }
     }
@@ -762,7 +762,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     g_autofree char *extract_dir = g_build_filename(work_dir, "stage", NULL);
 
     if (cb) {
-        cb(UPDATE_DOWNLOADING, 0, "Downloading release archive…", userdata);
+        cb(UPDATE_DOWNLOADING, 0, "Downloading release archive...", userdata);
     }
     g_autofree char *actual_sha = NULL;
     if (!download_archive(info->asset_url, archive_path, cb, userdata, &actual_sha, err_out)) {
@@ -770,7 +770,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     }
 
     if (cb) {
-        cb(UPDATE_VERIFYING, 100, "Verifying SHA-256 checksum…", userdata);
+        cb(UPDATE_VERIFYING, 100, "Verifying SHA-256 checksum...", userdata);
     }
     if (!verify_checksum_from_manifest(info->checksums_url, info->asset_name, actual_sha,
                                        err_out)) {
@@ -779,7 +779,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     }
 
     if (cb) {
-        cb(UPDATE_INSTALLING, 100, "Extracting update…", userdata);
+        cb(UPDATE_INSTALLING, 100, "Extracting update...", userdata);
     }
     if (!extract_archive(archive_path, extract_dir, err_out)) {
         return false;
@@ -798,7 +798,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         *stage_dir_out = g_strdup(work_dir);
     }
     if (cb) {
-        cb(UPDATE_RESTARTING, 100, "Update staged — restarting Colosseum…", userdata);
+        cb(UPDATE_RESTARTING, 100, "Update staged - restarting Colosseum...", userdata);
     }
     return true;
 #else
@@ -815,7 +815,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     g_spawn_sync(NULL, xargv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, NULL, NULL);
 #endif
     if (cb) {
-        cb(UPDATE_INSTALLING, 100, "Installing updated binary…", userdata);
+        cb(UPDATE_INSTALLING, 100, "Installing updated binary...", userdata);
     }
     if (!copy_tree_atomic_unix(bin_root, exe_dir, err_out)) {
         return false;
@@ -826,7 +826,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         *stage_dir_out = g_strdup(work_dir);
     }
     if (cb) {
-        cb(UPDATE_RESTARTING, 100, "Update installed — restarting Colosseum…", userdata);
+        cb(UPDATE_RESTARTING, 100, "Update installed - restarting Colosseum...", userdata);
     }
     return true;
 #endif

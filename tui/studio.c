@@ -444,7 +444,7 @@ static void studio_rebuild_cards(UI *u) {
             bool is_disk = sk->source &&
                            (g_str_equal(sk->source, "global") || g_str_equal(sk->source, "workspace"));
             c->builtin = !is_disk;
-            c->editable = true; // disk skills edit directly; builtin/addon view/fork in editor
+            c->editable = is_disk;
             c->deletable = is_disk;
             c->enabled = true;
             if (is_disk) {
@@ -548,7 +548,7 @@ static void editor_open_content(UI *u, StudioKind kind, bool prefer_ini, bool ws
     st->ed_cursor = 0;
     st->ed_scroll_y = 0;
     st->ed_scroll_x = 0;
-    st->ai_open = (code == NULL || !*code || !orig_name);
+    st->ai_open = !readonly_view && (code == NULL || !*code || !orig_name);
     st->ai_focus = false;
     g_string_truncate(st->ai_input, 0);
     st->ai_cursor = 0;
@@ -676,7 +676,7 @@ static void studio_edit_card(UI *u, int idx) {
             editor_open_content(u, STUDIO_KIND_SKILL, false, ws, c->name, fn, content, false);
             return;
         }
-        // Built-in or addon skill: load via &skill so user can read or fork it!
+        // Built-in or addon skill: open strictly read-only (no AI builder, no saving).
         if (!u->agent || !u->agent->tools || !u->agent->profile) {
             studio_set_status(st, "Agent tools unavailable — cannot load skill.", true);
             return;
@@ -690,8 +690,8 @@ static void studio_edit_card(UI *u, int idx) {
             "---\nname: %s\ndescription: %s\n---\n\n%s\n", c->name, c->desc ? c->desc : "Skill",
             body ? body + 1 : (txt ? txt : ""));
         g_autofree char *fn = g_strdup_printf("%s.md", c->name);
-        editor_open_content(u, STUDIO_KIND_SKILL, false, false, NULL, fn, md, false);
-        editor_set_banner(st, "Forked copy of built-in/addon skill — edit & Ctrl+S to override.", false);
+        editor_open_content(u, STUDIO_KIND_SKILL, false, false, c->name, fn, md, true);
+        editor_set_banner(st, "Read-only built-in/addon skill — press Esc to close (N in Studio to create a custom skill).", false);
         return;
     }
 
@@ -965,7 +965,7 @@ static gpointer ai_job_thread_fn(gpointer data) {
 
 static void editor_start_ai_build(UI *u) {
     StudioState *st = u->studio;
-    if (!st || st->ai_job) {
+    if (!st || st->ed_readonly_view || st->ai_job) {
         return;
     }
     g_autofree char *prompt = g_strstrip(g_strdup(st->ai_input->str));
@@ -1090,7 +1090,7 @@ bool studio_tick(UI *u, gint64 now) {
 
 static void editor_save(UI *u) {
     StudioState *st = u->studio;
-    if (!st) {
+    if (!st || st->ed_readonly_view) {
         return;
     }
     editor_revalidate(st);
@@ -1300,11 +1300,18 @@ static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int id
         right_x -= 1;
     }
     if (card->editable) {
-        const char *lbl = (card->kind == ST_TAB_SKILLS && card->builtin) ? "[View]" : "[Edit]";
+        const char *lbl = "[Edit]";
         int lw = 6;
         right_x -= lw;
         ui_add_hit(u, right_x, y + 3, lw, HIT_STUDIO_EDIT, idx, NULL, false, true);
         label(c, right_x, y + 3, lw, ACCENT, false, lbl);
+        right_x -= 1;
+    } else if (card->kind == ST_TAB_SKILLS && card->builtin) {
+        const char *lbl = "[View]";
+        int lw = 6;
+        right_x -= lw;
+        ui_add_hit(u, right_x, y + 3, lw, HIT_STUDIO_EDIT, idx, NULL, false, true);
+        label(c, right_x, y + 3, lw, MUTED, false, lbl);
         right_x -= 1;
     }
     if (card->kind == ST_TAB_PACKS && card->cmd_count > 0) {
@@ -1618,6 +1625,13 @@ void studio_key(UI *u, ot_input_event e, const uint8_t *payload) {
     } else if (code == ' ' || code == OT_INPUT_KEY_ENTER) {
         studio_primary_action(u, st->sel);
     } else if (lkey == 'e') {
+        const StudioCard *c = st->cards->pdata[st->sel];
+        if (c->kind == ST_TAB_SKILLS && c->builtin) {
+            studio_set_status(st,
+                              "Built-in skills are read-only — press Enter to view, or N to create a custom one.",
+                              false);
+            return;
+        }
         studio_edit_card(u, st->sel);
     } else if (lkey == 'c' && st->tab == ST_TAB_PACKS) {
         const StudioCard *c = st->cards->pdata[st->sel];
@@ -1766,13 +1780,15 @@ void editor_render(UI *u, gint64 now) {
 
     // Filename field
     int fn_w = CLAMP((int)st->ed_filename->len + 4, 14, 28);
-    rect(c, hx, 0, fn_w, 1, st->ed_editing_filename ? RAISED : BORDER);
-    ui_add_hit(u, hx, 0, fn_w, HIT_EDITOR_FILENAME, 0, NULL, false, true);
-    if (st->ed_editing_filename) {
+    rect(c, hx, 0, fn_w, 1, (!st->ed_readonly_view && st->ed_editing_filename) ? RAISED : BORDER);
+    if (!st->ed_readonly_view) {
+        ui_add_hit(u, hx, 0, fn_w, HIT_EDITOR_FILENAME, 0, NULL, false, true);
+    }
+    if (!st->ed_readonly_view && st->ed_editing_filename) {
         ui_editor_line(u, hx + 1, 0, fn_w - 2, st->ed_filename->str, st->ed_filename_cursor);
     } else {
-        g_autofree char *fn_disp =
-            g_strdup_printf("%s%s", st->ed_filename->str, st->ed_dirty ? "*" : "");
+        g_autofree char *fn_disp = g_strdup_printf(
+            "%s%s", st->ed_filename->str, (!st->ed_readonly_view && st->ed_dirty) ? "*" : "");
         label(c, hx + 1, 0, fn_w - 2, TEXT, false, fn_disp);
     }
     hx += fn_w + 1;
@@ -1785,49 +1801,60 @@ void editor_render(UI *u, gint64 now) {
     label(c, rx, 0, (int)strlen(esc_lbl), MUTED, false, esc_lbl);
     rx -= 1;
 
-    const char *sv_lbl = " Save ^S ";
-    int svw = (int)strlen(sv_lbl);
-    rx -= svw;
-    rect(c, rx, 0, svw, 1, (st->ed_val && st->ed_val->valid) ? ADDED : BORDER);
-    ui_add_hit(u, rx, 0, svw, HIT_EDITOR_SAVE, 0, NULL, false, true);
-    label(c, rx, 0, svw, (st->ed_val && st->ed_val->valid) ? INK : MUTED, true, sv_lbl);
-    rx -= 1;
-
-    const char *ai_lbl = st->ai_open ? " AI:ON ^B " : " AI ^B ";
-    int aiw = (int)strlen(ai_lbl);
-    rx -= aiw;
-    rect(c, rx, 0, aiw, 1, st->ai_open ? ACCENT : RAISED);
-    ui_add_hit(u, rx, 0, aiw, HIT_EDITOR_AI_TOGGLE, 0, NULL, false, true);
-    label(c, rx, 0, aiw, st->ai_open ? INK : ACCENT, st->ai_open, ai_lbl);
-    rx -= 1;
-
-    const char *ck_lbl = " Check ^T ";
-    int ckw = (int)strlen(ck_lbl);
-    if (rx - ckw > hx + 2) {
-        rx -= ckw;
-        rect(c, rx, 0, ckw, 1, RAISED);
-        ui_add_hit(u, rx, 0, ckw, HIT_EDITOR_VALIDATE, 0, NULL, false, true);
-        label(c, rx, 0, ckw, TEXT, false, ck_lbl);
+    if (st->ed_readonly_view) {
+        const char *ro_lbl = " Read-only ";
+        int row_w = (int)strlen(ro_lbl);
+        if (rx - row_w > hx + 2) {
+            rx -= row_w;
+            rect(c, rx, 0, row_w, 1, RAISED);
+            label(c, rx, 0, row_w, MUTED, false, ro_lbl);
+        }
+    } else {
+        const char *sv_lbl = " Save ^S ";
+        int svw = (int)strlen(sv_lbl);
+        rx -= svw;
+        rect(c, rx, 0, svw, 1, (st->ed_val && st->ed_val->valid) ? ADDED : BORDER);
+        ui_add_hit(u, rx, 0, svw, HIT_EDITOR_SAVE, 0, NULL, false, true);
+        label(c, rx, 0, svw, (st->ed_val && st->ed_val->valid) ? INK : MUTED, true, sv_lbl);
         rx -= 1;
-    }
 
-    const char *sc_lbl = st->ed_workspace_scope ? " WS " : " Global ";
-    int scw = (int)strlen(sc_lbl);
-    if (rx - scw > hx + 2) {
-        rx -= scw;
-        rect(c, rx, 0, scw, 1, RAISED);
-        ui_add_hit(u, rx, 0, scw, HIT_EDITOR_SCOPE, 0, NULL, false, true);
-        label(c, rx, 0, scw, EMPHASIS, false, sc_lbl);
+        const char *ai_lbl = st->ai_open ? " AI:ON ^B " : " AI ^B ";
+        int aiw = (int)strlen(ai_lbl);
+        rx -= aiw;
+        rect(c, rx, 0, aiw, 1, st->ai_open ? ACCENT : RAISED);
+        ui_add_hit(u, rx, 0, aiw, HIT_EDITOR_AI_TOGGLE, 0, NULL, false, true);
+        label(c, rx, 0, aiw, st->ai_open ? INK : ACCENT, st->ai_open, ai_lbl);
         rx -= 1;
-    }
 
-    if ((st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_PERSONA) && rx - 7 > hx + 2) {
-        const char *fl = st->ed_prefer_ini ? " INI " : " Lua ";
-        int flw = (int)strlen(fl);
-        rx -= flw;
-        rect(c, rx, 0, flw, 1, RAISED);
-        ui_add_hit(u, rx, 0, flw, HIT_EDITOR_FMT, 0, NULL, false, true);
-        label(c, rx, 0, flw, ACCENT, false, fl);
+        const char *ck_lbl = " Check ^T ";
+        int ckw = (int)strlen(ck_lbl);
+        if (rx - ckw > hx + 2) {
+            rx -= ckw;
+            rect(c, rx, 0, ckw, 1, RAISED);
+            ui_add_hit(u, rx, 0, ckw, HIT_EDITOR_VALIDATE, 0, NULL, false, true);
+            label(c, rx, 0, ckw, TEXT, false, ck_lbl);
+            rx -= 1;
+        }
+
+        const char *sc_lbl = st->ed_workspace_scope ? " WS " : " Global ";
+        int scw = (int)strlen(sc_lbl);
+        if (rx - scw > hx + 2) {
+            rx -= scw;
+            rect(c, rx, 0, scw, 1, RAISED);
+            ui_add_hit(u, rx, 0, scw, HIT_EDITOR_SCOPE, 0, NULL, false, true);
+            label(c, rx, 0, scw, EMPHASIS, false, sc_lbl);
+            rx -= 1;
+        }
+
+        if ((st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_PERSONA) &&
+            rx - 7 > hx + 2) {
+            const char *fl = st->ed_prefer_ini ? " INI " : " Lua ";
+            int flw = (int)strlen(fl);
+            rx -= flw;
+            rect(c, rx, 0, flw, 1, RAISED);
+            ui_add_hit(u, rx, 0, flw, HIT_EDITOR_FMT, 0, NULL, false, true);
+            label(c, rx, 0, flw, ACCENT, false, fl);
+        }
     }
 
     // Status / validation strip (row 1)
@@ -1857,8 +1884,9 @@ void editor_render(UI *u, gint64 now) {
     // Split geometry: right pane when wide (>=100), else bottom pane
     int body_y = 2;
     int body_h = MAX(2, h - 3);
-    bool split_right = st->ai_open && w >= 100;
-    bool split_bottom = st->ai_open && w < 100;
+    bool show_ai = st->ai_open && !st->ed_readonly_view;
+    bool split_right = show_ai && w >= 100;
+    bool split_bottom = show_ai && w < 100;
     int ai_w = split_right ? CLAMP(w * 38 / 100, 32, 54) : w;
     int ai_h = split_bottom ? CLAMP(body_h / 3, 6, 12) : body_h;
     int code_w = split_right ? (w - ai_w - 1) : w;
@@ -1874,13 +1902,16 @@ void editor_render(UI *u, gint64 now) {
     st->ed_code_y = body_y;
     st->ed_code_w = text_w;
     st->ed_gutter_w = gutter_w;
-    if (!st->ai_focus && !st->ed_editing_filename) {
+    if (!st->ed_readonly_view && !st->ai_focus && !st->ed_editing_filename) {
         ed_ensure_cursor_visible(st, code_h, text_w);
     }
 
     g_auto(GStrv) lines = g_strsplit(st->ed_buf->str, "\n", -1);
     int nlines = (int)g_strv_length(lines);
     if (nlines == 0) nlines = 1;
+    if (st->ed_readonly_view) {
+        st->ed_scroll_y = CLAMP(st->ed_scroll_y, 0, MAX(0, nlines - code_h));
+    }
 
     for (int r = 0; r < code_h; r++) {
         int ln = st->ed_scroll_y + r;
@@ -1889,11 +1920,13 @@ void editor_render(UI *u, gint64 now) {
             label(c, 1, sy, gutter_w, BORDER, false, "   ~ ");
             continue;
         }
-        bool active_ln = (ln == cur_row) && !st->ai_focus && !st->ed_editing_filename;
+        bool active_ln = !st->ed_readonly_view && (ln == cur_row) && !st->ai_focus && !st->ed_editing_filename;
         if (active_ln) {
             rect(c, 0, sy, code_w, 1, RAISED);
         }
-        ui_add_hit(u, 0, sy, code_w, HIT_EDITOR_LINE, ln, NULL, false, true);
+        if (!st->ed_readonly_view) {
+            ui_add_hit(u, 0, sy, code_w, HIT_EDITOR_LINE, ln, NULL, false, true);
+        }
         g_autofree char *gnum = g_strdup_printf("%4d │", ln + 1);
         label(c, 0, sy, gutter_w, active_ln ? ACCENT : MUTED, active_ln, gnum);
         const char *ltext = lines[ln] ? lines[ln] : "";
@@ -1936,7 +1969,7 @@ void editor_render(UI *u, gint64 now) {
     }
 
     // AI Builder Pane
-    if (st->ai_open) {
+    if (st->ai_open && !st->ed_readonly_view) {
         int ax = split_right ? code_w + 1 : 0;
         int ay = split_right ? body_y : body_y + code_h + 1;
         if (split_right) {
@@ -2024,9 +2057,14 @@ void editor_render(UI *u, gint64 now) {
 
     // Footer bar
     rect(c, 0, h - 1, w, 1, PANEL);
-    g_autofree char *foot = g_strdup_printf(
-        "Ln %d, Col %d · %s · ^S save · ^T check · ^B AI · ^G rename · ^K del line · Esc close",
-        cur_row + 1, cur_col + 1, lang);
+    g_autofree char *foot =
+        st->ed_readonly_view
+            ? g_strdup_printf(
+                  "Line %d/%d · %s · read-only · ↑↓/j/k/PgUp/PgDn scroll · Esc close",
+                  st->ed_scroll_y + 1, nlines, lang)
+            : g_strdup_printf(
+                  "Ln %d, Col %d · %s · ^S save · ^T check · ^B AI · ^G rename · ^K del line · Esc close",
+                  cur_row + 1, cur_col + 1, lang);
     label(c, 1, h - 1, w - 2, MUTED, false, foot);
 }
 
@@ -2039,7 +2077,7 @@ void editor_scroll(UI *u, int delta) {
 
 void editor_paste(UI *u, const char *clean, size_t len) {
     StudioState *st = u->studio;
-    if (!st || !clean || !len) return;
+    if (!st || st->ed_readonly_view || !clean || !len) return;
     if (st->ed_editing_filename) {
         g_autofree char *sl = g_strdup(clean);
         for (char *p = sl; *p; p++) {
@@ -2063,6 +2101,36 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
     uint32_t code = e.code;
     bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
     uint32_t lkey = (code >= 'A' && code <= 'Z') ? code + 32 : code;
+
+    if (st->ed_readonly_view) {
+        if (code == OT_INPUT_KEY_ESCAPE || lkey == 'q') {
+            ui_open_page(u, STUDIO);
+            return;
+        }
+        int page_step = MAX(1, st->ed_vis_lines - 2);
+        if (code == OT_INPUT_KEY_UP || lkey == 'k') {
+            st->ed_scroll_y = MAX(0, st->ed_scroll_y - 1);
+        } else if (code == OT_INPUT_KEY_DOWN || lkey == 'j') {
+            st->ed_scroll_y++;
+        } else if (code == OT_INPUT_KEY_PAGE_UP || (ctrl && lkey == 'u')) {
+            st->ed_scroll_y = MAX(0, st->ed_scroll_y - page_step);
+        } else if (code == OT_INPUT_KEY_PAGE_DOWN || (ctrl && lkey == 'd') || code == ' ') {
+            st->ed_scroll_y += page_step;
+        } else if (code == OT_INPUT_KEY_HOME || lkey == 'g') {
+            st->ed_scroll_y = 0;
+        } else if (code == OT_INPUT_KEY_END || code == 'G') {
+            st->ed_scroll_y = 1000000;
+        } else if (code == OT_INPUT_KEY_LEFT || lkey == 'h') {
+            st->ed_scroll_x = MAX(0, st->ed_scroll_x - 4);
+        } else if (code == OT_INPUT_KEY_RIGHT || lkey == 'l') {
+            st->ed_scroll_x += 4;
+        } else if ((ctrl && lkey == 'b') || (ctrl && lkey == 's')) {
+            editor_set_banner(st,
+                              "Built-in/addon skills are read-only — AI editor and editing are disabled.",
+                              false);
+        }
+        return;
+    }
 
     if (st->ed_confirm_discard) {
         if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
@@ -2207,7 +2275,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
 
 bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
     StudioState *st = u->studio;
-    if (!st) return false;
+    if (!st || st->ed_readonly_view) return false;
     switch (hit.action) {
     case HIT_EDITOR_SAVE:
         editor_save(u);

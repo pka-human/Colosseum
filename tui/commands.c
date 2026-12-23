@@ -268,8 +268,12 @@ static char *normalize_mentions_for_model(UI *u, const char *text) {
             p = end;
             continue;
         }
-        g_string_append_c(out, *p);
-        p = g_utf8_next_char(p);
+        const char *next = g_utf8_next_char(p);
+        if (next <= p) {
+            next = p + 1;
+        }
+        g_string_append_len(out, p, (gssize)(next - p));
+        p = next;
     }
     return g_string_free(out, false);
 }
@@ -2399,7 +2403,7 @@ static bool dispatch_user_message(UI *u, const char *s) {
     if (!session_note_ex(u->session, s, normalized)) {
         notice(u, u->session->error);
         refresh(u);
-        return true;
+        return false;
     }
     refresh(u);
     if (config_is_gladius(u->config)) {
