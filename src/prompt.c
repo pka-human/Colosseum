@@ -56,6 +56,8 @@ char *prompt_build(const ProtocolProfile *p) {
     bool has_sub = profile_has_pack_enabled(p, PACK_SUBAGENTS);
     bool has_skills = profile_has_command(p, "skill");
     bool has_look = profile_has_command(p, "look");
+    bool has_lua = profile_has_command(p, "lua");
+    bool has_browser = profile_has_command(p, "browser");
 
     bool has_custom_prompt = p->custom_system_prompt && *p->custom_system_prompt;
     bool replace_prompt = p->replace_system_prompt && has_custom_prompt;
@@ -358,6 +360,22 @@ char *prompt_build(const ProtocolProfile *p) {
                 "add comments sparingly, only for non-obvious behavior.\n");
         }
         if (has_exec) {
+            if (has_lua) {
+                g_string_append(
+                    out,
+                    "- **Batch aggressively with `&lua` (built-in LuaJIT):** Whenever you need to "
+                    "read/scan/aggregate multiple files, parse JSON/CSV/logs, compute statistics, "
+                    "make several HTTP requests, or transform data in one round-trip, use `&lua` "
+                    "(inline code in body, or `&lua file=<path.lua>`) instead of chaining many "
+                    "`&read`/`&bash` calls. It starts in <1 ms on every OS with zero Python/Node/jq "
+                    "dependencies and zero PowerShell quoting bugs. `print()` output is captured "
+                    "(tables returned from the chunk are JSON-encoded), and `colo.*` provides "
+                    "`read`, `write` (undo-safe, workspace-policy checked), `exists`, `list_dir`, "
+                    "`json_encode`/`json_decode`, `http`, `exec`, `env`, and "
+                    "`attach_image`/`attach_image_bytes`. Note: `ffi` is disabled and `os.exit` "
+                    "exits only the script. Use `&read`/`&edit` for direct source edits and "
+                    "`&bash` for builds, tests, git, and native CLI tools.\n");
+            }
             g_string_append(
                 out,
                 "- **Environment & git:** Use project-local tools (`.venv/bin/python`, "
@@ -410,6 +428,17 @@ char *prompt_build(const ProtocolProfile *p) {
                 g_string_append(out, "- Use `&look <paths>` (one-line, no body) to inspect up to "
                                      "4 images directly.\n");
             }
+        }
+        if (has_browser) {
+            g_string_append(
+                out,
+                "- **Built-in browser (`&browser`):** Drives the user's installed "
+                "Edge/Chrome/Chromium headlessly over CDP with zero Node/Playwright setup. For "
+                "web/UI work, verify your result live: `&browser open <url>` -> `&browser console` "
+                "(check runtime/network errors) -> `&browser shot` (captures PNG directly into "
+                "vision) -> `&browser resize 390 844 mobile` + `shot` -> `&browser close`. Use "
+                "`&browser snapshot`, `click`, `type`, `key`, `scroll`, and `eval` for interactive "
+                "checks.\n");
         }
         g_string_append(out, "\n");
     }

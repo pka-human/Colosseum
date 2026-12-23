@@ -368,10 +368,6 @@
       }
       if (!state.activeSession) return;
       const wasBusyBefore = !!(state.status && state.status.busy);
-      if (wasBusyBefore && state.queueLen > 0) {
-        toast("1 message is already queued — click it above to edit or remove first", "err");
-        return;
-      }
       ta.value = "";
       clearComposerAttachments();
       hideMentionMenu();
@@ -394,8 +390,9 @@
           body: { text: displayText, model_text: text },
         });
         if (res.queued) {
-          updateQueueUI(res.queue_len || 1, res.queued_text || displayText);
-          toast("Queued message to steer active turn");
+          const ql = res.queue_len || 1;
+          updateQueueUI(ql, res.queued_text || displayText);
+          toast(ql > 1 ? `Added to queued message (${ql} grouped)` : "Queued message to steer active turn");
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });
         }
@@ -1378,7 +1375,7 @@
         $("slot-work").value = state.status.model_work || "";
         $("slot-review").value = state.status.model_review || "";
         $("slot-title").value = state.status.model_title || "";
-        $("cfg-effort").value = state.status.effort || "low";
+        syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
         $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
         $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
         $("cfg-auto-title").checked = !!state.status.auto_title;

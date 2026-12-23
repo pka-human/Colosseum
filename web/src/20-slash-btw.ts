@@ -27,7 +27,7 @@
     { name: "/providers", hint: "Open Providers & Models" },
     { name: "/connect", hint: "Add a provider" },
     { name: "/model", hint: "Open the quick model switcher (or set a model ID)", arg: true },
-    { name: "/effort", hint: "Set reasoning effort: off | low | medium | high", arg: true },
+    { name: "/effort", hint: "Set reasoning effort (model-aware: off..max)", arg: true },
     { name: "/context", hint: "Show or set context window: auto | <tokens>", arg: true },
     { name: "/mcp", hint: "Open MCP Servers" },
     { name: "/packs", hint: "Open Packs & Personas Studio" },
@@ -196,13 +196,26 @@
         if (arg) await setConfig({ model: arg }, `Main model set to ${arg}`);
         else toggleProviderPopover();
         return;
-      case "/effort":
-        if (["off", "low", "medium", "high"].includes(arg.toLowerCase())) {
-          await setConfig({ effort: arg.toLowerCase() }, `Reasoning effort set to ${arg.toLowerCase()}`);
+      case "/effort": {
+        const lvl = arg.toLowerCase();
+        const allowed = new Set([
+          "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+          ...((state.status && Array.isArray(state.status.effort_levels))
+            ? state.status.effort_levels.map((v: any) => String(v).toLowerCase())
+            : []),
+        ]);
+        if (lvl && allowed.has(lvl)) {
+          const norm = lvl === "none" ? "off" : lvl;
+          await setConfig({ effort: norm }, `Reasoning effort set to ${norm}`);
         } else {
-          toast("Usage: /effort off | low | medium | high", "err");
+          const shown =
+            state.status && Array.isArray(state.status.effort_levels) && state.status.effort_levels.length
+              ? state.status.effort_levels.join(" | ")
+              : "off | minimal | low | medium | high | xhigh | max";
+          toast(`Usage: /effort ${shown}`, "err");
         }
         return;
+      }
       case "/context":
         if (!arg) {
           await refreshStatus();

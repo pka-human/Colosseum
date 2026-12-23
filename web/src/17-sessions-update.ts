@@ -19,6 +19,26 @@
     updateRedoAvailability();
   }
 
+  function syncEffortOptions(levels: any, current: any) {
+    const fallback = ["off", "low", "medium", "high"];
+    const list: string[] = Array.isArray(levels) && levels.length
+      ? levels.map((v: any) => String(v || "").toLowerCase()).filter(Boolean)
+      : fallback;
+    const eff = String(current || "medium").toLowerCase();
+    if (eff && !list.includes(eff)) list.push(eff);
+    ["topbar-effort", "cfg-effort"].forEach((id) => {
+      const sel = $(id);
+      if (!sel) return;
+      const curVals = Array.from(sel.options || []).map((o: any) => o.value);
+      if (curVals.length !== list.length || curVals.some((v: string, i: number) => v !== list[i])) {
+        sel.innerHTML = list
+          .map((lvl) => `<option value="${esc(lvl)}">${esc(lvl)}</option>`)
+          .join("");
+      }
+      sel.value = list.includes(eff) ? eff : (list.includes("medium") ? "medium" : list[0]);
+    });
+  }
+
   async function refreshStatus() {
     const st = await api("/api/status");
     state.status = st;
@@ -30,7 +50,7 @@
     }
     $("workspace-path").textContent = shortPath(st.root || ".", 26);
     $("workspace-pill").title = st.root || ".";
-    $("topbar-effort").value = st.effort || "low";
+    syncEffortOptions(st.effort_levels, st.effort || "medium");
     $("provider-dot").className = `dot ${st.connected ? "" : "warn"}`;
     $("topbar-model-label").textContent = st.connected
       ? `${st.provider_name || st.provider_kind} · ${st.model}`
@@ -53,15 +73,10 @@
     const btn = $("btn-send");
     if (!ta || !btn) return;
     const busy = !!(state.status && state.status.busy);
-    const blockedByQueue = busy && state.queueLen > 0;
-    btn.disabled = (!ta.value.trim() && !state.attachments.length) || blockedByQueue;
-    btn.title = blockedByQueue
-      ? "1 message already queued — click the queued bar above to edit or remove it"
-      : "";
-    ta.placeholder = blockedByQueue
-      ? "1 message queued — click it above to edit or remove before queuing another"
-      : busy
-      ? "Agent is running — send a message to steer mid-turn..."
+    btn.disabled = !ta.value.trim() && !state.attachments.length;
+    btn.title = "";
+    ta.placeholder = busy
+      ? "Agent is running — send a message to steer mid-turn (multiple messages group)..."
       : "Ask Colosseum anything… · / commands · @ tag files · paste / drop images";
   }
 
@@ -70,8 +85,12 @@
     state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
     const bar = $("queue-bar");
     const prev = $("queue-preview");
+    const pill = bar ? bar.querySelector(".queue-pill") : null;
     if (bar) {
       bar.hidden = state.queueLen <= 0;
+    }
+    if (pill) {
+      pill.textContent = state.queueLen > 1 ? `Queued (${state.queueLen})` : "Queued";
     }
     if (prev) {
       const flat = state.queuedText.replace(/\s+/g, " ").trim();

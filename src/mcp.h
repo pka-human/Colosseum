@@ -1,4 +1,5 @@
 #pragma once
+#include "tools.h"
 #include <glib.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -62,7 +63,8 @@ char *mcp_prompt_summary(void);
 // Execute `&mcp <subcmd> ...` command for the agent harness.
 // Subcommands: list | tools <server> [filter] | call <server> <tool> | resources <server> |
 //              read <server> <uri> | prompts <server> | prompt <server> <name>
-char *mcp_execute_command(const char *root_path, const char *argument, const char *body,
+// Image blocks in tool results are decoded and attached to `tc->pending_images` for vision.
+char *mcp_execute_command(ToolContext *tc, const char *argument, const char *body,
                           const char **kind);
 
 // Gracefully close all active stdio MCP child processes.

@@ -7,7 +7,16 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(COLOSSEUM_BUILD_SERVER "Build lightweight headless colo-server binary (no WebUI, no TUI)" ON)
 option(COLOSSEUM_ONLY_SERVER "Build ONLY colo-server without OpenTUI, libcmark, or embedded WebUI" OFF)
 
-add_compile_definitions(COLOSSEUM_VERSION="${PROJECT_VERSION}")
+# Scope COLOSSEUM_VERSION only to translation units that reference it so version bumps
+# preserve ccache hits across the rest of the codebase.
+set_source_files_properties(
+  src/main.c
+  src/mcp.c
+  src/server.c
+  src/updater.c
+  tui/commands.c
+  tui/view.c
+  PROPERTIES COMPILE_DEFINITIONS "COLOSSEUM_VERSION=\"${PROJECT_VERSION}\"")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_compile_definitions(_POSIX_C_SOURCE=200809L _XOPEN_SOURCE=700)
 elseif(APPLE)
@@ -32,6 +41,7 @@ add_library(arena_core_base
   src/profile.c
   src/lua_pack.c
   src/mcp.c
+  src/browser.c
   src/prompt.c
   src/protocol.c
   src/workspace.c

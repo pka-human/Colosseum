@@ -146,6 +146,7 @@ void llm_model_info_free(gpointer data) {
     g_free(info->channel);
     g_free(info->capabilities);
     g_free(info->sibling_summary);
+    g_clear_pointer(&info->effort_levels, g_ptr_array_unref);
     g_free(info);
 }
 
@@ -789,7 +790,8 @@ static bool is_openrouter_url(const char *url) {
 static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
                                   const char *prompt_cache_key, bool send_stream_opts,
                                   bool send_cache_key, bool send_effort,
-                                  bool send_disable_reasoning, int max_tokens) {
+                                  const char *effort_override, bool send_disable_reasoning,
+                                  int max_tokens) {
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
 
@@ -804,9 +806,10 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
         json_builder_add_int_value(b, max_tokens);
     }
 
-    if (send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off")) {
+    const char *eff = (effort_override && *effort_override) ? effort_override : cfg->effort;
+    if (send_effort && eff && *eff && !g_str_equal(eff, "off")) {
         json_builder_set_member_name(b, "reasoning_effort");
-        json_builder_add_string_value(b, cfg->effort);
+        json_builder_add_string_value(b, eff);
     } else if (send_disable_reasoning) {
         json_builder_set_member_name(b, "reasoning");
         json_builder_begin_object(b);
@@ -873,7 +876,8 @@ static char *build_openai_payload(const ColoConfig *cfg, GPtrArray *messages,
 }
 
 static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
-                                     bool send_cache_control, bool send_effort, int max_tokens) {
+                                     bool send_cache_control, bool send_effort,
+                                     const char *effort_override, int max_tokens) {
     g_autoptr(GString) sys = g_string_new(NULL);
     for (guint i = 0; i < messages->len; i++) {
         const LlmMessage *m = messages->pdata[i];
@@ -887,12 +891,27 @@ static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
 
     int eff_max = max_tokens > 0 ? max_tokens : 8192;
     int budget = 0;
-    if (send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off")) {
-        budget = g_str_equal(cfg->effort, "high")
-                     ? 16384
-                     : (g_str_equal(cfg->effort, "medium") ? 8192 : 2048);
+    const char *eff = (effort_override && *effort_override) ? effort_override : cfg->effort;
+    if (send_effort && eff && *eff && !g_str_equal(eff, "off")) {
+        if (g_str_equal(eff, "max")) {
+            budget = 32768;
+        } else if (g_str_equal(eff, "xhigh")) {
+            budget = 24576;
+        } else if (g_str_equal(eff, "high")) {
+            budget = 16384;
+        } else if (g_str_equal(eff, "medium")) {
+            budget = 8192;
+        } else if (g_str_equal(eff, "minimal")) {
+            budget = 1024;
+        } else {
+            budget = 2048;
+        }
         if (eff_max <= budget) {
-            budget = eff_max > 2048 ? eff_max / 2 : 0;
+            if (max_tokens > 0 && cfg->max_tokens <= 32768 && max_tokens == cfg->max_tokens) {
+                eff_max = budget + 8192;
+            } else {
+                budget = eff_max > 2048 ? eff_max / 2 : 0;
+            }
         }
     }
 
@@ -1090,7 +1109,7 @@ static char *build_anthropic_payload(const ColoConfig *cfg, GPtrArray *messages,
 }
 
 static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bool send_effort,
-                                  int max_tokens) {
+                                  const char *effort_override, int max_tokens) {
     g_autoptr(GString) sys = g_string_new(NULL);
     for (guint i = 0; i < messages->len; i++) {
         const LlmMessage *m = messages->pdata[i];
@@ -1207,7 +1226,8 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
     }
     json_builder_end_array(b);
 
-    bool want_thinking = send_effort && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off");
+    const char *eff = (effort_override && *effort_override) ? effort_override : cfg->effort;
+    bool want_thinking = send_effort && eff && *eff && !g_str_equal(eff, "off");
     if (max_tokens > 0 || want_thinking) {
         json_builder_set_member_name(b, "generationConfig");
         json_builder_begin_object(b);
@@ -1222,15 +1242,33 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
             json_builder_set_member_name(b, "includeThoughts");
             json_builder_add_boolean_value(b, TRUE);
             if (strstr(low_m, "gemini-3")) {
-                const char *lvl = g_str_equal(cfg->effort, "high")
-                                      ? "HIGH"
-                                      : (g_str_equal(cfg->effort, "medium") ? "MEDIUM" : "LOW");
+                const char *lvl = "MEDIUM";
+                if (g_str_equal(eff, "minimal")) {
+                    lvl = "MINIMAL";
+                } else if (g_str_equal(eff, "low")) {
+                    lvl = "LOW";
+                } else if (g_str_equal(eff, "medium")) {
+                    lvl = "MEDIUM";
+                } else {
+                    lvl = "HIGH";
+                }
                 json_builder_set_member_name(b, "thinkingLevel");
                 json_builder_add_string_value(b, lvl);
             } else {
-                int budget = g_str_equal(cfg->effort, "high")
-                                 ? 24576
-                                 : (g_str_equal(cfg->effort, "medium") ? 8192 : 2048);
+                int budget = 8192;
+                if (g_str_equal(eff, "max")) {
+                    budget = 24576;
+                } else if (g_str_equal(eff, "xhigh")) {
+                    budget = 20480;
+                } else if (g_str_equal(eff, "high")) {
+                    budget = 16384;
+                } else if (g_str_equal(eff, "medium")) {
+                    budget = 8192;
+                } else if (g_str_equal(eff, "minimal")) {
+                    budget = 1024;
+                } else {
+                    budget = 2048;
+                }
                 json_builder_set_member_name(b, "thinkingBudget");
                 json_builder_add_int_value(b, budget);
             }
@@ -1246,15 +1284,17 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
 static char *build_chat_payload(LlmProto proto, const ColoConfig *cfg, GPtrArray *messages,
                                 const char *prompt_cache_key, bool send_stream_opts,
                                 bool send_cache_key, bool send_effort,
-                                bool send_disable_reasoning, int max_tokens) {
+                                const char *effort_override, bool send_disable_reasoning,
+                                int max_tokens) {
     if (proto == LLM_PROTO_ANTHROPIC) {
-        return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, max_tokens);
+        return build_anthropic_payload(cfg, messages, send_cache_key, send_effort, effort_override,
+                                       max_tokens);
     }
     if (proto == LLM_PROTO_GOOGLE) {
-        return build_google_payload(cfg, messages, send_effort, max_tokens);
+        return build_google_payload(cfg, messages, send_effort, effort_override, max_tokens);
     }
     return build_openai_payload(cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key,
-                                send_effort, send_disable_reasoning, max_tokens);
+                                send_effort, effort_override, send_disable_reasoning, max_tokens);
 }
 
 typedef struct {
@@ -2071,6 +2111,53 @@ static bool err_mentions_effort_or_thinking(const LlmResponse *resp) {
            err_mentions_ci(resp, "budget_tokens") || err_mentions_ci(resp, "effort");
 }
 
+static bool array_has_str_ci(GPtrArray *arr, const char *needle) {
+    if (!arr || !needle) {
+        return false;
+    }
+    for (guint i = 0; i < arr->len; i++) {
+        if (arr->pdata[i] && g_ascii_strcasecmp(arr->pdata[i], needle) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool model_has_cached_effort(const char *base_url, const char *model_id, const char *level);
+
+static char *initial_openai_effort(const ColoConfig *cfg, const char *url) {
+    if (!cfg || !cfg->effort || !*cfg->effort || g_str_equal(cfg->effort, "off")) {
+        return NULL;
+    }
+    if (g_str_equal(cfg->effort, "max") && !model_has_cached_effort(url, cfg->model, "max")) {
+        g_autoptr(GPtrArray) levels = llm_supported_effort_levels(cfg);
+        if (array_has_str_ci(levels, "max")) {
+            return g_strdup("max");
+        }
+        if (array_has_str_ci(levels, "xhigh")) {
+            return g_strdup("xhigh");
+        }
+        return g_strdup("high");
+    }
+    return g_strdup(cfg->effort);
+}
+
+static const char *downgrade_effort_level(const char *cur) {
+    if (!cur) {
+        return NULL;
+    }
+    if (g_str_equal(cur, "max")) {
+        return "xhigh";
+    }
+    if (g_str_equal(cur, "xhigh")) {
+        return "high";
+    }
+    if (g_str_equal(cur, "minimal")) {
+        return "low";
+    }
+    return NULL;
+}
+
 static bool err_mentions_unknown_field(const LlmResponse *resp) {
     return err_mentions_ci(resp, "unknown") || err_mentions_ci(resp, "unrecognized") ||
            err_mentions_ci(resp, "additional") || err_mentions_ci(resp, "extra") ||
@@ -2130,6 +2217,10 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                           (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
     bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
                        !is_no_effort_model(url, cfg->model);
+    g_autofree char *cur_effort =
+        send_effort ? (proto == LLM_PROTO_OPENAI ? initial_openai_effort(cfg, url)
+                                                 : g_strdup(cfg->effort))
+                    : NULL;
     bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && is_openrouter_url(url) &&
                                   cfg->effort && g_str_equal(cfg->effort, "off") &&
                                   !is_no_disable_reasoning_model(url, cfg->model);
@@ -2150,7 +2241,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     for (;;) {
         g_autofree char *payload = build_chat_payload(
             proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
-            send_disable_reasoning, max_tokens);
+            cur_effort, send_disable_reasoning, max_tokens);
         if (resp) {
             llm_response_free(resp);
         }
@@ -2174,10 +2265,21 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 
         // Targeted HTTP 400/422 fallback for incompatible optional parameters.
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
-            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 5) {
+            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 6) {
             // Check explicit parameter errors first (e.g. `"model" does not support thinking`)
             // before generic unknown-field fallbacks.
-            if (send_effort && err_mentions_effort_or_thinking(resp)) {
+            if (send_effort && (err_mentions_effort_or_thinking(resp) ||
+                                (cur_effort && (g_str_equal(cur_effort, "max") ||
+                                                g_str_equal(cur_effort, "xhigh") ||
+                                                g_str_equal(cur_effort, "minimal")) &&
+                                 err_mentions_ci(resp, cur_effort)))) {
+                const char *down = downgrade_effort_level(cur_effort);
+                if (down) {
+                    g_free(cur_effort);
+                    cur_effort = g_strdup(down);
+                    param_fallbacks++;
+                    continue;
+                }
                 send_effort = false;
                 remember_no_effort_model(url, cfg->model);
                 param_fallbacks++;
@@ -2346,6 +2448,8 @@ static int extract_model_max_output(JsonObject *o) {
 static GMutex g_ctx_cache_lock;
 static GHashTable *g_ctx_cache = NULL;
 static GHashTable *g_ctx_probed_urls = NULL;
+static GMutex g_effort_cache_lock;
+static GHashTable *g_effort_cache = NULL; // "url|model" -> GPtrArray* (char*)
 
 static char *ctx_cache_key(const char *base_url, const char *model_id) {
     g_autofree char *u = g_ascii_strdown(base_url ? base_url : "", -1);
@@ -2353,6 +2457,217 @@ static char *ctx_cache_key(const char *base_url, const char *model_id) {
     g_strstrip(u);
     g_strstrip(m);
     return g_strdup_printf("%s|%s", u, m);
+}
+
+static bool valid_effort_slug(const char *s) {
+    if (!s || !*s || strlen(s) > 16) {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        if (!g_ascii_isalnum((guchar)*p) && *p != '-' && *p != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void add_unique_effort(GPtrArray *arr, const char *raw) {
+    if (!arr || !raw || !*raw) {
+        return;
+    }
+    g_autofree char *low = g_ascii_strdown(raw, -1);
+    g_strstrip(low);
+    if (g_str_equal(low, "none")) {
+        g_free(low);
+        low = g_strdup("off");
+    }
+    if (!valid_effort_slug(low) || array_has_str_ci(arr, low)) {
+        return;
+    }
+    g_ptr_array_add(arr, g_steal_pointer(&low));
+}
+
+static GPtrArray *copy_effort_array(GPtrArray *src) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    add_unique_effort(out, "off");
+    if (src) {
+        for (guint i = 0; i < src->len; i++) {
+            add_unique_effort(out, src->pdata[i]);
+        }
+    }
+    return out;
+}
+
+static GPtrArray *extract_effort_array_from_obj(JsonObject *o) {
+    if (!o) {
+        return NULL;
+    }
+    static const char *const keys[] = {
+        "reasoning_efforts", "supported_reasoning_efforts", "effort_levels",
+        "supported_effort_levels",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        if (json_object_has_member(o, keys[i]) && !json_object_get_null_member(o, keys[i])) {
+            JsonNode *n = json_object_get_member(o, keys[i]);
+            if (n && JSON_NODE_HOLDS_ARRAY(n)) {
+                JsonArray *arr = json_node_get_array(n);
+                guint len = arr ? json_array_get_length(arr) : 0;
+                if (len > 0) {
+                    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+                    for (guint j = 0; j < len; j++) {
+                        JsonNode *el = json_array_get_element(arr, j);
+                        if (el && JSON_NODE_HOLDS_VALUE(el) &&
+                            json_node_get_value_type(el) == G_TYPE_STRING) {
+                            add_unique_effort(out, json_node_get_string(el));
+                        }
+                    }
+                    if (out->len > 0) {
+                        return out;
+                    }
+                    g_ptr_array_unref(out);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static GPtrArray *extract_model_effort_levels(JsonObject *o) {
+    GPtrArray *out = extract_effort_array_from_obj(o);
+    if (out) {
+        return out;
+    }
+    static const char *const nested[] = {"capabilities", "reasoning", "thinking"};
+    for (size_t i = 0; i < G_N_ELEMENTS(nested); i++) {
+        if (json_object_has_member(o, nested[i]) && !json_object_get_null_member(o, nested[i])) {
+            JsonNode *n = json_object_get_member(o, nested[i]);
+            if (n && JSON_NODE_HOLDS_OBJECT(n)) {
+                out = extract_effort_array_from_obj(json_node_get_object(n));
+                if (out) {
+                    return out;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+void llm_remember_model_efforts(const char *base_url, const char *model_id, GPtrArray *levels) {
+    if (!model_id || !*model_id || !levels || levels->len == 0) {
+        return;
+    }
+    g_mutex_lock(&g_effort_cache_lock);
+    if (!g_effort_cache) {
+        g_effort_cache =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+    }
+    g_hash_table_replace(g_effort_cache, ctx_cache_key(base_url, model_id),
+                         copy_effort_array(levels));
+    g_mutex_unlock(&g_effort_cache_lock);
+}
+
+static bool model_has_cached_effort(const char *base_url, const char *model_id, const char *level) {
+    if (!model_id || !*model_id || !level) {
+        return false;
+    }
+    bool found = false;
+    g_mutex_lock(&g_effort_cache_lock);
+    if (g_effort_cache) {
+        g_autofree char *k = ctx_cache_key(base_url, model_id);
+        GPtrArray *arr = g_hash_table_lookup(g_effort_cache, k);
+        found = array_has_str_ci(arr, level);
+    }
+    g_mutex_unlock(&g_effort_cache_lock);
+    return found;
+}
+
+GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg) {
+    if (cfg && cfg->model && *cfg->model) {
+        g_mutex_lock(&g_effort_cache_lock);
+        GPtrArray *cached = NULL;
+        if (g_effort_cache) {
+            g_autofree char *k = ctx_cache_key(cfg->base_url, cfg->model);
+            cached = g_hash_table_lookup(g_effort_cache, k);
+            if (cached) {
+                GPtrArray *copy = copy_effort_array(cached);
+                g_mutex_unlock(&g_effort_cache_lock);
+                return copy;
+            }
+        }
+        g_mutex_unlock(&g_effort_cache_lock);
+    }
+
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    LlmProto proto = cfg ? proto_from_cfg(cfg) : LLM_PROTO_OPENAI;
+    g_autofree char *low_m = g_ascii_strdown((cfg && cfg->model) ? cfg->model : "", -1);
+    const char *url = (cfg && cfg->base_url) ? cfg->base_url : "";
+    bool is_claude = (proto == LLM_PROTO_ANTHROPIC) || strstr(low_m, "claude") != NULL;
+    bool is_gemini3 = strstr(low_m, "gemini-3") != NULL;
+    bool is_gemini25 = strstr(low_m, "gemini-2.5") != NULL;
+    bool is_xhigh_openai = strstr(low_m, "gpt-5.2") != NULL || strstr(low_m, "gpt-5.3") != NULL ||
+                           strstr(low_m, "gpt-5.4") != NULL || strstr(low_m, "codex") != NULL ||
+                           strstr(low_m, "o3-pro") != NULL || strstr(low_m, "gpt-5-pro") != NULL;
+    bool is_openrouter = is_openrouter_url(url);
+
+    add_unique_effort(out, "off");
+    if (is_gemini3) {
+        add_unique_effort(out, "minimal");
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+    } else if (is_gemini25) {
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+        add_unique_effort(out, "max");
+    } else if (is_claude && !is_openrouter) {
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+        add_unique_effort(out, "max");
+    } else if (is_xhigh_openai || is_openrouter) {
+        add_unique_effort(out, "minimal");
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+        add_unique_effort(out, "xhigh");
+        if (is_claude) {
+            add_unique_effort(out, "max");
+        }
+    } else {
+        add_unique_effort(out, "low");
+        add_unique_effort(out, "medium");
+        add_unique_effort(out, "high");
+    }
+    return out;
+}
+
+const char *llm_effort_description(const char *level) {
+    if (!level) {
+        return "Reasoning effort level";
+    }
+    if (g_ascii_strcasecmp(level, "off") == 0 || g_ascii_strcasecmp(level, "none") == 0) {
+        return "Disable reasoning effort parameter";
+    }
+    if (g_ascii_strcasecmp(level, "minimal") == 0) {
+        return "Minimal thinking overhead";
+    }
+    if (g_ascii_strcasecmp(level, "low") == 0) {
+        return "Fast, concise reasoning";
+    }
+    if (g_ascii_strcasecmp(level, "medium") == 0) {
+        return "Balanced reasoning depth (recommended)";
+    }
+    if (g_ascii_strcasecmp(level, "high") == 0) {
+        return "Deep reasoning for complex tasks";
+    }
+    if (g_ascii_strcasecmp(level, "xhigh") == 0) {
+        return "Extra-high reasoning budget (auto-downgrades if unsupported)";
+    }
+    if (g_ascii_strcasecmp(level, "max") == 0) {
+        return "Maximum reasoning budget (auto-downgrades if unsupported)";
+    }
+    return "Provider-specific reasoning effort level";
 }
 
 void llm_remember_model_context(const char *base_url, const char *model_id, int context_window) {
@@ -2810,8 +3125,12 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
         }
         info->context_window = extract_model_context_window(o);
         info->max_output_tokens = extract_model_max_output(o);
+        info->effort_levels = extract_model_effort_levels(o);
         if (info->context_window >= 4096) {
             llm_remember_model_context(cfg->base_url, info->id, info->context_window);
+        }
+        if (info->effort_levels && info->effort_levels->len > 0) {
+            llm_remember_model_efforts(cfg->base_url, info->id, info->effort_levels);
         }
         g_ptr_array_add(list, info);
     }

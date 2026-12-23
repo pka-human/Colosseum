@@ -14,7 +14,7 @@ const Command commands[] = {
     {"/recycle", "Recycle a Gladius account to refresh frontier battles", false},
     {"/model", "Pick main, subagent (explore/work/review) & title models", false},
     {"/models", "Pick main, subagent (explore/work/review) & title models", false},
-    {"/effort", "Set reasoning effort (off, low, medium, high)", false},
+    {"/effort", "Set reasoning effort (model-aware: off..max)", false},
     {"/ua", "Set custom HTTP User-Agent (/ua [provider] <value|clear>)", true},
     {"/user-agent", "Set custom HTTP User-Agent (alias for /ua)", true},
     {"/context", "Show or set context window (/context [auto|<tokens>])", true},
@@ -53,8 +53,6 @@ const Command commands[] = {
     {"/quit", "Close Colosseum", false},
     {"/exit", "Close Colosseum", false},
     {NULL, NULL, false}};
-
-static const char *const EFFORT_LEVELS[] = {"off", "low", "medium", "high"};
 
 typedef struct {
     const char *name;
@@ -1976,11 +1974,11 @@ void finish_work(UI *u) {
         config_save(u->config, NULL);
     }
 
-    // Auto-dispatch next queued user message (FIFO) if turn finished normally without &ask.
+    // Auto-dispatch grouped queued user messages if turn finished normally without &ask.
     bool ok_for_queue = (kind == WORK_LOCAL && stored) ||
                         (kind != WORK_LOCAL && outcome == AGENT_DONE && !u->question);
     if (!u->quit && ok_for_queue) {
-        g_autofree char *next = agent_queue_pop_first(u->agent);
+        g_autofree char *next = agent_queue_pop_all(u->agent);
         if (next) {
             dispatch_user_message(u, next);
             return;
@@ -2089,9 +2087,10 @@ static void open_page(UI *u, Page page) {
     } else if (page == GLADIUS) {
         start_gladius_info(u, false);
     } else if (page == EFFORT) {
-        u->picked = 1;
-        for (int i = 0; i < (int)G_N_ELEMENTS(EFFORT_LEVELS); i++) {
-            if (u->config && u->config->effort && g_str_equal(u->config->effort, EFFORT_LEVELS[i])) {
+        g_autoptr(GPtrArray) levels = llm_supported_effort_levels(u->config);
+        u->picked = 0;
+        for (int i = 0; levels && i < (int)levels->len; i++) {
+            if (u->config && u->config->effort && g_str_equal(u->config->effort, levels->pdata[i])) {
                 u->picked = i;
                 break;
             }
@@ -2406,14 +2405,14 @@ void submit(UI *u) {
     g_clear_pointer(&u->history_draft, g_free);
     notice(u, NULL);
 
-    // Queue a single non-slash message cleanly while a turn is running!
+    // Queue non-slash messages while a turn is running; multiple messages group into one!
     if (u->work && *s != '/') {
         g_autofree char *queued = *s == '&' ? NULL : normalize_mentions_for_model(u, s);
-        if (!agent_queue_try_push_single_ex(u->agent, s, queued ? queued : s)) {
-            u->copy_message = "1 message already queued — click it or press Esc/Up to edit";
-            u->copied_until = g_get_monotonic_time() + 2200000;
-            u->dirty = true;
-            return;
+        agent_queue_push_ex(u->agent, s, queued ? queued : s);
+        guint qlen = agent_queue_len(u->agent);
+        if (qlen > 1) {
+            u->copy_message = "Added to queued message (grouped)";
+            u->copied_until = g_get_monotonic_time() + 1800000;
         }
         reset_input(u);
         u->dirty = true;
@@ -2898,7 +2897,7 @@ void submit(UI *u) {
                     g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
                     save_config_with_notice(u, ok);
                 } else {
-                    notice(u, "Invalid effort. Choose: off, low, medium, or high.");
+                    notice(u, "Invalid effort. Choose: off, minimal, low, medium, high, xhigh, or max.");
                 }
             } else {
                 open_page(u, EFFORT);
@@ -3222,7 +3221,7 @@ void submit(UI *u) {
                     const char *kind = "err";
                     g_autofree char *cmd_arg = g_strdup_printf("tools %s", sname);
                     g_autofree char *out = mcp_execute_command(
-                        u->session ? u->session->path : ".", cmd_arg, "", &kind);
+                        u->agent ? u->agent->tools : NULL, cmd_arg, "", &kind);
                     notice(u, out ? out : "MCP test finished");
                 } else if ((g_ascii_strcasecmp(verb, "enable") == 0 ||
                             g_ascii_strcasecmp(verb, "disable") == 0) &&
@@ -3753,7 +3752,8 @@ static void pick(UI *u, int index) {
     } else if (u->page == MODELS) {
         n = u->filtered_models ? (int)u->filtered_models->len : 0;
     } else if (u->page == EFFORT) {
-        n = (int)G_N_ELEMENTS(EFFORT_LEVELS);
+        g_autoptr(GPtrArray) levels = llm_supported_effort_levels(u->config);
+        n = levels ? (int)levels->len : 0;
     } else if (u->page == PROVIDERS) {
         n = (u->config->providers ? (int)u->config->providers->len : 0) + 1; // + Add row
     } else if (u->page == SUBAGENTS) {
@@ -4343,8 +4343,11 @@ static void activate_provider_pick(UI *u, bool open_models_after) {
 
 static void activate_picker_item(UI *u) {
     if (u->page == EFFORT) {
-        int idx = CLAMP(u->picked, 0, (int)G_N_ELEMENTS(EFFORT_LEVELS) - 1);
-        config_set_effort(u->config, EFFORT_LEVELS[idx]);
+        g_autoptr(GPtrArray) levels = llm_supported_effort_levels(u->config);
+        if (levels && levels->len > 0) {
+            int idx = CLAMP(u->picked, 0, (int)levels->len - 1);
+            config_set_effort(u->config, levels->pdata[idx]);
+        }
         g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
         open_page(u, CHAT);
         save_config_with_notice(u, ok);
@@ -4953,7 +4956,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                     }
                     case HIT_QUEUE_POP:
                     case HIT_QUEUE_CLEAR: {
-                        g_autofree char *q = agent_queue_pop_first(u->agent);
+                        g_autofree char *q = agent_queue_pop_all(u->agent);
                         if (q) {
                             if (u->input->len == 0) {
                                 reset_input(u);
@@ -5164,7 +5167,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                 g_ptr_array_set_size(u->mention_matches, 0);
             }
         } else if (agent_queue_len(u->agent) > 0) {
-            g_autofree char *q = agent_queue_pop_first(u->agent);
+            g_autofree char *q = agent_queue_pop_all(u->agent);
             if (q && u->input->len == 0) {
                 g_string_assign(u->input, q);
                 u->cursor = u->input->len;
@@ -5213,7 +5216,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             u->mention_dismissed = true;
             g_ptr_array_set_size(u->mention_matches, 0);
         } else if (agent_queue_len(u->agent) > 0) {
-            g_autofree char *q = agent_queue_pop_first(u->agent);
+            g_autofree char *q = agent_queue_pop_all(u->agent);
             if (q && u->input->len == 0) {
                 g_string_assign(u->input, q);
                 u->cursor = u->input->len;

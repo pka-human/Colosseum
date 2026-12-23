@@ -1143,7 +1143,7 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         {"/connect", "Add a provider (OpenAI, Anthropic, Google, custom…)"},
         {"/gladius", "Arena.ai native API, accounts & prepared frontiers"},
         {"/model", "Browse and select models per role"},
-        {"/effort", "Set reasoning effort (off · low · medium · high)"},
+        {"/effort", "Set reasoning effort (model-aware: off..max)"},
         {"/compact", "Compact conversation context into a new epoch"},
         {"/sessions", "Resume or manage workspace sessions"},
         {"/help", "Controls, /plan, @files, paste & shortcuts"},
@@ -1982,7 +1982,7 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
         help_item(rows, "/gladius", "Arena.ai native API dashboard & accounts", width);
         help_item(rows, "/prepare [N]", "Prepare frontier Arena.ai battles", width);
     } else {
-        help_item(rows, "/effort", "Set reasoning effort (off · low · medium · high)", width);
+        help_item(rows, "/effort", "Set reasoning effort (model-aware: off..max)", width);
     }
 
     help_section(rows, "Workspace & Agent Tools", width);
@@ -2164,15 +2164,8 @@ static void stats_modal_rows(UI *u, GPtrArray *rows, int width) {
 
 static void modal(UI *u, gint64 now) {
     Canvas *c = &u->canvas;
-    static const struct {
-        const char *id;
-        const char *desc;
-    } effort_items[] = {
-        {"off", "Disable reasoning_effort parameter"},
-        {"low", "Fast, concise reasoning (recommended)"},
-        {"medium", "Balanced reasoning depth"},
-        {"high", "Deep reasoning for complex tasks"},
-    };
+    g_autoptr(GPtrArray) effort_levels =
+        (u->page == EFFORT) ? llm_supported_effort_levels(u->config) : NULL;
     static const char *const preset_labels[] = {"OpenAI", "Anthropic", "Google", "Gladius"};
     int preset_count = u->gladius_available ? (int)G_N_ELEMENTS(preset_labels)
                                             : (int)G_N_ELEMENTS(preset_labels) - 1;
@@ -2287,7 +2280,7 @@ static void modal(UI *u, gint64 now) {
             title = heading;
             hint = count ? "Click/Enter inspect   X stop   Esc close" : "No subagents yet   Esc close";
         } else if (u->page == EFFORT) {
-            count = (int)G_N_ELEMENTS(effort_items);
+            count = effort_levels ? (int)effort_levels->len : 0;
             title = "Reasoning effort";
             hint = "↑↓ or click to select   Enter save   Esc cancel";
         } else {
@@ -3110,12 +3103,14 @@ static void modal(UI *u, gint64 now) {
                     swatch(c, bg_x, line, th->rgb[INK], hex);
                     swatch(c, accent_x, line, th->rgb[ACCENT], hex);
                 } else if (u->page == EFFORT) {
+                    const char *eid = (effort_levels && i < (int)effort_levels->len)
+                                          ? effort_levels->pdata[i]
+                                          : "";
                     bool active = u->config && u->config->effort &&
-                                  g_str_equal(u->config->effort, effort_items[i].id);
-                    label(c, x + 4, line, 8, active ? ACCENT : TEXT, selected || active,
-                          effort_items[i].id);
-                    label_marquee(u, x + 13, line, MAX(0, body - 10), MUTED, false,
-                                  effort_items[i].desc, rhov || selected, now);
+                                  g_str_equal(u->config->effort, eid);
+                    label(c, x + 4, line, 9, active ? ACCENT : TEXT, selected || active, eid);
+                    label_marquee(u, x + 14, line, MAX(0, body - 11), MUTED, false,
+                                  llm_effort_description(eid), rhov || selected, now);
                 } else if (u->page == DIFF) {
                     const DiffFileInfo *df =
                         u->diff_files && i < (int)u->diff_files->len ? u->diff_files->pdata[i]
@@ -3587,7 +3582,7 @@ void view(UI *u, gint64 now) {
     if (!asking && qlen > 0 && base - top >= 2) {
         int qy = base - 1;
         base = qy;
-        g_autofree char *first_q = agent_queue_peek_first(u->agent);
+        g_autofree char *first_q = agent_queue_peek_grouped(u->agent);
         g_autofree char *flat = g_strdup(first_q ? first_q : "");
         for (char *p = flat; *p; p++) {
             if (*p == '\n' || *p == '\r') {
@@ -3599,7 +3594,8 @@ void view(UI *u, gint64 now) {
         const char *clr_lbl = " × edit ";
         int cw = (int)strlen(clr_lbl);
         int cx = dx + width - cw;
-        g_autofree char *qmsg = g_strdup_printf("Queued: %s", flat);
+        g_autofree char *qmsg = qlen > 1 ? g_strdup_printf("Queued (%u): %s", qlen, flat)
+                                         : g_strdup_printf("Queued: %s", flat);
         int msg_w = MAX(8, cx - dx - 3);
         add_hit(u, dx + 2, qy, msg_w, HIT_QUEUE_POP, 0, NULL, true, false);
         label(c, dx + 2, qy, msg_w, ACCENT, false, qmsg);

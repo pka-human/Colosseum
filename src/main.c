@@ -1054,6 +1054,7 @@ static int run_cli_update(bool check_only) {
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     umask(0077);
+    updater_cleanup_old_binaries();
     updater_set_launch_args(argc, argv);
     const char *root = ".", *file = NULL, *db = NULL;
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
@@ -1609,7 +1610,7 @@ int main(int argc, char **argv) {
                  "              [--mode|--persona agent-coding|chat|custom|<persona>]\n"
                  "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
-                 "              [--model ID] [--effort off|low|medium|high] [--user-agent UA]\n"
+                 "              [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
                  "              [--context-window auto|TOKENS]\n"
                  "              [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "              [--wake-every 5m] [--wake-prompt TEXT]\n\n"
@@ -1639,7 +1640,7 @@ int main(int argc, char **argv) {
                  "  colo [--mode agent-coding|chat|custom|<persona>] [--system-prompt TEXT|@FILE]\n"
                  "       [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
-                 "       [--model ID] [--effort off|low|medium|high] [--user-agent UA]\n"
+                 "       [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
                  "       [--context-window auto|TOKENS]\n"
                  "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "  colo chat  [--system-prompt TEXT|@FILE]   (plain LLM chat, zero &-protocol)\n\n"
@@ -1771,7 +1772,7 @@ int main(int argc, char **argv) {
         }
     }
     if (cli_effort && !config_set_effort(cfg, cli_effort)) {
-        fputs("Unknown effort. Expected: off, low, medium, or high.\n", stderr);
+        fputs("Unknown effort. Expected: off, minimal, low, medium, high, xhigh, or max.\n", stderr);
         config_free(cfg);
         return 2;
     }

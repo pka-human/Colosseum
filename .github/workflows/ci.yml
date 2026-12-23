@@ -24,7 +24,7 @@ jobs:
           - target: linux-arm64
             os: ubuntu-24.04-arm
           - target: macos-arm64
-            os: macos-15
+            os: macos-latest
           - target: windows-x64
             os: windows-latest
 
@@ -32,12 +32,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ matrix.target }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.target }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            ccache-${{ matrix.target }}-
+
+      - name: Cache OpenTUI native archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/opentui-cache
+          key: opentui-${{ matrix.target }}-${{ hashFiles('cmake/OpenTUI.cmake') }}
+
+      - name: Cache Homebrew downloads (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-v1-${{ matrix.target }}-cmake-ninja-pkg-config-glib-sqlite-curl-json-glib-cmark-luajit-ccache
+
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config \
+            cmake ninja-build pkg-config ccache \
             libglib2.0-dev libsqlite3-dev libcurl4-openssl-dev \
             libjson-glib-dev libcmark-dev libluajit-5.1-dev python3
 
@@ -51,7 +73,7 @@ jobs:
           HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           missing=()
-          for pkg in cmake ninja pkg-config glib sqlite curl json-glib cmark luajit; do
+          for pkg in cmake ninja pkg-config ccache glib sqlite curl json-glib cmark luajit; do
             brew list --formula "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
           done
           if [ "${#missing[@]}" -gt 0 ]; then
@@ -82,11 +104,13 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          cache: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-glib2
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-curl
@@ -98,9 +122,24 @@ jobs:
 
       - name: Configure, build, and test (Linux)
         if: runner.os == 'Linux'
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
         run: |
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+          ccache -z
+          OT_ARGS=""
+          if [ -f "${{ runner.temp }}/opentui-cache/opentui.h" ]; then
+            OT_ARGS="-DOPENTUI_ROOT=${{ runner.temp }}/opentui-cache"
+          fi
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          if [ ! -f "${{ runner.temp }}/opentui-cache/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
+            mkdir -p "${{ runner.temp }}/opentui-cache"
+            cp -a build/_deps/opentui_native-src/. "${{ runner.temp }}/opentui-cache/"
+          fi
           cmake --build build --parallel
+          ccache -s
           if ! ctest --test-dir build --output-on-failure > ctest.log 2>&1; then
             cat ctest.log
             summary=$(tail -n 30 ctest.log | tr '\n' ' ')
@@ -113,10 +152,25 @@ jobs:
 
       - name: Configure, build, and test (macOS)
         if: runner.os == 'macOS'
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix sqlite)/lib/pkgconfig:$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix luajit)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+          ccache -z
+          OT_ARGS=""
+          if [ -f "${{ runner.temp }}/opentui-cache/opentui.h" ]; then
+            OT_ARGS="-DOPENTUI_ROOT=${{ runner.temp }}/opentui-cache"
+          fi
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          if [ ! -f "${{ runner.temp }}/opentui-cache/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
+            mkdir -p "${{ runner.temp }}/opentui-cache"
+            cp -a build/_deps/opentui_native-src/. "${{ runner.temp }}/opentui-cache/"
+          fi
           cmake --build build --parallel
+          ccache -s
           if ! ctest --test-dir build --output-on-failure > ctest.log 2>&1; then
             cat ctest.log
             summary=$(tail -n 30 ctest.log | tr '\n' ' ')
@@ -130,9 +184,25 @@ jobs:
       - name: Configure, build, and test (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
+        env:
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: 500M
         run: |
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+          export CCACHE_DIR="$(cygpath -u "$RUNNER_TEMP")/ccache"
+          export CCACHE_BASEDIR="$(cygpath -u "$GITHUB_WORKSPACE")"
+          OT_CACHE="$(cygpath -u "$RUNNER_TEMP")/opentui-cache"
+          ccache -z
+          OT_ARGS=""
+          if [ -f "${OT_CACHE}/opentui.h" ]; then
+            OT_ARGS="-DOPENTUI_ROOT=${OT_CACHE}"
+          fi
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          if [ ! -f "${OT_CACHE}/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
+            mkdir -p "${OT_CACHE}"
+            cp -a build/_deps/opentui_native-src/. "${OT_CACHE}/"
+          fi
           cmake --build build --parallel
+          ccache -s
           if ! ctest --test-dir build --output-on-failure > ctest.log 2>&1; then
             cat ctest.log
             summary=$(tail -n 30 ctest.log | tr '\n' ' ')

@@ -29,6 +29,8 @@ static const BuiltinPackDef builtin_packs[] = {
      PACK_SKILLS},
     {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
      PACK_MCP},
+    {"browser", "Built-in headless browser via system Edge/Chrome/Chromium CDP (&browser)",
+     PACK_BROWSER},
 };
 
 typedef struct {
@@ -91,8 +93,16 @@ static const BuiltinCmd builtins[] = {
      PACK_FS, "fs", true, false},
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
      "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
-     "(default 200, max 500; overflow spills to an OS temp log path). Timed-out non-sleep commands "
-     "move to background as job<N>; poll it with &bglog instead of sleeping.",
+     "(default 200, max 500; overflow spills to an OS temp log path). Timed-out or user-interrupted "
+     "non-sleep commands move to background as job<N>; inspect with &bglog, wait with &wait "
+     "from=<jobN>, or stop with &bgkill.",
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+    {"lua", "&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]",
+     "Run built-in LuaJIT (inline code in body, or script via file=). Built-in colo.* API "
+     "(read, write [undo-safe], exists, list_dir, json_encode/decode, http, exec, env, "
+     "attach_image/bytes); print() is captured and returned tables are JSON-encoded. Ideal for "
+     "fast cross-platform batching, parsing JSON/logs, multi-file analysis, math, and HTTP "
+     "without Python/Node/jq.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "
@@ -111,8 +121,8 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"wait", "&wait [all | any | from=<name1>,<name2>] [t=<sec>]",
      "Block until the next async event (default: any), all working subagents (all), or specific "
-     "subagent(s) (from=a,b), incoming user message, or timeout t (default 600s; t=0 waits with "
-     "no deadline). Returns immediately with 0 events if nothing matching is active.",
+     "subagent(s)/background job(s) (from=a,b,job1), incoming user message (returns active task "
+     "summary without killing anything), or timeout t (default 600s; t=0 waits with no deadline).",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
     {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
      "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,
@@ -165,6 +175,15 @@ static const BuiltinCmd builtins[] = {
      "prompts <srv> | prompt <srv> <name>",
      "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
+    {"browser",
+     "&browser open <url> [w=1280] [h=800] [wait=400] | shot [full] [selector=<css>] "
+     "[detail=low|high] [save=<path>] | snapshot [max=80] | click <ref|css> | "
+     "type <ref|css> [clear] [enter] | key <name> | scroll <dir|px> | resize <w> <h> [mobile] | "
+     "eval | console [clear] | status | close",
+     "Built-in zero-dependency headless browser using system Edge/Chrome/Chromium CDP (no Node or "
+     "Playwright needed). Body holds text for `type` or JS for `eval`. `shot` attaches PNG "
+     "directly to vision.",
+     CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
      "selecting multiple options. User may pick option(s) or reply with free text. Questions "
@@ -176,9 +195,14 @@ static const BuiltinCmd builtins[] = {
      "role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
      CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
     {"submsg", "&submsg <name>",
-     "Body: follow-up message to an existing live subagent (wakes it asynchronously; collect reply "
-     "via &wait).",
+     "Body: follow-up/steering message to a live subagent. If it is currently working, the message "
+     "is queued and delivered on its very next harness reply (and holds premature &report); if "
+     "idle, resumes it asynchronously. Collect reply via &wait.",
      CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+    {"substatus", "&substatus [<name>]",
+     "Inspect live progress, changed files, turns, tokens, and recent trace steps of running or "
+     "recent subagents without stopping or waiting on them.",
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, false},
     {"subfree", "&subfree <name>[,<name>]",
      "Stop any active work and release subagent(s) to free resources.", CMD_GROUP_ACTION,
      PACK_SUBAGENTS, "subagents", true, false},
@@ -1617,6 +1641,8 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
             mask |= PACK_SKILLS;
         } else if (g_str_equal(s, "mcp")) {
             mask |= PACK_MCP;
+        } else if (g_str_equal(s, "browser")) {
+            mask |= PACK_BROWSER;
         } else if (ok) {
             *ok = false;
         }

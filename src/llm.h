@@ -86,8 +86,9 @@ typedef struct {
     bool benchmark_kept;
     bool used;
     bool is_free;
-    int context_window;    // 0 if not reported by provider /models
-    int max_output_tokens; // 0 if not reported
+    int context_window;       // 0 if not reported by provider /models
+    int max_output_tokens;    // 0 if not reported
+    GPtrArray *effort_levels; // optional char* list reported by provider /models
 } LlmModelInfo;
 
 typedef struct {
@@ -134,6 +135,11 @@ void llm_remember_model_context(const char *base_url, const char *model_id, int 
 int llm_learn_context_from_error(const char *base_url, const char *model_id, const char *err_text);
 int llm_effective_context_window(const ColoConfig *cfg, bool *is_auto_out);
 void llm_probe_model_context_async(const ColoConfig *cfg);
+
+// Provider/model-aware reasoning effort discovery & caching.
+void llm_remember_model_efforts(const char *base_url, const char *model_id, GPtrArray *levels);
+GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg);
+const char *llm_effort_description(const char *level);
 
 // Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
 void llm_configure_curl_ssl(void *curl_handle);

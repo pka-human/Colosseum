@@ -12,7 +12,7 @@
 #define O_BINARY 0
 #endif
 
-static const char *const EFFORTS[] = {"off", "low", "medium", "high"};
+static const char *const EFFORTS[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
 
 char *config_path(void) {
     const char *xdg = g_getenv("XDG_CONFIG_HOME");
@@ -381,7 +381,7 @@ ColoConfig *config_load(void) {
     cfg->gladius_account = g_strdup("");
     cfg->gladius_auto_start = false;
     cfg->user_agent = g_strdup("");
-    cfg->effort = g_strdup("low");
+    cfg->effort = g_strdup("medium");
     cfg->max_tokens = 32768;
     cfg->context_window = 0;
     cfg->context_window_manual = false;
@@ -730,7 +730,7 @@ bool config_save(const ColoConfig *cfg, GError **err) {
     g_autoptr(GKeyFile) kf = g_key_file_new();
     g_key_file_set_string(kf, "general", "active_provider",
                           cfg->active_provider ? cfg->active_provider : "");
-    g_key_file_set_string(kf, "general", "effort", cfg->effort ? cfg->effort : "low");
+    g_key_file_set_string(kf, "general", "effort", cfg->effort ? cfg->effort : "medium");
     g_key_file_set_integer(kf, "general", "max_tokens", cfg->max_tokens);
     g_key_file_set_integer(kf, "general", "context_window",
                            cfg->context_window_manual ? cfg->context_window : 0);

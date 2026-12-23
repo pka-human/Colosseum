@@ -5677,7 +5677,7 @@ body = |
       $("slot-work").value = state.status.model_work || "";
       $("slot-review").value = state.status.model_review || "";
       $("slot-title").value = state.status.model_title || "";
-      $("cfg-effort").value = state.status.effort || "low";
+      syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
       if ($("cfg-context-window")) {
         $("cfg-context-window").value = state.status.context_window && !state.status.context_window_auto ? String(state.status.context_window) : "";
       }
@@ -5837,6 +5837,21 @@ webhook = http://127.0.0.1:9000/ops/notify`
     syncComposerSendState();
     updateRedoAvailability();
   }
+  function syncEffortOptions(levels, current) {
+    const fallback = ["off", "low", "medium", "high"];
+    const list = Array.isArray(levels) && levels.length ? levels.map((v) => String(v || "").toLowerCase()).filter(Boolean) : fallback;
+    const eff = String(current || "medium").toLowerCase();
+    if (eff && !list.includes(eff)) list.push(eff);
+    ["topbar-effort", "cfg-effort"].forEach((id) => {
+      const sel = $(id);
+      if (!sel) return;
+      const curVals = Array.from(sel.options || []).map((o) => o.value);
+      if (curVals.length !== list.length || curVals.some((v, i) => v !== list[i])) {
+        sel.innerHTML = list.map((lvl) => `<option value="${esc(lvl)}">${esc(lvl)}</option>`).join("");
+      }
+      sel.value = list.includes(eff) ? eff : list.includes("medium") ? "medium" : list[0];
+    });
+  }
   async function refreshStatus() {
     const st = await api("/api/status");
     state.status = st;
@@ -5848,7 +5863,7 @@ webhook = http://127.0.0.1:9000/ops/notify`
     }
     $("workspace-path").textContent = shortPath(st.root || ".", 26);
     $("workspace-pill").title = st.root || ".";
-    $("topbar-effort").value = st.effort || "low";
+    syncEffortOptions(st.effort_levels, st.effort || "medium");
     $("provider-dot").className = `dot ${st.connected ? "" : "warn"}`;
     $("topbar-model-label").textContent = st.connected ? `${st.provider_name || st.provider_kind} \xB7 ${st.model}` : "Connect provider...";
     if (st.theme) {
@@ -5868,18 +5883,21 @@ webhook = http://127.0.0.1:9000/ops/notify`
     const btn = $("btn-send");
     if (!ta || !btn) return;
     const busy = !!(state.status && state.status.busy);
-    const blockedByQueue = busy && state.queueLen > 0;
-    btn.disabled = !ta.value.trim() && !state.attachments.length || blockedByQueue;
-    btn.title = blockedByQueue ? "1 message already queued \u2014 click the queued bar above to edit or remove it" : "";
-    ta.placeholder = blockedByQueue ? "1 message queued \u2014 click it above to edit or remove before queuing another" : busy ? "Agent is running \u2014 send a message to steer mid-turn..." : "Ask Colosseum anything\u2026 \xB7 / commands \xB7 @ tag files \xB7 paste / drop images";
+    btn.disabled = !ta.value.trim() && !state.attachments.length;
+    btn.title = "";
+    ta.placeholder = busy ? "Agent is running \u2014 send a message to steer mid-turn (multiple messages group)..." : "Ask Colosseum anything\u2026 \xB7 / commands \xB7 @ tag files \xB7 paste / drop images";
   }
   function updateQueueUI(qlen, qtext = "") {
     state.queueLen = Math.max(0, Number(qlen) || 0);
     state.queuedText = state.queueLen > 0 ? String(qtext || "") : "";
     const bar = $("queue-bar");
     const prev = $("queue-preview");
+    const pill = bar ? bar.querySelector(".queue-pill") : null;
     if (bar) {
       bar.hidden = state.queueLen <= 0;
+    }
+    if (pill) {
+      pill.textContent = state.queueLen > 1 ? `Queued (${state.queueLen})` : "Queued";
     }
     if (prev) {
       const flat = state.queuedText.replace(/\s+/g, " ").trim();
@@ -6593,10 +6611,6 @@ ${cur}` : text;
       }
       if (!state.activeSession) return;
       const wasBusyBefore = !!(state.status && state.status.busy);
-      if (wasBusyBefore && state.queueLen > 0) {
-        toast("1 message is already queued \u2014 click it above to edit or remove first", "err");
-        return;
-      }
       ta.value = "";
       clearComposerAttachments();
       hideMentionMenu();
@@ -6619,8 +6633,9 @@ ${cur}` : text;
           body: { text: displayText, model_text: text }
         });
         if (res.queued) {
-          updateQueueUI(res.queue_len || 1, res.queued_text || displayText);
-          toast("Queued message to steer active turn");
+          const ql = res.queue_len || 1;
+          updateQueueUI(ql, res.queued_text || displayText);
+          toast(ql > 1 ? `Added to queued message (${ql} grouped)` : "Queued message to steer active turn");
         } else {
           await loadSession(state.activeSession.id, { forceScroll: true });
         }
@@ -7571,7 +7586,7 @@ ${cur}` : text;
         $("slot-work").value = state.status.model_work || "";
         $("slot-review").value = state.status.model_review || "";
         $("slot-title").value = state.status.model_title || "";
-        $("cfg-effort").value = state.status.effort || "low";
+        syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
         $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
         $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
         $("cfg-auto-title").checked = !!state.status.auto_title;
@@ -7662,7 +7677,7 @@ ${cur}` : text;
     { name: "/providers", hint: "Open Providers & Models" },
     { name: "/connect", hint: "Add a provider" },
     { name: "/model", hint: "Open the quick model switcher (or set a model ID)", arg: true },
-    { name: "/effort", hint: "Set reasoning effort: off | low | medium | high", arg: true },
+    { name: "/effort", hint: "Set reasoning effort (model-aware: off..max)", arg: true },
     { name: "/context", hint: "Show or set context window: auto | <tokens>", arg: true },
     { name: "/mcp", hint: "Open MCP Servers" },
     { name: "/packs", hint: "Open Packs & Personas Studio" },
@@ -7820,13 +7835,28 @@ ${cur}` : text;
         if (arg) await setConfig({ model: arg }, `Main model set to ${arg}`);
         else toggleProviderPopover();
         return;
-      case "/effort":
-        if (["off", "low", "medium", "high"].includes(arg.toLowerCase())) {
-          await setConfig({ effort: arg.toLowerCase() }, `Reasoning effort set to ${arg.toLowerCase()}`);
+      case "/effort": {
+        const lvl = arg.toLowerCase();
+        const allowed = /* @__PURE__ */ new Set([
+          "off",
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          ...state.status && Array.isArray(state.status.effort_levels) ? state.status.effort_levels.map((v) => String(v).toLowerCase()) : []
+        ]);
+        if (lvl && allowed.has(lvl)) {
+          const norm = lvl === "none" ? "off" : lvl;
+          await setConfig({ effort: norm }, `Reasoning effort set to ${norm}`);
         } else {
-          toast("Usage: /effort off | low | medium | high", "err");
+          const shown = state.status && Array.isArray(state.status.effort_levels) && state.status.effort_levels.length ? state.status.effort_levels.join(" | ") : "off | minimal | low | medium | high | xhigh | max";
+          toast(`Usage: /effort ${shown}`, "err");
         }
         return;
+      }
       case "/context":
         if (!arg) {
           await refreshStatus();

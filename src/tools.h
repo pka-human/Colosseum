@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 struct ColoConfig;
+struct BrowserSession;
 
 typedef struct {
     char *url;    // data:<mime>;base64,... or https://...
@@ -17,6 +18,9 @@ typedef char *(*ToolExternalFn)(const CommandSpec *spec, const char *argument, c
 // timeout_sec == 0 waits without a deadline; from_csv may be NULL.
 typedef char *(*ToolWaitFn)(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
                             const char **kind);
+
+// Optional cooperative yield predicate (true when a user/parent steering message is queued).
+typedef bool (*ToolYieldFn)(void *userdata);
 
 typedef struct {
     int root_fd;
@@ -45,6 +49,9 @@ typedef struct {
     void *external_userdata;
     ToolWaitFn on_wait;
     void *wait_userdata;
+    ToolYieldFn should_yield;
+    void *yield_userdata;
+    struct BrowserSession *browser;
 } ToolContext;
 
 ToolContext *tool_context_new(int root_fd, const char *root_path);
@@ -58,6 +65,7 @@ void tool_context_set_mutate_hook(ToolContext *tc,
                                   void *userdata);
 void tool_context_set_external_hook(ToolContext *tc, ToolExternalFn fn, void *userdata);
 void tool_context_set_wait_hook(ToolContext *tc, ToolWaitFn fn, void *userdata);
+void tool_context_set_yield_hook(ToolContext *tc, ToolYieldFn fn, void *userdata);
 void tool_context_set_llm(ToolContext *tc, const struct ColoConfig *cfg);
 void tool_context_share_hashes(ToolContext *tc, GHashTable *shared_hashes, GMutex *lock);
 void tool_context_set_owns(ToolContext *tc, const char *csv_globs);
@@ -71,7 +79,9 @@ bool tool_context_attach_image_bytes(ToolContext *tc, const unsigned char *bytes
 // Poll background jobs for newly exited ones (returns array of char* messages, or NULL).
 GPtrArray *tool_context_poll_bg_exits(ToolContext *tc);
 bool tool_context_has_running_bg(ToolContext *tc);
+bool tool_context_is_bg_running(ToolContext *tc, const char *name);
 char *tool_context_describe_bg(ToolContext *tc);
+char *tool_context_describe_bg_brief(ToolContext *tc);
 char *tool_context_describe_registry(ToolContext *tc);
 char *tool_context_describe_skills(ToolContext *tc);
 void tool_image_free(gpointer data);

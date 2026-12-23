@@ -26,3 +26,8 @@ char *lua_pack_execute(ToolContext *tc, const CommandSpec *spec, const char *roo
 // Returns a newly allocated trigger message string if an alert fired, or NULL to stay asleep.
 char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const char *root_path,
                            volatile gint *cancel_flag);
+
+// Execute the built-in `&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]` runtime tool.
+// Captures print(), disables ffi, sandboxes os.exit(), enforces workspace policy /undo/owns/read_only,
+// and honors cancel_flag + should_yield. Sets *kind to "out" or "err".
+char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, const char **kind);

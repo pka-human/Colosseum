@@ -155,8 +155,11 @@ bool agent_queue_try_push_single(Agent *a, const char *text);
 bool agent_queue_try_push_single_ex(Agent *a, const char *display, const char *model);
 guint agent_queue_len(Agent *a);
 char *agent_queue_peek_first(Agent *a);
+char *agent_queue_peek_grouped(Agent *a);
 char *agent_queue_pop_first(Agent *a);
 char *agent_queue_pop_last(Agent *a);
+char *agent_queue_pop_all(Agent *a);
+bool agent_queue_pop_all_ex(Agent *a, char **display_out, char **model_out);
 void agent_queue_clear(Agent *a);
 
 // Sync profile flags (e.g. after toggling protocol &thoughts or switching model).

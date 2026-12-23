@@ -954,7 +954,7 @@ static void broadcast_queue_locked(ColoServer *srv) {
         return;
     }
     guint qlen = agent_queue_len(srv->agent);
-    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+    g_autofree char *qtxt = agent_queue_peek_grouped(srv->agent);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
@@ -978,7 +978,7 @@ static void cb_on_step_done(void *ud) {
     int sid = srv->session->id;
     AgentStats st = srv->agent->stats;
     guint qlen = agent_queue_len(srv->agent);
-    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+    g_autofree char *qtxt = agent_queue_peek_grouped(srv->agent);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
@@ -1041,6 +1041,18 @@ static gpointer run_turn_thread(gpointer data) {
         out = agent_resume_ask(srv->agent, job->ask_title ? job->ask_title : "", job->prompt, &cb);
     } else {
         out = agent_run_user(srv->agent, job->prompt, &cb);
+    }
+    while (out == AGENT_DONE && agent_queue_len(srv->agent) > 0) {
+        g_autofree char *q_disp = NULL;
+        g_autofree char *q_model = NULL;
+        if (!agent_queue_pop_all_ex(srv->agent, &q_disp, &q_model) || !q_model || !*q_model) {
+            break;
+        }
+        g_mutex_lock(&srv->lock);
+        broadcast_queue_locked(srv);
+        g_mutex_unlock(&srv->lock);
+        session_note_ex(srv->session, q_disp, q_model);
+        out = agent_run_user(srv->agent, q_model, &cb);
     }
     if (srv->agent->gladius_config_dirty) {
         srv->agent->gladius_config_dirty = false;
@@ -1904,7 +1916,16 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_set_member_name(b, "model_title");
     json_builder_add_string_value(b, srv->cfg->model_title ? srv->cfg->model_title : "");
     json_builder_set_member_name(b, "effort");
-    json_builder_add_string_value(b, srv->cfg->effort ? srv->cfg->effort : "low");
+    json_builder_add_string_value(b, srv->cfg->effort ? srv->cfg->effort : "medium");
+    json_builder_set_member_name(b, "effort_levels");
+    json_builder_begin_array(b);
+    {
+        g_autoptr(GPtrArray) elevels = llm_supported_effort_levels(srv->cfg);
+        for (guint i = 0; elevels && i < elevels->len; i++) {
+            json_builder_add_string_value(b, elevels->pdata[i]);
+        }
+    }
+    json_builder_end_array(b);
     json_builder_set_member_name(b, "user_agent");
     json_builder_add_string_value(b, srv->cfg->user_agent ? srv->cfg->user_agent : "");
     const char *eff_ua = config_effective_user_agent(srv->cfg);
@@ -1932,7 +1953,7 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_add_stats_obj(b, &srv->agent->stats);
     json_builder_set_member_name(b, "queue_len");
     json_builder_add_int_value(b, (gint64)agent_queue_len(srv->agent));
-    g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+    g_autofree char *qtxt = agent_queue_peek_grouped(srv->agent);
     json_builder_set_member_name(b, "queued_text");
     json_builder_add_string_value(b, qtxt ? qtxt : "");
     if (srv->pending_ask_id > 0) {
@@ -2043,7 +2064,7 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     run_cfg.gladius_auto_start = srv->cfg->gladius_auto_start;
     const char *btw_ua = config_effective_user_agent(srv->cfg);
     run_cfg.user_agent = g_strdup(btw_ua ? btw_ua : "");
-    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "low");
+    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "medium");
     run_cfg.context_window = srv->cfg->context_window;
     run_cfg.context_window_manual = srv->cfg->context_window_manual;
     run_cfg.max_tokens = srv->cfg->max_tokens > 0 ? MIN(srv->cfg->max_tokens, 4096) : 4096;
@@ -2295,7 +2316,7 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     json_builder_add_string_value(b, srv->stream_reasoning ? srv->stream_reasoning : "");
     json_builder_set_member_name(b, "queue_len");
     json_builder_add_int_value(b, (gint64)agent_queue_len(srv->agent));
-    g_autofree char *sess_qtxt = agent_queue_peek_first(srv->agent);
+    g_autofree char *sess_qtxt = agent_queue_peek_grouped(srv->agent);
     json_builder_set_member_name(b, "queued_text");
     json_builder_add_string_value(b, sess_qtxt ? sess_qtxt : "");
     json_builder_set_member_name(b, "plan");
@@ -3103,7 +3124,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
     const char *ab_ua = config_effective_user_agent(srv->cfg);
     run_cfg.user_agent = g_strdup(ab_ua ? ab_ua : "");
-    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "low");
+    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "medium");
     run_cfg.context_window = srv->cfg->context_window;
     run_cfg.context_window_manual = srv->cfg->context_window_manual;
     run_cfg.max_tokens = srv->cfg->max_tokens;
@@ -5962,7 +5983,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if ((g_str_equal(m, "DELETE") && g_str_equal(sub, "/queue")) ||
             (g_str_equal(m, "POST") && g_str_equal(sub, "/queue/pop"))) {
             g_mutex_lock(&srv->lock);
-            g_autofree char *popped = agent_queue_pop_first(srv->agent);
+            g_autofree char *popped = agent_queue_pop_all(srv->agent);
             guint qlen = agent_queue_len(srv->agent);
             broadcast_queue_locked(srv);
             g_mutex_unlock(&srv->lock);
@@ -6025,17 +6046,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 agent_rebuild_from_session(srv->agent);
             }
             if (srv->busy) {
-                // Single-slot mid-turn steering queue (max 1 queued message at a time).
-                if (!agent_queue_try_push_single_ex(srv->agent, text, model_text)) {
-                    g_mutex_unlock(&srv->lock);
-                    g_object_unref(parser);
-                    send_json_error(
-                        srv, fd, 409,
-                        "A message is already queued. Remove or edit it before queuing another.");
-                    return;
-                }
+                // Multi-message mid-turn steering queue (messages are grouped into one §user block).
+                agent_queue_push_ex(srv->agent, text, model_text);
                 guint qlen = agent_queue_len(srv->agent);
-                g_autofree char *qtxt = agent_queue_peek_first(srv->agent);
+                g_autofree char *qtxt = agent_queue_peek_grouped(srv->agent);
                 broadcast_queue_locked(srv);
                 g_mutex_unlock(&srv->lock);
                 g_object_unref(parser);

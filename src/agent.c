@@ -123,7 +123,7 @@ static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
     c->model_work = g_strdup("");
     c->model_review = g_strdup("");
     c->model_title = g_strdup("");
-    c->effort = g_strdup(src && src->effort ? src->effort : "low");
+    c->effort = g_strdup(src && src->effort ? src->effort : "medium");
     c->max_tokens = src && src->max_tokens > 0 ? src->max_tokens : 32768;
     c->context_window = src ? src->context_window : 0;
     c->context_window_manual = src ? src->context_window_manual : false;
@@ -381,6 +381,7 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_command_enabled(p, "sub", false);
     profile_set_command_enabled(p, "submsg", false);
     profile_set_command_enabled(p, "subfree", false);
+    profile_set_command_enabled(p, "substatus", false);
     profile_set_command_enabled(p, "timer", false);
     profile_set_command_enabled(p, "wait", false);
     // Self-authoring mutates the live main profile; subagents keep only the loaded-skill path.
@@ -397,7 +398,8 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_command_enabled(p, "report", true);
 
     if (g_str_equal(role, "explore")) {
-        const char *deny[] = {"write", "edit", "patch", "mv", "rm", "bash", "bg", "bgkill"};
+        const char *deny[] = {"write", "edit", "patch", "mv", "rm", "bash", "bg", "bgkill",
+                              "browser"};
         for (size_t i = 0; i < G_N_ELEMENTS(deny); i++) {
             profile_set_command_enabled(p, deny[i], false);
         }
@@ -644,6 +646,8 @@ static void agent_on_before_mutate(const char *abs_path, void *userdata) {
 
 static char *agent_lua_wait(void *userdata, int timeout_sec, bool wait_all, const char *from_csv,
                             const char **kind);
+static bool agent_has_queued_user(void *userdata);
+static bool subagent_has_inbox(void *userdata);
 
 typedef struct {
     char *display; // shown in the UI and stored on the user turn
@@ -683,6 +687,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->tools->hash_lock = &a->hash_lock;
     tool_context_set_cancel(a->tools, &a->cancel);
     tool_context_set_wait_hook(a->tools, agent_lua_wait, a);
+    tool_context_set_yield_hook(a->tools, agent_has_queued_user, a);
     tool_context_set_llm(a->tools, config);
     tool_context_set_mutate_hook(a->tools, agent_on_before_mutate, a);
     a->subagents = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, subagent_free);
@@ -1166,6 +1171,61 @@ guint agent_queue_len(Agent *a) {
     return n;
 }
 
+static bool agent_has_queued_user(void *userdata) {
+    Agent *a = userdata;
+    return a && agent_queue_len(a) > 0;
+}
+
+static bool subagent_has_inbox(void *userdata) {
+    SubAgent *sub = userdata;
+    if (!sub) {
+        return false;
+    }
+    g_mutex_lock(&sub->lock);
+    bool has = sub->inbox && sub->inbox->len > 0;
+    g_mutex_unlock(&sub->lock);
+    return has;
+}
+
+static int drain_subagent_inbox(SubAgent *sub, GString *dst) {
+    if (!sub || !dst) {
+        return 0;
+    }
+    g_mutex_lock(&sub->lock);
+    guint n = sub->inbox ? sub->inbox->len : 0;
+    if (n > 0) {
+        for (guint i = 0; i < n; i++) {
+            const char *m = sub->inbox->pdata[i];
+            g_autofree char *esc = tools_escape_sigils(m);
+            g_string_append_printf(dst, "%s§parent\n%s\n",
+                                   (dst->len > 0 && dst->str[dst->len - 1] != '\n') ? "\n" : "",
+                                   esc);
+        }
+        g_ptr_array_set_size(sub->inbox, 0);
+    }
+    g_mutex_unlock(&sub->lock);
+    return (int)n;
+}
+
+static char *join_queued_field(GPtrArray *items, bool use_display) {
+    if (!items || items->len == 0) {
+        return NULL;
+    }
+    GString *g = g_string_new(NULL);
+    for (guint i = 0; i < items->len; i++) {
+        const QueuedUser *qu = items->pdata[i];
+        const char *txt = use_display ? qu->display : qu->model;
+        if (!txt) {
+            txt = "";
+        }
+        if (g->len > 0) {
+            g_string_append(g, "\n\n");
+        }
+        g_string_append(g, txt);
+    }
+    return g_string_free(g, false);
+}
+
 char *agent_queue_peek_first(Agent *a) {
     if (!a) {
         return NULL;
@@ -1173,6 +1233,16 @@ char *agent_queue_peek_first(Agent *a) {
     g_mutex_lock(&a->queue_lock);
     QueuedUser *qu = a->queued_users->len > 0 ? a->queued_users->pdata[0] : NULL;
     char *res = qu ? g_strdup(qu->display) : NULL;
+    g_mutex_unlock(&a->queue_lock);
+    return res;
+}
+
+char *agent_queue_peek_grouped(Agent *a) {
+    if (!a) {
+        return NULL;
+    }
+    g_mutex_lock(&a->queue_lock);
+    char *res = join_queued_field(a->queued_users, true);
     g_mutex_unlock(&a->queue_lock);
     return res;
 }
@@ -1208,6 +1278,34 @@ char *agent_queue_pop_last(Agent *a) {
     return res;
 }
 
+bool agent_queue_pop_all_ex(Agent *a, char **display_out, char **model_out) {
+    if (!a) {
+        return false;
+    }
+    g_mutex_lock(&a->queue_lock);
+    if (a->queued_users->len == 0) {
+        g_mutex_unlock(&a->queue_lock);
+        return false;
+    }
+    if (display_out) {
+        *display_out = join_queued_field(a->queued_users, true);
+    }
+    if (model_out) {
+        *model_out = join_queued_field(a->queued_users, false);
+    }
+    g_ptr_array_set_size(a->queued_users, 0);
+    g_mutex_unlock(&a->queue_lock);
+    return true;
+}
+
+char *agent_queue_pop_all(Agent *a) {
+    char *disp = NULL;
+    if (!agent_queue_pop_all_ex(a, &disp, NULL)) {
+        return NULL;
+    }
+    return disp;
+}
+
 void agent_queue_clear(Agent *a) {
     if (!a) {
         return;
@@ -1229,13 +1327,15 @@ static int drain_queued_users(Agent *a, GString *reply) {
     g_ptr_array_set_size(a->queued_users, 0);
     g_mutex_unlock(&a->queue_lock);
 
-    for (guint i = 0; i < items->len; i++) {
-        QueuedUser *qu = items->pdata[i];
-        session_note_ex(a->session, qu->display, qu->model);
-        g_ptr_array_add(a->user_requests, g_strdup(qu->model));
-        g_autofree char *esc = tools_escape_sigils(qu->model);
-        g_string_append_printf(reply, "§user\n%s\n", esc);
+    if (items->len == 0) {
+        return 0;
     }
+    g_autofree char *disp = join_queued_field(items, true);
+    g_autofree char *model = join_queued_field(items, false);
+    session_note_ex(a->session, disp ? disp : "", model ? model : "");
+    g_ptr_array_add(a->user_requests, g_strdup(model ? model : ""));
+    g_autofree char *esc = tools_escape_sigils(model ? model : "");
+    g_string_append_printf(reply, "§user\n%s\n", esc);
     return (int)items->len;
 }
 
@@ -1788,8 +1888,19 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
     }
     if (g_str_equal(cmd, "read") || g_str_equal(cmd, "find") || g_str_equal(cmd, "grep") ||
         g_str_equal(cmd, "web") || g_str_equal(cmd, "fetch") || g_str_equal(cmd, "look") ||
-        g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog")) {
+        g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog") ||
+        g_str_equal(cmd, "substatus")) {
         return CMD_EFF_READ;
+    }
+    if (g_str_equal(cmd, "browser")) {
+        if (arg_starts_with_word(arg, "snapshot") || arg_starts_with_word(arg, "shot") ||
+            arg_starts_with_word(arg, "console") || arg_starts_with_word(arg, "status")) {
+            return CMD_EFF_READ;
+        }
+        if (arg_starts_with_word(arg, "close")) {
+            return CMD_EFF_CLEANUP;
+        }
+        return CMD_EFF_EXEC_OTHER;
     }
     if (g_str_equal(cmd, "mcp")) {
         if (arg_starts_with_word(arg, "list") || arg_starts_with_word(arg, "tools") ||
@@ -1806,7 +1917,7 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
         g_str_equal(cmd, "mcp_save") || g_str_equal(cmd, "mcp_enable")) {
         return CMD_EFF_MUTATE;
     }
-    if (g_str_equal(cmd, "bash")) {
+    if (g_str_equal(cmd, "bash") || g_str_equal(cmd, "lua")) {
         return CMD_EFF_BASH;
     }
     if (g_str_equal(cmd, "bg")) {
@@ -1908,10 +2019,13 @@ static gpointer subagent_thread_fn(gpointer data) {
             return NULL;
         }
         sub_set_live_status(sub, "step %d · Thinking", step + 1);
-        // Drain inbox messages into ONE combined user message so stateful Gladius follow-ups
-        // deliver every queued §parent message (and OpenAI never gets consecutive user messages).
+        // Drain inbox messages ONLY when waking up directly from assistant turn (e.g. after idle);
+        // mid-work steering messages are merged into the single harness reply at end of step.
         g_mutex_lock(&sub->lock);
-        if (sub->inbox->len > 0) {
+        bool last_is_assistant =
+            sub->history->len > 0 &&
+            g_str_equal(((LlmMessage *)sub->history->pdata[sub->history->len - 1])->role, "assistant");
+        if (last_is_assistant && sub->inbox->len > 0) {
             g_autoptr(GString) combined = g_string_new(NULL);
             for (guint i = 0; i < sub->inbox->len; i++) {
                 const char *m = sub->inbox->pdata[i];
@@ -2094,6 +2208,16 @@ static gpointer subagent_thread_fn(gpointer data) {
                     };
                     g_array_append_val(failures, bf);
                 }
+                if (subagent_has_inbox(sub) && !g_atomic_int_get(&sub->cancel)) {
+                    for (guint j = i + 1; j < batch->blocks->len; j++) {
+                        Block *rem = batch->blocks->pdata[j];
+                        if (!g_str_equal(rem->name, "report") && !is_meta_command(rem->name)) {
+                            g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
+                                                   rem->name);
+                        }
+                    }
+                    break;
+                }
             }
             if (skipped->len > 0) {
                 g_string_append_printf(reply, "§aborted %s\n", skipped->str);
@@ -2106,6 +2230,20 @@ static gpointer subagent_thread_fn(gpointer data) {
                     "resend only the dropped command.\n",
                     batch->detail);
             }
+        }
+
+        // Merge any live parent steering right into this harness reply (single user message!).
+        // If parent sent a correction while the subagent was emitting &report, keep working.
+        int n_parent = drain_subagent_inbox(sub, reply);
+        if (report_blk && n_parent > 0) {
+            had_actions = true;
+            sub_append_trace(sub, "step %d: held &report for %d live parent message(s)", step + 1,
+                             n_parent);
+            g_string_append(
+                reply,
+                "§note: parent sent a live steering update while you were finishing; address it "
+                "first and then send an updated &report.\n");
+            report_blk = NULL;
         }
 
         if (report_blk) {
@@ -2300,6 +2438,7 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     sub->tools = tool_context_new(a->session->root, a->session->path);
     tool_context_share_hashes(sub->tools, a->tools->read_hashes, &a->hash_lock);
     tool_context_set_cancel(sub->tools, &sub->cancel);
+    tool_context_set_yield_hook(sub->tools, subagent_has_inbox, sub);
     tool_context_set_llm(sub->tools, sub->cfg);
     tool_context_set_mutate_hook(sub->tools, agent_on_before_mutate, a);
     if (g_str_equal(role, "explore")) {
@@ -3065,8 +3204,8 @@ static char *format_waiting_status(Agent *a) {
     return g_string_free(s, false);
 }
 
-static bool any_named_subagent_working(Agent *a, GHashTable *want_names) {
-    if (!a || !a->subagents || !want_names) {
+static bool any_named_target_working(Agent *a, GHashTable *want_names) {
+    if (!a || !want_names) {
         return false;
     }
     bool working = false;
@@ -3076,7 +3215,7 @@ static bool any_named_subagent_working(Agent *a, GHashTable *want_names) {
     g_hash_table_iter_init(&it, want_names);
     while (g_hash_table_iter_next(&it, &k, &v)) {
         const char *name = k;
-        SubAgent *sub = g_hash_table_lookup(a->subagents, name);
+        SubAgent *sub = a->subagents ? g_hash_table_lookup(a->subagents, name) : NULL;
         if (sub) {
             g_mutex_lock(&sub->lock);
             bool w = (sub->state == SUB_STATE_WORKING);
@@ -3088,7 +3227,141 @@ static bool any_named_subagent_working(Agent *a, GHashTable *want_names) {
         }
     }
     g_mutex_unlock(&a->swarm_lock);
+    if (!working && a->tools) {
+        GHashTableIter bit;
+        gpointer bk, bv;
+        g_hash_table_iter_init(&bit, want_names);
+        while (g_hash_table_iter_next(&bit, &bk, &bv)) {
+            if (tool_context_is_bg_running(a->tools, (const char *)bk)) {
+                working = true;
+                break;
+            }
+        }
+    }
     return working;
+}
+
+static char *format_active_tasks_summary(Agent *a) {
+    if (!a) {
+        return NULL;
+    }
+    GString *s = g_string_new(NULL);
+    g_mutex_lock(&a->swarm_lock);
+    if (a->subagents) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, a->subagents);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            SubAgent *sub = v;
+            g_mutex_lock(&sub->lock);
+            if (sub->state == SUB_STATE_WORKING) {
+                guint nch = (sub->tools && sub->tools->changed_files)
+                                ? sub->tools->changed_files->len
+                                : 0;
+                g_string_append_printf(s, "\n- sub %s [role=%s, turns=%d, status=%s, changed=%u]",
+                                       sub->name, sub->role ? sub->role : "work", sub->turns,
+                                       sub->live_status ? sub->live_status : "working", nch);
+                if (sub->trace && sub->trace->len > 0) {
+                    guint start = sub->trace->len > 2 ? sub->trace->len - 2 : 0;
+                    g_string_append(s, " · recent: ");
+                    for (guint i = start; i < sub->trace->len; i++) {
+                        if (i > start) {
+                            g_string_append(s, " | ");
+                        }
+                        g_string_append(s, (const char *)sub->trace->pdata[i]);
+                    }
+                }
+            }
+            g_mutex_unlock(&sub->lock);
+        }
+    }
+    g_mutex_unlock(&a->swarm_lock);
+    g_autofree char *bg = tool_context_describe_bg_brief(a->tools);
+    if (bg && *bg) {
+        g_string_append_printf(s, "\n%s", bg);
+    }
+    if (!s->len) {
+        g_string_free(s, true);
+        return NULL;
+    }
+    return g_string_free(s, false);
+}
+
+static char *do_substatus(Agent *a, const char *arg, const char **kind) {
+    g_autoptr(GPtrArray) toks = tools_tokenize(arg ? arg : "");
+    const char *target = toks->len > 0 ? toks->pdata[0] : NULL;
+    g_autoptr(GPtrArray) snaps = agent_snapshot_subagents(a);
+    if (!snaps || snaps->len == 0) {
+        *kind = "out";
+        return g_strdup("substatus: no live or recent subagents");
+    }
+    if (target && *target) {
+        for (guint i = 0; i < snaps->len; i++) {
+            const SubAgentSnapshot *sn = snaps->pdata[i];
+            if (!g_str_equal(sn->name, target)) {
+                continue;
+            }
+            const char *st = sn->state == SUB_STATE_WORKING   ? "working"
+                             : sn->state == SUB_STATE_ABORTED ? "aborted"
+                             : sn->state == SUB_STATE_FREED   ? "freed"
+                                                              : "idle";
+            GString *out = g_string_new(NULL);
+            g_string_append_printf(
+                out, "substatus %s [state=%s, role=%s%s%s, turns=%d, tokens=%d]\nstatus: %s",
+                sn->name, st, sn->role ? sn->role : "work",
+                (sn->owns_csv && *sn->owns_csv) ? ", owns=" : "",
+                (sn->owns_csv && *sn->owns_csv) ? sn->owns_csv : "", sn->turns, sn->total_tokens,
+                sn->live_status ? sn->live_status : st);
+            if (sn->changed_files && sn->changed_files->len > 0) {
+                g_string_append(out, "\nchanged:");
+                for (guint j = 0; j < sn->changed_files->len; j++) {
+                    g_string_append_printf(out, "%s %s", j ? "," : "",
+                                           (const char *)sn->changed_files->pdata[j]);
+                }
+            }
+            if (sn->trace && sn->trace->len > 0) {
+                guint start = sn->trace->len > 15 ? sn->trace->len - 15 : 0;
+                g_string_append(out, "\ntrace:");
+                for (guint j = start; j < sn->trace->len; j++) {
+                    g_string_append_printf(out, "\n  %s", (const char *)sn->trace->pdata[j]);
+                }
+            }
+            if (sn->report_status && *sn->report_status) {
+                g_string_append_printf(out, "\nreport: status=%s%s%s", sn->report_status,
+                                       (sn->verdict && *sn->verdict) ? " verdict=" : "",
+                                       (sn->verdict && *sn->verdict) ? sn->verdict : "");
+            }
+            *kind = "out";
+            return g_string_free(out, false);
+        }
+        *kind = "err";
+        return g_strdup_printf("substatus notfound: '%s'", target);
+    }
+
+    GString *out = g_string_new("substatus:");
+    for (guint i = 0; i < snaps->len; i++) {
+        const SubAgentSnapshot *sn = snaps->pdata[i];
+        const char *st = sn->state == SUB_STATE_WORKING   ? "working"
+                         : sn->state == SUB_STATE_ABORTED ? "aborted"
+                         : sn->state == SUB_STATE_FREED   ? "freed"
+                                                          : "idle";
+        guint nch = sn->changed_files ? sn->changed_files->len : 0;
+        g_string_append_printf(out, "\n- %s [state=%s, role=%s, turns=%d, tokens=%d, changed=%u]: %s",
+                               sn->name, st, sn->role ? sn->role : "work", sn->turns,
+                               sn->total_tokens, nch, sn->live_status ? sn->live_status : st);
+        if (sn->trace && sn->trace->len > 0) {
+            guint start = sn->trace->len > 3 ? sn->trace->len - 3 : 0;
+            g_string_append(out, "\n    recent: ");
+            for (guint j = start; j < sn->trace->len; j++) {
+                if (j > start) {
+                    g_string_append(out, " | ");
+                }
+                g_string_append(out, (const char *)sn->trace->pdata[j]);
+            }
+        }
+    }
+    *kind = "out";
+    return g_string_free(out, false);
 }
 
 static char *format_wait_collected(GPtrArray *collected) {
@@ -3138,14 +3411,20 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
     for (;;) {
         if (agent_queue_len(a) > 0) {
             *kind = "out";
+            g_autofree char *active = format_active_tasks_summary(a);
             if (collected->len > 0) {
                 g_autofree char *base = format_wait_collected(collected);
                 return g_strdup_printf(
-                    "%s\nwait: interrupted by incoming user message (remaining tasks still running)",
-                    base);
+                    "%s\nwait: interrupted by incoming user message (remaining tasks still "
+                    "running — use &wait to continue, &substatus/&bglog to inspect, "
+                    "&submsg to steer, or &subfree/&bgkill to stop)%s",
+                    base, active ? active : "");
             }
-            return g_strdup(
-                "wait: interrupted by incoming user message (background tasks still running)");
+            return g_strdup_printf(
+                "wait: interrupted by incoming user message (background tasks still running — "
+                "use &wait to continue, &substatus/&bglog to inspect, &submsg to steer, or "
+                "&subfree/&bgkill to stop)%s",
+                active ? active : "");
         }
         g_autoptr(GPtrArray) evs = drain_ready_async_events(a);
         for (guint i = 0; evs && i < evs->len; i++) {
@@ -3154,7 +3433,7 @@ static char *do_wait(Agent *a, const char *arg, const AgentCallbacks *cb, const 
 
         bool still_waiting = false;
         if (want_names && g_hash_table_size(want_names) > 0) {
-            still_waiting = any_named_subagent_working(a, want_names);
+            still_waiting = any_named_target_working(a, want_names);
         } else if (wait_all) {
             still_waiting = has_working_subagents(a);
         }
@@ -3826,6 +4105,9 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
     }
     if (g_str_equal(n, "subfree")) {
         return do_subfree(a, arg, kind);
+    }
+    if (g_str_equal(n, "substatus")) {
+        return do_substatus(a, arg, kind);
     }
     if (g_str_equal(n, "timer")) {
         return do_timer(a, arg, kind);
@@ -5458,6 +5740,21 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     g_array_append_val(failures, bf);
                 }
                 g_free(result);
+                if (agent_queue_len(a) > 0 && !g_atomic_int_get(&a->cancel)) {
+                    for (guint j = i + 1; j < batch->blocks->len; j++) {
+                        Block *rem = batch->blocks->pdata[j];
+                        if (!g_str_equal(rem->name, "thoughts") &&
+                            !g_str_equal(rem->name, "todo") &&
+                            !g_str_equal(rem->name, "say") &&
+                            !g_str_equal(rem->name, "final") &&
+                            !g_str_equal(rem->name, "ask") &&
+                            !is_meta_command(rem->name)) {
+                            g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
+                                                   rem->name);
+                        }
+                    }
+                    break;
+                }
             }
             if (skipped->len > 0) {
                 ToolEvent *ab = g_new0(ToolEvent, 1);
@@ -5597,8 +5894,13 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 if (g_atomic_int_get(&a->cancel)) {
                     return AGENT_CANCELLED;
                 }
-                g_autofree char *wmsg = g_strdup_printf("§%s %s", wk, wres);
-                append_message(a, "user", wmsg, NULL);
+                g_autoptr(GString) wbuf = g_string_new(NULL);
+                g_string_append_printf(wbuf, "§%s %s\n", wk, wres);
+                if (drain_queued_users(a, wbuf) > 0 && cb && cb->on_step_done) {
+                    cb->on_step_done(cb->userdata);
+                }
+                g_strchomp(wbuf->str);
+                append_message(a, "user", wbuf->str, NULL);
                 continue;
             }
             if (a->profile->enable_say && a->profile->require_final_say) {

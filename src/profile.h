@@ -24,7 +24,8 @@ typedef enum {
     PACK_SUBAGENTS = 1u << 5,
     PACK_SKILLS = 1u << 6,
     PACK_MCP = 1u << 7,
-    PACK_ALL = 0xffu
+    PACK_BROWSER = 1u << 8,
+    PACK_ALL = 0x1ffu
 } CmdPack;
 
 typedef enum {

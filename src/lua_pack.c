@@ -11,6 +11,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#define lua_host_pid() ((int)_getpid())
+#else
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define lua_host_pid() ((int)getpid())
+#endif
 
 typedef struct {
     ToolContext *tc;
@@ -19,9 +31,22 @@ typedef struct {
     const char *pack_name;
     gint64 deadline_us;
     volatile gint *cancel_flag;
+    bool sandbox_tool;
+    bool read_only;
+    bool review_mode;
+    bool cancelled;
+    bool timed_out;
+    bool yielded;
+    bool exited;
+    int exit_code;
+    GString *stdout_buf;
 } LuaExecCtx;
 
 static const char REG_CTX_KEY = 'C';
+static const char LUA_EXIT_SENTINEL[] = "__COLO_LUA_EXIT__";
+static const char LUA_YIELD_SENTINEL[] = "__COLO_LUA_YIELD__";
+static const char LUA_CANCEL_SENTINEL[] = "__COLO_LUA_CANCEL__";
+static const char LUA_TIMEOUT_SENTINEL[] = "__COLO_LUA_TIMEOUT__";
 
 static LuaExecCtx *get_exec_ctx(lua_State *L) {
     lua_pushlightuserdata(L, (void *)&REG_CTX_KEY);
@@ -31,17 +56,32 @@ static LuaExecCtx *get_exec_ctx(lua_State *L) {
     return ctx;
 }
 
+static bool lua_ctx_cancelled(const LuaExecCtx *ctx) {
+    return ctx && ctx->cancel_flag && g_atomic_int_get(ctx->cancel_flag) != 0;
+}
+
+static bool lua_ctx_yielded(const LuaExecCtx *ctx) {
+    return ctx && ctx->sandbox_tool && ctx->tc && ctx->tc->should_yield &&
+           ctx->tc->should_yield(ctx->tc->yield_userdata);
+}
+
 static void lua_watchdog_hook(lua_State *L, lua_Debug *ar) {
     (void)ar;
     LuaExecCtx *ctx = get_exec_ctx(L);
     if (!ctx) {
         return;
     }
-    if (ctx->cancel_flag && g_atomic_int_get(ctx->cancel_flag)) {
-        luaL_error(L, "execution cancelled");
+    if (lua_ctx_cancelled(ctx)) {
+        ctx->cancelled = true;
+        luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+    }
+    if (lua_ctx_yielded(ctx)) {
+        ctx->yielded = true;
+        luaL_error(L, "%s", LUA_YIELD_SENTINEL);
     }
     if (ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
-        luaL_error(L, "execution timed out");
+        ctx->timed_out = true;
+        luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
     }
 }
 
@@ -246,12 +286,112 @@ static int l_colo_read(lua_State *L) {
     return 1;
 }
 
+static char *lua_norm_slashes(const char *path) {
+    char *s = g_strdup(path ? path : "");
+    for (char *p = s; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    return s;
+}
+
+static bool lua_is_blocked_write_path(const LuaExecCtx *ctx, const char *full,
+                                      const char **reason_out) {
+    if (!ctx) {
+        return false;
+    }
+    if (ctx->read_only) {
+        if (reason_out) {
+            *reason_out = "read-only subagent cannot write files";
+        }
+        return true;
+    }
+    g_autofree char *norm_full = lua_norm_slashes(full);
+    g_autofree char *norm_root = lua_norm_slashes(ctx->root_path ? ctx->root_path : ".");
+    g_autofree char *low_full = g_ascii_strdown(norm_full, -1);
+    g_autofree char *base = g_path_get_basename(norm_full);
+    g_autofree char *low_base = g_ascii_strdown(base ? base : "", -1);
+
+    if (strstr(low_full, "/.git/") || g_str_has_suffix(low_full, "/.git") ||
+        g_str_equal(low_base, ".git")) {
+        if (reason_out) {
+            *reason_out = "writing inside .git is forbidden";
+        }
+        return true;
+    }
+    if (g_str_equal(low_base, ".env") || g_str_has_prefix(low_base, ".env.")) {
+        if (reason_out) {
+            *reason_out = "writing .env files is forbidden";
+        }
+        return true;
+    }
+    const char *col = strstr(low_full, "/.colosseum/");
+    bool in_tmp = col && g_str_has_prefix(col, "/.colosseum/tmp/");
+    bool in_sketch = col && g_str_has_prefix(col, "/.colosseum/sketchpad/");
+    if (col && !in_tmp && !in_sketch) {
+        if (reason_out) {
+            *reason_out = "only .colosseum/tmp/ and .colosseum/sketchpad/ are writable";
+        }
+        return true;
+    }
+    if (g_str_has_suffix(low_full, "/.colosseum")) {
+        if (reason_out) {
+            *reason_out = "reserved .colosseum path is not writable";
+        }
+        return true;
+    }
+    if (ctx->review_mode && !in_tmp) {
+        if (reason_out) {
+            *reason_out = "review subagent can only write inside .colosseum/tmp/";
+        }
+        return true;
+    }
+    if (ctx->tc && ctx->tc->owns_globs && ctx->tc->owns_globs->len > 0) {
+        g_autofree char *rel = NULL;
+        size_t rlen = strlen(norm_root);
+        if (rlen > 0 && g_ascii_strncasecmp(norm_full, norm_root, rlen) == 0 &&
+            (norm_full[rlen] == '/' || norm_full[rlen] == '\0')) {
+            rel = g_strdup(norm_full[rlen] == '/' ? norm_full + rlen + 1 : norm_full + rlen);
+        } else {
+            rel = g_strdup(norm_full);
+        }
+        bool allowed = false;
+        for (guint i = 0; i < ctx->tc->owns_globs->len; i++) {
+            if (tools_glob_match(ctx->tc->owns_globs->pdata[i], rel)) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed && !in_tmp) {
+            if (reason_out) {
+                *reason_out = "path is outside subagent owns= globs";
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 static int l_colo_write(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
     const char *path = luaL_checkstring(L, 1);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 2, &len);
     g_autofree char *full = resolve_lua_path(ctx, path);
+    if (ctx && ctx->sandbox_tool) {
+        const char *deny_reason = NULL;
+        if (lua_is_blocked_write_path(ctx, full, &deny_reason)) {
+            lua_pushnil(L);
+            lua_pushstring(L, deny_reason ? deny_reason : "write denied by workspace policy");
+            return 2;
+        }
+        if (ctx->tc && ctx->tc->on_before_mutate && !strstr(full, "/.colosseum/") &&
+            !strstr(full, "\\.colosseum\\")) {
+            g_autofree char *norm = lua_norm_slashes(full);
+            ctx->tc->on_before_mutate(norm, ctx->tc->mutate_userdata);
+        }
+    }
     g_autofree char *dir = g_path_get_dirname(full);
     if (dir && *dir) {
         g_mkdir_with_parents(dir, 0755);
@@ -261,6 +401,22 @@ static int l_colo_write(lua_State *L) {
         lua_pushnil(L);
         lua_pushstring(L, gerr ? gerr->message : "failed to write file");
         return 2;
+    }
+    if (ctx && ctx->sandbox_tool && ctx->tc && ctx->tc->changed_files) {
+        g_autofree char *entry = g_strdup_printf("write %s", path);
+        g_ptr_array_add(ctx->tc->changed_files, g_steal_pointer(&entry));
+        if (ctx->tc->read_hashes) {
+            g_autofree char *hash =
+                g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, len);
+            if (ctx->tc->hash_lock) {
+                g_mutex_lock(ctx->tc->hash_lock);
+            }
+            g_hash_table_replace(ctx->tc->read_hashes, lua_norm_slashes(full),
+                                 g_steal_pointer(&hash));
+            if (ctx->tc->hash_lock) {
+                g_mutex_unlock(ctx->tc->hash_lock);
+            }
+        }
     }
     lua_pushboolean(L, 1);
     return 1;
@@ -307,8 +463,44 @@ static int l_colo_env(lua_State *L) {
     return 1;
 }
 
+static int lua_curl_xfer_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    LuaExecCtx *ctx = userdata;
+    if (lua_ctx_cancelled(ctx)) {
+        ctx->cancelled = true;
+        return 1;
+    }
+    if (lua_ctx_yielded(ctx)) {
+        ctx->yielded = true;
+        return 1;
+    }
+    if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+        ctx->timed_out = true;
+        return 1;
+    }
+    return 0;
+}
+
 static int l_colo_exec(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->read_only) {
+        lua_createtable(L, 0, 4);
+        lua_pushinteger(L, -1);
+        lua_setfield(L, -2, "exit_code");
+        lua_pushboolean(L, 0);
+        lua_setfield(L, -2, "ok");
+        lua_pushstring(L, "exec denied: read-only subagent cannot run shell commands");
+        lua_setfield(L, -2, "output");
+        lua_pushstring(L, "");
+        lua_setfield(L, -2, "stdout");
+        lua_pushstring(L, "exec denied: read-only subagent cannot run shell commands");
+        lua_setfield(L, -2, "stderr");
+        return 1;
+    }
     const char *cmd = luaL_checkstring(L, 1);
     const char *cwd = (ctx && ctx->root_path && *ctx->root_path) ? ctx->root_path : ".";
 #ifdef _WIN32
@@ -318,17 +510,181 @@ static int l_colo_exec(lua_State *L) {
 #endif
     g_autofree char *out = NULL;
     g_autofree char *err = NULL;
-    gint status = 0;
-    g_autoptr(GError) gerr = NULL;
-    bool spawned = g_spawn_sync(cwd, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, &err,
-                                &status, &gerr);
     int exit_code = -1;
-    if (spawned) {
-        g_autoptr(GError) werr = NULL;
-        if (g_spawn_check_wait_status(status, &werr)) {
-            exit_code = 0;
-        } else {
-            exit_code = werr ? werr->code : 1;
+    bool spawned = false;
+    g_autoptr(GError) gerr = NULL;
+
+    if (ctx && ctx->sandbox_tool) {
+        GPid pid = 0;
+        gint fd_in = -1, fd_out = -1, fd_err = -1;
+        spawned = g_spawn_async_with_pipes(cwd, argv, NULL,
+                                           G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, NULL,
+                                           NULL, &pid, &fd_in, &fd_out, &fd_err, &gerr);
+        if (spawned) {
+            if (fd_in >= 0) {
+                close(fd_in);
+            }
+            GString *obuf = g_string_new(NULL);
+            GString *ebuf = g_string_new(NULL);
+            bool done = false;
+            while (!done) {
+                if (lua_ctx_cancelled(ctx)) {
+                    ctx->cancelled = true;
+#ifdef _WIN32
+                    TerminateProcess((HANDLE)pid, 1);
+#else
+                    kill(pid, SIGKILL);
+#endif
+                    break;
+                }
+                if (lua_ctx_yielded(ctx)) {
+                    ctx->yielded = true;
+#ifdef _WIN32
+                    TerminateProcess((HANDLE)pid, 1);
+#else
+                    kill(pid, SIGKILL);
+#endif
+                    break;
+                }
+                if (ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+                    ctx->timed_out = true;
+#ifdef _WIN32
+                    TerminateProcess((HANDLE)pid, 1);
+#else
+                    kill(pid, SIGKILL);
+#endif
+                    break;
+                }
+#ifdef _WIN32
+                DWORD avail = 0;
+                char tmp[4096];
+                if (fd_out >= 0) {
+                    HANDLE ho = (HANDLE)_get_osfhandle(fd_out);
+                    while (ho != INVALID_HANDLE_VALUE && PeekNamedPipe(ho, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                        DWORD got = 0;
+                        if (ReadFile(ho, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
+                            if (obuf->len < 512 * 1024) g_string_append_len(obuf, tmp, got);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (fd_err >= 0) {
+                    HANDLE he = (HANDLE)_get_osfhandle(fd_err);
+                    while (he != INVALID_HANDLE_VALUE && PeekNamedPipe(he, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                        DWORD got = 0;
+                        if (ReadFile(he, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
+                            if (ebuf->len < 512 * 1024) g_string_append_len(ebuf, tmp, got);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (WaitForSingleObject((HANDLE)pid, 20) == WAIT_OBJECT_0) {
+                    DWORD wcode = 0;
+                    GetExitCodeProcess((HANDLE)pid, &wcode);
+                    exit_code = (int)wcode;
+                    done = true;
+                    while (fd_out >= 0) {
+                        HANDLE ho = (HANDLE)_get_osfhandle(fd_out);
+                        if (ho == INVALID_HANDLE_VALUE || !PeekNamedPipe(ho, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+                        DWORD got = 0;
+                        if (ReadFile(ho, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
+                            if (obuf->len < 512 * 1024) g_string_append_len(obuf, tmp, got);
+                        } else break;
+                    }
+                    while (fd_err >= 0) {
+                        HANDLE he = (HANDLE)_get_osfhandle(fd_err);
+                        if (he == INVALID_HANDLE_VALUE || !PeekNamedPipe(he, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+                        DWORD got = 0;
+                        if (ReadFile(he, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
+                            if (ebuf->len < 512 * 1024) g_string_append_len(ebuf, tmp, got);
+                        } else break;
+                    }
+                }
+#else
+                struct pollfd pfds[2] = {
+                    {.fd = fd_out, .events = POLLIN},
+                    {.fd = fd_err, .events = POLLIN},
+                };
+                int nfd = 0;
+                if (fd_out >= 0) pfds[nfd++] = (struct pollfd){.fd = fd_out, .events = POLLIN};
+                if (fd_err >= 0) pfds[nfd++] = (struct pollfd){.fd = fd_err, .events = POLLIN};
+                if (nfd > 0) {
+                    poll(pfds, (nfds_t)nfd, 25);
+                } else {
+                    g_usleep(25000);
+                }
+                char tmp[4096];
+                for (int k = 0; k < nfd; k++) {
+                    if (pfds[k].revents & (POLLIN | POLLHUP)) {
+                        ssize_t r = read(pfds[k].fd, tmp, sizeof tmp);
+                        if (r > 0) {
+                            GString *dst = (pfds[k].fd == fd_out) ? obuf : ebuf;
+                            if (dst->len < 512 * 1024) g_string_append_len(dst, tmp, (gssize)r);
+                        } else if (r == 0) {
+                            if (pfds[k].fd == fd_out) {
+                                close(fd_out);
+                                fd_out = -1;
+                            } else {
+                                close(fd_err);
+                                fd_err = -1;
+                            }
+                        }
+                    }
+                }
+                int st = 0;
+                if (waitpid(pid, &st, WNOHANG) == pid) {
+                    exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+                    done = true;
+                    // Drain any remaining buffered stdout/stderr from fast commands before closing.
+                    int rem_fds[2] = {fd_out, fd_err};
+                    GString *rem_bufs[2] = {obuf, ebuf};
+                    for (int ri = 0; ri < 2; ri++) {
+                        while (rem_fds[ri] >= 0) {
+                            struct pollfd rp = {.fd = rem_fds[ri], .events = POLLIN};
+                            if (poll(&rp, 1, 0) <= 0 || !(rp.revents & (POLLIN | POLLHUP))) {
+                                break;
+                            }
+                            ssize_t r = read(rem_fds[ri], tmp, sizeof tmp);
+                            if (r > 0) {
+                                if (rem_bufs[ri]->len < 512 * 1024) {
+                                    g_string_append_len(rem_bufs[ri], tmp, (gssize)r);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
+            if (fd_out >= 0) close(fd_out);
+            if (fd_err >= 0) close(fd_err);
+            g_spawn_close_pid(pid);
+            out = g_string_free(obuf, false);
+            err = g_string_free(ebuf, false);
+            if (ctx->cancelled) {
+                luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+            }
+            if (ctx->yielded) {
+                luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+            }
+            if (ctx->timed_out) {
+                luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+            }
+        }
+    } else {
+        gint status = 0;
+        spawned = g_spawn_sync(cwd, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, &err,
+                               &status, &gerr);
+        if (spawned) {
+            g_autoptr(GError) werr = NULL;
+            if (g_spawn_check_wait_status(status, &werr)) {
+                exit_code = 0;
+            } else {
+                exit_code = werr ? werr->code : 1;
+            }
         }
     }
     g_autoptr(GString) combined = g_string_new(NULL);
@@ -372,6 +728,7 @@ static size_t lua_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) 
 }
 
 static int l_colo_http(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
     const char *method = luaL_checkstring(L, 1);
     const char *url = luaL_checkstring(L, 2);
     size_t body_len = 0;
@@ -415,6 +772,9 @@ static int l_colo_http(lua_State *L) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, http_timeout);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, lua_curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, resp);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, lua_curl_xfer_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, ctx);
     if (hdrs) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
     }
@@ -1436,4 +1796,352 @@ char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const c
 done:
     lua_close(L);
     return trigger;
+}
+
+// ---------- Built-in `&lua` Runtime Tool ----------
+
+static int l_tool_print(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    if (!ctx || !ctx->stdout_buf) {
+        return 0;
+    }
+    int n = lua_gettop(L);
+    lua_getglobal(L, "tostring");
+    for (int i = 1; i <= n; i++) {
+        lua_pushvalue(L, -1);
+        lua_pushvalue(L, i);
+        lua_call(L, 1, 1);
+        size_t len = 0;
+        const char *s = lua_tolstring(L, -1, &len);
+        if (i > 1 && ctx->stdout_buf->len < 512 * 1024) {
+            g_string_append_c(ctx->stdout_buf, '\t');
+        }
+        if (s && len > 0 && ctx->stdout_buf->len < 512 * 1024) {
+            size_t take = MIN(len, (size_t)(512 * 1024 - ctx->stdout_buf->len));
+            g_string_append_len(ctx->stdout_buf, s, (gssize)take);
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    if (ctx->stdout_buf->len < 512 * 1024) {
+        g_string_append_c(ctx->stdout_buf, '\n');
+    }
+    return 0;
+}
+
+static int l_tool_os_exit(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    int code = 0;
+    if (lua_isboolean(L, 1)) {
+        code = lua_toboolean(L, 1) ? 0 : 1;
+    } else if (lua_isnumber(L, 1)) {
+        code = (int)lua_tointeger(L, 1);
+    }
+    if (ctx) {
+        ctx->exited = true;
+        ctx->exit_code = code;
+    }
+    return luaL_error(L, "%s", LUA_EXIT_SENTINEL);
+}
+
+static int l_tool_ro_deny(lua_State *L) {
+    return luaL_error(L, "operation denied: read-only subagent");
+}
+
+static void sandbox_lua_tool_state(lua_State *L, bool read_only) {
+    // Capture print() so output never corrupts TUI or stdio NDJSON.
+    lua_pushcfunction(L, l_tool_print);
+    lua_setglobal(L, "print");
+
+    // Disable LuaJIT FFI completely inside the in-process &lua tool.
+    lua_pushnil(L);
+    lua_setglobal(L, "ffi");
+    lua_getglobal(L, "package");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "loaded");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            lua_setfield(L, -2, "ffi");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, -1, "preload");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            lua_setfield(L, -2, "ffi");
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+
+    // Override require() to reject ffi.
+    const char *req_guard =
+        "local _req = require\n"
+        "function require(name)\n"
+        "  if type(name) == 'string' and (name == 'ffi' or name:match('^ffi%.')) then\n"
+        "    error('ffi is disabled in &lua for host safety')\n"
+        "  end\n"
+        "  return _req(name)\n"
+        "end\n";
+    if (luaL_dostring(L, req_guard) != 0) {
+        lua_pop(L, 1);
+    }
+
+    // Intercept os.exit so scripts cannot terminate the Colosseum process.
+    lua_getglobal(L, "os");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, l_tool_os_exit);
+        lua_setfield(L, -2, "exit");
+        if (read_only) {
+            lua_pushcfunction(L, l_tool_ro_deny);
+            lua_setfield(L, -2, "execute");
+            lua_pushcfunction(L, l_tool_ro_deny);
+            lua_setfield(L, -2, "remove");
+            lua_pushcfunction(L, l_tool_ro_deny);
+            lua_setfield(L, -2, "rename");
+        }
+    }
+    lua_pop(L, 1);
+
+    if (read_only) {
+        lua_getglobal(L, "io");
+        if (lua_istable(L, -1)) {
+            lua_pushcfunction(L, l_tool_ro_deny);
+            lua_setfield(L, -2, "popen");
+        }
+        lua_pop(L, 1);
+        const char *ro_io =
+            "local _open = io.open\n"
+            "io.open = function(path, mode)\n"
+            "  local m = mode or 'r'\n"
+            "  if type(m) == 'string' and (m:find('[wa+]')) then\n"
+            "    return nil, 'write mode denied: read-only subagent'\n"
+            "  end\n"
+            "  return _open(path, mode)\n"
+            "end\n";
+        if (luaL_dostring(L, ro_io) != 0) {
+            lua_pop(L, 1);
+        }
+    }
+}
+
+static char *cap_lua_output(const char *raw, int max_lines) {
+    if (!raw || !*raw) {
+        return g_strdup("");
+    }
+    g_autofree char *valid = g_utf8_make_valid(raw, -1);
+    g_auto(GStrv) lines = g_strsplit(valid, "\n", -1);
+    int total = (int)g_strv_length(lines);
+    size_t rlen = strlen(valid);
+    if (total <= max_lines && rlen <= 12000) {
+        return g_strchomp(g_steal_pointer(&valid));
+    }
+    g_autofree char *out_dir = g_build_filename(g_get_tmp_dir(), "colosseum-out", NULL);
+    g_mkdir_with_parents(out_dir, 0700);
+    static volatile gint spill_seq = 0;
+    gint sid = g_atomic_int_add(&spill_seq, 1) + 1;
+    g_autofree char *spill =
+        g_strdup_printf("%s%clua-%d-%d.log", out_dir, G_DIR_SEPARATOR, lua_host_pid(), sid);
+    g_file_set_contents(spill, valid, (gssize)rlen, NULL);
+
+    GString *g = g_string_new(NULL);
+    int kept = 0;
+    for (int i = 0; i < total && kept < max_lines && g->len < 11500; i++) {
+        if (i == total - 1 && !*lines[i]) {
+            continue;
+        }
+        if (g->len > 0) {
+            g_string_append_c(g, '\n');
+        }
+        g_string_append(g, lines[i]);
+        kept++;
+    }
+    g_string_append_printf(g, "\n... [truncated: %d/%d lines, %zu bytes; full output: %s]", kept,
+                           total, rlen, spill);
+    return g_string_free(g, false);
+}
+
+char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, const char **kind) {
+    *kind = "err";
+    g_autoptr(GPtrArray) toks = tools_tokenize(argument ? argument : "");
+    const char *file_arg = NULL;
+    const char *cwd_arg = NULL;
+    int timeout_sec = 30;
+    int max_lines = 200;
+    g_autoptr(GPtrArray) extra_args = g_ptr_array_new();
+
+    for (guint i = 0; i < toks->len; i++) {
+        const char *t = toks->pdata[i];
+        if (g_str_has_prefix(t, "file=")) {
+            file_arg = t + 5;
+        } else if (g_str_has_prefix(t, "cwd=")) {
+            cwd_arg = t + 4;
+        } else if (g_str_has_prefix(t, "timeout=")) {
+            timeout_sec = CLAMP(atoi(t + 8), 1, 300);
+        } else if (g_str_has_prefix(t, "n=")) {
+            max_lines = CLAMP(atoi(t + 2), 10, 500);
+        } else if (i == 0 && !strchr(t, '=') && g_str_has_suffix(t, ".lua")) {
+            file_arg = t;
+        } else if (i == 0 && g_ascii_isdigit(*t)) {
+            timeout_sec = CLAMP(atoi(t), 1, 300);
+        } else {
+            g_ptr_array_add(extra_args, (gpointer)t);
+        }
+    }
+
+    bool has_body = false;
+    for (const char *p = body ? body : ""; *p; p++) {
+        if (!g_ascii_isspace((guchar)*p)) {
+            has_body = true;
+            break;
+        }
+    }
+    if ((!file_arg || !*file_arg) && !has_body) {
+        return g_strdup("lua parse: provide inline LuaJIT code in body or pass file=<path.lua>");
+    }
+
+    const char *base_root = (tc && tc->root_path && *tc->root_path) ? tc->root_path : ".";
+    LuaExecCtx tmp_root_ctx = {.root_path = base_root};
+    g_autofree char *eff_root =
+        (cwd_arg && *cwd_arg) ? resolve_lua_path(&tmp_root_ctx, cwd_arg) : g_strdup(base_root);
+    if (!g_file_test(eff_root, G_FILE_TEST_IS_DIR)) {
+        return g_strdup_printf("lua io: invalid cwd '%s'", cwd_arg ? cwd_arg : eff_root);
+    }
+
+    g_autofree char *resolved_file = NULL;
+    if (file_arg && *file_arg) {
+        LuaExecCtx fctx = {.root_path = eff_root};
+        resolved_file = resolve_lua_path(&fctx, file_arg);
+        if (!g_file_test(resolved_file, G_FILE_TEST_IS_REGULAR)) {
+            return g_strdup_printf("lua io: script not found: %s", file_arg);
+        }
+    }
+
+    g_autoptr(GString) joined_args = g_string_new(NULL);
+    for (guint i = 0; i < extra_args->len; i++) {
+        if (i) {
+            g_string_append_c(joined_args, ' ');
+        }
+        g_string_append(joined_args, (const char *)extra_args->pdata[i]);
+    }
+
+    lua_State *L = luaL_newstate();
+    if (!L) {
+        return g_strdup("lua: failed to allocate LuaJIT state");
+    }
+    luaL_openlibs(L);
+
+    g_autofree char *pack_dir =
+        resolved_file ? g_path_get_dirname(resolved_file) : g_strdup(eff_root);
+    g_autoptr(GString) stdout_buf = g_string_new(NULL);
+    gint64 t0 = g_get_monotonic_time();
+    LuaExecCtx ctx = {
+        .tc = tc,
+        .root_path = eff_root,
+        .pack_dir = pack_dir,
+        .pack_name = "lua",
+        .deadline_us = t0 + (gint64)timeout_sec * G_USEC_PER_SEC,
+        .cancel_flag = tc ? tc->cancel_flag : NULL,
+        .sandbox_tool = true,
+        .read_only = tc ? tc->read_only : false,
+        .review_mode = tc ? tc->review_mode : false,
+        .stdout_buf = stdout_buf,
+    };
+    register_colo_lib(L, &ctx);
+    sandbox_lua_tool_state(L, ctx.read_only);
+    lua_sethook(L, lua_watchdog_hook, LUA_MASKCOUNT, 10000);
+
+    CommandSpec dummy_spec = {.name = "lua", .pack_name = "exec"};
+    push_ctx_table(L, &dummy_spec, eff_root, joined_args->str, body ? body : "");
+    lua_setglobal(L, "ctx");
+
+    lua_createtable(L, (int)extra_args->len, 1);
+    lua_pushstring(L, resolved_file ? resolved_file : "lua");
+    lua_rawseti(L, -2, 0);
+    for (guint i = 0; i < extra_args->len; i++) {
+        lua_pushstring(L, (const char *)extra_args->pdata[i]);
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    lua_setglobal(L, "arg");
+
+    int base_top = lua_gettop(L);
+    int load_rc = resolved_file ? luaL_loadfile(L, resolved_file)
+                                : luaL_loadbuffer(L, body, strlen(body), "lua");
+    g_autofree char *ret_out = NULL;
+    g_autofree char *err_msg = NULL;
+    const char *ret_kind = "out";
+    bool ok = true;
+
+    if (load_rc != 0) {
+        ok = false;
+        err_msg = g_strdup(lua_tostring(L, -1));
+    } else if (lua_pcall(L, 0, LUA_MULTRET, 0) != 0) {
+        const char *lerr = lua_tostring(L, -1);
+        if (ctx.exited) {
+            ok = (ctx.exit_code == 0);
+            if (!ok) {
+                err_msg = g_strdup_printf("exit %d", ctx.exit_code);
+            }
+        } else if (ctx.yielded || (lerr && strstr(lerr, LUA_YIELD_SENTINEL))) {
+            ctx.yielded = true;
+        } else if (ctx.cancelled || (lerr && strstr(lerr, LUA_CANCEL_SENTINEL))) {
+            ctx.cancelled = true;
+            ok = false;
+        } else if (ctx.timed_out || (lerr && strstr(lerr, LUA_TIMEOUT_SENTINEL))) {
+            ctx.timed_out = true;
+            ok = false;
+        } else {
+            ok = false;
+            err_msg = g_strdup(lerr ? lerr : "lua error");
+        }
+    } else {
+        if (lua_gettop(L) > base_top) {
+            ret_out = extract_lua_return(L, base_top, &ret_kind);
+            if (g_strcmp0(ret_kind, "err") == 0) {
+                ok = false;
+                err_msg = g_steal_pointer(&ret_out);
+            }
+        }
+    }
+    lua_close(L);
+
+    double dt = (g_get_monotonic_time() - t0) / 1000000.0;
+    g_autoptr(GString) combined = g_string_new(NULL);
+    if (stdout_buf->len > 0) {
+        g_string_append(combined, stdout_buf->str);
+    }
+    if (ret_out && *ret_out) {
+        if (combined->len > 0 && combined->str[combined->len - 1] != '\n') {
+            g_string_append_c(combined, '\n');
+        }
+        g_string_append(combined, ret_out);
+    }
+    g_autofree char *capped = cap_lua_output(combined->str, max_lines);
+    g_autofree char *esc = tools_escape_sigils(capped ? capped : "");
+
+    if (ctx.cancelled) {
+        *kind = "err";
+        return g_strdup_printf("lua cancelled after %.1fs", dt);
+    }
+    if (ctx.yielded) {
+        *kind = "out";
+        return *esc ? g_strdup_printf("lua: interrupted by incoming message after %.1fs\n%s", dt,
+                                      esc)
+                    : g_strdup_printf("lua: interrupted by incoming message after %.1fs", dt);
+    }
+    if (ctx.timed_out) {
+        *kind = "err";
+        return *esc ? g_strdup_printf("lua timeout after %ds\n%s", timeout_sec, esc)
+                    : g_strdup_printf("lua timeout after %ds", timeout_sec);
+    }
+    if (!ok) {
+        *kind = "err";
+        g_autofree char *esc_err = tools_escape_sigils(err_msg ? err_msg : "error");
+        if (*esc) {
+            return g_strdup_printf("lua error (%.2fs): %s\n%s", dt, esc_err, esc);
+        }
+        return g_strdup_printf("lua error (%.2fs): %s", dt, esc_err);
+    }
+    *kind = "out";
+    return *esc ? g_strdup_printf("lua (ok, %.2fs)\n%s", dt, esc)
+                : g_strdup_printf("lua (ok, %.2fs)", dt);
 }

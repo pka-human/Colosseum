@@ -26,7 +26,8 @@
 #endif
 
 #define MCP_PROTO_VERSION "2025-03-26"
-#define MCP_CALL_TIMEOUT_MS 30000
+#define MCP_INIT_TIMEOUT_MS 90000
+#define MCP_CALL_TIMEOUT_MS 60000
 
 typedef struct {
     McpServerInfo cfg;
@@ -1116,8 +1117,9 @@ static JsonParser *stdio_rpc_locked(McpServerEntry *ent, int id, const char *met
         return NULL;
     }
     // Read lines until we get the JSON-RPC response matching `id` (skip notifications / noise).
+    int timeout_ms = g_str_equal(method, "initialize") ? MCP_INIT_TIMEOUT_MS : MCP_CALL_TIMEOUT_MS;
     for (int guard = 0; guard < 200; guard++) {
-        g_autofree char *line = stdio_read_line_locked(ent, MCP_CALL_TIMEOUT_MS, err_out);
+        g_autofree char *line = stdio_read_line_locked(ent, timeout_ms, err_out);
         if (!line) {
             stdio_close_locked(ent);
             return NULL;
@@ -1573,8 +1575,9 @@ char *mcp_test_server_json(const char *name, const char *root_path, bool *ok_out
 
 // ---------- Agent Harness Command: `&mcp ...` ----------
 
-char *mcp_execute_command(const char *root_path, const char *argument, const char *body,
+char *mcp_execute_command(ToolContext *tc, const char *argument, const char *body,
                           const char **kind) {
+    const char *root_path = (tc && tc->root_path) ? tc->root_path : ".";
     *kind = "err";
     g_autoptr(GPtrArray) toks = tools_tokenize(argument ? argument : "");
     if (!toks || toks->len == 0) {
@@ -1746,7 +1749,27 @@ char *mcp_execute_command(const char *root_path, const char *argument, const cha
                                            tx ? tx : "(binary)");
                 } else if (ct && g_str_equal(ct, "image")) {
                     const char *mime = jstr_opt(co, "mimeType");
-                    g_string_append_printf(out, "[image %s]\n", mime ? mime : "image/*");
+                    const char *b64 = jstr_opt(co, "data");
+                    if (b64 && *b64 && tc) {
+                        gsize raw_len = 0;
+                        guchar *raw = g_base64_decode(b64, &raw_len);
+                        char ierr[256] = {0};
+                        if (raw && raw_len > 0 &&
+                            tool_context_attach_image_bytes(tc, raw, raw_len,
+                                                            mime ? mime : "image/png", NULL, ierr,
+                                                            sizeof ierr)) {
+                            g_string_append_printf(out,
+                                                   "[image %s attached to vision (%zu bytes)]\n",
+                                                   mime ? mime : "image/png", (size_t)raw_len);
+                        } else {
+                            g_string_append_printf(out, "[image %s failed to attach: %s]\n",
+                                                   mime ? mime : "image/*",
+                                                   ierr[0] ? ierr : "invalid base64 image");
+                        }
+                        g_free(raw);
+                    } else {
+                        g_string_append_printf(out, "[image %s]\n", mime ? mime : "image/*");
+                    }
                 }
             }
         } else if (result && json_object_has_member(result, "structuredContent")) {

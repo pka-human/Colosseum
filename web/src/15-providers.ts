@@ -450,7 +450,7 @@
       $("slot-work").value = state.status.model_work || "";
       $("slot-review").value = state.status.model_review || "";
       $("slot-title").value = state.status.model_title || "";
-      $("cfg-effort").value = state.status.effort || "low";
+      syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
       if ($("cfg-context-window")) {
         $("cfg-context-window").value =
           state.status.context_window && !state.status.context_window_auto

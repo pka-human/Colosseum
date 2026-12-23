@@ -1,4 +1,5 @@
 #include "tools.h"
+#include "browser.h"
 #include "config.h"
 #include "llm.h"
 #include "lua_pack.h"
@@ -154,8 +155,9 @@ static const char *const BUILTIN_DESIGN_REVIEW_SKILL =
     "## Three Layers\n"
     "1. **Measurements (objective):** spacing scale consistency, font-size count, WCAG contrast, "
     "hit-target sizes (>=40px on touch/interactive), horizontal overflow at 390px and 1280px, "
-    "console/runtime errors. Run your own verification script (write temporary scripts/shots to "
-    "`.colosseum/tmp/`).\n"
+    "console/runtime errors. Use `&browser` (`open <url>`, `console`, `shot`, `resize 390 844 mobile`, "
+    "`eval`, `close`) to inspect the live rendered page directly with zero Node/Playwright setup "
+    "(or write temporary scripts/shots to `.colosseum/tmp/`).\n"
     "2. **Conventions:** visual hierarchy, grouping, alignment, readability, rhythm. Every defect "
     "MUST name the exact location and a concrete fix.\n"
     "3. **Taste (comparative, never 1-10 scores):** coherence, character, originality. Compare "
@@ -647,6 +649,10 @@ void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path) 
     if (!tc) {
         return;
     }
+    if (tc->browser) {
+        browser_session_free(tc->browser);
+        tc->browser = NULL;
+    }
     g_hash_table_remove_all(tc->bg_jobs);
     tool_context_reset_epoch(tc);
     g_ptr_array_set_size(tc->pending_images, 0);
@@ -659,6 +665,10 @@ void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path) 
 void tool_context_free(ToolContext *tc) {
     if (!tc) {
         return;
+    }
+    if (tc->browser) {
+        browser_session_free(tc->browser);
+        tc->browser = NULL;
     }
     g_hash_table_unref(tc->bg_jobs);
     if (tc->owns_read_hashes && tc->read_hashes) {
@@ -718,6 +728,13 @@ void tool_context_set_wait_hook(ToolContext *tc, ToolWaitFn fn, void *userdata) 
     if (tc) {
         tc->on_wait = fn;
         tc->wait_userdata = userdata;
+    }
+}
+
+void tool_context_set_yield_hook(ToolContext *tc, ToolYieldFn fn, void *userdata) {
+    if (tc) {
+        tc->should_yield = fn;
+        tc->yield_userdata = userdata;
     }
 }
 
@@ -840,6 +857,40 @@ bool tool_context_has_running_bg(ToolContext *tc) {
     return false;
 }
 
+bool tool_context_is_bg_running(ToolContext *tc, const char *name) {
+    if (!tc || !tc->bg_jobs || !name || !*name) {
+        return false;
+    }
+    BgJob *j = g_hash_table_lookup(tc->bg_jobs, name);
+    if (!j) {
+        return false;
+    }
+    return !bg_job_poll_locked(j);
+}
+
+char *tool_context_describe_bg_brief(ToolContext *tc) {
+    if (!tc || !tc->bg_jobs || g_hash_table_size(tc->bg_jobs) == 0) {
+        return NULL;
+    }
+    GString *s = g_string_new(NULL);
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, tc->bg_jobs);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        BgJob *j = v;
+        if (bg_job_poll_locked(j)) {
+            continue;
+        }
+        g_string_append_printf(s, "%s- bg %s [running] (inspect with &bglog %s, stop with &bgkill %s)",
+                               s->len ? "\n" : "", j->name, j->name, j->name);
+    }
+    if (!s->len) {
+        g_string_free(s, true);
+        return NULL;
+    }
+    return g_string_free(s, false);
+}
+
 static void record_loaded_skill(ToolContext *tc, const char *name) {
     if (!tc || !tc->loaded_skills || !name || !*name) {
         return;
@@ -948,6 +999,10 @@ char *tool_context_describe_skills(ToolContext *tc) {
 
 static bool is_cancelled(const ToolContext *tc) {
     return tc && tc->cancel_flag && g_atomic_int_get(tc->cancel_flag) != 0;
+}
+
+static bool is_yield_requested(const ToolContext *tc) {
+    return tc && tc->should_yield && tc->should_yield(tc->yield_userdata);
 }
 
 static char *hash_get(const ToolContext *tc, const char *key) {
@@ -2449,7 +2504,7 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
 
     gint64 t0 = g_get_monotonic_time();
     gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
-    bool timed_out = false, cancelled = false, child_done = false;
+    bool timed_out = false, cancelled = false, yielded = false, child_done = false;
     int exit_code = 0;
     GPid child_pid = (GPid)0;
 
@@ -2475,6 +2530,10 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             win_terminate_process_tree((HANDLE)child_pid);
             g_spawn_close_pid(child_pid);
             child_pid = (GPid)0;
+            break;
+        }
+        if (is_yield_requested(tc)) {
+            yielded = true;
             break;
         }
         if (g_get_monotonic_time() >= deadline) {
@@ -2531,6 +2590,10 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             }
             break;
         }
+        if (is_yield_requested(tc)) {
+            yielded = true;
+            break;
+        }
         if (g_get_monotonic_time() >= deadline) {
             timed_out = true;
             break;
@@ -2555,6 +2618,40 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
         unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bash cancelled after %.1fs", dt);
+    }
+    if (yielded) {
+        if (starts_with_sleep(body)) {
+#ifdef _WIN32
+            win_terminate_process_tree((HANDLE)child_pid);
+            g_spawn_close_pid(child_pid);
+#else
+            kill(-(pid_t)child_pid, SIGTERM);
+            g_usleep(50000);
+            kill(-(pid_t)child_pid, SIGKILL);
+            while (waitpid((pid_t)child_pid, &status, 0) < 0 && errno == EINTR) {
+            }
+#endif
+            unlink_with_retry(log_path);
+            *kind = "out";
+            return g_strdup_printf("bash: sleep interrupted by incoming message after %.1fs", dt);
+        }
+        g_autofree char *jname = g_strdup_printf("job%d", tc->bg_seq);
+        BgJob *j = g_new0(BgJob, 1);
+        j->name = g_strdup(jname);
+        j->pid = child_pid;
+        j->log_path = g_strdup(log_path);
+        j->temp_log = true;
+        g_hash_table_insert(tc->bg_jobs, g_strdup(jname), j);
+        *kind = "out";
+        return *formatted
+                   ? g_strdup_printf("bash: interrupted by incoming message after %.1fs, moved to "
+                                     "background as %s (inspect with &bglog %s, wait with &wait "
+                                     "from=%s, stop with &bgkill %s)\n%s",
+                                     dt, jname, jname, jname, jname, formatted)
+                   : g_strdup_printf("bash: interrupted by incoming message after %.1fs, moved to "
+                                     "background as %s (inspect with &bglog %s, wait with &wait "
+                                     "from=%s, stop with &bgkill %s)",
+                                     dt, jname, jname, jname, jname);
     }
     if (timed_out) {
         // Spec §4.4: timeout moves process to background as job<N> unless it starts with sleep.
@@ -2704,6 +2801,7 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     g_hash_table_insert(tc->bg_jobs, g_strdup(name), j);
 
     bool matched_ready = !ready;
+    bool yielded_wait = false;
     if (ready && wait_sec > 0) {
         gint64 deadline = g_get_monotonic_time() + (gint64)wait_sec * G_USEC_PER_SEC;
         while (g_get_monotonic_time() < deadline && !is_cancelled(tc)) {
@@ -2715,8 +2813,22 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
             if (bg_job_poll_locked(j)) {
                 break;
             }
+            if (is_yield_requested(tc)) {
+                yielded_wait = true;
+                break;
+            }
             g_usleep(50000);
         }
+    }
+    if (yielded_wait) {
+        g_autofree char *tail = NULL;
+        g_file_get_contents(j->log_path, &tail, NULL, NULL);
+        *kind = "out";
+        return g_strdup_printf(
+            "bg %s: still starting (pid %d, interrupted by incoming message; inspect with &bglog "
+            "%s, wait with &wait from=%s, stop with &bgkill %s)%s%s",
+            name, display_pid, name, name, name, (tail && *tail) ? "\n" : "",
+            (tail && *tail) ? tail : "");
     }
     if (ready && !matched_ready) {
         g_autofree char *tail = NULL;
@@ -4427,7 +4539,13 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
     }
 
     if (g_str_equal(n, "mcp")) {
-        return mcp_execute_command(tc->root_path, arg, body, kind);
+        return mcp_execute_command(tc, arg, body, kind);
+    }
+    if (g_str_equal(n, "lua")) {
+        return lua_run_tool(tc, arg, body, kind);
+    }
+    if (g_str_equal(n, "browser")) {
+        return browser_execute_command(tc, arg, body, kind);
     }
     if (g_str_equal(n, "read")) {
         return do_read(tc, arg, kind);

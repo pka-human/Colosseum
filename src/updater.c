@@ -857,18 +857,241 @@ static GPtrArray *build_restart_args(const char *self_exe, bool strip_open) {
 }
 
 #ifdef _WIN32
-static char *ps_escape_single(const char *s) {
-    GString *out = g_string_new("'");
-    for (const char *p = s ? s : ""; *p; p++) {
-        if (*p == '\'') {
-            g_string_append(out, "''");
+static void win_quote_arg(GString *out, const char *arg) {
+    if (out->len > 0) {
+        g_string_append_c(out, ' ');
+    }
+    bool need_q = !arg || !*arg || strpbrk(arg, " \t\n\v\"") != NULL;
+    if (!need_q) {
+        g_string_append(out, arg);
+        return;
+    }
+    g_string_append_c(out, '"');
+    for (const char *p = arg ? arg : ""; *p; p++) {
+        int bs = 0;
+        while (*p == '\\') {
+            bs++;
+            p++;
+        }
+        if (*p == '\0') {
+            for (int i = 0; i < bs * 2; i++) {
+                g_string_append_c(out, '\\');
+            }
+            break;
+        }
+        if (*p == '"') {
+            for (int i = 0; i < bs * 2 + 1; i++) {
+                g_string_append_c(out, '\\');
+            }
+            g_string_append_c(out, '"');
         } else {
+            for (int i = 0; i < bs; i++) {
+                g_string_append_c(out, '\\');
+            }
             g_string_append_c(out, *p);
         }
     }
-    g_string_append_c(out, '\'');
-    return g_string_free(out, false);
+    g_string_append_c(out, '"');
 }
+
+static void win_delete_dir_recursive_w(const wchar_t *dir) {
+    if (!dir || !*dir) {
+        return;
+    }
+    size_t dlen = wcslen(dir);
+    g_autofree wchar_t *pat = g_new(wchar_t, dlen + 3);
+    swprintf(pat, dlen + 3, L"%ls\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(pat, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            size_t clen = dlen + 1 + wcslen(fd.cFileName) + 1;
+            g_autofree wchar_t *child = g_new(wchar_t, clen);
+            swprintf(child, clen, L"%ls\\%ls", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                win_delete_dir_recursive_w(child);
+            } else {
+                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    SetFileAttributesW(dir, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(dir);
+}
+
+void updater_cleanup_old_binaries(void) {
+    g_autofree char *self_exe = updater_self_exe_path();
+    if (!self_exe || !*self_exe) {
+        return;
+    }
+    g_autofree char *exe_dir = g_path_get_dirname(self_exe);
+    if (!exe_dir || !*exe_dir) {
+        return;
+    }
+    GDir *d = g_dir_open(exe_dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_prefix(name, ".update-old-")) {
+            continue;
+        }
+        g_autofree char *full = g_build_filename(exe_dir, name, NULL);
+        g_autofree gunichar2 *wfull = g_utf8_to_utf16(full, -1, NULL, NULL, NULL);
+        if (wfull) {
+            win_delete_dir_recursive_w((const wchar_t *)wfull);
+        }
+    }
+    g_dir_close(d);
+}
+
+static void win_update_uninstall_registry(const char *self_exe) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum", 0,
+                      KEY_SET_VALUE, &hk) != ERROR_SUCCESS) {
+        return;
+    }
+    char *argv[] = {(char *)self_exe, (char *)"--version", NULL};
+    g_autofree char *out = NULL;
+    int status = 0;
+    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &status,
+                     NULL) &&
+        status == 0 && out) {
+        g_autoptr(GRegex) re = g_regex_new("([0-9]+\\.[0-9]+\\.[0-9]+)", 0, 0, NULL);
+        g_autoptr(GMatchInfo) mi = NULL;
+        if (re && g_regex_match(re, out, 0, &mi)) {
+            g_autofree char *nv = g_match_info_fetch(mi, 1);
+            if (nv && *nv) {
+                g_autofree char *dname = g_strdup_printf("Colosseum %s", nv);
+                g_autofree gunichar2 *wnv = g_utf8_to_utf16(nv, -1, NULL, NULL, NULL);
+                g_autofree gunichar2 *wname = g_utf8_to_utf16(dname, -1, NULL, NULL, NULL);
+                if (wnv) {
+                    RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)wnv,
+                                   (DWORD)((wcslen((const wchar_t *)wnv) + 1) * sizeof(wchar_t)));
+                }
+                if (wname) {
+                    RegSetValueExW(hk, L"DisplayName", 0, REG_SZ, (const BYTE *)wname,
+                                   (DWORD)((wcslen((const wchar_t *)wname) + 1) * sizeof(wchar_t)));
+                }
+            }
+        }
+    }
+    RegCloseKey(hk);
+}
+
+static bool win_swap_in_update(const char *src_bin, const char *dst_bin, char **backup_dir_out,
+                               char **err_out) {
+    g_autofree char *backup_dir =
+        g_strdup_printf("%s%c.update-old-%lu", dst_bin, G_DIR_SEPARATOR,
+                        (unsigned long)GetCurrentProcessId());
+    g_autofree gunichar2 *wbackup = g_utf8_to_utf16(backup_dir, -1, NULL, NULL, NULL);
+    if (!wbackup) {
+        if (err_out) *err_out = g_strdup("Invalid backup directory path");
+        return false;
+    }
+    win_delete_dir_recursive_w((const wchar_t *)wbackup);
+    if (!CreateDirectoryW((const wchar_t *)wbackup, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        if (err_out) {
+            *err_out = g_strdup_printf("Cannot create update backup dir (Win32 error %lu)",
+                                       (unsigned long)GetLastError());
+        }
+        return false;
+    }
+
+    GDir *d = g_dir_open(src_bin, 0, NULL);
+    if (!d) {
+        if (err_out) *err_out = g_strdup("Cannot read staged update directory");
+        return false;
+    }
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    const char *nm;
+    while ((nm = g_dir_read_name(d)) != NULL) {
+        g_autofree char *sp = g_build_filename(src_bin, nm, NULL);
+        if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
+            g_ptr_array_add(names, g_strdup(nm));
+        }
+    }
+    g_dir_close(d);
+
+    g_autoptr(GPtrArray) moved = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) copied = g_ptr_array_new_with_free_func(g_free);
+    bool ok = true;
+    DWORD last_err = 0;
+
+    // Step 1: Move existing files (including running colo.exe and loaded DLLs) into .update-old-<pid>/.
+    // NTFS permits renaming running executables and loaded DLLs on the same volume.
+    for (guint i = 0; i < names->len && ok; i++) {
+        const char *f = names->pdata[i];
+        g_autofree char *dst = g_build_filename(dst_bin, f, NULL);
+        if (!g_file_test(dst, G_FILE_TEST_EXISTS)) {
+            continue;
+        }
+        g_autofree char *bak = g_build_filename(backup_dir, f, NULL);
+        g_autofree gunichar2 *wdst = g_utf8_to_utf16(dst, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wbak = g_utf8_to_utf16(bak, -1, NULL, NULL, NULL);
+        if (!wdst || !wbak ||
+            !MoveFileExW((const wchar_t *)wdst, (const wchar_t *)wbak, MOVEFILE_REPLACE_EXISTING)) {
+            last_err = GetLastError();
+            ok = false;
+            break;
+        }
+        g_ptr_array_add(moved, g_strdup(f));
+    }
+
+    // Step 2: Copy new release files into place.
+    for (guint i = 0; i < names->len && ok; i++) {
+        const char *f = names->pdata[i];
+        g_autofree char *src = g_build_filename(src_bin, f, NULL);
+        g_autofree char *dst = g_build_filename(dst_bin, f, NULL);
+        g_autofree gunichar2 *wsrc = g_utf8_to_utf16(src, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wdst = g_utf8_to_utf16(dst, -1, NULL, NULL, NULL);
+        if (!wsrc || !wdst || !CopyFileW((const wchar_t *)wsrc, (const wchar_t *)wdst, FALSE)) {
+            last_err = GetLastError();
+            ok = false;
+            break;
+        }
+        g_ptr_array_add(copied, g_strdup(f));
+    }
+
+    if (!ok) {
+        // Roll back newly copied files and restore original binaries.
+        for (guint i = 0; i < copied->len; i++) {
+            g_autofree char *dst = g_build_filename(dst_bin, copied->pdata[i], NULL);
+            g_autofree gunichar2 *wdst = g_utf8_to_utf16(dst, -1, NULL, NULL, NULL);
+            if (wdst) DeleteFileW((const wchar_t *)wdst);
+        }
+        for (guint i = 0; i < moved->len; i++) {
+            g_autofree char *bak = g_build_filename(backup_dir, moved->pdata[i], NULL);
+            g_autofree char *dst = g_build_filename(dst_bin, moved->pdata[i], NULL);
+            g_autofree gunichar2 *wbak = g_utf8_to_utf16(bak, -1, NULL, NULL, NULL);
+            g_autofree gunichar2 *wdst = g_utf8_to_utf16(dst, -1, NULL, NULL, NULL);
+            if (wbak && wdst) {
+                MoveFileExW((const wchar_t *)wbak, (const wchar_t *)wdst, MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        win_delete_dir_recursive_w((const wchar_t *)wbackup);
+        if (err_out) {
+            *err_out = g_strdup_printf("Failed to swap updated binaries (Win32 error %lu)",
+                                       (unsigned long)last_err);
+        }
+        return false;
+    }
+
+    MoveFileExW((const wchar_t *)wbackup, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    if (backup_dir_out) {
+        *backup_dir_out = g_steal_pointer(&backup_dir);
+    }
+    return true;
+}
+#else
+void updater_cleanup_old_binaries(void) {}
 #endif
 
 bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui, char **err_out) {
@@ -902,86 +1125,45 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
     bool standard_bin_layout = g_ascii_strcasecmp(exe_base, "bin") == 0;
     g_autofree char *dst_parent = standard_bin_layout ? g_path_get_dirname(exe_dir) : NULL;
 
-    g_autofree char *script_path = g_build_filename(stage_dir, "apply-update.ps1", NULL);
-    g_autofree char *q_src_bin = ps_escape_single(src_bin);
-    g_autofree char *q_dst_bin = ps_escape_single(exe_dir);
-    g_autofree char *q_exe = ps_escape_single(self_exe);
-    g_autofree char *q_stage = ps_escape_single(stage_dir);
-    g_autofree char *q_cwd = ps_escape_single(g_saved_cwd ? g_saved_cwd : ".");
-
-    GString *arg_arr = g_string_new("@(");
-    for (guint i = 1; i < rargs->len; i++) {
-        g_autofree char *qa = ps_escape_single(rargs->pdata[i]);
-        if (i > 1) {
-            g_string_append(arg_arr, ", ");
-        }
-        g_string_append(arg_arr, qa);
+    // Swap binaries in place natively using NTFS rename (no PowerShell handoff race!).
+    g_autofree char *backup_dir = NULL;
+    if (!win_swap_in_update(src_bin, exe_dir, &backup_dir, err_out)) {
+        return false;
     }
-    g_string_append_c(arg_arr, ')');
-
-    GString *ps = g_string_new(NULL);
-    g_string_append_printf(
-        ps,
-        "$ErrorActionPreference = 'SilentlyContinue'\n"
-        "$logPath = Join-Path $env:TEMP 'colosseum-update.log'\n"
-        "$parentPid = %lu\n"
-        "for ($i = 0; $i -lt 120; $i++) {\n"
-        "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }\n"
-        "  Start-Sleep -Milliseconds 125\n"
-        "}\n"
-        "Start-Sleep -Milliseconds 250\n"
-        "$srcBin = %s\n"
-        "$dstBin = %s\n"
-        "$lastErr = ''\n"
-        "$copyOk = $false\n"
-        "for ($try = 0; $try -lt 30; $try++) {\n"
-        "  $failed = $false\n"
-        "  Get-ChildItem -LiteralPath $srcBin -File | ForEach-Object {\n"
-        "    try {\n"
-        "      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstBin $_.Name) -Force -ErrorAction Stop\n"
-        "    } catch {\n"
-        "      $failed = $true\n"
-        "      $lastErr = \"$($_.Name): $($_.Exception.Message)\"\n"
-        "    }\n"
-        "  }\n"
-        "  if (-not $failed) { $copyOk = $true; break }\n"
-        "  Start-Sleep -Milliseconds 250\n"
-        "}\n"
-        "if (-not $copyOk) {\n"
-        "  Set-Content -LiteralPath $logPath -Value \"Update copy failed: $lastErr\" -Encoding UTF8\n"
-        "}\n",
-        (unsigned long)GetCurrentProcessId(), q_src_bin, q_dst_bin);
-
     if (standard_bin_layout && dst_parent && src_parent) {
-        g_autofree char *q_sp = ps_escape_single(src_parent);
-        g_autofree char *q_dp = ps_escape_single(dst_parent);
-        g_string_append_printf(
-            ps,
-            "foreach ($f in @('colo.cmd','colo-web.cmd','install.ps1','uninstall.ps1','README.md','LICENSE')) {\n"
-            "  $p = Join-Path %s $f\n"
-            "  if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path %s $f) -Force }\n"
-            "}\n",
-            q_sp, q_dp);
+        static const char *const extras[] = {"colo.cmd",    "colo-web.cmd", "install.ps1",
+                                             "uninstall.ps1", "README.md",  "LICENSE"};
+        for (size_t i = 0; i < G_N_ELEMENTS(extras); i++) {
+            g_autofree char *sp = g_build_filename(src_parent, extras[i], NULL);
+            if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
+                g_autofree char *dp = g_build_filename(dst_parent, extras[i], NULL);
+                g_autofree gunichar2 *wsp = g_utf8_to_utf16(sp, -1, NULL, NULL, NULL);
+                g_autofree gunichar2 *wdp = g_utf8_to_utf16(dp, -1, NULL, NULL, NULL);
+                if (wsp && wdp) {
+                    CopyFileW((const wchar_t *)wsp, (const wchar_t *)wdp, FALSE);
+                }
+            }
+        }
+    }
+    win_update_uninstall_registry(self_exe);
+    if (stage_dir && *stage_dir) {
+        g_autofree gunichar2 *wstage = g_utf8_to_utf16(stage_dir, -1, NULL, NULL, NULL);
+        if (wstage) {
+            win_delete_dir_recursive_w((const wchar_t *)wstage);
+        }
     }
 
-    // Keep Windows Installed Apps DisplayVersion in sync after in-place auto-update.
-    g_string_append_printf(
-        ps,
-        "$regKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum'\n"
-        "if ($copyOk -and (Test-Path -LiteralPath $regKey)) {\n"
-        "  $verOut = (& %s --version 2>$null | Select-Object -First 1)\n"
-        "  if ($verOut -match '([0-9]+\\.[0-9]+\\.[0-9]+)') {\n"
-        "    $nv = $matches[1]\n"
-        "    Set-ItemProperty -LiteralPath $regKey -Name DisplayVersion -Value $nv -ErrorAction SilentlyContinue\n"
-        "    Set-ItemProperty -LiteralPath $regKey -Name DisplayName -Value \"Colosseum $nv\" -ErrorAction SilentlyContinue\n"
-        "  }\n"
-        "}\n",
-        q_exe);
+    // Build Win32 command line for the updated executable.
+    GString *cmd = g_string_new(NULL);
+    for (guint i = 0; i < rargs->len; i++) {
+        win_quote_arg(cmd, rargs->pdata[i]);
+    }
+    g_autofree gunichar2 *wcmd = g_utf8_to_utf16(cmd->str, -1, NULL, NULL, NULL);
+    g_string_free(cmd, true);
+    g_autofree gunichar2 *wcwd =
+        (g_saved_cwd && *g_saved_cwd) ? g_utf8_to_utf16(g_saved_cwd, -1, NULL, NULL, NULL) : NULL;
 
-    // Determine whether this process is running inside a visible console (e.g., Desktop/Start Menu
-    // shortcut, colo-web.cmd, conhost, Windows Terminal, or ConPTY). When it is, inherit the EXACT
-    // same console window for the update handoff script and restarted server instead of detaching
-    // with CREATE_NO_WINDOW (which closes the console window and leaves the server hidden).
+    // Detect whether we live inside a visible console (PowerShell, CMD, Windows Terminal, ConPTY).
     HWND cw = GetConsoleWindow();
     STARTUPINFOW cur_si = {.cb = sizeof cur_si};
     GetStartupInfoW(&cur_si);
@@ -996,77 +1178,42 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         !explicit_hide && (in_wt || has_con_tty || (cw != NULL && IsWindowVisible(cw)));
     bool inherit_console = is_tui || has_visible_console;
 
-    if (inherit_console) {
-        g_string_append_printf(
-            ps,
-            "Write-Host ''\n"
-            "Write-Host 'Applying Colosseum update and restarting...' -ForegroundColor DarkYellow\n"
-            "Set-Location -LiteralPath %s\n"
-            "$argsList = %s\n"
-            "& %s @argsList\n"
-            "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
-            q_cwd, arg_arr->str, q_exe, q_stage);
-    } else {
-        g_string_append_printf(
-            ps,
-            "$argsList = %s\n"
-            "try {\n"
-            "  if ($argsList.Count -gt 0) {\n"
-            "    Start-Process -FilePath %s -ArgumentList $argsList -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
-            "  } else {\n"
-            "    Start-Process -FilePath %s -WorkingDirectory %s -WindowStyle Hidden -ErrorAction Stop\n"
-            "  }\n"
-            "} catch {\n"
-            "  Add-Content -LiteralPath $logPath -Value \"Restart failed: $($_.Exception.Message)\" -Encoding UTF8\n"
-            "}\n"
-            "Start-Sleep -Milliseconds 500\n"
-            "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue\n",
-            arg_arr->str, q_exe, q_cwd, q_exe, q_cwd, q_stage);
-    }
-    g_string_free(arg_arr, true);
-
-    bool wrote = g_file_set_contents(script_path, ps->str, (gssize)ps->len, NULL);
-    g_string_free(ps, true);
-    if (!wrote) {
-        if (err_out) {
-            *err_out = g_strdup("Failed to write Windows update handoff script");
-        }
-        return false;
-    }
-
-    const char *sysroot = g_getenv("SystemRoot");
-    g_autofree char *ps_full =
-        sysroot ? g_build_filename(sysroot, "System32", "WindowsPowerShell", "v1.0",
-                                   "powershell.exe", NULL)
-                : NULL;
-    const char *ps_exe = (ps_full && g_file_test(ps_full, G_FILE_TEST_IS_REGULAR))
-                             ? ps_full
-                             : "powershell.exe";
-    g_autofree char *cmdline = g_strdup_printf(
-        "\"%s\" -NoProfile -ExecutionPolicy Bypass%s -File \"%s\"", ps_exe,
-        inherit_console ? "" : " -WindowStyle Hidden", script_path);
-    g_autofree gunichar2 *wcmd = g_utf8_to_utf16(cmdline, -1, NULL, NULL, NULL);
     STARTUPINFOW si = {.cb = sizeof si};
     if (!inherit_console) {
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
     }
     PROCESS_INFORMATION pi = {0};
-    // Note: CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive in Win32 CreateProcessW!
-    // When inherit_console is true, keep flags=0 so the helper & restarted server stay attached
-    // to the existing visible console window (and Ctrl+C keeps working cleanly).
     DWORD flags = inherit_console ? 0 : (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+    if (inherit_console) {
+        // Ignore Ctrl+C in the parent proxy so it passes directly to the updated child process.
+        SetConsoleCtrlHandler(NULL, TRUE);
+    }
     BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, inherit_console ? TRUE : FALSE, flags,
-                             NULL, NULL, &si, &pi);
+                             NULL, (LPCWSTR)wcwd, &si, &pi);
     if (!ok) {
         DWORD le = GetLastError();
+        if (inherit_console) {
+            SetConsoleCtrlHandler(NULL, FALSE);
+        }
         if (err_out) {
-            *err_out = g_strdup_printf("Failed to launch update helper process (Win32 error %lu)",
+            *err_out = g_strdup_printf("Failed to launch updated Colosseum (Win32 error %lu)",
                                        (unsigned long)le);
         }
         return false;
     }
     CloseHandle(pi.hThread);
+
+    if (inherit_console) {
+        // Mimic POSIX execv(): block until the updated child exits so PowerShell never gets its
+        // prompt back early and two colo instances never overlap in the same console!
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 0;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hProcess);
+        ExitProcess(exit_code);
+    }
     CloseHandle(pi.hProcess);
     return true;
 #else

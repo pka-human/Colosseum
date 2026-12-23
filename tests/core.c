@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "arena.h"
+#include "browser.h"
 #include "config.h"
 #include "gladius.h"
 #include "llm.h"
@@ -497,6 +498,7 @@ static void config_persistence(void) {
 
     ColoConfig *cfg = config_load();
     g_assert_false(config_is_connected(cfg));
+    g_assert_cmpstr(cfg->effort, ==, "medium");
     config_set_base_url(cfg, "https://example.test/v1/chat/completions/");
     g_assert_cmpstr(cfg->base_url, ==, "https://example.test/v1");
     g_autofree char *chat_url = config_chat_url(cfg);
@@ -507,6 +509,11 @@ static void config_persistence(void) {
     config_set_api_key(cfg, "sk-test-123456");
     config_set_model(cfg, "demo-model:free");
     g_assert_true(config_is_connected(cfg));
+    g_assert_true(config_set_effort(cfg, "minimal"));
+    g_assert_true(config_set_effort(cfg, "xhigh"));
+    g_assert_true(config_set_effort(cfg, "max"));
+    g_assert_true(config_set_effort(cfg, "none"));
+    g_assert_cmpstr(cfg->effort, ==, "off");
     g_assert_true(config_set_effort(cfg, "high"));
     g_assert_false(config_set_effort(cfg, "invalid"));
     cfg->show_thoughts = true;
@@ -3336,9 +3343,18 @@ static gpointer mock_mcp_http_thread(gpointer data) {
                     "\"description\":\"Echo input\",\"inputSchema\":{\"type\":\"object\","
                     "\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}";
             } else if (strstr(body, "\"tools/call\"")) {
-                json_resp =
-                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\","
-                    "\"text\":\"MCP echoed: hi\"}],\"isError\":false}}";
+                if (strstr(body, "\"shot\"")) {
+                    json_resp =
+                        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":["
+                        "{\"type\":\"text\",\"text\":\"captured\"},"
+                        "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":"
+                        "\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\"}"
+                        "],\"isError\":false}}";
+                } else {
+                    json_resp =
+                        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\","
+                        "\"text\":\"MCP echoed: hi\"}],\"isError\":false}}";
+                }
             }
             g_autofree char *http = g_strdup_printf(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\n"
@@ -3380,18 +3396,28 @@ static void mcp_http_and_command_test(void) {
     g_assert_nonnull(sum);
     g_assert_nonnull(strstr(sum, "`mock`"));
 
+    ToolContext *tc = tool_context_new(-1, tmp);
     const char *kind = NULL;
-    g_autofree char *list_out = mcp_execute_command(tmp, "list", "", &kind);
+    g_autofree char *list_out = mcp_execute_command(tc, "list", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(list_out, "mock [http, enabled]"));
 
-    g_autofree char *tools_out = mcp_execute_command(tmp, "tools mock", "", &kind);
+    g_autofree char *tools_out = mcp_execute_command(tc, "tools mock", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(tools_out, "echo {msg*: string}"));
 
-    g_autofree char *call_out = mcp_execute_command(tmp, "call mock echo", "{\"msg\":\"hi\"}", &kind);
+    g_autofree char *call_out = mcp_execute_command(tc, "call mock echo", "{\"msg\":\"hi\"}", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(call_out, "MCP echoed: hi"));
+
+    g_autofree char *img_out = mcp_execute_command(tc, "call mock shot", "{}", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(img_out, "attached to vision"));
+    GPtrArray *imgs = tool_context_take_images(tc);
+    g_assert_nonnull(imgs);
+    g_assert_cmpuint(imgs->len, ==, 1);
+    g_ptr_array_unref(imgs);
+    tool_context_free(tc);
 
     g_assert_true(mcp_delete_server("mock", err, sizeof err));
 
@@ -4660,6 +4686,408 @@ static void self_modification_test(void) {
     }
 }
 
+static bool str_arr_has(GPtrArray *arr, const char *val) {
+    if (!arr) return false;
+    for (guint i = 0; i < arr->len; i++) {
+        if (g_strcmp0(arr->pdata[i], val) == 0) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+    int max_rejects;
+    int xhigh_rejects;
+} MockEffortSrv;
+
+static gpointer mock_effort_thread(gpointer data) {
+    MockEffortSrv *ms = data;
+    while (!g_atomic_int_get(&ms->stop)) {
+        struct pollfd pfd = {.fd = ms->lfd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) continue;
+        test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) continue;
+        char buf[16384] = {0};
+        int n = (int)test_sock_read(cfd, buf, sizeof buf - 1);
+        if (n > 0) {
+            if (strstr(buf, "\"reasoning_effort\":\"max\"")) {
+                g_atomic_int_inc(&ms->max_rejects);
+                const char *err = "{\"error\":{\"message\":\"Invalid reasoning_effort value: max\"}}";
+                g_autofree char *http = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(err), err);
+                test_sock_write_all(cfd, http, strlen(http));
+            } else if (strstr(buf, "\"reasoning_effort\":\"xhigh\"")) {
+                g_atomic_int_inc(&ms->xhigh_rejects);
+                const char *err = "{\"error\":{\"message\":\"Invalid reasoning_effort value: xhigh\"}}";
+                g_autofree char *http = g_strdup_printf(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(err), err);
+                test_sock_write_all(cfd, http, strlen(http));
+            } else {
+                const char *sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                g_autofree char *http = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    strlen(sse), sse);
+                test_sock_write_all(cfd, http, strlen(http));
+            }
+        }
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void effort_levels_and_downgrade_test(void) {
+    ColoConfig *cfg = g_new0(ColoConfig, 1);
+    cfg->provider_kind = g_strdup("anthropic");
+    cfg->base_url = g_strdup("https://api.anthropic.com/v1");
+    cfg->model = g_strdup("claude-opus-4-6");
+    cfg->effort = g_strdup("medium");
+    cfg->recent_models = g_ptr_array_new_with_free_func(g_free);
+    cfg->providers = g_ptr_array_new();
+    g_autoptr(GPtrArray) claude_eff = llm_supported_effort_levels(cfg);
+    g_assert_true(str_arr_has(claude_eff, "max"));
+    g_assert_true(str_arr_has(claude_eff, "medium"));
+
+    g_free(cfg->provider_kind);
+    g_free(cfg->base_url);
+    g_free(cfg->model);
+    cfg->provider_kind = g_strdup("openai");
+    cfg->base_url = g_strdup("https://api.openai.com/v1");
+    cfg->model = g_strdup("gpt-5.2-codex");
+    g_autoptr(GPtrArray) gpt_eff = llm_supported_effort_levels(cfg);
+    g_assert_true(str_arr_has(gpt_eff, "xhigh"));
+    g_assert_true(str_arr_has(gpt_eff, "minimal"));
+
+    // Custom provider-advertised list overrides family heuristic.
+    g_autoptr(GPtrArray) custom = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(custom, g_strdup("low"));
+    g_ptr_array_add(custom, g_strdup("max"));
+    llm_remember_model_efforts("https://custom.example/v1", "my-reasoner", custom);
+    g_free(cfg->base_url);
+    g_free(cfg->model);
+    cfg->base_url = g_strdup("https://custom.example/v1");
+    cfg->model = g_strdup("my-reasoner");
+    g_autoptr(GPtrArray) custom_eff = llm_supported_effort_levels(cfg);
+    g_assert_true(str_arr_has(custom_eff, "off"));
+    g_assert_true(str_arr_has(custom_eff, "max"));
+    g_assert_false(str_arr_has(custom_eff, "xhigh"));
+
+    // Verify graceful max -> xhigh -> high downgrade against mock HTTP server.
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 8), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+    MockEffortSrv ms = {.lfd = lfd, .stop = 0};
+    GThread *th = g_thread_new("mock-eff", mock_effort_thread, &ms);
+
+    g_free(cfg->base_url);
+    g_free(cfg->model);
+    g_free(cfg->effort);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", port);
+    cfg->model = g_strdup("downgrade-model");
+    cfg->effort = g_strdup("max");
+    llm_remember_model_efforts(cfg->base_url, cfg->model, custom);
+
+    g_autoptr(GPtrArray) msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("user", "hi"));
+    LlmResponse *resp = llm_chat_stream(cfg, msgs, NULL, NULL);
+    g_assert_nonnull(resp);
+    g_assert_null(resp->error);
+    g_assert_cmpstr(resp->content, ==, "ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.max_rejects), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.xhigh_rejects), ==, 1);
+    llm_response_free(resp);
+
+    g_atomic_int_set(&ms.stop, 1);
+    g_thread_join(th);
+    test_sock_close(lfd);
+    config_free(cfg);
+}
+
+static volatile gint g_yield_test_flag = 0;
+static bool yield_test_cb(void *ud) {
+    (void)ud;
+    return g_atomic_int_get(&g_yield_test_flag) != 0;
+}
+
+static gpointer flip_yield_after_delay(gpointer data) {
+    (void)data;
+    g_usleep(180000);
+    g_atomic_int_set(&g_yield_test_flag, 1);
+    return NULL;
+}
+
+static void queue_grouping_and_interrupts_test(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-qgrp-XXXXXX", NULL);
+    Session s;
+    g_assert_true(session_open(&s, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, NULL);
+
+    agent_queue_push(a, "part one");
+    agent_queue_push(a, "part two");
+    g_assert_cmpuint(agent_queue_len(a), ==, 2);
+    g_autofree char *grp = agent_queue_peek_grouped(a);
+    g_assert_cmpstr(grp, ==, "part one\n\npart two");
+    g_autofree char *popped = agent_queue_pop_all(a);
+    g_assert_cmpstr(popped, ==, "part one\n\npart two");
+    g_assert_cmpuint(agent_queue_len(a), ==, 0);
+
+    // &bash yields cleanly into background job<N> when yield hook fires.
+    g_atomic_int_set(&g_yield_test_flag, 0);
+    ToolContext *tc = tool_context_new(s.root, s.path);
+    tool_context_set_yield_hook(tc, yield_test_cb, NULL);
+    GThread *yt = g_thread_new("flip-yield", flip_yield_after_delay, NULL);
+    Block b = {.name = "bash",
+               .argument = "10",
+#ifdef _WIN32
+               .body = g_string_new("echo start-marker; ping -n 6 127.0.0.1 >nul")
+#else
+               .body = g_string_new("echo start-marker; sleep 5")
+#endif
+    };
+    const char *kind = NULL;
+    g_autofree char *res = tool_execute(tc, &b, &kind);
+    g_string_free(b.body, true);
+    g_thread_join(yt);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(res, "interrupted by incoming message"));
+    g_assert_nonnull(strstr(res, "moved to background as job"));
+    g_assert_true(tool_context_has_running_bg(tc));
+    // Clean up background job.
+    Block bk = {.name = "bgkill", .argument = "job1", .body = g_string_new("")};
+    g_autofree char *kres = tool_execute(tc, &bk, &kind);
+    g_string_free(bk.body, true);
+    tool_context_free(tc);
+
+    // &substatus works even when no subagents exist.
+    Block ss = {.name = "substatus", .argument = "", .body = g_string_new("")};
+    g_autofree char *ss_out = agent_exec_runtime_command(a, &ss, NULL, &kind);
+    g_string_free(ss.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(ss_out, "substatus:"));
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
+
+static char *g_undo_hook_last_path = NULL;
+static void test_undo_hook(const char *abs_path, void *ud) {
+    (void)ud;
+    g_free(g_undo_hook_last_path);
+    g_undo_hook_last_path = g_strdup(abs_path);
+}
+
+static void lua_runtime_tool_test(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-lua-tool-XXXXXX", NULL);
+    ToolContext *tc = tool_context_new(-1, dir);
+    tool_context_set_mutate_hook(tc, test_undo_hook, NULL);
+    g_clear_pointer(&g_undo_hook_last_path, g_free);
+
+    // 1. Inline Lua with print() capture + returned table JSON encoding.
+    const char *kind = NULL;
+    g_autofree char *r1 =
+        lua_run_tool(tc, "", "print('hello', 42)\nreturn { sum = 2 + 3, ok_flag = true }", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r1, "hello\t42"));
+    g_assert_nonnull(strstr(r1, "\"sum\":5"));
+
+    // 2. File mode (&lua file=...).
+    g_autofree char *script = g_build_filename(dir, "calc.lua", NULL);
+    g_file_set_contents(script, "print('from-file', ctx.arg)\nreturn 99", -1, NULL);
+    g_autofree char *r2 = lua_run_tool(tc, "file=calc.lua foo", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r2, "from-file\tfoo"));
+    g_assert_nonnull(strstr(r2, "99"));
+
+    // 3. Safety: os.exit(0) and os.exit(2) must not kill host process; ffi is disabled.
+    g_autofree char *r3 = lua_run_tool(tc, "", "print('bye'); os.exit(0)", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r3, "bye"));
+    g_autofree char *r4 = lua_run_tool(tc, "", "os.exit(2)", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r4, "exit 2"));
+    g_autofree char *r5 = lua_run_tool(tc, "", "local ffi = require('ffi')", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r5, "ffi is disabled"));
+
+    // 4. Undo hook & workspace policy for colo.write.
+    g_autofree char *r6 = lua_run_tool(
+        tc, "", "local ok, err = colo.write('data.txt', 'abc')\nassert(ok, err)\nreturn 'wrote'",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(g_undo_hook_last_path);
+    g_assert_nonnull(strstr(g_undo_hook_last_path, "data.txt"));
+    g_autofree char *r7 =
+        lua_run_tool(tc, "", "local ok, err = colo.write('.env', 'SECRET=1')\nif not ok then return colo.err(err) end", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r7, ".env"));
+
+    // 5. Read-only mode blocks colo.write and colo.exec.
+    tc->read_only = true;
+    g_autofree char *r8 =
+        lua_run_tool(tc, "", "local ok, err = colo.write('x.txt', '1')\nif not ok then return colo.err(err) end", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r8, "read-only"));
+    g_autofree char *r9 =
+        lua_run_tool(tc, "", "local r = colo.exec('echo hi')\nif not r.ok then return colo.err(r.output) end", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(r9, "read-only"));
+
+    g_clear_pointer(&g_undo_hook_last_path, g_free);
+    tool_context_free(tc);
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+} MockCdpSrv;
+
+static void ws_send_server_text(test_sock_t fd, const char *txt) {
+    size_t len = strlen(txt);
+    unsigned char hdr[10];
+    size_t hlen = 0;
+    hdr[hlen++] = 0x81;
+    if (len <= 125) {
+        hdr[hlen++] = (unsigned char)len;
+    } else {
+        hdr[hlen++] = 126;
+        hdr[hlen++] = (unsigned char)((len >> 8) & 0xff);
+        hdr[hlen++] = (unsigned char)(len & 0xff);
+    }
+    test_sock_write_all(fd, (const char *)hdr, hlen);
+    test_sock_write_all(fd, txt, len);
+}
+
+static bool ws_read_client_text(test_sock_t fd, char *out, size_t out_sz) {
+    unsigned char hdr[2];
+    if (test_sock_read(fd, (char *)hdr, 2) != 2) return false;
+    size_t len = hdr[1] & 0x7f;
+    if (len == 126) {
+        unsigned char ext[2];
+        if (test_sock_read(fd, (char *)ext, 2) != 2) return false;
+        len = ((size_t)ext[0] << 8) | ext[1];
+    }
+    unsigned char mask[4];
+    if (test_sock_read(fd, (char *)mask, 4) != 4) return false;
+    if (len >= out_sz) return false;
+    size_t got = 0;
+    while (got < len) {
+        int r = (int)test_sock_read(fd, out + got, len - got);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    for (size_t i = 0; i < len; i++) {
+        out[i] ^= (char)mask[i & 3];
+    }
+    out[len] = '\0';
+    return true;
+}
+
+static gpointer mock_cdp_ws_thread(gpointer data) {
+    MockCdpSrv *ms = data;
+    test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+    if (cfd == TEST_INVALID_SOCK) return NULL;
+    char req[4096] = {0};
+    if (test_sock_read(cfd, req, sizeof req - 1) <= 0) {
+        test_sock_close(cfd);
+        return NULL;
+    }
+    const char *resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: dummy\r\n\r\n";
+    test_sock_write_all(cfd, resp, strlen(resp));
+
+    char msg[8192];
+    while (!g_atomic_int_get(&ms->stop) && ws_read_client_text(cfd, msg, sizeof msg)) {
+        g_autoptr(JsonParser) p = json_parser_new();
+        if (!json_parser_load_from_data(p, msg, -1, NULL)) continue;
+        JsonObject *o = json_node_get_object(json_parser_get_root(p));
+        int id = (int)json_object_get_int_member(o, "id");
+        const char *method = json_object_get_string_member(o, "method");
+        g_autofree char *reply = NULL;
+        if (g_str_equal(method, "Runtime.evaluate")) {
+            ws_send_server_text(
+                cfd,
+                "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\","
+                "\"args\":[{\"value\":\"boom\"}]}}");
+            reply = g_strdup_printf(
+                "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"hello-cdp\"}}}",
+                id);
+        } else if (g_str_equal(method, "Page.captureScreenshot")) {
+            reply = g_strdup_printf(
+                "{\"id\":%d,\"result\":{\"data\":"
+                "\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\"}}",
+                id);
+        } else {
+            reply = g_strdup_printf("{\"id\":%d,\"result\":{}}", id);
+        }
+        ws_send_server_text(cfd, reply);
+    }
+    test_sock_close(cfd);
+    return NULL;
+}
+
+static void browser_cdp_test(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-cdp-XXXXXX", NULL);
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 4), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockCdpSrv ms = {.lfd = lfd, .stop = 0};
+    GThread *th = g_thread_new("mock-cdp", mock_cdp_ws_thread, &ms);
+
+    ToolContext *tc = tool_context_new(-1, dir);
+    g_autofree char *ws_url = g_strdup_printf("ws://127.0.0.1:%d/devtools/page/1", port);
+    g_autofree char *err = NULL;
+    g_assert_true(browser_attach_ws_for_test(tc, ws_url, &err));
+
+    const char *kind = NULL;
+    g_autofree char *eval_out = browser_execute_command(tc, "eval", "document.title", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(eval_out, "hello-cdp"));
+
+    g_autofree char *con_out = browser_execute_command(tc, "console", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(con_out, "boom"));
+
+    g_autofree char *shot_out = browser_execute_command(tc, "shot", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(shot_out, "attached"));
+    GPtrArray *imgs = tool_context_take_images(tc);
+    g_assert_nonnull(imgs);
+    g_assert_cmpuint(imgs->len, ==, 1);
+    g_ptr_array_unref(imgs);
+
+    g_atomic_int_set(&ms.stop, 1);
+    g_autofree char *close_out = browser_execute_command(tc, "close", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_thread_join(th);
+    test_sock_close(lfd);
+    tool_context_free(tc);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -4713,5 +5141,9 @@ int main(int argc, char **argv) {
     g_test_add_func("/v163/global-skills-and-frontmatter",
                     v163_global_skills_and_frontmatter_test);
     g_test_add_func("/v167/agent-self-modification", self_modification_test);
+    g_test_add_func("/llm/effort-levels-and-downgrade", effort_levels_and_downgrade_test);
+    g_test_add_func("/agent/queue-grouping-and-interrupts", queue_grouping_and_interrupts_test);
+    g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
+    g_test_add_func("/tools/browser-cdp", browser_cdp_test);
     return g_test_run();
 }

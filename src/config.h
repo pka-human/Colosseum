@@ -42,7 +42,7 @@ typedef struct ColoConfig {
     char *gladius_account;
     bool gladius_auto_start;
     char *user_agent;         // optional global HTTP User-Agent (overridden by provider user_agent)
-    char *effort; // "off", "low", "medium", "high"
+    char *effort; // "off", "minimal", "low", "medium", "high", "xhigh", "max"
     int max_tokens;
     int context_window;       // 0 = auto-detect per model; >0 = manual override when context_window_manual
     bool context_window_manual;
