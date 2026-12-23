@@ -551,7 +551,7 @@ ColoConfig *config_load(void) {
             if (cw == 0) {
                 cfg->context_window = 0;
                 cfg->context_window_manual = false;
-            } else if (cw >= 4096 && cw <= 4000000) {
+            } else if (cw >= 4096 && cw <= 20000000) {
                 // Migrate legacy auto-written 128000 default to Auto when context_window_manual is absent.
                 if (!has_cwm && cw == 128000) {
                     cfg->context_window = 0;
@@ -1207,7 +1207,7 @@ void config_set_context_window(ColoConfig *cfg, int context_window) {
         cfg->context_window = 0;
         cfg->context_window_manual = false;
     } else {
-        cfg->context_window = CLAMP(context_window, 4096, 4000000);
+        cfg->context_window = CLAMP(context_window, 4096, 20000000);
         cfg->context_window_manual = true;
     }
 }

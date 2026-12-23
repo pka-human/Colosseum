@@ -730,6 +730,7 @@ a { color: var(--link); }
 }
 .ui-select-field .ui-select-caret { flex-shrink: 0; opacity: 0.65; }
 .ui-select-field .ui-select-menu { width: 100%; min-width: 100%; }
+.ui-select-field .ui-select-menu.floating { width: auto; min-width: 0; }
 
 .btn-primary, .btn-ghost, .btn-danger, .chip-btn, .icon-btn {
   display: inline-flex;
@@ -1505,7 +1506,8 @@ a { color: var(--link); }
   color: var(--text-quiet);
   user-select: none;
   background: var(--surface-1);
-  border-radius: 4px;
+  border-right: 1px solid var(--hairline);
+  border-radius: 0;
   margin-right: 12px;
 }
 .code-tx { flex: 1; white-space: pre; }
@@ -1616,6 +1618,8 @@ a { color: var(--link); }
 .think-head::-webkit-details-marker { display: none; }
 .think-head:hover { background: var(--surface-1); color: var(--text-soft); }
 .think-live .think-head .spinner { align-self: center; }
+.think-live .think-head .step-dot { align-self: center; }
+.live-think-rail { margin-bottom: 6px; }
 .think-title { font-weight: 500; line-height: 1.45; color: var(--text-soft); flex-shrink: 0; }
 .think-meta { font-size: 11px; line-height: 1.45; font-family: var(--font-mono); color: var(--text-quiet); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .think-preview {
@@ -1810,6 +1814,31 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   overflow: auto;
 }
 .act-diff .diff-line { padding: 0 11px; white-space: pre; }
+.act-diff .diff-line.diff-row,
+.diff-view .diff-line.diff-row {
+  display: flex;
+  align-items: stretch;
+  padding: 0 11px 0 0;
+  white-space: pre;
+}
+.diff-ln {
+  flex: 0 0 auto;
+  min-width: 38px;
+  padding: 0 8px 0 6px;
+  text-align: right;
+  color: var(--text-quiet);
+  opacity: 0.72;
+  user-select: none;
+  border-right: 1px solid var(--hairline);
+  border-radius: 0;
+  margin-right: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.diff-sep {
+  border-top: 1px solid var(--hairline);
+  margin: 4px 0;
+}
+.diff-tx { flex: 1; white-space: pre; }
 .act-diff .diff-add { background: color-mix(in srgb, var(--added) 9%, transparent); }
 .act-diff .diff-del { background: color-mix(in srgb, var(--removed) 10%, transparent); }
 .act-note { font-size: 11.5px; font-family: var(--font-mono); color: var(--text-quiet); }
@@ -2340,6 +2369,15 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.combo-menu.floating {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: auto;
+  bottom: auto;
+  max-height: 280px;
+  z-index: 140;
 }
 
 /* Workspace picker */

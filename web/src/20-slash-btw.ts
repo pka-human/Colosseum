@@ -227,8 +227,8 @@
           await setConfig({ context_window: 0 }, "Context window set to Auto");
         } else {
           const n = Number(arg);
-          if (!Number.isFinite(n) || n < 4096 || n > 4000000) {
-            toast("Usage: /context auto | /context <4096..4000000>", "err");
+          if (!Number.isFinite(n) || n < 4096 || n > 20000000) {
+            toast("Usage: /context auto | /context <4096..20000000>", "err");
           } else {
             await setConfig({ context_window: Math.floor(n) }, `Context window set to ${Math.floor(n)} tokens`);
           }

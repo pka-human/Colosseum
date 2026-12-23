@@ -23,6 +23,7 @@ const FIRST_PARTY_PROVIDERS = new Set([
   "qwen",
   "moonshotai",
   "zai",
+  "subq",
 ]);
 
 const FLAG_REASONING = 1 << 0;
@@ -48,11 +49,11 @@ const EFFORT_BIT = {
 };
 
 function validContext(ctx) {
-  return Number.isFinite(ctx) && ctx >= 4096 && ctx <= 4000000;
+  return Number.isFinite(ctx) && ctx >= 4096 && ctx <= 20000000;
 }
 
 function validOutput(out) {
-  return Number.isFinite(out) && out > 0 && out <= 4000000;
+  return Number.isFinite(out) && out > 0 && out <= 20000000;
 }
 
 function extractFlags(model) {
@@ -211,12 +212,7 @@ lines.push("    }");
 lines.push("    return NULL;");
 lines.push("}");
 lines.push("");
-lines.push("const ModelDbEntry *models_db_lookup(const char *model_id) {");
-lines.push("    if (!model_id || !*model_id) {");
-lines.push("        return NULL;");
-lines.push("    }");
-lines.push("    g_autofree char *low = g_ascii_strdown(model_id, -1);");
-lines.push("    g_strstrip(low);");
+lines.push("static const ModelDbEntry *lookup_with_free_fallback(const char *low) {");
 lines.push("    const ModelDbEntry *e = lookup_lower(low);");
 lines.push("    if (e) {");
 lines.push("        return e;");
@@ -228,19 +224,47 @@ lines.push("        if (e) {");
 lines.push("            return e;");
 lines.push("        }");
 lines.push("    }");
-lines.push("    char *colon = strrchr(low, ':');");
-lines.push("    if (colon && colon[1]) {");
-lines.push("        *colon = '\\0';");
-lines.push("        e = lookup_lower(low);");
+lines.push("    if (g_str_has_suffix(low, \"-free\")) {");
+lines.push("        g_autofree char *nf = g_strndup(low, strlen(low) - 5);");
+lines.push("        e = lookup_lower(nf);");
 lines.push("        if (e) {");
 lines.push("            return e;");
 lines.push("        }");
-lines.push("        const char *base_stripped = strrchr(low, '/');");
-lines.push("        if (base_stripped && base_stripped[1]) {");
-lines.push("            e = lookup_lower(base_stripped + 1);");
+lines.push("        const char *nf_base = strrchr(nf, '/');");
+lines.push("        if (nf_base && nf_base[1]) {");
+lines.push("            e = lookup_lower(nf_base + 1);");
 lines.push("            if (e) {");
 lines.push("                return e;");
 lines.push("            }");
+lines.push("        }");
+lines.push("    }");
+lines.push("    return NULL;");
+lines.push("}");
+lines.push("");
+lines.push("const ModelDbEntry *models_db_lookup(const char *model_id) {");
+lines.push("    if (!model_id || !*model_id) {");
+lines.push("        return NULL;");
+lines.push("    }");
+lines.push("    g_autofree char *low = g_ascii_strdown(model_id, -1);");
+lines.push("    g_strstrip(low);");
+lines.push("    const char *norm = low;");
+lines.push("    while (*norm == '~') {");
+lines.push("        norm++;");
+lines.push("    }");
+lines.push("    if (!*norm) {");
+lines.push("        return NULL;");
+lines.push("    }");
+lines.push("    const ModelDbEntry *e = lookup_with_free_fallback(norm);");
+lines.push("    if (e) {");
+lines.push("        return e;");
+lines.push("    }");
+lines.push("    g_autofree char *copy = g_strdup(norm);");
+lines.push("    char *colon = strrchr(copy, ':');");
+lines.push("    if (colon && colon[1]) {");
+lines.push("        *colon = '\\0';");
+lines.push("        e = lookup_with_free_fallback(copy);");
+lines.push("        if (e) {");
+lines.push("            return e;");
 lines.push("        }");
 lines.push("    }");
 lines.push("    return NULL;");

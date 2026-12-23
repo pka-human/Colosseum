@@ -411,8 +411,6 @@ static const ModelDbEntry kModelDb[] = {
     {"arrow-2-telos", 1050000u, 65536u, 0x4f9u},
     {"arrow-2.5", 131072u, 65536u, 0x4f9u},
     {"arrow-2.5-telos", 131072u, 125000u, 0x4f9u},
-    {"artemis-31b-v1.2", 65536u, 8192u, 0x0u},
-    {"assistant-pepe-32b", 40960u, 8192u, 0x0u},
     {"astorias/kimi-k3.1-pro-uncensored", 1048576u, 131072u, 0x4f9u},
     {"asure-12b", 40960u, 40960u, 0x400u},
     {"ath-maas/ovisocr3", 8192u, 8192u, 0x400u},
@@ -1259,6 +1257,7 @@ static const ModelDbEntry kModelDb[] = {
     {"deepseek-v4.1-flash-free", 200000u, 32000u, 0x5a9u},
     {"deepseek-v4.1-flash-latest", 1048576u, 393216u, 0x4ffu},
     {"deepseek-v4.1-flash-maas", 1000000u, 384000u, 0x5a9u},
+    {"deepseek-v4.1-flash-marathon", 5000000u, 384000u, 0x5a9u},
     {"deepseek-v4.1-flash-original", 1048576u, 1048576u, 0x5a9u},
     {"deepseek-v4.1-flash-speed", 1048560u, 393216u, 0x6ebu},
     {"deepseek-v4.1-flash-ultra", 1048576u, 393216u, 0x4abu},
@@ -1502,10 +1501,8 @@ static const ModelDbEntry kModelDb[] = {
     {"eu.anthropic.claude-sonnet-5-5", 1000000u, 128000u, 0x4f9u},
     {"eu.mistral.pixtral-large-2502-v1:0", 128000u, 8192u, 0x400u},
     {"eva-llama-3.33-70b-v0.1", 32768u, 16384u, 0x0u},
-    {"eva-qwen2.5-32b-v0.2", 16384u, 8192u, 0x0u},
     {"eva-qwen2.5-72b-v0.2", 16384u, 8192u, 0x0u},
     {"eva-unit-01/eva-llama-3.33-70b-v0.1", 32768u, 16384u, 0x0u},
-    {"eva-unit-01/eva-qwen2.5-32b-v0.2", 16384u, 8192u, 0x0u},
     {"eva-unit-01/eva-qwen2.5-72b-v0.2", 16384u, 8192u, 0x0u},
     {"evon-v3.5", 65536u, 16384u, 0x301u},
     {"evroc/roc", 262144u, 262144u, 0x601u},
@@ -1897,6 +1894,7 @@ static const ModelDbEntry kModelDb[] = {
     {"glm-5.3-flex", 1048560u, 1048560u, 0x2a9u},
     {"glm-5.3-free", 1000000u, 131072u, 0xa9u},
     {"glm-5.3-honey", 1000000u, 131072u, 0xffu},
+    {"glm-5.3-marathon", 5000000u, 131072u, 0x1a9u},
     {"glm-5.3-prime", 1000000u, 131072u, 0xa9u},
     {"glm-5.3-uncensored", 1048576u, 131072u, 0xa9u},
     {"glm-5.3:free", 1048576u, 131072u, 0xa9u},
@@ -2415,7 +2413,6 @@ static const ModelDbEntry kModelDb[] = {
     {"huihui-ai/deepseek-r1-distill-llama-70b-abliterated", 16384u, 8192u, 0x1u},
     {"huihui-ai/deepseek-r1-distill-qwen-32b-abliterated", 16384u, 8192u, 0x1u},
     {"huihui-ai/llama-3.3-70b-instruct-abliterated", 32768u, 16384u, 0x0u},
-    {"huihui-ai/qwen2.5-32b-instruct-abliterated", 32768u, 8192u, 0x0u},
     {"humain-m3-preview", 204800u, 16384u, 0x101u},
     {"humain-m3-research-preview", 1048576u, 16384u, 0x101u},
     {"humansand/ampersand-v0.1", 1000000u, 32768u, 0xb9u},
@@ -2673,7 +2670,6 @@ static const ModelDbEntry kModelDb[] = {
     {"latitudegames/wayfarer-large-70b-llama-3.3", 32768u, 16384u, 0x0u},
     {"leonardo-ai/lucid-origin", 4096u, 0u, 0x0u},
     {"leonardo-ai/lucid-realism", 4096u, 0u, 0x0u},
-    {"lfm-2.5-2.6b", 8192u, 4096u, 0x7du},
     {"lfm-2.5-24b-a2b", 128000u, 8192u, 0x1u},
     {"lfm-3-1.7b", 262144u, 8192u, 0x21u},
     {"lfm-3-1.7b:free", 262144u, 8192u, 0x21u},
@@ -2701,7 +2697,6 @@ static const ModelDbEntry kModelDb[] = {
     {"ling-3.2-flash", 262144u, 32768u, 0x501u},
     {"ling-flash-2.0", 131000u, 131000u, 0x0u},
     {"lingsante-3.1-air-vl", 131072u, 32768u, 0x501u},
-    {"liquid/lfm-2.5-2.6b", 8192u, 4096u, 0x7du},
     {"liquid/lfm-2.5-24b-a2b", 128000u, 8192u, 0x1u},
     {"liquid/lfm-3-1.7b", 262144u, 8192u, 0x21u},
     {"liquid/lfm-3-1.7b:free", 262144u, 8192u, 0x21u},
@@ -2847,6 +2842,7 @@ static const ModelDbEntry kModelDb[] = {
     {"meta.llama3-1-8b-instruct-v1:0", 128000u, 4096u, 0x0u},
     {"meta.llama3-3-70b-instruct-v1:0", 128000u, 4096u, 0x0u},
     {"meta.llama4-maverick-17b-instruct-v1:0", 1000000u, 8192u, 0x400u},
+    {"meta.llama4-scout-17b-instruct-v1:0", 10000000u, 8192u, 0x400u},
     {"meta/llama-3.1-70b", 128000u, 8192u, 0x0u},
     {"meta/llama-3.1-70b-instruct", 131072u, 4096u, 0x0u},
     {"meta/llama-3.1-8b", 128000u, 8192u, 0x0u},
@@ -3825,7 +3821,6 @@ static const ModelDbEntry kModelDb[] = {
     {"phala/qwen4-35b-a3b-uncensored", 1048576u, 131072u, 0x569u},
     {"phi-4", 16384u, 16384u, 0x0u},
     {"phi-4-mini", 131072u, 4096u, 0x0u},
-    {"phi-4-mini-instruct", 8192u, 4096u, 0x0u},
     {"phi-4-mini-reasoning", 128000u, 128000u, 0x1u},
     {"phi-4-multimodal", 131072u, 4096u, 0x400u},
     {"phi-4-multimodal-instruct", 131072u, 4096u, 0x400u},
@@ -3918,6 +3913,7 @@ static const ModelDbEntry kModelDb[] = {
     {"qwen-image", 8192u, 4096u, 0x0u},
     {"qwen-image-2.0", 8192u, 0u, 0x400u},
     {"qwen-image-2.0-pro", 8192u, 0u, 0x400u},
+    {"qwen-long", 10000000u, 8192u, 0x0u},
     {"qwen-max", 32768u, 8192u, 0x0u},
     {"qwen-max-2025-01-25", 128000u, 4096u, 0x0u},
     {"qwen-max-latest", 262144u, 131072u, 0x45bu},
@@ -4051,7 +4047,6 @@ static const ModelDbEntry kModelDb[] = {
     {"qwen/qwen3.8-27b-kimiko", 262144u, 32768u, 0x401u},
     {"qwen/qwen3.8-27b-kiwen", 262144u, 32768u, 0x401u},
     {"qwen/qwen3.8-27b-queen", 1048576u, 32768u, 0x401u},
-    {"qwen/qwen3.8-27b-swift", 65536u, 32768u, 0x401u},
     {"qwen/qwen3.8-27b-synthia", 262144u, 32768u, 0x0u},
     {"qwen/qwen3.8-27b-tee", 262144u, 65536u, 0x401u},
     {"qwen/qwen3.8-27b-uncensored", 1048576u, 65536u, 0x401u},
@@ -4081,7 +4076,6 @@ static const ModelDbEntry kModelDb[] = {
     {"qwen/qwen4-max:thinking", 1000000u, 262144u, 0x469u},
     {"qwen/qwq-32b", 32768u, 8192u, 0x1u},
     {"qwen2-5-vl-72b-instruct", 128000u, 8192u, 0x400u},
-    {"qwen2.5-32b-instruct-abliterated", 32768u, 8192u, 0x0u},
     {"qwen2.5-72b-instruct", 32768u, 8192u, 0x0u},
     {"qwen2.5-7b-instruct", 33000u, 4000u, 0x0u},
     {"qwen2.5-coder-0.5b", 32768u, 8192u, 0x0u},
@@ -4249,7 +4243,6 @@ static const ModelDbEntry kModelDb[] = {
     {"qwen3.8-27b-kimiko", 262144u, 32768u, 0x401u},
     {"qwen3.8-27b-kiwen", 262144u, 32768u, 0x401u},
     {"qwen3.8-27b-queen", 1048576u, 32768u, 0x401u},
-    {"qwen3.8-27b-swift", 65536u, 32768u, 0x401u},
     {"qwen3.8-27b-synthia", 262144u, 32768u, 0x0u},
     {"qwen3.8-27b-tee", 262144u, 65536u, 0x501u},
     {"qwen3.8-27b-uncensored", 1048576u, 262144u, 0x759u},
@@ -4404,6 +4397,7 @@ static const ModelDbEntry kModelDb[] = {
     {"scaledown/toolcall:free", 1000000u, 900000u, 0x0u},
     {"schematron-v2-small", 128000u, 4096u, 0x0u},
     {"schematron-v2-turbo", 128000u, 8192u, 0x0u},
+    {"sciforium/deepseek-v4.1-flash-1017", 1048576u, 393216u, 0x4ebu},
     {"scx-ai-gp/deepseek-v4.1-flash", 1000000u, 393216u, 0x3bu},
     {"scx-ai-gp/deepseek-v4.1-flash-1017", 1050000u, 393216u, 0x43bu},
     {"scx-ai-gp/deepseek-v4.1-flash-1214", 1050000u, 393200u, 0x43bu},
@@ -4459,7 +4453,6 @@ static const ModelDbEntry kModelDb[] = {
     {"shisa-ai/shisa-v2.1-llama3.3-70b", 32768u, 4096u, 0x0u},
     {"shisa-v2-llama3.3-70b", 128000u, 16384u, 0x0u},
     {"shisa-v2.1-llama3.3-70b", 32768u, 4096u, 0x0u},
-    {"sicariussicariistuff/assistant-pepe-32b", 40960u, 8192u, 0x0u},
     {"siliconflow/deepseek-r1-0528", 163840u, 32768u, 0x1u},
     {"siliconflow/deepseek-v3-0324", 163840u, 163840u, 0x0u},
     {"siliconflow/deepseek-v3.1-terminus", 163840u, 65536u, 0x101u},
@@ -4487,7 +4480,6 @@ static const ModelDbEntry kModelDb[] = {
     {"sonar-pro-search", 200000u, 8000u, 0x421u},
     {"sonar-reasoning", 127000u, 4096u, 0x1u},
     {"sonar-reasoning-pro", 128000u, 4096u, 0x43du},
-    {"soob3123/veiled-calla-12b", 32768u, 8192u, 0x0u},
     {"space-bunny", 1048576u, 524288u, 0x4f9u},
     {"space-bunny-free", 1048576u, 524288u, 0x4f9u},
     {"spacexai/grok-4.20-multi-agent", 2000000u, 2000000u, 0x439u},
@@ -4536,6 +4528,13 @@ static const ModelDbEntry kModelDb[] = {
     {"stepfun/step-5-preview", 1000000u, 65536u, 0x439u},
     {"stepfun/stepaudio-2.5-chat", 262144u, 131072u, 0x0u},
     {"stepfun/stepaudio-3-chat", 262144u, 131072u, 0x1u},
+    {"subconscious/deepseek-v4.1-flash-marathon", 5000000u, 384000u, 0x5a9u},
+    {"subconscious/glm-5.3-marathon", 5000000u, 131072u, 0x1a9u},
+    {"subq-savant-1.4", 4194304u, 4194304u, 0x4a9u},
+    {"subq-savant-1.4-free", 4194304u, 4194304u, 0x4a9u},
+    {"subq-savant-1.5", 4194304u, 4194304u, 0x4a9u},
+    {"subquadratic/subq-savant-1.4", 4194304u, 4194304u, 0x4a9u},
+    {"subquadratic/subq-savant-1.5", 4194304u, 4194304u, 0x4a9u},
     {"substrate-ai/orion-plus-27.1", 1048576u, 32768u, 0x45bu},
     {"substrate-ai/orion-pro", 262144u, 32768u, 0x43bu},
     {"summarize", 1000000u, 4000u, 0x400u},
@@ -4632,7 +4631,6 @@ static const ModelDbEntry kModelDb[] = {
     {"text-max", 1000000u, 128000u, 0x5f9u},
     {"text-prime", 196608u, 131072u, 0x39u},
     {"text-standard", 128000u, 65536u, 0x39u},
-    {"thedrummer/artemis-31b-v1.2", 65536u, 8192u, 0x0u},
     {"thedrummer/cydonia-24b-v4.1", 131072u, 117964u, 0x0u},
     {"thedrummer/skyfall-36b-v2", 32768u, 29491u, 0x0u},
     {"thedrummer/unslopnemo-12b", 1024000u, 819200u, 0x0u},
@@ -4761,6 +4759,7 @@ static const ModelDbEntry kModelDb[] = {
     {"us.meta.llama3-1-8b-instruct-v1:0", 128000u, 4096u, 0x0u},
     {"us.meta.llama3-3-70b-instruct-v1:0", 128000u, 4096u, 0x0u},
     {"us.meta.llama4-maverick-17b-instruct-v1:0", 1000000u, 8192u, 0x400u},
+    {"us.meta.llama4-scout-17b-instruct-v1:0", 10000000u, 8192u, 0x400u},
     {"us.mistral.pixtral-large-2502-v1:0", 128000u, 8192u, 0x400u},
     {"us.moonshotai.kimi-k3", 1048576u, 128000u, 0x401u},
     {"us.moonshotai.kimi-k3.1", 1048576u, 1048576u, 0x4fbu},
@@ -4787,7 +4786,6 @@ static const ModelDbEntry kModelDb[] = {
     {"vanchin/deepseek-v4-pro-0813", 1048576u, 393216u, 0x1a9u},
     {"vanchin/deepseek-v4.1-flash", 1048576u, 393216u, 0x5a9u},
     {"vanchin/deepseek-v4.1-flash-1214", 1048576u, 393216u, 0x5a9u},
-    {"veiled-calla-12b", 32768u, 8192u, 0x0u},
     {"venice-uncensored", 128000u, 8192u, 0x0u},
     {"venice-uncensored-1-2", 128000u, 8192u, 0x400u},
     {"venice-uncensored-role-play", 128000u, 4096u, 0x400u},
@@ -4994,10 +4992,10 @@ static const ModelDbEntry kModelDb[] = {
     {"z-ai/glm-5-original", 200000u, 128000u, 0x1u},
     {"z-ai/glm-5-original:thinking", 200000u, 128000u, 0x1u},
     {"z-ai/glm-5-turbo", 202752u, 131072u, 0x101u},
-    {"z-ai/glm-5.1", 202752u, 131072u, 0x101u},
+    {"z-ai/glm-5.1", 202752u, 128000u, 0x101u},
     {"z-ai/glm-5.1:tee", 202752u, 65535u, 0x101u},
     {"z-ai/glm-5.1:thinking", 204800u, 131072u, 0x23u},
-    {"z-ai/glm-5.2", 1000000u, 131072u, 0xa1u},
+    {"z-ai/glm-5.2", 1048576u, 131072u, 0xa1u},
     {"z-ai/glm-5.2-fast", 1048576u, 262144u, 0x101u},
     {"z-ai/glm-5.2:thinking", 1048576u, 131072u, 0xa1u},
     {"z-ai/glm-5.3", 1048576u, 131072u, 0xa9u},
@@ -5200,12 +5198,7 @@ static const ModelDbEntry *lookup_lower(const char *low) {
     return NULL;
 }
 
-const ModelDbEntry *models_db_lookup(const char *model_id) {
-    if (!model_id || !*model_id) {
-        return NULL;
-    }
-    g_autofree char *low = g_ascii_strdown(model_id, -1);
-    g_strstrip(low);
+static const ModelDbEntry *lookup_with_free_fallback(const char *low) {
     const ModelDbEntry *e = lookup_lower(low);
     if (e) {
         return e;
@@ -5217,19 +5210,47 @@ const ModelDbEntry *models_db_lookup(const char *model_id) {
             return e;
         }
     }
-    char *colon = strrchr(low, ':');
-    if (colon && colon[1]) {
-        *colon = '\0';
-        e = lookup_lower(low);
+    if (g_str_has_suffix(low, "-free")) {
+        g_autofree char *nf = g_strndup(low, strlen(low) - 5);
+        e = lookup_lower(nf);
         if (e) {
             return e;
         }
-        const char *base_stripped = strrchr(low, '/');
-        if (base_stripped && base_stripped[1]) {
-            e = lookup_lower(base_stripped + 1);
+        const char *nf_base = strrchr(nf, '/');
+        if (nf_base && nf_base[1]) {
+            e = lookup_lower(nf_base + 1);
             if (e) {
                 return e;
             }
+        }
+    }
+    return NULL;
+}
+
+const ModelDbEntry *models_db_lookup(const char *model_id) {
+    if (!model_id || !*model_id) {
+        return NULL;
+    }
+    g_autofree char *low = g_ascii_strdown(model_id, -1);
+    g_strstrip(low);
+    const char *norm = low;
+    while (*norm == '~') {
+        norm++;
+    }
+    if (!*norm) {
+        return NULL;
+    }
+    const ModelDbEntry *e = lookup_with_free_fallback(norm);
+    if (e) {
+        return e;
+    }
+    g_autofree char *copy = g_strdup(norm);
+    char *colon = strrchr(copy, ':');
+    if (colon && colon[1]) {
+        *colon = '\0';
+        e = lookup_with_free_fallback(copy);
+        if (e) {
+            return e;
         }
     }
     return NULL;

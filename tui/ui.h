@@ -13,6 +13,7 @@ typedef struct {
     GByteArray *styles;
 } RichText;
 RichText *rich_text(const char *text, bool markdown);
+RichText *rich_text_for(const char *text, const char *lang_or_path);
 void rich_free(RichText *r);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(RichText, rich_free)
 

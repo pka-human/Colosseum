@@ -312,11 +312,13 @@ def spinner(exe, root, env, reduced):
             collect(2, b'Queued: Queued follow-up')
         glyphs = {ch for ch in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' if ch.encode() in frames}
         assert (glyphs == {'⠋'} if reduced else len(glyphs) >= 4), glyphs
-        # Once the turn finishes, the queued message auto-dispatches in the same tick!
-        dispatched = collect(4, b'Saved to journal')
-        assert b'1 tool' in dispatched and b'Queued follow-up' in dispatched
-        # Test /undo restores the undone user prompt back into the composer!
-        os.write(master, b'\x1b')  # dismiss "Saved to journal" notice
+        # Once the turn finishes, the queued message auto-dispatches and opens Connect when offline!
+        dispatched = collect(4, b'Add provider')
+        assert b'1 tool' in dispatched
+        # Close Add provider modal, then test /undo restores the local turn cleanly.
+        os.write(master, b'\x1b')
+        collect(0.2)
+        os.write(master, b'\x1b')
         collect(0.15)
         os.write(master, b'/undo\r')
         collect(4, b'Undid 1 turn')

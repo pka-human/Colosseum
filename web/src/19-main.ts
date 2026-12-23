@@ -99,6 +99,11 @@
     });
     $("topbar-model-pill").addEventListener("click", (e: any) => {
       e.stopPropagation();
+      if (!(state.status && state.status.connected) && !state.providers.length) {
+        switchView("providers");
+        if (typeof openProviderModal === "function") openProviderModal(null);
+        return;
+      }
       toggleProviderPopover();
     });
     $("btn-popover-manage").addEventListener("click", () => {
@@ -351,6 +356,13 @@
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
         runSlashCommand(rawText);
+        return;
+      }
+      if (!(state.status && state.status.connected)) {
+        if (state.composerFullscreen) setComposerFullscreen(false);
+        switchView("providers");
+        if (typeof openProviderModal === "function") openProviderModal(null);
+        toast("Connect a provider to send messages", "err");
         return;
       }
       // Display keeps the raw @file tags; the model gets normalized paths + attachment block.
@@ -1203,34 +1215,31 @@
       $(id).addEventListener("input", () => {
         syncProvidersUnsavedUI();
         if (id === "prov-model") {
-          $("prov-model-menu").hidden = false;
-          renderProvModelMenu();
+          openProvModelMenu();
         }
       });
     });
     $("prov-model").addEventListener("focus", () => {
       if (state.provFormModels.length || state.models.length) {
-        $("prov-model-menu").hidden = false;
-        renderProvModelMenu();
+        openProvModelMenu();
       } else if (canAutoFetchProvModels() && !state.provModelsLoading) {
-        $("prov-model-menu").hidden = false;
+        openProvModelMenu();
         fetchModelsForProviderForm(true);
       }
     });
     $("prov-model").addEventListener("blur", () => {
       setTimeout(() => {
-        if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+        closeProvModelMenu();
       }, 150);
     });
     $("btn-prov-model-toggle").addEventListener("click", (e: any) => {
       e.preventDefault();
       const menu = $("prov-model-menu");
       if (!menu.hidden) {
-        menu.hidden = true;
+        closeProvModelMenu();
         return;
       }
-      menu.hidden = false;
-      renderProvModelMenu();
+      openProvModelMenu();
       if (!state.provFormModels.length && canAutoFetchProvModels() && !state.provModelsLoading) {
         fetchModelsForProviderForm(true);
       }
@@ -1238,17 +1247,28 @@
     });
     $("btn-prov-fetch-models").addEventListener("click", async () => {
       await fetchModelsForProviderForm(false);
-      $("prov-model-menu").hidden = false;
-      renderProvModelMenu();
+      openProvModelMenu();
       $("prov-model").focus();
     });
     document.addEventListener("click", (e: any) => {
       const combo = $("prov-model-combo");
       const menu = $("prov-model-menu");
       if (combo && menu && !menu.hidden && !combo.contains(tgt(e))) {
-        menu.hidden = true;
+        closeProvModelMenu();
       }
     });
+    window.addEventListener("resize", () => positionProvModelMenu());
+    window.addEventListener(
+      "scroll",
+      (e: Event) => {
+        const menu = $("prov-model-menu");
+        if (!menu || menu.hidden) return;
+        const target = tgt(e);
+        if (target && (target === menu || (menu.contains && menu.contains(target)))) return;
+        positionProvModelMenu();
+      },
+      true
+    );
 
     $("btn-prov-add").addEventListener("click", () => openProviderModal(null));
     $("prov-modal-close").addEventListener("click", closeProviderModal);

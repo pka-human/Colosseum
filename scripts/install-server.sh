@@ -77,13 +77,15 @@ else
 fi
 
 print_banner() {
+  # Pure full-block glyphs (U+2588) avoid opaque black half-block artifacts on transparent terminals.
   printf '\n'
-  printf '  %s     ▄▄▄▄████▄▄▄▄ %s   %s▄████        ██%s\n'                                               "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
-  printf '  %s  ▄█▀▀  ▄▄▄▄▄▄  ▀▀%s   %s██    ▄███▄  ██  ▄███▄  ▄███  ▄███  ▄███▄  █  █  █▄ ▄█%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
-  printf '  %s ██  ▄█▀▀    ▀▀█▄ %s   %s██    █   █  ██  █   █  ▀██▄  ▀██▄  ██▄█▀  █  █  █ █ █%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
-  printf '  %s ██  ▀█▄▄    ▄▄█▀ %s   %s▀████ ▀███▀  ██  ▀███▀  ███▀  ███▀  ▀███▀  ▀██▀  █   █%s\n'   "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
-  printf '  %s  ▀█▄▄  ▀▀▀▀▀▀  ▄▄%s\n'                                                                  "$C_ACCENT" "$C_RST"
-  printf '  %s     ▀▀▀▀████▀▀▀▀ %s   %sHeadless Server-Only · Linux & macOS Installer%s\n'                "$C_ACCENT" "$C_RST" "$C_DIM"  "$C_RST"
+  printf '  %s    █████████%s\n'                                                                "$C_ACCENT" "$C_RST"
+  printf '  %s  ██         █%s\n'                                                              "$C_ACCENT" "$C_RST"
+  printf '  %s  ██  ██████%s     %sColosseum Server%s\n'                                       "$C_ACCENT" "$C_RST" "$C_BOLD" "$C_RST"
+  printf '  %s  ██  ██    ██%s   %sHeadless Server-Only · Linux & macOS Installer%s\n'         "$C_ACCENT" "$C_RST" "$C_DIM"  "$C_RST"
+  printf '  %s  ██  ██████%s\n'                                                                "$C_ACCENT" "$C_RST"
+  printf '  %s  ██         █%s\n'                                                              "$C_ACCENT" "$C_RST"
+  printf '  %s    █████████%s\n'                                                                "$C_ACCENT" "$C_RST"
   printf '\n'
 }
 

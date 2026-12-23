@@ -1,23 +1,40 @@
   function renderDiffLines(text: any, defaultPath = "") {
     let curPath = defaultPath;
+    let oldLn = 0;
+    let newLn = 0;
+    let hasHunk = false;
     return String(text || "")
       .split("\n")
       .map((ln) => {
         const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
         if (dm) curPath = dm[1];
+        const hm = ln.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+        if (hm) {
+          oldLn = Number(hm[1]);
+          newLn = Number(hm[2]);
+          hasHunk = true;
+          return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
+        }
         const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
         const isDel = ln.startsWith("-") && !ln.startsWith("---");
-        const isHunk = ln.startsWith("@@") || ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
-        const cls = isAdd ? "diff-add" : isDel ? "diff-del" : isHunk ? "diff-hunk" : "";
-        if (isAdd || isDel) {
-          const sign = ln[0];
+        const isMeta = ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
+        if (isMeta) {
+          return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
+        }
+        if (isAdd) {
+          const num = hasHunk ? String(newLn++) : "";
           const codeHtml = highlightCode(ln.slice(1), curPath);
-          return `<div class="diff-line ${cls}"><span class="diff-sign">${sign}</span>${codeHtml}</div>`;
+          return `<div class="diff-line diff-row diff-add"><span class="diff-ln">${esc(num)}</span><span class="diff-sign">+</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
         }
-        if (isHunk) {
-          return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+        if (isDel) {
+          const num = hasHunk ? String(oldLn++) : "";
+          const codeHtml = highlightCode(ln.slice(1), curPath);
+          return `<div class="diff-line diff-row diff-del"><span class="diff-ln">${esc(num)}</span><span class="diff-sign">-</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
         }
-        return `<div class="diff-line">${ln.startsWith(" ") ? " " + highlightCode(ln.slice(1), curPath) : highlightCode(ln, curPath)}</div>`;
+        const num = hasHunk ? String(newLn++) : "";
+        if (hasHunk) oldLn++;
+        const raw = ln.startsWith(" ") ? ln.slice(1) : ln;
+        return `<div class="diff-line diff-row"><span class="diff-ln">${esc(num)}</span><span class="diff-sign"> </span><span class="diff-tx">${highlightCode(raw, curPath) || " "}</span></div>`;
       })
       .join("");
   }
@@ -86,23 +103,34 @@
   }
 
   function renderEditBody(body: any, filePath = "") {
-    // Parse &search / &replace pairs into a clean syntax-highlighted diff preview.
+    // Parse &search / &replace pairs into a clean syntax-highlighted numbered diff preview.
     const lines = String(body || "").split("\n");
     let mode = "";
+    let pairCount = 0;
+    let delLn = 1;
+    let addLn = 1;
     const out: string[] = [];
     for (const ln of lines) {
       if (ln.trim() === "&search") {
+        if (pairCount > 0) out.push(`<div class="diff-sep"></div>`);
+        pairCount++;
         mode = "del";
+        delLn = 1;
         continue;
       }
       if (ln.trim() === "&replace") {
         mode = "add";
+        addLn = 1;
         continue;
       }
-      const hi = highlightCode(ln, filePath);
-      if (mode === "del") out.push(`<div class="diff-line diff-del"><span class="diff-sign">-</span> ${hi}</div>`);
-      else if (mode === "add") out.push(`<div class="diff-line diff-add"><span class="diff-sign">+</span> ${hi}</div>`);
-      else out.push(`<div class="diff-line">${hi}</div>`);
+      const hi = highlightCode(ln, filePath) || " ";
+      if (mode === "del") {
+        out.push(`<div class="diff-line diff-row diff-del"><span class="diff-ln">${delLn++}</span><span class="diff-sign">-</span><span class="diff-tx">${hi}</span></div>`);
+      } else if (mode === "add") {
+        out.push(`<div class="diff-line diff-row diff-add"><span class="diff-ln">${addLn++}</span><span class="diff-sign">+</span><span class="diff-tx">${hi}</span></div>`);
+      } else {
+        out.push(`<div class="diff-line diff-row"><span class="diff-ln"></span><span class="diff-sign"> </span><span class="diff-tx">${hi}</span></div>`);
+      }
     }
     return `<div class="act-diff">${out.join("")}</div>`;
   }
@@ -206,7 +234,7 @@
                   <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
                 </div>`;
               let inner = "";
-              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch")) {
+              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch" || cmdName === "&lua")) {
                 const openRaw = state.openKeys.has(`${cmdKey}-raw`);
                 inner += `<details class="act-fold" data-key="${cmdKey}-raw"${openRaw ? " open" : ""}><summary><span>Raw tool call (${esc(cmdName)})</span><span class="muted-text">${rawCallLines} lines</span></summary>${rawCallBox}</details>`;
               } else {
@@ -217,6 +245,28 @@
               const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
               if (cmdName === "&edit" && cmdBody) {
                 inner += renderEditBody(cmdBody, filePathArg);
+              } else if (cmdName === "&lua") {
+                if (cmdBody) {
+                  const lc = countLines(cmdBody);
+                  const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
+                  const codeHtml = renderCodeViewer(trimmed, "lua", { numbered: true });
+                  if (lc > 10) {
+                    const openCode = state.openKeys.has(`${cmdKey}-code`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>Lua script</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
+                  } else {
+                    inner += codeHtml;
+                  }
+                }
+                if (resBody) {
+                  const rlc = countLines(resBody);
+                  const rtrim = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
+                  if (rlc > 10) {
+                    const openOut = state.openKeys.has(`${cmdKey}-out`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openOut ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${rlc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre></details>`;
+                  } else {
+                    inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre>`;
+                  }
+                }
               } else if (cmdName === "&patch" && cmdBody) {
                 inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
               } else if (cmdName === "&bash" || cmdName === "&bg") {

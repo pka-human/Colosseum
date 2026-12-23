@@ -129,6 +129,17 @@
       updateBusyUI(false);
       updateQueueUI(0, "");
       if (d.error) toast(d.error, "err");
+      if (d.restored_prompt && typeof d.restored_prompt === "string") {
+        const ta = $("composer-input");
+        if (ta) {
+          const cur = ta.value;
+          ta.value = cur.trim() ? `${d.restored_prompt}\n${cur}` : d.restored_prompt;
+          syncComposerHeight();
+          updateMentionHighlight();
+          syncComposerSendState();
+          ta.focus();
+        }
+      }
       if (d.title && state.activeSession && state.activeSession.id === d.session_id) {
         state.activeSession.title = d.title;
         $("topbar-title").textContent = d.title;

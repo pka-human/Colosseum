@@ -414,7 +414,9 @@ char *prompt_build(const ProtocolProfile *p) {
                 "body (never empty, never write `.colosseum/reports/` manually) and do not put "
                 "unescaped `&report` or `&end` lines at column 0 inside a `&sub` brief.\n"
                 "- **Critique (`role=review`):** For UI/design or requested reviews, spawn a fresh "
-                "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per turn.\n");
+                "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per "
+                "turn. Critics can use `&browser` (plus `&look` on saved screenshots) directly to "
+                "inspect live rendered UI/web pages.\n");
         }
         if (has_look) {
             if (p->vision == VISION_PROXY) {
@@ -433,9 +435,12 @@ char *prompt_build(const ProtocolProfile *p) {
                 "fonts, visible images, and paint (`nowait` skips; `wait` waits for "
                 "`selector=`/`gone=`/`text=`/`idle`/JS/ms). For web/UI work, verify your result "
                 "live: `&browser open <url>` -> `&browser console` (check runtime/network "
-                "errors) -> `&browser shot` (captures PNG directly into vision) -> `&browser "
-                "resize 390 844 mobile` + `shot` -> `&browser close`. Use `&browser snapshot`, "
-                "`click`, `type`, `key`, `scroll`, and `eval` for interactive checks.\n");
+                "errors) -> `&browser shot save=<path>` (saves PNG to disk — pair with `&look "
+                "<path>` in the same batch if `&look` is enabled and you need to inspect it "
+                "visually) -> `&browser resize 390 844 mobile` + `shot` -> `&browser close`. Use "
+                "`&browser snapshot`, `click`, `hover`, `select`, `type`, `key`, `scroll`, "
+                "`back`, `forward`, `reload`, and `eval` for interactive checks. `click` returns "
+                "a compact summary unless the URL changed or `snapshot` is passed.\n");
         }
         g_string_append(out, "\n");
     }

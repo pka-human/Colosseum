@@ -166,13 +166,26 @@
         <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8000))}</pre>
       </div>`;
     const isAuxReader = t.name === "fetch" || t.name === "digest";
+    const filePathArg = ((t.argument || "").split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
+    let formattedBodyHtml = "";
+    if (t.body && t.body.trim()) {
+      if (t.name === "edit") {
+        formattedBodyHtml = renderEditBody(t.body, filePathArg);
+      } else if (t.name === "lua") {
+        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12000), "lua", { numbered: true });
+      } else if (t.name === "write" || t.name === "append") {
+        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12000), filePathArg, { numbered: true });
+      } else if (t.name === "patch") {
+        formattedBodyHtml = `<div class="act-diff">${renderDiffLines(t.body.slice(0, 12000), filePathArg)}</div>`;
+      }
+    }
     const bodyNote =
       isAuxReader && t.body && t.body.trim()
         ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt → auxiliary reader LLM" : "Digest question → auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1000))}</div>`
         : "";
     const outHtml = out
       ? t.name === "read" && st !== "err"
-        ? renderReadOutput(out.slice(0, 12000), (t.argument || "").split(/\s+/)[0])
+        ? renderReadOutput(out.slice(0, 12000), filePathArg)
         : isAuxReader && st !== "err"
         ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12000))}</div>`
         : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre>`
@@ -180,7 +193,7 @@
     return `
       <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
         <summary class="act-cmd-head" title="Click to inspect tool call">${head}<span class="chev" aria-hidden="true"></span></summary>
-        <div class="act-cmd-body">${rawLiveBox}${bodyNote}${outHtml}</div>
+        <div class="act-cmd-body">${formattedBodyHtml ? "" : rawLiveBox}${formattedBodyHtml}${bodyNote}${outHtml}</div>
       </details>`;
   }
 
@@ -192,8 +205,24 @@
 
   function ensureLiveRegionShell(el: any) {
     if (qsel(el, "[data-live-rail]")) return;
-    // Render streamed &say BEFORE live work-rail so live layout matches committed chat order (TUI parity).
+    // Chronological order matching TUI & committed chat:
+    // 1. Live thinking (stays ABOVE streamed text!)
+    // 2. Streamed &say text
+    // 3. Live work-rail (status, tools, active subagents)
     el.innerHTML = `
+      <div class="work-rail live live-think-rail" data-live-think-rail hidden>
+        <div class="think think-live" data-live-think-box>
+          <button type="button" class="think-head" data-live-think>
+            <span class="spinner accent" data-live-think-spin aria-hidden="true"></span>
+            <span class="step-dot ok" data-live-think-dot aria-hidden="true" hidden></span>
+            <span class="think-title" data-live-think-title>Thinking</span>
+            <span class="think-meta" data-live-think-meta></span>
+            <span class="think-mode-hint" data-live-think-hint></span>
+            <span class="chev" aria-hidden="true"></span>
+          </button>
+          <div class="think-window" data-live-think-win></div>
+        </div>
+      </div>
       <article class="msg-agent streaming" data-live-say hidden>
         <span class="agent-dot live" aria-hidden="true">●</span>
         <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
@@ -207,16 +236,6 @@
             <span class="chev" aria-hidden="true" data-live-chev></span>
           </button>
           <div class="live-step-body" data-live-body hidden>
-            <div class="think think-live" data-live-think-box hidden>
-              <button type="button" class="think-head" data-live-think>
-                <span class="spinner accent" aria-hidden="true"></span>
-                <span class="think-title shimmer">Thinking</span>
-                <span class="think-meta" data-live-think-meta></span>
-                <span class="think-mode-hint" data-live-think-hint></span>
-                <span class="chev" aria-hidden="true"></span>
-              </button>
-              <div class="think-window" data-live-think-win></div>
-            </div>
             <div class="live-tools" data-live-tools hidden></div>
           </div>
         </div>
@@ -349,17 +368,47 @@
     ensureLiveRegionShell(el);
 
     const actCount = state.liveTools.length;
-    const lbl = (state.status && state.status.live_status) || (state.streamReasoning ? "Thinking" : "Working");
+    const hasThink = !!state.streamReasoning;
+    const thinkDone = !!(state.streamSay || actCount > 0 || !busy);
+    const lbl = (state.status && state.status.live_status) || (hasThink ? "Thinking" : "Working");
     const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
     const fullLabel = lbl + dots;
     const metaLabel =
       actCount > 0
         ? `${actCount} action${actCount === 1 ? "" : "s"}`
-        : state.streamReasoning
-        ? `${fmtChars(state.streamReasoning.length)} chars`
         : "";
-    const canExpand = !!(state.streamReasoning || actCount > 0);
-    const showRail = busy || canExpand || activeSubs.length > 0;
+    const canExpand = actCount > 0;
+    const showThinkingOnly = hasThink && !state.streamSay && actCount === 0 && !activeSubs.length && (!state.status || !state.status.live_status || /^Thinking/i.test(state.status.live_status));
+    const showRail = (busy && !showThinkingOnly) || canExpand || activeSubs.length > 0;
+
+    // 1. Live thinking always stays ABOVE streamed text (matches TUI & committed chat).
+    const thinkRail = qsel(el, "[data-live-think-rail]");
+    if (thinkRail) {
+      thinkRail.hidden = !hasThink;
+      if (hasThink) {
+        const thinkBox = qsel(el, "[data-live-think-box]");
+        const tSpin = qsel(el, "[data-live-think-spin]");
+        const tDot = qsel(el, "[data-live-think-dot]");
+        const tTitle = qsel(el, "[data-live-think-title]");
+        const tMeta = qsel(el, "[data-live-think-meta]");
+        const tHint = qsel(el, "[data-live-think-hint]");
+        const tWin = qsel(el, "[data-live-think-win]");
+        thinkBox.classList.toggle("open", state.liveThinkOpen);
+        if (tSpin) tSpin.hidden = thinkDone;
+        if (tDot) tDot.hidden = !thinkDone;
+        if (tTitle) {
+          tTitle.textContent = thinkDone ? "Thought" : "Thinking";
+          tTitle.classList.toggle("shimmer", !thinkDone);
+        }
+        const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
+        const hintStr = state.liveThinkOpen ? "fold" : "expand";
+        if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
+        if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
+        const thinkChanged = tWin.textContent !== state.streamReasoning;
+        if (thinkChanged) tWin.textContent = state.streamReasoning;
+        if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+      }
+    }
 
     // Update persistent live rail in place so .spinner and .shimmer animations NEVER reset/twitch.
     const rail = qsel(el, "[data-live-rail]");
@@ -375,31 +424,13 @@
       wrap.classList.toggle("open", state.liveStepOpen && canExpand);
       toggle.disabled = !canExpand;
       if (labelEl.textContent !== fullLabel) labelEl.textContent = fullLabel;
+      if (labelEl.title !== fullLabel) labelEl.title = fullLabel;
       if (metaEl.textContent !== metaLabel) metaEl.textContent = metaLabel;
       chevEl.hidden = !canExpand;
 
       const showBody = state.liveStepOpen && canExpand;
       bodyEl.hidden = !showBody;
       if (showBody) {
-        const thinkBox = qsel(el, "[data-live-think-box]");
-        const hasThink = !!state.streamReasoning;
-        thinkBox.hidden = !hasThink;
-        if (hasThink) {
-          thinkBox.classList.toggle("open", state.liveThinkOpen);
-          const tMeta = qsel(el, "[data-live-think-meta]");
-          const tHint = qsel(el, "[data-live-think-hint]");
-          const tWin = qsel(el, "[data-live-think-win]");
-          const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
-          const hintStr = state.liveThinkOpen ? "fold" : "expand";
-          if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
-          if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
-          const thinkChanged = tWin.textContent !== state.streamReasoning;
-          if (thinkChanged) tWin.textContent = state.streamReasoning;
-          // Follow the newest reasoning whether folded or expanded; when the user expands
-          // the thoughts, catch up to the end immediately.
-          if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
-        }
-
         const toolsEl = qsel(el, "[data-live-tools]");
         toolsEl.hidden = actCount === 0;
         const toolsSig = liveToolsSignature();

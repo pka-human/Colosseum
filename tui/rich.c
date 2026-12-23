@@ -19,28 +19,85 @@ static void literal(RichText *r, const char *s, int style) {
     }
 }
 
-static void syntax(RichText *r, const char *s) {
-    static GRegex *tokens;
-    if (!tokens) {
-        tokens = g_regex_new(
-            "(//[^\n]*|#[^\n]*|--[^\n]*|/\\*(?s:.*?)\\*/)"
-            "|(\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*'|`(?:\\\\.|[^`\\\\\n])*`)"
-            "|(\\b(?:async|await|def|class|import|from|if|else|elif|for|while|loop|repeat|until|"
-            "return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|int|long|short|"
-            "unsigned|signed|double|float|bool|char|const|void|static|extern|inline|typedef|"
-            "struct|enum|union|sizeof|let|var|function|export|default|new|delete|this|self|super|"
-            "fn|pub|mod|use|impl|trait|match|case|switch|break|continue|do|then|fi|end|local|"
-            "select|where|join|order|group|having|limit|insert|update|create|table|drop|"
-            "True|False|None|true|false|null|nil|nullptr|NULL|undefined)\\b|^&[a-z]+)"
-            "|(\\b(?:0x[[:xdigit:]]+|[0-9]+(?:\\.[0-9]+)?)\\b)"
-            "|(\\b[A-Za-z_]\\w*(?=\\s*\\())"
-            "|(\\b[A-Z][A-Za-z_0-9]*\\b)",
-            G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+static const char *detect_lang_hint(const char *lang_or_path) {
+    if (!lang_or_path || !*lang_or_path) {
+        return "";
+    }
+    const char *base = strrchr(lang_or_path, '/');
+    const char *bslash = strrchr(lang_or_path, '\\');
+    if (bslash && (!base || bslash > base)) {
+        base = bslash;
+    }
+    base = base ? base + 1 : lang_or_path;
+    const char *dot = strrchr(base, '.');
+    const char *key = (dot && dot[1]) ? dot + 1 : base;
+    if (g_ascii_strcasecmp(key, "lua") == 0) return "lua";
+    if (g_ascii_strcasecmp(key, "html") == 0 || g_ascii_strcasecmp(key, "htm") == 0 ||
+        g_ascii_strcasecmp(key, "xml") == 0 || g_ascii_strcasecmp(key, "svg") == 0) return "html";
+    if (g_ascii_strcasecmp(key, "css") == 0 || g_ascii_strcasecmp(key, "scss") == 0 ||
+        g_ascii_strcasecmp(key, "sass") == 0 || g_ascii_strcasecmp(key, "less") == 0) return "css";
+    if (g_ascii_strcasecmp(key, "json") == 0 || g_ascii_strcasecmp(key, "jsonc") == 0) return "json";
+    if (g_ascii_strcasecmp(key, "py") == 0 || g_ascii_strcasecmp(key, "python") == 0) return "py";
+    if (g_ascii_strcasecmp(key, "sh") == 0 || g_ascii_strcasecmp(key, "bash") == 0 ||
+        g_ascii_strcasecmp(key, "zsh") == 0) return "sh";
+    return "code";
+}
+
+static void syntax_lang(RichText *r, const char *s, const char *lang_or_path) {
+    static GRegex *tokens_gen;
+    static GRegex *tokens_lua;
+    static GRegex *tokens_html;
+    const char *lang = detect_lang_hint(lang_or_path);
+    GRegex *re = NULL;
+    if (g_str_equal(lang, "lua")) {
+        if (!tokens_lua) {
+            tokens_lua = g_regex_new(
+                "(--\\[\\[(?s:.*?)\\]\\]|--[^\n]*)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*'|\\[\\[(?s:.*?)\\]\\])"
+                "|(\\b(?:local|function|return|if|then|else|elseif|end|for|in|do|while|repeat|"
+                "until|and|or|not|true|false|nil|break|goto)\\b)"
+                "|(\\b(?:0x[[:xdigit:]]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b)"
+                "|(\\b[A-Za-z_]\\w*(?=\\s*[({\"']))"
+                "|(\\b[A-Z][A-Za-z_0-9]*\\b)",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_lua;
+    } else if (g_str_equal(lang, "html")) {
+        if (!tokens_html) {
+            tokens_html = g_regex_new(
+                "(<!--(?s:.*?)-->|/\\*(?s:.*?)\\*/)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*')"
+                "|(</?[A-Za-z_][\\w:-]*|/?>|@[A-Za-z-]+)"
+                "|(\\b(?:0x[[:xdigit:]]+|[0-9]+(?:\\.[0-9]+)?(?:px|em|rem|%|vh|vw|s|ms)?|#[0-9a-fA-F]{3,8})\\b)"
+                "|([A-Za-z_:][\\w:.-]*(?=\\s*[=:]))"
+                "|(--[A-Za-z0-9_-]+)",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_html;
+    } else {
+        if (!tokens_gen) {
+            tokens_gen = g_regex_new(
+                "(//[^\n]*|#[^\n]*|--\\[\\[(?s:.*?)\\]\\]|--[^\n]*|/\\*(?s:.*?)\\*/)"
+                "|(\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])*'|`(?:\\\\.|[^`\\\\\n])*`)"
+                "|(\\b(?:async|await|def|class|import|from|if|else|elseif|elif|for|while|loop|"
+                "repeat|until|return|raise|throw|try|catch|finally|assert|in|not|and|or|with|as|"
+                "int|long|short|unsigned|signed|double|float|bool|char|const|void|static|extern|"
+                "inline|typedef|struct|enum|union|sizeof|let|var|function|export|default|new|"
+                "delete|this|self|super|fn|pub|mod|use|impl|trait|match|case|switch|break|"
+                "continue|do|then|fi|end|local|select|where|join|order|group|having|limit|insert|"
+                "update|create|table|drop|True|False|None|true|false|null|nil|nullptr|NULL|"
+                "undefined)\\b|^&[a-z]+)"
+                "|(\\b(?:0x[[:xdigit:]]+|[0-9]+(?:\\.[0-9]+)?)\\b)"
+                "|(\\b[A-Za-z_]\\w*(?=\\s*\\())"
+                "|(\\b[A-Z][A-Za-z_0-9]*\\b)",
+                G_REGEX_OPTIMIZE | G_REGEX_MULTILINE, 0, NULL);
+        }
+        re = tokens_gen;
     }
     const int roles[] = {COMMENT, STRING, KEYWORD, NUMBER, FUNCTION, TYPE};
     int end = 0;
     g_autoptr(GMatchInfo) m = NULL;
-    g_regex_match(tokens, s, 0, &m);
+    g_regex_match(re, s, 0, &m);
     while (g_match_info_matches(m)) {
         int a, b;
         g_match_info_fetch_pos(m, 0, &a, &b);
@@ -55,6 +112,10 @@ static void syntax(RichText *r, const char *s) {
         g_match_info_next(m, NULL);
     }
     literal(r, s + end, TEXT);
+}
+
+static void syntax(RichText *r, const char *s) {
+    syntax_lang(r, s, NULL);
 }
 
 static void newline(RichText *r, int count) {
@@ -506,6 +567,14 @@ RichText *rich_text(const char *text, bool markdown) {
         g_string_truncate(r->text, r->text->len - 1);
     }
     g_byte_array_set_size(r->styles, (guint)r->text->len);
+    return r;
+}
+
+RichText *rich_text_for(const char *text, const char *lang_or_path) {
+    RichText *r = g_new(RichText, 1);
+    r->text = g_string_new(NULL);
+    r->styles = g_byte_array_new();
+    syntax_lang(r, text ? text : "", lang_or_path);
     return r;
 }
 

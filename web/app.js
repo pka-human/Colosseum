@@ -189,9 +189,24 @@
       const r = btn.getBoundingClientRect();
       const vw = document.documentElement.clientWidth || window.innerWidth;
       const vh = window.innerHeight;
+      const maxW = Math.max(120, vw - margin * 2);
+      const isField = wrap.classList.contains("ui-select-field");
       menu.classList.add("floating");
       menu.style.maxHeight = "";
-      const mw = menu.offsetWidth;
+      menu.style.width = "";
+      menu.style.minWidth = "";
+      if (isField) {
+        const targetW = Math.min(Math.ceil(r.width), maxW);
+        menu.style.width = `${targetW}px`;
+        menu.style.minWidth = `${targetW}px`;
+      } else {
+        menu.style.minWidth = `${Math.min(Math.max(170, Math.ceil(r.width)), maxW)}px`;
+        if (menu.offsetWidth > maxW) {
+          menu.style.width = `${maxW}px`;
+          menu.style.minWidth = "0";
+        }
+      }
+      const mw = Math.min(menu.offsetWidth, maxW);
       const mh = Math.min(menu.offsetHeight, maxH);
       const spaceAbove = r.top - gap - margin;
       const spaceBelow = vh - r.bottom - gap - margin;
@@ -200,12 +215,7 @@
       menu.style.maxHeight = `${Math.min(maxH, avail)}px`;
       const h = Math.min(mh, avail);
       menu.style.top = openUp ? `${Math.max(margin, r.top - gap - h)}px` : `${r.bottom + gap}px`;
-      const maxW = vw - margin * 2;
-      if (mw > maxW) {
-        menu.style.width = `${maxW}px`;
-        menu.style.minWidth = "0";
-      }
-      menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - Math.min(mw, maxW)))}px`;
+      menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - mw))}px`;
     };
     uiSelectCloseFns.push(closeMenu);
     btn.addEventListener("click", (e) => {
@@ -1812,22 +1822,39 @@
   }
   function renderDiffLines(text, defaultPath = "") {
     let curPath = defaultPath;
+    let oldLn = 0;
+    let newLn = 0;
+    let hasHunk = false;
     return String(text || "").split("\n").map((ln) => {
       const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
       if (dm) curPath = dm[1];
+      const hm = ln.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+      if (hm) {
+        oldLn = Number(hm[1]);
+        newLn = Number(hm[2]);
+        hasHunk = true;
+        return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
+      }
       const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
       const isDel = ln.startsWith("-") && !ln.startsWith("---");
-      const isHunk = ln.startsWith("@@") || ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
-      const cls = isAdd ? "diff-add" : isDel ? "diff-del" : isHunk ? "diff-hunk" : "";
-      if (isAdd || isDel) {
-        const sign = ln[0];
+      const isMeta = ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
+      if (isMeta) {
+        return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
+      }
+      if (isAdd) {
+        const num2 = hasHunk ? String(newLn++) : "";
         const codeHtml = highlightCode(ln.slice(1), curPath);
-        return `<div class="diff-line ${cls}"><span class="diff-sign">${sign}</span>${codeHtml}</div>`;
+        return `<div class="diff-line diff-row diff-add"><span class="diff-ln">${esc(num2)}</span><span class="diff-sign">+</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
       }
-      if (isHunk) {
-        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+      if (isDel) {
+        const num2 = hasHunk ? String(oldLn++) : "";
+        const codeHtml = highlightCode(ln.slice(1), curPath);
+        return `<div class="diff-line diff-row diff-del"><span class="diff-ln">${esc(num2)}</span><span class="diff-sign">-</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
       }
-      return `<div class="diff-line">${ln.startsWith(" ") ? " " + highlightCode(ln.slice(1), curPath) : highlightCode(ln, curPath)}</div>`;
+      const num = hasHunk ? String(newLn++) : "";
+      if (hasHunk) oldLn++;
+      const raw = ln.startsWith(" ") ? ln.slice(1) : ln;
+      return `<div class="diff-line diff-row"><span class="diff-ln">${esc(num)}</span><span class="diff-sign"> </span><span class="diff-tx">${highlightCode(raw, curPath) || " "}</span></div>`;
     }).join("");
   }
   function parseUnifiedDiff(text) {
@@ -1889,20 +1916,31 @@
   function renderEditBody(body, filePath = "") {
     const lines = String(body || "").split("\n");
     let mode = "";
+    let pairCount = 0;
+    let delLn = 1;
+    let addLn = 1;
     const out = [];
     for (const ln of lines) {
       if (ln.trim() === "&search") {
+        if (pairCount > 0) out.push(`<div class="diff-sep"></div>`);
+        pairCount++;
         mode = "del";
+        delLn = 1;
         continue;
       }
       if (ln.trim() === "&replace") {
         mode = "add";
+        addLn = 1;
         continue;
       }
-      const hi = highlightCode(ln, filePath);
-      if (mode === "del") out.push(`<div class="diff-line diff-del"><span class="diff-sign">-</span> ${hi}</div>`);
-      else if (mode === "add") out.push(`<div class="diff-line diff-add"><span class="diff-sign">+</span> ${hi}</div>`);
-      else out.push(`<div class="diff-line">${hi}</div>`);
+      const hi = highlightCode(ln, filePath) || " ";
+      if (mode === "del") {
+        out.push(`<div class="diff-line diff-row diff-del"><span class="diff-ln">${delLn++}</span><span class="diff-sign">-</span><span class="diff-tx">${hi}</span></div>`);
+      } else if (mode === "add") {
+        out.push(`<div class="diff-line diff-row diff-add"><span class="diff-ln">${addLn++}</span><span class="diff-sign">+</span><span class="diff-tx">${hi}</span></div>`);
+      } else {
+        out.push(`<div class="diff-line diff-row"><span class="diff-ln"></span><span class="diff-sign"> </span><span class="diff-tx">${hi}</span></div>`);
+      }
     }
     return `<div class="act-diff">${out.join("")}</div>`;
   }
@@ -1991,7 +2029,7 @@
                   <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
                 </div>`;
               let inner = "";
-              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch")) {
+              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch" || cmdName === "&lua")) {
                 const openRaw = state.openKeys.has(`${cmdKey}-raw`);
                 inner += `<details class="act-fold" data-key="${cmdKey}-raw"${openRaw ? " open" : ""}><summary><span>Raw tool call (${esc(cmdName)})</span><span class="muted-text">${rawCallLines} lines</span></summary>${rawCallBox}</details>`;
               } else {
@@ -2000,6 +2038,28 @@
               const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
               if (cmdName === "&edit" && cmdBody) {
                 inner += renderEditBody(cmdBody, filePathArg);
+              } else if (cmdName === "&lua") {
+                if (cmdBody) {
+                  const lc = countLines(cmdBody);
+                  const trimmed = cmdBody.length > 2e4 ? cmdBody.slice(0, 2e4) + "\n\u2026 (truncated)" : cmdBody;
+                  const codeHtml = renderCodeViewer(trimmed, "lua", { numbered: true });
+                  if (lc > 10) {
+                    const openCode = state.openKeys.has(`${cmdKey}-code`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>Lua script</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
+                  } else {
+                    inner += codeHtml;
+                  }
+                }
+                if (resBody) {
+                  const rlc = countLines(resBody);
+                  const rtrim = resBody.length > 16e3 ? resBody.slice(0, 16e3) + "\n\u2026 (truncated)" : resBody;
+                  if (rlc > 10) {
+                    const openOut = state.openKeys.has(`${cmdKey}-out`);
+                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openOut ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${rlc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre></details>`;
+                  } else {
+                    inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre>`;
+                  }
+                }
               } else if (cmdName === "&patch" && cmdBody) {
                 inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
               } else if (cmdName === "&bash" || cmdName === "&bg") {
@@ -2406,12 +2466,25 @@
         <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8e3))}</pre>
       </div>`;
     const isAuxReader = t.name === "fetch" || t.name === "digest";
+    const filePathArg = ((t.argument || "").split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
+    let formattedBodyHtml = "";
+    if (t.body && t.body.trim()) {
+      if (t.name === "edit") {
+        formattedBodyHtml = renderEditBody(t.body, filePathArg);
+      } else if (t.name === "lua") {
+        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12e3), "lua", { numbered: true });
+      } else if (t.name === "write" || t.name === "append") {
+        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12e3), filePathArg, { numbered: true });
+      } else if (t.name === "patch") {
+        formattedBodyHtml = `<div class="act-diff">${renderDiffLines(t.body.slice(0, 12e3), filePathArg)}</div>`;
+      }
+    }
     const bodyNote = isAuxReader && t.body && t.body.trim() ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt \u2192 auxiliary reader LLM" : "Digest question \u2192 auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1e3))}</div>` : "";
-    const outHtml = out ? t.name === "read" && st !== "err" ? renderReadOutput(out.slice(0, 12e3), (t.argument || "").split(/\s+/)[0]) : isAuxReader && st !== "err" ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12e3))}</div>` : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12e3))}</pre>` : "";
+    const outHtml = out ? t.name === "read" && st !== "err" ? renderReadOutput(out.slice(0, 12e3), filePathArg) : isAuxReader && st !== "err" ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12e3))}</div>` : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12e3))}</pre>` : "";
     return `
       <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
         <summary class="act-cmd-head" title="Click to inspect tool call">${head}<span class="chev" aria-hidden="true"></span></summary>
-        <div class="act-cmd-body">${rawLiveBox}${bodyNote}${outHtml}</div>
+        <div class="act-cmd-body">${formattedBodyHtml ? "" : rawLiveBox}${formattedBodyHtml}${bodyNote}${outHtml}</div>
       </details>`;
   }
   function liveToolsSignature() {
@@ -2420,6 +2493,19 @@
   function ensureLiveRegionShell(el) {
     if (qsel(el, "[data-live-rail]")) return;
     el.innerHTML = `
+      <div class="work-rail live live-think-rail" data-live-think-rail hidden>
+        <div class="think think-live" data-live-think-box>
+          <button type="button" class="think-head" data-live-think>
+            <span class="spinner accent" data-live-think-spin aria-hidden="true"></span>
+            <span class="step-dot ok" data-live-think-dot aria-hidden="true" hidden></span>
+            <span class="think-title" data-live-think-title>Thinking</span>
+            <span class="think-meta" data-live-think-meta></span>
+            <span class="think-mode-hint" data-live-think-hint></span>
+            <span class="chev" aria-hidden="true"></span>
+          </button>
+          <div class="think-window" data-live-think-win></div>
+        </div>
+      </div>
       <article class="msg-agent streaming" data-live-say hidden>
         <span class="agent-dot live" aria-hidden="true">\u25CF</span>
         <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
@@ -2433,16 +2519,6 @@
             <span class="chev" aria-hidden="true" data-live-chev></span>
           </button>
           <div class="live-step-body" data-live-body hidden>
-            <div class="think think-live" data-live-think-box hidden>
-              <button type="button" class="think-head" data-live-think>
-                <span class="spinner accent" aria-hidden="true"></span>
-                <span class="think-title shimmer">Thinking</span>
-                <span class="think-meta" data-live-think-meta></span>
-                <span class="think-mode-hint" data-live-think-hint></span>
-                <span class="chev" aria-hidden="true"></span>
-              </button>
-              <div class="think-window" data-live-think-win></div>
-            </div>
             <div class="live-tools" data-live-tools hidden></div>
           </div>
         </div>
@@ -2547,12 +2623,42 @@
     el.hidden = false;
     ensureLiveRegionShell(el);
     const actCount = state.liveTools.length;
-    const lbl = state.status && state.status.live_status || (state.streamReasoning ? "Thinking" : "Working");
+    const hasThink = !!state.streamReasoning;
+    const thinkDone = !!(state.streamSay || actCount > 0 || !busy);
+    const lbl = state.status && state.status.live_status || (hasThink ? "Thinking" : "Working");
     const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
     const fullLabel = lbl + dots;
-    const metaLabel = actCount > 0 ? `${actCount} action${actCount === 1 ? "" : "s"}` : state.streamReasoning ? `${fmtChars(state.streamReasoning.length)} chars` : "";
-    const canExpand = !!(state.streamReasoning || actCount > 0);
-    const showRail = busy || canExpand || activeSubs.length > 0;
+    const metaLabel = actCount > 0 ? `${actCount} action${actCount === 1 ? "" : "s"}` : "";
+    const canExpand = actCount > 0;
+    const showThinkingOnly = hasThink && !state.streamSay && actCount === 0 && !activeSubs.length && (!state.status || !state.status.live_status || /^Thinking/i.test(state.status.live_status));
+    const showRail = busy && !showThinkingOnly || canExpand || activeSubs.length > 0;
+    const thinkRail = qsel(el, "[data-live-think-rail]");
+    if (thinkRail) {
+      thinkRail.hidden = !hasThink;
+      if (hasThink) {
+        const thinkBox = qsel(el, "[data-live-think-box]");
+        const tSpin = qsel(el, "[data-live-think-spin]");
+        const tDot = qsel(el, "[data-live-think-dot]");
+        const tTitle = qsel(el, "[data-live-think-title]");
+        const tMeta = qsel(el, "[data-live-think-meta]");
+        const tHint = qsel(el, "[data-live-think-hint]");
+        const tWin = qsel(el, "[data-live-think-win]");
+        thinkBox.classList.toggle("open", state.liveThinkOpen);
+        if (tSpin) tSpin.hidden = thinkDone;
+        if (tDot) tDot.hidden = !thinkDone;
+        if (tTitle) {
+          tTitle.textContent = thinkDone ? "Thought" : "Thinking";
+          tTitle.classList.toggle("shimmer", !thinkDone);
+        }
+        const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
+        const hintStr = state.liveThinkOpen ? "fold" : "expand";
+        if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
+        if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
+        const thinkChanged = tWin.textContent !== state.streamReasoning;
+        if (thinkChanged) tWin.textContent = state.streamReasoning;
+        if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+      }
+    }
     const rail = qsel(el, "[data-live-rail]");
     rail.hidden = !showRail;
     if (showRail) {
@@ -2565,27 +2671,12 @@
       wrap.classList.toggle("open", state.liveStepOpen && canExpand);
       toggle.disabled = !canExpand;
       if (labelEl.textContent !== fullLabel) labelEl.textContent = fullLabel;
+      if (labelEl.title !== fullLabel) labelEl.title = fullLabel;
       if (metaEl.textContent !== metaLabel) metaEl.textContent = metaLabel;
       chevEl.hidden = !canExpand;
       const showBody = state.liveStepOpen && canExpand;
       bodyEl.hidden = !showBody;
       if (showBody) {
-        const thinkBox = qsel(el, "[data-live-think-box]");
-        const hasThink = !!state.streamReasoning;
-        thinkBox.hidden = !hasThink;
-        if (hasThink) {
-          thinkBox.classList.toggle("open", state.liveThinkOpen);
-          const tMeta = qsel(el, "[data-live-think-meta]");
-          const tHint = qsel(el, "[data-live-think-hint]");
-          const tWin = qsel(el, "[data-live-think-win]");
-          const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;
-          const hintStr = state.liveThinkOpen ? "fold" : "expand";
-          if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
-          if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
-          const thinkChanged = tWin.textContent !== state.streamReasoning;
-          if (thinkChanged) tWin.textContent = state.streamReasoning;
-          if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
-        }
         const toolsEl = qsel(el, "[data-live-tools]");
         toolsEl.hidden = actCount === 0;
         const toolsSig = liveToolsSignature();
@@ -2984,7 +3075,7 @@
     const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round(lastPrompt * 100 / effCtx)) : 0;
     const ctxTrigger = Math.floor(effCtx * 85 / 100);
     if ($("topbar-context-text")) {
-      $("topbar-context-text").textContent = `ctx ${ctxPct}% \xB7 ${Math.round(effCtx / 1e3)}k window`;
+      $("topbar-context-text").textContent = `ctx ${ctxPct}% \xB7 ${fmtCompact(effCtx)} window`;
       $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) \xB7 auto-compact at 85%`;
     }
     const cachePct = st.cache_hit_pct || 0;
@@ -5337,6 +5428,53 @@ body = |
     state.pendingLeaveAction = proceedFn;
     $("unsaved-modal").hidden = false;
   }
+  function positionProvModelMenu() {
+    const menu = $("prov-model-menu");
+    const inp = $("prov-model");
+    if (!menu || !inp || menu.hidden) return;
+    const margin = 8;
+    const gap = 5;
+    const maxH = 280;
+    const r = inp.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = window.innerHeight;
+    const maxW = Math.max(160, vw - margin * 2);
+    const targetW = Math.min(Math.ceil(r.width), maxW);
+    menu.classList.add("floating");
+    menu.style.width = `${targetW}px`;
+    menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - targetW))}px`;
+    const spaceAbove = r.top - gap - margin;
+    const spaceBelow = vh - r.bottom - gap - margin;
+    const openUp = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const avail = Math.max(80, openUp ? spaceAbove : spaceBelow);
+    const h = Math.min(maxH, avail);
+    menu.style.maxHeight = `${h}px`;
+    if (openUp) {
+      menu.style.top = "auto";
+      menu.style.bottom = `${Math.max(margin, vh - r.top + gap)}px`;
+    } else {
+      menu.style.bottom = "auto";
+      menu.style.top = `${r.bottom + gap}px`;
+    }
+  }
+  function openProvModelMenu() {
+    const menu = $("prov-model-menu");
+    if (!menu) return;
+    menu.hidden = false;
+    renderProvModelMenu();
+    positionProvModelMenu();
+  }
+  function closeProvModelMenu() {
+    const menu = $("prov-model-menu");
+    if (!menu) return;
+    menu.hidden = true;
+    menu.classList.remove("floating");
+    menu.style.top = "";
+    menu.style.bottom = "";
+    menu.style.left = "";
+    menu.style.width = "";
+    menu.style.maxHeight = "";
+  }
   function renderProvModelMenu() {
     const menu = $("prov-model-menu");
     if (!menu) return;
@@ -5345,11 +5483,13 @@ body = |
     const filtered = pool.filter((id) => !q || id.toLowerCase().includes(q)).slice(0, 60);
     if (state.provModelsLoading && !filtered.length) {
       menu.innerHTML = `<div class="popover-empty">Loading models from provider...</div>`;
+      if (!menu.hidden) positionProvModelMenu();
       return;
     }
     if (!filtered.length) {
       const msg = state.provModelsError ? `Could not fetch models: ${esc(state.provModelsError)}` : "Enter your API key (and Base URL) to load models, or type any model ID.";
       menu.innerHTML = `<div class="popover-empty">${msg}</div>`;
+      if (!menu.hidden) positionProvModelMenu();
       return;
     }
     const cur = $("prov-model").value.trim();
@@ -5360,10 +5500,11 @@ body = |
       btn.addEventListener("mousedown", (e) => {
         e.preventDefault();
         $("prov-model").value = btn.dataset.mid;
-        $("prov-model-menu").hidden = true;
+        closeProvModelMenu();
         syncProvidersUnsavedUI();
       });
     });
+    if (!menu.hidden) positionProvModelMenu();
   }
   function canAutoFetchProvModels() {
     const kind = $("prov-kind").value;
@@ -5449,7 +5590,7 @@ body = |
   }
   function closeProviderModal() {
     $("provider-modal").hidden = true;
-    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+    closeProvModelMenu();
     resetProviderForm();
   }
   function resetProviderForm() {
@@ -5465,7 +5606,7 @@ body = |
     state.provFormModels = [];
     state.provModelsError = "";
     if ($("prov-models-status")) $("prov-models-status").textContent = "";
-    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+    closeProvModelMenu();
     syncProviderKindPlaceholder();
     state.provSnapshot = captureProviderFormState();
     syncProvidersUnsavedUI();
@@ -5833,7 +5974,10 @@ webhook = http://127.0.0.1:9000/ops/notify`
     tickBusyTimer();
     $("status-strip").hidden = !busy;
     $("btn-stop").hidden = !busy;
-    if (statusText) $("status-strip-text").textContent = statusText;
+    if (statusText) {
+      $("status-strip-text").textContent = statusText;
+      $("status-strip-text").title = statusText;
+    }
     syncComposerSendState();
     updateRedoAvailability();
   }
@@ -6253,6 +6397,18 @@ ${cur}` : text;
       updateBusyUI(false);
       updateQueueUI(0, "");
       if (d.error) toast(d.error, "err");
+      if (d.restored_prompt && typeof d.restored_prompt === "string") {
+        const ta = $("composer-input");
+        if (ta) {
+          const cur = ta.value;
+          ta.value = cur.trim() ? `${d.restored_prompt}
+${cur}` : d.restored_prompt;
+          syncComposerHeight();
+          updateMentionHighlight();
+          syncComposerSendState();
+          ta.focus();
+        }
+      }
       if (d.title && state.activeSession && state.activeSession.id === d.session_id) {
         state.activeSession.title = d.title;
         $("topbar-title").textContent = d.title;
@@ -6364,6 +6520,11 @@ ${cur}` : text;
     });
     $("topbar-model-pill").addEventListener("click", (e) => {
       e.stopPropagation();
+      if (!(state.status && state.status.connected) && !state.providers.length) {
+        switchView("providers");
+        if (typeof openProviderModal === "function") openProviderModal(null);
+        return;
+      }
       toggleProviderPopover();
     });
     $("btn-popover-manage").addEventListener("click", () => {
@@ -6595,6 +6756,13 @@ ${cur}` : text;
         syncSendState();
         if (state.composerFullscreen) setComposerFullscreen(false);
         runSlashCommand(rawText);
+        return;
+      }
+      if (!(state.status && state.status.connected)) {
+        if (state.composerFullscreen) setComposerFullscreen(false);
+        switchView("providers");
+        if (typeof openProviderModal === "function") openProviderModal(null);
+        toast("Connect a provider to send messages", "err");
         return;
       }
       const text = composeComposerMessage(rawText);
@@ -7423,34 +7591,31 @@ ${cur}` : text;
       $(id).addEventListener("input", () => {
         syncProvidersUnsavedUI();
         if (id === "prov-model") {
-          $("prov-model-menu").hidden = false;
-          renderProvModelMenu();
+          openProvModelMenu();
         }
       });
     });
     $("prov-model").addEventListener("focus", () => {
       if (state.provFormModels.length || state.models.length) {
-        $("prov-model-menu").hidden = false;
-        renderProvModelMenu();
+        openProvModelMenu();
       } else if (canAutoFetchProvModels() && !state.provModelsLoading) {
-        $("prov-model-menu").hidden = false;
+        openProvModelMenu();
         fetchModelsForProviderForm(true);
       }
     });
     $("prov-model").addEventListener("blur", () => {
       setTimeout(() => {
-        if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+        closeProvModelMenu();
       }, 150);
     });
     $("btn-prov-model-toggle").addEventListener("click", (e) => {
       e.preventDefault();
       const menu = $("prov-model-menu");
       if (!menu.hidden) {
-        menu.hidden = true;
+        closeProvModelMenu();
         return;
       }
-      menu.hidden = false;
-      renderProvModelMenu();
+      openProvModelMenu();
       if (!state.provFormModels.length && canAutoFetchProvModels() && !state.provModelsLoading) {
         fetchModelsForProviderForm(true);
       }
@@ -7458,17 +7623,28 @@ ${cur}` : text;
     });
     $("btn-prov-fetch-models").addEventListener("click", async () => {
       await fetchModelsForProviderForm(false);
-      $("prov-model-menu").hidden = false;
-      renderProvModelMenu();
+      openProvModelMenu();
       $("prov-model").focus();
     });
     document.addEventListener("click", (e) => {
       const combo = $("prov-model-combo");
       const menu = $("prov-model-menu");
       if (combo && menu && !menu.hidden && !combo.contains(tgt(e))) {
-        menu.hidden = true;
+        closeProvModelMenu();
       }
     });
+    window.addEventListener("resize", () => positionProvModelMenu());
+    window.addEventListener(
+      "scroll",
+      (e) => {
+        const menu = $("prov-model-menu");
+        if (!menu || menu.hidden) return;
+        const target = tgt(e);
+        if (target && (target === menu || menu.contains && menu.contains(target))) return;
+        positionProvModelMenu();
+      },
+      true
+    );
     $("btn-prov-add").addEventListener("click", () => openProviderModal(null));
     $("prov-modal-close").addEventListener("click", closeProviderModal);
     $("btn-prov-cancel-edit").addEventListener("click", closeProviderModal);
@@ -7868,8 +8044,8 @@ ${cur}` : text;
           await setConfig({ context_window: 0 }, "Context window set to Auto");
         } else {
           const n = Number(arg);
-          if (!Number.isFinite(n) || n < 4096 || n > 4e6) {
-            toast("Usage: /context auto | /context <4096..4000000>", "err");
+          if (!Number.isFinite(n) || n < 4096 || n > 2e7) {
+            toast("Usage: /context auto | /context <4096..20000000>", "err");
           } else {
             await setConfig({ context_window: Math.floor(n) }, `Context window set to ${Math.floor(n)} tokens`);
           }

@@ -329,7 +329,7 @@
     const ctxPct = effCtx > 0 && lastPrompt > 0 ? Math.min(100, Math.round((lastPrompt * 100) / effCtx)) : 0;
     const ctxTrigger = Math.floor((effCtx * 85) / 100);
     if ($("topbar-context-text")) {
-      $("topbar-context-text").textContent = `ctx ${ctxPct}% · ${Math.round(effCtx / 1000)}k window`;
+      $("topbar-context-text").textContent = `ctx ${ctxPct}% · ${fmtCompact(effCtx)} window`;
       $("topbar-context-pill").title = `Context window: ${lastPrompt.toLocaleString()} / ${effCtx.toLocaleString()} tokens (${ctxPct}%, ${ctxAuto ? "auto" : "manual"}) · auto-compact at 85%`;
     }
     const cachePct = st.cache_hit_pct || 0;

@@ -177,15 +177,17 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"browser",
      "&browser open <url> [w=1280] [h=800] [wait=<ms>] [timeout=15000] [selector=<css>] [mobile] "
-     "| shot [full] [selector=<css>] [wait=<ms>] [timeout=8000] [nowait] [detail=low|high] "
-     "[save=<path>] | wait [selector=<css>] [gone=<css>] [text=<str>] [idle] [ms=<N>|<N>] "
-     "[timeout=10000] [quiet=300] | snapshot [max=80] [nowait] | click <ref|css> | "
-     "type <ref|css> [clear] [enter] | key <name> | scroll <dir|px> | resize <w> <h> [mobile] | "
+     "| shot [full] [selector=<css>] [wait=<ms>] [timeout=8000] [nowait] [save=<path>] "
+     "| wait [selector=<css>] [gone=<css>] [text=<str>] [idle] [ms=<N>|<N>] [timeout=10000] "
+     "[quiet=300] | snapshot [max=80] [nowait] | click <ref|css> [snapshot] | hover <ref|css> "
+     "| select <ref|css> <value> | type <ref|css> [clear] [enter] [text=<str>|<text>] "
+     "| key <name> | scroll <dir|px> | back | forward | reload | resize <w> <h> [mobile] | "
      "eval | console [clear] | status | close",
      "Built-in zero-dependency headless browser using system Edge/Chrome/Chromium CDP (no Node or "
      "Playwright needed). `open`/`shot` auto-wait for load, network idle (ignoring SSE/WS), "
-     "fonts, visible images, and paint (use `nowait` to skip). Body holds text for `type` or JS "
-     "for `eval`/`wait`. `shot` attaches PNG directly to vision.",
+     "fonts, visible images, and paint (use `nowait` to skip). Body or inline args hold text for "
+     "`type`; body holds JS for `eval`/`wait`. `shot` saves a PNG file to disk (pair with "
+     "`&look <path>` in the same batch when you want to inspect it visually).",
      CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "

@@ -247,6 +247,82 @@ static char *strip_html_error(const char *html) {
     return truncate_utf8(raw, 280);
 }
 
+static bool is_generic_provider_msg(const char *msg) {
+    if (!msg || !*msg) {
+        return true;
+    }
+    static const char *const generic[] = {
+        "provider returned error", "internal server error", "too many requests",
+        "bad request",             "service unavailable",   "rate limit exceeded",
+        "rate limited",            "request failed",        "unknown error",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(generic); i++) {
+        if (g_ascii_strcasecmp(msg, generic[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *unwrap_error_raw(const char *raw, int depth) {
+    if (!raw || !*raw || depth > 2) {
+        return NULL;
+    }
+    g_autofree char *t = g_strstrip(g_strdup(raw));
+    if (!*t) {
+        return NULL;
+    }
+    if (t[0] == '{') {
+        g_autoptr(JsonParser) p = json_parser_new();
+        if (json_parser_load_from_data(p, t, -1, NULL)) {
+            JsonNode *root = json_parser_get_root(p);
+            if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+                JsonObject *obj = json_node_get_object(root);
+                const char *inner = NULL;
+                if (json_object_has_member(obj, "error") &&
+                    !json_object_get_null_member(obj, "error")) {
+                    JsonNode *en = json_object_get_member(obj, "error");
+                    if (en && JSON_NODE_HOLDS_OBJECT(en)) {
+                        JsonObject *eo = json_node_get_object(en);
+                        inner = json_nonempty_str(eo, "message");
+                        if ((!inner || is_generic_provider_msg(inner)) &&
+                            json_object_has_member(eo, "metadata") &&
+                            !json_object_get_null_member(eo, "metadata")) {
+                            JsonNode *mn = json_object_get_member(eo, "metadata");
+                            if (mn && JSON_NODE_HOLDS_OBJECT(mn)) {
+                                JsonObject *mo = json_node_get_object(mn);
+                                const char *mraw = json_nonempty_str(mo, "raw");
+                                if (mraw) {
+                                    char *sub = unwrap_error_raw(mraw, depth + 1);
+                                    if (sub) {
+                                        return sub;
+                                    }
+                                }
+                                const char *mmsg = json_nonempty_str(mo, "message");
+                                if (mmsg && !is_generic_provider_msg(mmsg)) {
+                                    return truncate_utf8(mmsg, 300);
+                                }
+                            }
+                        }
+                    } else {
+                        inner = json_nonempty_str(obj, "error");
+                    }
+                }
+                if (!inner) {
+                    inner = json_nonempty_str(obj, "message");
+                }
+                if (!inner) {
+                    inner = json_nonempty_str(obj, "detail");
+                }
+                if (inner && *inner) {
+                    return truncate_utf8(inner, 300);
+                }
+            }
+        }
+    }
+    return truncate_utf8(t, 300);
+}
+
 char *llm_extract_error_message(const char *body) {
     if (!body || !*body) {
         return g_strdup("request failed");
@@ -261,17 +337,21 @@ char *llm_extract_error_message(const char *body) {
         if (root && JSON_NODE_HOLDS_OBJECT(root)) {
             JsonObject *obj = json_node_get_object(root);
             const char *msg = NULL;
+            const char *meta_raw = NULL;
+            const char *meta_msg = NULL;
             if (json_object_has_member(obj, "error") &&
                 !json_object_get_null_member(obj, "error")) {
                 JsonNode *en = json_object_get_member(obj, "error");
                 if (en && JSON_NODE_HOLDS_OBJECT(en)) {
                     JsonObject *eobj = json_node_get_object(en);
                     msg = json_nonempty_str(eobj, "message");
-                    if (!msg && json_object_has_member(eobj, "metadata") &&
+                    if (json_object_has_member(eobj, "metadata") &&
                         !json_object_get_null_member(eobj, "metadata")) {
                         JsonNode *mn = json_object_get_member(eobj, "metadata");
                         if (mn && JSON_NODE_HOLDS_OBJECT(mn)) {
-                            msg = json_nonempty_str(json_node_get_object(mn), "raw");
+                            JsonObject *mo = json_node_get_object(mn);
+                            meta_raw = json_nonempty_str(mo, "raw");
+                            meta_msg = json_nonempty_str(mo, "message");
                         }
                     }
                 } else {
@@ -300,8 +380,25 @@ char *llm_extract_error_message(const char *body) {
                     }
                 }
             }
+            if ((!msg || is_generic_provider_msg(msg)) && meta_raw) {
+                char *unwrapped = unwrap_error_raw(meta_raw, 0);
+                if (unwrapped && !is_generic_provider_msg(unwrapped)) {
+                    return unwrapped;
+                }
+                g_free(unwrapped);
+            }
+            if ((!msg || is_generic_provider_msg(msg)) && meta_msg &&
+                !is_generic_provider_msg(meta_msg)) {
+                return truncate_utf8(meta_msg, 300);
+            }
             if (msg) {
                 return truncate_utf8(msg, 300);
+            }
+            if (meta_raw) {
+                char *unwrapped = unwrap_error_raw(meta_raw, 0);
+                if (unwrapped) {
+                    return unwrapped;
+                }
             }
         }
     }
@@ -2316,6 +2413,39 @@ static bool sleep_cancellable_with_retry_cb(const LlmCallbacks *cb, int attempt,
     return !(cb && cb->should_cancel && cb->should_cancel(cb->userdata));
 }
 
+static char *format_retry_reason(const LlmResponse *resp) {
+    const char *lbl = error_kind_label(resp->error_kind);
+    const char *raw = resp->error ? resp->error : "";
+    g_autofree char *prefix =
+        resp->http_status > 0 ? g_strdup_printf("%s (HTTP %ld): ", lbl, resp->http_status)
+                              : g_strdup_printf("%s: ", lbl);
+    const char *detail = g_str_has_prefix(raw, prefix) ? raw + strlen(prefix) : raw;
+    g_autoptr(GString) clean = g_string_new(NULL);
+    bool last_sp = true;
+    for (const char *p = detail; *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '\t' || *p == ' ') {
+            if (!last_sp) {
+                g_string_append_c(clean, ' ');
+                last_sp = true;
+            }
+        } else {
+            g_string_append_c(clean, *p);
+            last_sp = false;
+        }
+    }
+    g_strstrip(clean->str);
+    clean->len = strlen(clean->str);
+    if (clean->len > 0 && g_ascii_strcasecmp(clean->str, "request failed") != 0 &&
+        g_ascii_strcasecmp(clean->str, lbl) != 0) {
+        g_autofree char *short_d = truncate_utf8(clean->str, 140);
+        return resp->http_status > 0
+                   ? g_strdup_printf("%s (%ld): %s", lbl, resp->http_status, short_d)
+                   : g_strdup_printf("%s: %s", lbl, short_d);
+    }
+    return resp->http_status > 0 ? g_strdup_printf("%s (%ld)", lbl, resp->http_status)
+                                 : g_strdup(lbl);
+}
+
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb) {
     ensure_curl_init();
@@ -2535,10 +2665,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         delay_ms = CLAMP(delay_ms, 500, RETRY_AFTER_MAX_MS);
         retries++;
 
-        g_autofree char *reason =
-            resp->http_status > 0
-                ? g_strdup_printf("%s (%ld)", error_kind_label(resp->error_kind), resp->http_status)
-                : g_strdup(error_kind_label(resp->error_kind));
+        g_autofree char *reason = format_retry_reason(resp);
         if (!sleep_cancellable_with_retry_cb(cb, retries, max_retries, delay_ms, reason)) {
             resp->cancelled = true;
             resp->error_kind = LLM_ERR_CANCELLED;
@@ -2578,7 +2705,7 @@ static int json_int_member_pos(JsonObject *o, const char *name) {
         const char *s = json_node_get_string(n);
         v = s ? g_ascii_strtoll(s, NULL, 10) : 0;
     }
-    return (v >= 4096 && v <= 4000000) ? (int)v : 0;
+    return (v >= 4096 && v <= 20000000) ? (int)v : 0;
 }
 
 static int extract_model_context_window(JsonObject *o) {
@@ -2867,7 +2994,7 @@ const char *llm_effort_description(const char *level) {
 }
 
 void llm_remember_model_context(const char *base_url, const char *model_id, int context_window) {
-    if (!model_id || !*model_id || context_window < 4096 || context_window > 4000000) {
+    if (!model_id || !*model_id || context_window < 4096 || context_window > 20000000) {
         return;
     }
     g_mutex_lock(&g_ctx_cache_lock);
@@ -2930,15 +3057,17 @@ int llm_infer_context_window(const char *model_id) {
     const char *slash = strrchr(low, '/');
     const char *name = (slash && slash[1]) ? slash + 1 : low;
 
-    // 1. Explicit size tags in model name (e.g. -1m, -256k, -200k, -128k, -64k, -32k, -16k, -8k)
+    // 1. Explicit size tags in model name (e.g. -10m, -4m, -1m, -256k, -128k, -64k, -32k, -16k, -8k)
     g_autoptr(GRegex) re_sz =
-        g_regex_new("(?:^|[-_:@.])(2m|1m|512k|256k|200k|164k|128k|64k|32k|16k|8k)(?:$|[-_:@.])",
+        g_regex_new("(?:^|[-_:@.])(10m|4m|2m|1m|512k|256k|200k|164k|128k|64k|32k|16k|8k)(?:$|[-_:@.])",
                     G_REGEX_OPTIMIZE, 0, NULL);
     if (re_sz) {
         g_autoptr(GMatchInfo) mi = NULL;
         if (g_regex_match(re_sz, name, 0, &mi)) {
             g_autofree char *tok = g_match_info_fetch(mi, 1);
             if (tok) {
+                if (g_str_equal(tok, "10m")) return 10000000;
+                if (g_str_equal(tok, "4m")) return 4194304;
                 if (g_str_equal(tok, "2m")) return 2000000;
                 if (g_str_equal(tok, "1m")) return 1000000;
                 if (g_str_equal(tok, "512k")) return 524288;
@@ -2994,6 +3123,9 @@ int llm_infer_context_window(const char *model_id) {
     }
     if (strstr(name, "gpt-3.5")) {
         return 16385;
+    }
+    if (strstr(name, "subq-savant")) {
+        return 4194304;
     }
     if (strstr(name, "deepseek-v4") || strstr(name, "deepseek-flash")) {
         return 1048576;
@@ -3065,7 +3197,7 @@ int llm_learn_context_from_error(const char *base_url, const char *model_id, con
                 }
                 gint64 v = g_ascii_strtoll(clean->str, NULL, 10);
                 g_string_free(clean, true);
-                if (v >= 4096 && v <= 4000000) {
+                if (v >= 4096 && v <= 20000000) {
                     llm_remember_model_context(base_url, model_id, (int)v);
                     return (int)v;
                 }

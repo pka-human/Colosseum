@@ -14,7 +14,10 @@
     tickBusyTimer();
     $("status-strip").hidden = !busy;
     $("btn-stop").hidden = !busy;
-    if (statusText) $("status-strip-text").textContent = statusText;
+    if (statusText) {
+      $("status-strip-text").textContent = statusText;
+      $("status-strip-text").title = statusText;
+    }
     syncComposerSendState();
     updateRedoAvailability();
   }

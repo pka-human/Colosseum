@@ -61,6 +61,56 @@
     $("unsaved-modal").hidden = false;
   }
 
+  function positionProvModelMenu() {
+    const menu = $("prov-model-menu");
+    const inp = $("prov-model");
+    if (!menu || !inp || menu.hidden) return;
+    const margin = 8;
+    const gap = 5;
+    const maxH = 280;
+    const r = inp.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = window.innerHeight;
+    const maxW = Math.max(160, vw - margin * 2);
+    const targetW = Math.min(Math.ceil(r.width), maxW);
+    menu.classList.add("floating");
+    menu.style.width = `${targetW}px`;
+    menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - targetW))}px`;
+    const spaceAbove = r.top - gap - margin;
+    const spaceBelow = vh - r.bottom - gap - margin;
+    const openUp = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const avail = Math.max(80, openUp ? spaceAbove : spaceBelow);
+    const h = Math.min(maxH, avail);
+    menu.style.maxHeight = `${h}px`;
+    if (openUp) {
+      menu.style.top = "auto";
+      menu.style.bottom = `${Math.max(margin, vh - r.top + gap)}px`;
+    } else {
+      menu.style.bottom = "auto";
+      menu.style.top = `${r.bottom + gap}px`;
+    }
+  }
+
+  function openProvModelMenu() {
+    const menu = $("prov-model-menu");
+    if (!menu) return;
+    menu.hidden = false;
+    renderProvModelMenu();
+    positionProvModelMenu();
+  }
+
+  function closeProvModelMenu() {
+    const menu = $("prov-model-menu");
+    if (!menu) return;
+    menu.hidden = true;
+    menu.classList.remove("floating");
+    menu.style.top = "";
+    menu.style.bottom = "";
+    menu.style.left = "";
+    menu.style.width = "";
+    menu.style.maxHeight = "";
+  }
+
   function renderProvModelMenu() {
     const menu = $("prov-model-menu");
     if (!menu) return;
@@ -69,6 +119,7 @@
     const filtered = pool.filter((id) => !q || id.toLowerCase().includes(q)).slice(0, 60);
     if (state.provModelsLoading && !filtered.length) {
       menu.innerHTML = `<div class="popover-empty">Loading models from provider...</div>`;
+      if (!menu.hidden) positionProvModelMenu();
       return;
     }
     if (!filtered.length) {
@@ -76,6 +127,7 @@
         ? `Could not fetch models: ${esc(state.provModelsError)}`
         : "Enter your API key (and Base URL) to load models, or type any model ID.";
       menu.innerHTML = `<div class="popover-empty">${msg}</div>`;
+      if (!menu.hidden) positionProvModelMenu();
       return;
     }
     const cur = $("prov-model").value.trim();
@@ -90,10 +142,11 @@
         // Use mousedown so blur doesn't close menu before click fires
         e.preventDefault();
         $("prov-model").value = btn.dataset.mid;
-        $("prov-model-menu").hidden = true;
+        closeProvModelMenu();
         syncProvidersUnsavedUI();
       });
     });
+    if (!menu.hidden) positionProvModelMenu();
   }
 
   function canAutoFetchProvModels() {
@@ -187,7 +240,7 @@
 
   function closeProviderModal() {
     $("provider-modal").hidden = true;
-    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+    closeProvModelMenu();
     resetProviderForm();
   }
 
@@ -204,7 +257,7 @@
     state.provFormModels = [];
     state.provModelsError = "";
     if ($("prov-models-status")) $("prov-models-status").textContent = "";
-    if ($("prov-model-menu")) $("prov-model-menu").hidden = true;
+    closeProvModelMenu();
     syncProviderKindPlaceholder();
     state.provSnapshot = captureProviderFormState();
     syncProvidersUnsavedUI();

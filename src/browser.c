@@ -2316,6 +2316,18 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             bool blocked = strstr(low, "/.git/") || g_str_has_suffix(low, "/.git") ||
                            g_str_equal(base, ".env") || g_str_has_prefix(base, ".env.") ||
                            (col && !g_str_has_prefix(col, "/.colosseum/tmp/"));
+            if (!blocked && tc->review_mode) {
+                g_autofree char *tmp_norm = g_strdup(g_get_tmp_dir());
+                for (char *p = tmp_norm; tmp_norm && *p; p++) {
+                    if (*p == '\\') *p = '/';
+                }
+                g_autofree char *tmp_low = g_ascii_strdown(tmp_norm ? tmp_norm : "", -1);
+                bool in_tmp = (*tmp_low && g_str_has_prefix(low, tmp_low));
+                bool in_col_tmp = (col && g_str_has_prefix(col, "/.colosseum/tmp/"));
+                if (!in_tmp && !in_col_tmp) {
+                    blocked = true;
+                }
+            }
             if (blocked) {
                 g_free(png);
                 return g_strdup("browser shot: save= denied by workspace policy");
@@ -2330,19 +2342,18 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (dir && *dir) {
             g_mkdir_with_parents(dir, 0755);
         }
-        g_file_set_contents(out_path, (const char *)png, (gssize)png_len, NULL);
-        char ierr[256] = {0};
-        bool attached =
-            tool_context_attach_image_bytes(tc, png, png_len, "image/png", detail, ierr, sizeof ierr);
-        g_free(png);
-        if (!attached) {
-            return g_strdup_printf("browser shot: saved %s (%zu bytes), vision attach failed: %s",
-                                   out_path, (size_t)png_len, ierr);
+        g_autoptr(GError) ferr = NULL;
+        if (!g_file_set_contents(out_path, (const char *)png, (gssize)png_len, &ferr)) {
+            g_free(png);
+            return g_strdup_printf("browser shot: failed to save %s: %s", out_path,
+                                   ferr ? ferr->message : "write error");
         }
+        g_free(png);
+        (void)detail;
         *kind = "out";
         g_autofree char *warn = (!nowait && !si.settled) ? br_format_settle_warning(&si) : NULL;
         return g_strdup_printf(
-            "browser shot: attached %s (%zu bytes, %dx%d%s) to vision%s%s", out_path,
+            "browser shot: saved %s (%zu bytes, %dx%d%s)%s%s", out_path,
             (size_t)png_len, bs->width, bs->height,
             full ? " full" : (bs->mobile ? " mobile" : ""), warn ? ", warning: " : "",
             warn ? warn : "");
@@ -2350,8 +2361,15 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
 
     if (g_ascii_strcasecmp(sub, "click") == 0) {
         if (toks->len < 2) {
-            return g_strdup("browser click: usage: &browser click <ref|css>");
+            return g_strdup("browser click: usage: &browser click <ref|css> [snapshot]");
         }
+        bool want_snapshot = false;
+        for (guint i = 2; i < toks->len; i++) {
+            if (g_ascii_strcasecmp(toks->pdata[i], "snapshot") == 0) {
+                want_snapshot = true;
+            }
+        }
+        g_autofree char *url_before = g_strdup(bs->current_url ? bs->current_url : "");
         g_autofree char *sel = br_selector_js_expr(toks->pdata[1]);
         g_autofree char *qsel = br_json_escape_str(sel);
         g_autofree char *js = g_strdup_printf(
@@ -2404,24 +2422,234 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         } else {
             br_wait_raf(bs, tc);
         }
+        g_autofree char *meta_js = NULL;
+        g_autofree char *cur_url = g_strdup(bs->current_url ? bs->current_url : "");
+        g_autofree char *cur_title = g_strdup("");
+        if (br_eval_js(bs, tc, "JSON.stringify({url:location.href,title:document.title})", 5000,
+                       &meta_js, NULL) &&
+            meta_js && *meta_js) {
+            g_autoptr(JsonParser) mp = json_parser_new();
+            if (json_parser_load_from_data(mp, meta_js, -1, NULL)) {
+                JsonObject *mo = json_node_get_object(json_parser_get_root(mp));
+                const char *u = br_jstr(mo, "url");
+                const char *ti = br_jstr(mo, "title");
+                if (u && *u) {
+                    g_free(cur_url);
+                    cur_url = g_strdup(u);
+                    g_free(bs->current_url);
+                    bs->current_url = g_strdup(u);
+                }
+                if (ti) {
+                    g_free(cur_title);
+                    cur_title = g_strdup(ti);
+                }
+            }
+        }
+        bool url_changed = !g_str_equal(url_before, cur_url);
+        *kind = "out";
+        if (want_snapshot || url_changed) {
+            g_autofree char *snap = br_take_snapshot(bs, tc, 60);
+            g_autofree char *esc = tools_escape_sigils(snap);
+            return g_strdup_printf("browser click %s (%.0f, %.0f)\n%s",
+                                   (const char *)toks->pdata[1], x, y, esc);
+        }
+        g_autofree char *esc_url = tools_escape_sigils(cur_url);
+        g_autofree char *esc_title = tools_escape_sigils(cur_title);
+        return g_strdup_printf(
+            "browser click %s (%.0f, %.0f) — url=%s title=\"%s\" (console=%u, net_errors=%u)",
+            (const char *)toks->pdata[1], x, y, esc_url, esc_title, bs->console_logs->len,
+            bs->network_errors->len);
+    }
+
+    if (g_ascii_strcasecmp(sub, "hover") == 0) {
+        if (toks->len < 2) {
+            return g_strdup("browser hover: usage: &browser hover <ref|css>");
+        }
+        g_autofree char *sel = br_selector_js_expr(toks->pdata[1]);
+        g_autofree char *qsel = br_json_escape_str(sel);
+        g_autofree char *js = g_strdup_printf(
+            "(() => {"
+            "  const el = document.querySelector(%s);"
+            "  if (!el) return null;"
+            "  el.scrollIntoView({block:'center',inline:'center'});"
+            "  const r = el.getBoundingClientRect();"
+            "  return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});"
+            "})()",
+            qsel);
+        g_autofree char *pt_js = NULL;
+        if (!br_eval_js(bs, tc, js, 10000, &pt_js, &err) || !pt_js || g_str_equal(pt_js, "null")) {
+            bool yld = false;
+            if (!br_wait_condition(bs, tc, BR_WAIT_SELECTOR, toks->pdata[1], 3000, &yld, NULL)) {
+                return g_strdup_printf("browser hover: element not found: %s",
+                                       (const char *)toks->pdata[1]);
+            }
+            g_clear_pointer(&pt_js, g_free);
+            g_clear_pointer(&err, g_free);
+            if (!br_eval_js(bs, tc, js, 10000, &pt_js, &err) || !pt_js ||
+                g_str_equal(pt_js, "null")) {
+                return g_strdup_printf("browser hover: element not found: %s",
+                                       (const char *)toks->pdata[1]);
+            }
+        }
+        g_autoptr(JsonParser) p = json_parser_new();
+        if (!json_parser_load_from_data(p, pt_js, -1, NULL)) {
+            return g_strdup("browser hover: failed to compute element bounds");
+        }
+        JsonObject *po = json_node_get_object(json_parser_get_root(p));
+        double x = json_object_get_double_member(po, "x");
+        double y = json_object_get_double_member(po, "y");
+        g_autofree char *mv = g_strdup_printf("{\"type\":\"mouseMoved\",\"x\":%.1f,\"y\":%.1f}", x, y);
+        if (!br_cdp_call(bs, tc, "Input.dispatchMouseEvent", mv, 5000, NULL, &err)) {
+            return g_strdup_printf("browser hover: %s", err ? err : "failed");
+        }
+        br_pump_events(bs, tc, 100, false);
+        br_wait_raf(bs, tc);
+        *kind = "out";
+        return g_strdup_printf("browser hover %s (%.0f, %.0f)", (const char *)toks->pdata[1], x, y);
+    }
+
+    if (g_ascii_strcasecmp(sub, "select") == 0) {
+        if (toks->len < 3) {
+            return g_strdup("browser select: usage: &browser select <ref|css> <value>");
+        }
+        g_autoptr(GString) vbuf = g_string_new(NULL);
+        for (guint i = 2; i < toks->len; i++) {
+            if (vbuf->len > 0) {
+                g_string_append_c(vbuf, ' ');
+            }
+            g_string_append(vbuf, toks->pdata[i]);
+        }
+        g_autofree char *sel = br_selector_js_expr(toks->pdata[1]);
+        g_autofree char *qsel = br_json_escape_str(sel);
+        g_autofree char *qval = br_json_escape_str(vbuf->str);
+        g_autofree char *js = g_strdup_printf(
+            "(() => {"
+            "  const el = document.querySelector(%s);"
+            "  if (!el || el.tagName.toLowerCase() !== 'select') return JSON.stringify({ok:false,err:'select element not found'});"
+            "  const want = %s;"
+            "  const opts = Array.from(el.options || []);"
+            "  const match = opts.find(o => o.value === want) || opts.find(o => (o.textContent || '').trim() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase() === want.toLowerCase());"
+            "  if (!match) return JSON.stringify({ok:false,err:'option not found: ' + want});"
+            "  el.value = match.value;"
+            "  el.dispatchEvent(new Event('input',{bubbles:true}));"
+            "  el.dispatchEvent(new Event('change',{bubbles:true}));"
+            "  return JSON.stringify({ok:true,value:match.value,label:(match.textContent||'').trim()});"
+            "})()",
+            qsel, qval);
+        g_autofree char *rjs = NULL;
+        if (!br_eval_js(bs, tc, js, 10000, &rjs, &err) || !rjs) {
+            return g_strdup_printf("browser select: %s", err ? err : "failed");
+        }
+        g_autoptr(JsonParser) p = json_parser_new();
+        if (json_parser_load_from_data(p, rjs, -1, NULL)) {
+            JsonObject *ro = json_node_get_object(json_parser_get_root(p));
+            if (json_object_has_member(ro, "ok") && json_object_get_boolean_member(ro, "ok")) {
+                *kind = "out";
+                const char *val = br_jstr(ro, "value");
+                const char *lbl = br_jstr(ro, "label");
+                return g_strdup_printf("browser select %s -> %s (\"%s\")",
+                                       (const char *)toks->pdata[1], val ? val : "",
+                                       lbl ? lbl : "");
+            }
+            const char *re = br_jstr(ro, "err");
+            return g_strdup_printf("browser select: %s", re ? re : "failed");
+        }
+        return g_strdup("browser select: unexpected response");
+    }
+
+    if (g_ascii_strcasecmp(sub, "back") == 0 || g_ascii_strcasecmp(sub, "forward") == 0) {
+        bool go_back = g_ascii_strcasecmp(sub, "back") == 0;
+        JsonNode *hres = NULL;
+        if (!br_cdp_call(bs, tc, "Page.getNavigationHistory", "{}", 10000, &hres, &err) || !hres ||
+            !JSON_NODE_HOLDS_OBJECT(hres)) {
+            if (hres) json_node_free(hres);
+            return g_strdup_printf("browser %s: %s", sub, err ? err : "failed to get history");
+        }
+        JsonObject *ho = json_node_get_object(hres);
+        gint64 idx = json_object_has_member(ho, "currentIndex")
+                         ? json_object_get_int_member(ho, "currentIndex")
+                         : -1;
+        JsonArray *entries = json_object_has_member(ho, "entries") &&
+                                     JSON_NODE_HOLDS_ARRAY(json_object_get_member(ho, "entries"))
+                                 ? json_object_get_array_member(ho, "entries")
+                                 : NULL;
+        gint64 target_idx = go_back ? idx - 1 : idx + 1;
+        guint elen = entries ? json_array_get_length(entries) : 0;
+        if (!entries || target_idx < 0 || (guint)target_idx >= elen) {
+            json_node_free(hres);
+            return g_strdup_printf("browser %s: no %s history entry", sub,
+                                   go_back ? "previous" : "next");
+        }
+        JsonObject *ent = json_array_get_object_element(entries, (guint)target_idx);
+        gint64 entry_id = ent ? json_object_get_int_member(ent, "id") : -1;
+        const char *ent_url = ent ? br_jstr(ent, "url") : NULL;
+        g_autofree char *turl = g_strdup(ent_url ? ent_url : "");
+        json_node_free(hres);
+        if (bs->inflight_reqs) {
+            g_hash_table_remove_all(bs->inflight_reqs);
+        }
+        bs->load_fired = false;
+        bs->page_loading = true;
+        bs->last_net_activity_us = g_get_monotonic_time();
+        g_autofree char *params = g_strdup_printf("{\"entryId\":%" G_GINT64_FORMAT "}", entry_id);
+        if (!br_cdp_call(bs, tc, "Page.navigateToHistoryEntry", params, 15000, NULL, &err)) {
+            return g_strdup_printf("browser %s: %s", sub, err ? err : "navigation failed");
+        }
+        if (*turl) {
+            g_free(bs->current_url);
+            bs->current_url = g_strdup(turl);
+        }
+        BrowserSettleInfo si = {0};
+        br_wait_settled(bs, tc, 10000, 250, &si);
         *kind = "out";
         g_autofree char *snap = br_take_snapshot(bs, tc, 60);
         g_autofree char *esc = tools_escape_sigils(snap);
-        return g_strdup_printf("browser click %s (%.0f, %.0f)\n%s", (const char *)toks->pdata[1], x,
-                               y, esc);
+        return g_strdup_printf("browser %s\n%s", sub, esc);
+    }
+
+    if (g_ascii_strcasecmp(sub, "reload") == 0) {
+        if (bs->inflight_reqs) {
+            g_hash_table_remove_all(bs->inflight_reqs);
+        }
+        bs->load_fired = false;
+        bs->page_loading = true;
+        bs->last_net_activity_us = g_get_monotonic_time();
+        if (!br_cdp_call(bs, tc, "Page.reload", "{}", 15000, NULL, &err)) {
+            return g_strdup_printf("browser reload: %s", err ? err : "failed");
+        }
+        BrowserSettleInfo si = {0};
+        br_wait_settled(bs, tc, 15000, 300, &si);
+        *kind = "out";
+        g_autofree char *snap = br_take_snapshot(bs, tc, 60);
+        g_autofree char *esc = tools_escape_sigils(snap);
+        return g_strdup_printf("browser reload\n%s", esc);
     }
 
     if (g_ascii_strcasecmp(sub, "type") == 0) {
         if (toks->len < 2) {
-            return g_strdup("browser type: usage: &browser type <ref|css> [clear] [enter] (body: text)");
+            return g_strdup("browser type: usage: &browser type <ref|css> [clear] [enter] [text=<str>|<text>] (or body)");
         }
         bool do_clear = false, do_enter = false;
+        const char *flag_text = NULL;
+        g_autoptr(GString) inline_buf = g_string_new(NULL);
         for (guint i = 2; i < toks->len; i++) {
-            if (g_str_equal(toks->pdata[i], "clear")) {
+            const char *t = toks->pdata[i];
+            if (g_str_equal(t, "clear")) {
                 do_clear = true;
-            } else if (g_str_equal(toks->pdata[i], "enter")) {
+            } else if (g_str_equal(t, "enter")) {
                 do_enter = true;
+            } else if (g_str_has_prefix(t, "text=")) {
+                flag_text = t + 5;
+            } else {
+                if (inline_buf->len > 0) {
+                    g_string_append_c(inline_buf, ' ');
+                }
+                g_string_append(inline_buf, t);
             }
+        }
+        const char *txt = (body && *body) ? body : (flag_text ? flag_text : inline_buf->str);
+        if ((!txt || !*txt) && !do_clear && !do_enter) {
+            return g_strdup("browser type: empty text — pass text in body or inline after selector");
         }
         g_autofree char *sel = br_selector_js_expr(toks->pdata[1]);
         g_autofree char *qsel = br_json_escape_str(sel);
@@ -2443,8 +2671,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             return g_strdup_printf("browser type: element not found: %s",
                                    (const char *)toks->pdata[1]);
         }
-        const char *txt = body ? body : "";
-        if (*txt) {
+        if (txt && *txt) {
             g_autofree char *qtxt = br_json_escape_str(txt);
             g_autofree char *ip = g_strdup_printf("{\"text\":%s}", qtxt);
             if (!br_cdp_call(bs, tc, "Input.insertText", ip, 10000, NULL, &err)) {
@@ -2463,7 +2690,8 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         }
         *kind = "out";
         return g_strdup_printf("browser type %s (%zu chars%s%s)", (const char *)toks->pdata[1],
-                               strlen(txt), do_clear ? ", cleared" : "", do_enter ? ", enter" : "");
+                               txt ? strlen(txt) : 0, do_clear ? ", cleared" : "",
+                               do_enter ? ", enter" : "");
     }
 
     if (g_ascii_strcasecmp(sub, "key") == 0) {
@@ -2560,7 +2788,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
     }
 
     return g_strdup_printf(
-        "browser: unknown subcommand '%s' (use open, shot, wait, snapshot, click, type, key, "
-        "scroll, resize, eval, console, status, close)",
+        "browser: unknown subcommand '%s' (use open, shot, wait, snapshot, click, hover, select, "
+        "type, key, scroll, back, forward, reload, resize, eval, console, status, close)",
         sub);
 }

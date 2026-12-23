@@ -1788,8 +1788,8 @@ int main(int argc, char **argv) {
             config_set_context_window(cfg, 0);
         } else {
             int cw = atoi(cli_context_window);
-            if (cw < 4096 || cw > 4000000) {
-                fputs("Invalid --context-window. Expected 'auto' or 4096..4000000.\n", stderr);
+            if (cw < 4096 || cw > 20000000) {
+                fputs("Invalid --context-window. Expected 'auto' or 4096..20000000.\n", stderr);
                 config_free(cfg);
                 return 2;
             }

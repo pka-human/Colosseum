@@ -671,6 +671,10 @@
                 <span class="cmd-text" id="cmd-uninstall">curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/uninstall.sh | sh</span>
                 <button type="button" class="copy-btn" data-copy-target="cmd-uninstall">Copy</button>
               </div>
+              <label style="display:inline-flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-soft);cursor:pointer;user-select:none;">
+                <input type="checkbox" id="uninstall-purge" style="accent-color:var(--accent);cursor:pointer;">
+                <span>Also remove config, providers &amp; sessions (<code>--purge</code>)</span>
+              </label>
             </div>
 
             <div class="install-foot">
@@ -1088,8 +1092,17 @@ colo daemon --mode crypto-trader --wake-every 15m</pre>
         unix: "Self-contained · Per-user (no sudo) · Auto-updates",
         windows: "Online Setup · Per-user · Adds colo to PATH cleanly",
         server: "Headless colo-server (no WebUI/TUI) · Windows: portable ZIP in Releases",
-        uninstall: "Add --purge to also remove config & sessions"
+        uninstall: "Preserves config & sessions by default · use | sh -s -- --purge to remove all data"
       };
+      const purgeChk = document.getElementById("uninstall-purge");
+      if (purgeChk) {
+        purgeChk.addEventListener("change", () => {
+          const base = "curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/uninstall.sh | sh";
+          document.getElementById("cmd-uninstall").textContent = purgeChk.checked
+            ? `${base} -s -- --purge`
+            : base;
+        });
+      }
       document.querySelectorAll("[data-os-tab]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const tab = btn.dataset.osTab;

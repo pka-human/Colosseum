@@ -751,6 +751,7 @@ struct TurnWork {
     char *error;
     bool step_dirty;
     bool stored, accepted;
+    int user_turn;
     AgentOutcome outcome;
     gint finished;
 };
@@ -911,6 +912,7 @@ static void start_agent_turn(UI *u, WorkKind kind, const char *text, const char 
     work->agent = u->agent;
     work->raw = g_strdup(text ? text : "");
     work->ask_title = g_strdup(ask_title);
+    work->user_turn = (kind == WORK_AGENT_USER && u->session) ? u->session->last_turn : 0;
     g_free(u->status);
     u->status = g_strdup(kind == WORK_COMPACT ? "Compacting context" : "Thinking");
     u->interrupt_until = 0;
@@ -1923,6 +1925,7 @@ void finish_work(UI *u) {
     }
     g_thread_join(work->thread);
     WorkKind kind = work->kind;
+    int user_turn = work->user_turn;
     AgentOutcome outcome = work->outcome;
     g_autofree char *err = g_steal_pointer(&work->error);
     g_autofree char *summary = g_steal_pointer(&work->summary);
@@ -1961,8 +1964,35 @@ void finish_work(UI *u) {
         }
     } else {
         u->waiting_ask = (outcome == AGENT_WAITING_ASK);
+        bool restored = false;
+        if (kind == WORK_AGENT_USER &&
+            (outcome == AGENT_CANCELLED || outcome == AGENT_ERROR) && user_turn > 0 &&
+            u->session->last_turn == user_turn) {
+            g_autofree char *prompt = NULL;
+            g_autoptr(GPtrArray) entries = NULL;
+            int removed = 0;
+            if (session_undo_from_turn_ex(u->session, user_turn, &prompt, &entries, &removed,
+                                          NULL)) {
+                if (entries && entries->len > 0) {
+                    int files_restored = 0;
+                    undo_restore_entries_ex(u->session->path, entries, true, &files_restored);
+                }
+                agent_reset(u->agent);
+                agent_rebuild_from_session(u->agent);
+                if (prompt && *prompt) {
+                    if (u->input->len > 0) {
+                        g_string_prepend_c(u->input, '\n');
+                        g_string_prepend(u->input, prompt);
+                    } else {
+                        g_string_assign(u->input, prompt);
+                    }
+                    u->cursor = u->input->len;
+                    restored = true;
+                }
+            }
+        }
         if (outcome == AGENT_CANCELLED) {
-            notice(u, "Turn cancelled.");
+            notice(u, restored ? "Turn cancelled — prompt restored." : "Turn cancelled.");
         } else if (outcome == AGENT_ERROR && err) {
             notice(u, err);
         }
@@ -2342,13 +2372,23 @@ static void run_slash_string(UI *u, const char *cmd_str) {
 }
 
 static void dispatch_user_message(UI *u, const char *s) {
-    open_page(u, CHAT);
     g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
     g_clear_pointer(&u->redo_prompt, g_free);
     if (*s == '&') {
+        open_page(u, CHAT);
         start_local_turn(u, s);
         return;
     }
+    if (!config_is_connected(u->config)) {
+        if (u->input->len == 0 && s && *s) {
+            g_string_assign(u->input, s);
+            u->cursor = u->input->len;
+        }
+        open_page(u, CONNECT);
+        notice(u, "Connect a provider to send messages.");
+        return;
+    }
+    open_page(u, CHAT);
     // Keep @file tags in the stored/displayed turn; the model gets normalized paths only.
     g_autofree char *normalized = normalize_mentions_for_model(u, s);
     if (!session_note_ex(u->session, s, normalized)) {
@@ -2357,18 +2397,14 @@ static void dispatch_user_message(UI *u, const char *s) {
         return;
     }
     refresh(u);
-    if (config_is_connected(u->config)) {
-        if (config_is_gladius(u->config)) {
-            if (u->title_work) {
-                g_atomic_int_set(&u->title_work->cancel, 1);
-            }
-        } else {
-            maybe_start_auto_title(u, normalized, NULL);
+    if (config_is_gladius(u->config)) {
+        if (u->title_work) {
+            g_atomic_int_set(&u->title_work->cancel, 1);
         }
-        start_agent_turn(u, WORK_AGENT_USER, normalized, NULL);
     } else {
-        notice(u, "Saved to journal. Run /connect to configure an OpenAI provider.");
+        maybe_start_auto_title(u, normalized, NULL);
     }
+    start_agent_turn(u, WORK_AGENT_USER, normalized, NULL);
 }
 
 void submit(UI *u) {
@@ -3113,8 +3149,8 @@ void submit(UI *u) {
                 save_config_with_notice(u, m);
             } else {
                 int cw = atoi(arg);
-                if (cw < 4096 || cw > 4000000) {
-                    notice(u, "Invalid context window. Expected 'auto' or 4096..4000000.");
+                if (cw < 4096 || cw > 20000000) {
+                    notice(u, "Invalid context window. Expected 'auto' or 4096..20000000.");
                 } else {
                     config_set_context_window(u->config, cw);
                     g_autofree char *m =

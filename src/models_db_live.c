@@ -74,13 +74,8 @@ static const LiveEntry *bsearch_live(const LiveEntry *entries, size_t len, const
     return NULL;
 }
 
-static const LiveEntry *lookup_live_variants(const LiveEntry *entries, size_t len,
-                                             const char *model_id) {
-    if (!entries || len == 0 || !model_id || !*model_id) {
-        return NULL;
-    }
-    g_autofree char *low = g_ascii_strdown(model_id, -1);
-    g_strstrip(low);
+static const LiveEntry *lookup_live_with_free_fallback(const LiveEntry *entries, size_t len,
+                                                       const char *low) {
     const LiveEntry *e = bsearch_live(entries, len, low);
     if (e) {
         return e;
@@ -92,19 +87,48 @@ static const LiveEntry *lookup_live_variants(const LiveEntry *entries, size_t le
             return e;
         }
     }
-    char *colon = strrchr(low, ':');
-    if (colon && colon[1]) {
-        *colon = '\0';
-        e = bsearch_live(entries, len, low);
+    if (g_str_has_suffix(low, "-free")) {
+        g_autofree char *nf = g_strndup(low, strlen(low) - 5);
+        e = bsearch_live(entries, len, nf);
         if (e) {
             return e;
         }
-        const char *base_stripped = strrchr(low, '/');
-        if (base_stripped && base_stripped[1]) {
-            e = bsearch_live(entries, len, base_stripped + 1);
+        const char *nf_base = strrchr(nf, '/');
+        if (nf_base && nf_base[1]) {
+            e = bsearch_live(entries, len, nf_base + 1);
             if (e) {
                 return e;
             }
+        }
+    }
+    return NULL;
+}
+
+static const LiveEntry *lookup_live_variants(const LiveEntry *entries, size_t len,
+                                             const char *model_id) {
+    if (!entries || len == 0 || !model_id || !*model_id) {
+        return NULL;
+    }
+    g_autofree char *low = g_ascii_strdown(model_id, -1);
+    g_strstrip(low);
+    const char *norm = low;
+    while (*norm == '~') {
+        norm++;
+    }
+    if (!*norm) {
+        return NULL;
+    }
+    const LiveEntry *e = lookup_live_with_free_fallback(entries, len, norm);
+    if (e) {
+        return e;
+    }
+    g_autofree char *copy = g_strdup(norm);
+    char *colon = strrchr(copy, ':');
+    if (colon && colon[1]) {
+        *colon = '\0';
+        e = lookup_live_with_free_fallback(entries, len, copy);
+        if (e) {
+            return e;
         }
     }
     return NULL;
@@ -202,11 +226,11 @@ static void load_disk_locked(void) {
                     guint64 ctx = g_ascii_strtoull(parts[1], NULL, 10);
                     guint64 out_tok = g_ascii_strtoull(parts[2], NULL, 10);
                     guint64 flags = g_ascii_strtoull(parts[3], NULL, 16);
-                    if (ctx >= 4096 && ctx <= 4000000) {
+                    if (ctx >= 4096 && ctx <= 20000000) {
                         LiveEntry e = {
                             .id = g_strdup(parts[0]),
                             .context_window = (uint32_t)ctx,
-                            .max_output = (uint32_t)MIN(out_tok, 4000000u),
+                            .max_output = (uint32_t)MIN(out_tok, 20000000u),
                             .flags = (uint16_t)flags,
                         };
                         if (prev_id && strcmp(prev_id, e.id) > 0) {
@@ -281,6 +305,7 @@ static bool is_first_party_provider(const char *id) {
     }
     static const char *const fp[] = {
         "openai", "anthropic", "google", "deepseek", "xai", "mistral", "qwen", "moonshotai", "zai",
+        "subq",
     };
     for (size_t i = 0; i < G_N_ELEMENTS(fp); i++) {
         if (g_ascii_strcasecmp(id, fp[i]) == 0) {
@@ -419,7 +444,7 @@ static void record_key(GHashTable *stats, const char *raw_key, guint ctx, guint 
         g_hash_table_replace(stats, g_strdup(key), st);
     }
     bump_weight(st->ctx, ctx, weight);
-    if (out_tok > 0 && out_tok <= 4000000u) {
+    if (out_tok > 0 && out_tok <= 20000000u) {
         bump_weight(st->out, out_tok, weight);
     }
     bump_weight(st->flags, (guint)flags, weight);
@@ -494,14 +519,14 @@ static bool parse_models_dev_json(const char *json, gsize len, LiveEntry **entri
                 continue;
             }
             gint64 ctx_raw = json_object_get_int_member(lim, "context");
-            if (ctx_raw < 4096 || ctx_raw > 4000000) {
+            if (ctx_raw < 4096 || ctx_raw > 20000000) {
                 continue;
             }
             guint out_tok = 0;
             if (json_object_has_member(lim, "output") &&
                 !json_object_get_null_member(lim, "output")) {
                 gint64 o = json_object_get_int_member(lim, "output");
-                if (o > 0 && o <= 4000000) {
+                if (o > 0 && o <= 20000000) {
                     out_tok = (guint)o;
                 }
             }

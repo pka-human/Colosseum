@@ -376,7 +376,7 @@
     };
 
     // Menus are anchored with fixed positioning so an `overflow: hidden`
-    // ancestor (e.g. the composer box) can never clip them.
+    // ancestor (e.g. the composer box or a modal card) can never clip them.
     const positionMenu = () => {
       const margin = 8;
       const gap = 6;
@@ -384,9 +384,24 @@
       const r = btn.getBoundingClientRect();
       const vw = document.documentElement.clientWidth || window.innerWidth;
       const vh = window.innerHeight;
+      const maxW = Math.max(120, vw - margin * 2);
+      const isField = wrap.classList.contains("ui-select-field");
       menu.classList.add("floating");
       menu.style.maxHeight = "";
-      const mw = menu.offsetWidth;
+      menu.style.width = "";
+      menu.style.minWidth = "";
+      if (isField) {
+        const targetW = Math.min(Math.ceil(r.width), maxW);
+        menu.style.width = `${targetW}px`;
+        menu.style.minWidth = `${targetW}px`;
+      } else {
+        menu.style.minWidth = `${Math.min(Math.max(170, Math.ceil(r.width)), maxW)}px`;
+        if (menu.offsetWidth > maxW) {
+          menu.style.width = `${maxW}px`;
+          menu.style.minWidth = "0";
+        }
+      }
+      const mw = Math.min(menu.offsetWidth, maxW);
       const mh = Math.min(menu.offsetHeight, maxH);
       const spaceAbove = r.top - gap - margin;
       const spaceBelow = vh - r.bottom - gap - margin;
@@ -395,12 +410,7 @@
       menu.style.maxHeight = `${Math.min(maxH, avail)}px`;
       const h = Math.min(mh, avail);
       menu.style.top = openUp ? `${Math.max(margin, r.top - gap - h)}px` : `${r.bottom + gap}px`;
-      const maxW = vw - margin * 2;
-      if (mw > maxW) {
-        menu.style.width = `${maxW}px`;
-        menu.style.minWidth = "0";
-      }
-      menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - Math.min(mw, maxW)))}px`;
+      menu.style.left = `${Math.max(margin, Math.min(r.left, vw - margin - mw))}px`;
     };
 
     uiSelectCloseFns.push(closeMenu);

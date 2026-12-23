@@ -5583,11 +5583,22 @@ static void browser_cdp_test(void) {
 
     g_autofree char *shot_out = browser_execute_command(tc, "shot", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
-    g_assert_nonnull(strstr(shot_out, "attached"));
+    g_assert_nonnull(strstr(shot_out, "saved "));
+    g_assert_null(strstr(shot_out, "attached"));
     GPtrArray *imgs = tool_context_take_images(tc);
-    g_assert_nonnull(imgs);
-    g_assert_cmpuint(imgs->len, ==, 1);
-    g_ptr_array_unref(imgs);
+    g_assert_true(!imgs || imgs->len == 0);
+    if (imgs) {
+        g_ptr_array_unref(imgs);
+    }
+
+    // Inline text for type + empty-text error check + hover/select/reload
+    g_autofree char *type_err = browser_execute_command(tc, "type #in", "", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(type_err, "empty text"));
+    g_autofree char *hov_out = browser_execute_command(tc, "hover #btn", "", &kind);
+    g_assert_nonnull(hov_out);
+    g_autofree char *sel_out = browser_execute_command(tc, "select #sel opt1", "", &kind);
+    g_assert_nonnull(sel_out);
 
     g_atomic_int_set(&ms.stop, 1);
     g_autofree char *close_out = browser_execute_command(tc, "close", "", &kind);
@@ -5817,34 +5828,33 @@ static void browser_readiness_test(void) {
     g_assert_cmpstr(kind, ==, "out");
     g_autofree char *shot1 = browser_execute_command(tc, "shot timeout=4000", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(shot1, "saved "));
     g_assert_cmpint(g_atomic_int_get(&mr.req_shot_finished), ==, 1);
     g_assert_null(strstr(shot1, "warning:"));
     GPtrArray *imgs1 = tool_context_take_images(tc);
-    g_assert_nonnull(imgs1);
-    g_assert_cmpuint(imgs1->len, ==, 1);
-    g_ptr_array_unref(imgs1);
+    g_assert_true(!imgs1 || imgs1->len == 0);
+    if (imgs1) g_ptr_array_unref(imgs1);
 
     gint evals_before = g_atomic_int_get(&mr.eval_count);
     g_autofree char *shot_nw = browser_execute_command(tc, "shot nowait", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(shot_nw, "saved "));
     g_assert_cmpint(g_atomic_int_get(&mr.eval_count), ==, evals_before);
     GPtrArray *imgs2 = tool_context_take_images(tc);
-    g_assert_nonnull(imgs2);
-    g_assert_cmpuint(imgs2->len, ==, 1);
-    g_ptr_array_unref(imgs2);
+    g_assert_true(!imgs2 || imgs2->len == 0);
+    if (imgs2) g_ptr_array_unref(imgs2);
 
-    // 4. shot timeout=500 with hung request still attaches PNG with warning
+    // 4. shot timeout=500 with hung request still saves PNG with warning
     g_autofree char *arm2 = browser_execute_command(tc, "eval", "'arm-hung-req'", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_autofree char *shot_warn = browser_execute_command(tc, "shot timeout=500", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
-    g_assert_nonnull(strstr(shot_warn, "attached"));
+    g_assert_nonnull(strstr(shot_warn, "saved "));
     g_assert_nonnull(strstr(shot_warn, "warning:"));
     g_assert_nonnull(strstr(shot_warn, "pending request"));
     GPtrArray *imgs3 = tool_context_take_images(tc);
-    g_assert_nonnull(imgs3);
-    g_assert_cmpuint(imgs3->len, ==, 1);
-    g_ptr_array_unref(imgs3);
+    g_assert_true(!imgs3 || imgs3->len == 0);
+    if (imgs3) g_ptr_array_unref(imgs3);
 
     g_autofree char *clr = browser_execute_command(tc, "eval", "'clear-hung-req'", &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -5987,7 +5997,7 @@ static void models_db_live_cache_test(void) {
 
     // Schema mismatch on disk TSV is rejected (do not serve stale flags or send old ETag).
     g_assert_true(g_file_set_contents(
-        tsv, "# schema=0 fetched=4000000000 etag=\"old\"\nfuture-model-9\t512000\t65536\t0\n", -1,
+        tsv, "# schema=1 fetched=4000000000 etag=\"old\"\nfuture-model-9\t512000\t65536\t0\n", -1,
         NULL));
     models_db_live_reset_for_test();
     memset(&entry, 0, sizeof entry);
@@ -5995,11 +6005,28 @@ static void models_db_live_cache_test(void) {
 
     // Disk TSV older than compiled models_db.c snapshot must not shadow compiled entries.
     g_assert_true(g_file_set_contents(
-        tsv, "# schema=1 fetched=1000000 etag=\"old\"\ngpt-6.3-astra\t8192\t1024\t0\n", -1, NULL));
+        tsv, "# schema=2 fetched=1000000 etag=\"old\"\ngpt-6.3-astra\t8192\t1024\t0\n", -1, NULL));
     models_db_live_reset_for_test();
     memset(&entry, 0, sizeof entry);
     g_assert_true(models_db_find("gpt-6.3-astra", &entry));
     g_assert_cmpuint(entry.context_window, >, 8192u);
+
+    // SubQ 1.4 (>4M context) and prefix/free normalization checks.
+    const ModelDbEntry *subq = models_db_lookup("subq-savant-1.4");
+    g_assert_nonnull(subq);
+    g_assert_cmpuint(subq->context_window, ==, 4194304u);
+    g_assert_nonnull(models_db_lookup("subquadratic/subq-savant-1.4"));
+    g_assert_nonnull(models_db_lookup("subq-savant-1.4-free"));
+    g_assert_cmpint(llm_infer_context_window("subq-savant-1.4"), ==, 4194304);
+    g_assert_nonnull(models_db_lookup("~z-ai/glm-5.3:free"));
+
+    // Friendly nested metadata.raw error extraction.
+    g_autofree char *nested_err = llm_extract_error_message(
+        "{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"{\\\"error\\\":{\\\"message\\\":\\\"Rate limit reached for RPM\\\"}}\"}}}");
+    g_assert_cmpstr(nested_err, ==, "Rate limit reached for RPM");
+    g_autofree char *plain_raw_err = llm_extract_error_message(
+        "{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"Upstream overloaded, retry in 30s\"}}}");
+    g_assert_cmpstr(plain_raw_err, ==, "Upstream overloaded, retry in 30s");
 
     g_atomic_int_set(&ms.stop, 1);
     g_thread_join(th);

@@ -1001,6 +1001,7 @@ typedef struct {
     char *prompt;
     bool is_ask_resume;
     char *ask_title;
+    int user_turn;
 } TurnJob;
 
 static void detect_pending_ask_locked(ColoServer *srv) {
@@ -1036,6 +1037,7 @@ static gpointer run_turn_thread(gpointer data) {
         .userdata = srv,
     };
 
+    int cur_user_turn = job->user_turn;
     AgentOutcome out;
     if (job->is_ask_resume) {
         out = agent_resume_ask(srv->agent, job->ask_title ? job->ask_title : "", job->prompt, &cb);
@@ -1052,6 +1054,7 @@ static gpointer run_turn_thread(gpointer data) {
         broadcast_queue_locked(srv);
         g_mutex_unlock(&srv->lock);
         session_note_ex(srv->session, q_disp, q_model);
+        cur_user_turn = srv->session->last_turn;
         out = agent_run_user(srv->agent, q_model, &cb);
     }
     if (srv->agent->gladius_config_dirty) {
@@ -1099,6 +1102,22 @@ static gpointer run_turn_thread(gpointer data) {
         g_clear_pointer(&srv->pending_ask_body, g_free);
     }
 
+    g_autofree char *restored_prompt = NULL;
+    if (!job->is_ask_resume && (out == AGENT_CANCELLED || out == AGENT_ERROR) &&
+        cur_user_turn > 0 && srv->session->last_turn == cur_user_turn) {
+        g_autoptr(GPtrArray) undo_entries = NULL;
+        int removed = 0;
+        if (session_undo_from_turn_ex(srv->session, cur_user_turn, &restored_prompt,
+                                      &undo_entries, &removed, NULL)) {
+            if (undo_entries && undo_entries->len > 0) {
+                int files_changed = 0;
+                undo_restore_entries_ex(srv->session->path, undo_entries, true, &files_changed);
+            }
+            agent_reset(srv->agent);
+            agent_rebuild_from_session(srv->agent);
+        }
+    }
+
     int sid = srv->session->id;
     const char *outcome_str = out == AGENT_DONE          ? "done"
                               : out == AGENT_WAITING_ASK ? "ask"
@@ -1113,6 +1132,10 @@ static gpointer run_turn_thread(gpointer data) {
     json_builder_add_string_value(b, outcome_str);
     json_builder_set_member_name(b, "say");
     json_builder_add_string_value(b, say ? say : "");
+    if (restored_prompt && *restored_prompt) {
+        json_builder_set_member_name(b, "restored_prompt");
+        json_builder_add_string_value(b, restored_prompt);
+    }
     if (generated_title && *generated_title) {
         json_builder_set_member_name(b, "title");
         json_builder_add_string_value(b, generated_title);
@@ -6083,6 +6106,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             TurnJob *job = g_new0(TurnJob, 1);
             job->srv = srv;
             job->prompt = g_strdup(model_text);
+            job->user_turn = srv->session->last_turn;
             srv->turn_thread = g_thread_new("colo-srv-turn", run_turn_thread, job);
 
             if (wait_sync) {

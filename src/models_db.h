@@ -17,7 +17,7 @@ typedef enum {
     MODEL_FLAG_VISION = 1u << 10,
 } ModelDbFlags;
 
-#define MODELS_DB_CACHE_SCHEMA 1
+#define MODELS_DB_CACHE_SCHEMA 2
 
 #define MODEL_FLAG_ANY_EFFORT                                                                      \
     (MODEL_FLAG_EFFORT_MINIMAL | MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_MEDIUM |                \
