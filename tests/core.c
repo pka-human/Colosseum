@@ -5575,7 +5575,14 @@ static void browser_cdp_test(void) {
     const char *kind = NULL;
     g_autofree char *eval_out = browser_execute_command(tc, "eval", "document.title", &kind);
     g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(eval_out, "boom"));
     g_assert_nonnull(strstr(eval_out, "hello-cdp"));
+
+    // JS Console alias + inline expression + optional timeout=
+    g_autofree char *js_out =
+        browser_execute_command(tc, "js timeout=5000 document.title", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(js_out, "hello-cdp"));
 
     g_autofree char *con_out = browser_execute_command(tc, "console", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -5601,11 +5608,85 @@ static void browser_cdp_test(void) {
     g_assert_nonnull(sel_out);
 
     g_atomic_int_set(&ms.stop, 1);
+    g_assert_nonnull(tc->browser);
+    tool_context_close_browser(tc);
+    g_assert_null(tc->browser);
     g_autofree char *close_out = browser_execute_command(tc, "close", "", &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_thread_join(th);
     test_sock_close(lfd);
     tool_context_free(tc);
+}
+
+static bool has_skill_with_pack(GPtrArray *skills, const char *name, const char *want_pack) {
+    for (guint i = 0; skills && i < skills->len; i++) {
+        const SkillInfo *sk = skills->pdata[i];
+        if (sk && g_strcmp0(sk->name, name) == 0) {
+            return !want_pack || g_strcmp0(sk->pack_name, want_pack) == 0;
+        }
+    }
+    return false;
+}
+
+static void builtin_skills_pack_gating_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-skill-pack-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    int rfd = workspace_open_root(tmp);
+    g_assert_cmpint(rfd, >=, 0);
+    ToolContext *tc = tool_context_new(rfd, tmp);
+
+    // All 4 built-in skills present with correct owning pack_name by default.
+    ProtocolProfile *prof = profile_new_default();
+    g_autoptr(GPtrArray) all = tools_collect_skills(tmp, prof);
+    g_assert_true(has_skill_with_pack(all, "design-review", "subagents"));
+    g_assert_true(has_skill_with_pack(all, "colosseum-authoring", "skills"));
+    g_assert_true(has_skill_with_pack(all, "lua-runtime", "exec"));
+    g_assert_true(has_skill_with_pack(all, "browser", "browser"));
+
+    // &skill browser loads cleanly when browser pack is enabled.
+    const char *kind = NULL;
+    Block br_blk = {.name = "skill", .argument = "browser", .body = g_string_new("")};
+    g_autofree char *br_out = tool_execute_with_profile(tc, prof, &br_blk, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(br_out, "JS Console"));
+    g_assert_nonnull(strstr(br_out, "&browser js"));
+    g_string_free(br_blk.body, true);
+
+    // Disabling each owning pack hides and blocks its built-in skill.
+    static const struct {
+        const char *pack;
+        const char *skill;
+    } cases[] = {
+        {"subagents", "design-review"},
+        {"skills", "colosseum-authoring"},
+        {"exec", "lua-runtime"},
+        {"browser", "browser"},
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        ProtocolProfile *p = profile_new_default();
+        g_assert_true(profile_set_pack_enabled(p, cases[i].pack, false));
+        g_autoptr(GPtrArray) sks = tools_collect_skills(tmp, p);
+        g_assert_false(has_skill_with_pack(sks, cases[i].skill, NULL));
+
+        Block b = {.name = "skill", .argument = (char *)cases[i].skill, .body = g_string_new("")};
+        g_autofree char *res = tool_execute_with_profile(tc, p, &b, &kind);
+        g_assert_cmpstr(kind, ==, "err");
+        g_assert_nonnull(strstr(res, "notfound"));
+        g_string_free(b.body, true);
+        profile_free(p);
+    }
+
+    profile_free(prof);
+    tool_context_free(tc);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
 }
 
 typedef struct {
@@ -6099,6 +6180,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);
     g_test_add_func("/tools/browser-readiness", browser_readiness_test);
+    g_test_add_func("/skills/builtin-pack-gating", builtin_skills_pack_gating_test);
     g_test_add_func("/llm/models-db-live-cache", models_db_live_cache_test);
     return g_test_run();
 }

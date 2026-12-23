@@ -288,6 +288,88 @@ static char *builtin_lua_runtime_skill_text(void) {
     return g_strconcat(BUILTIN_LUA_RUNTIME_SKILL_PART1, BUILTIN_LUA_RUNTIME_SKILL_PART2, NULL);
 }
 
+static const char *const BUILTIN_BROWSER_SKILL_PART1 =
+    "---\n"
+    "name: browser\n"
+    "description: Load before using &browser for headless Edge/Chrome/Chromium automation, "
+    "DOM/JS console inspection, screenshots, or interactive UI testing. Documents navigation, "
+    "auto-wait/wait, snapshot/click/type/scroll, JS console (eval/js), screenshots with &look, "
+    "and session lifecycle.\n"
+    "---\n"
+    "\n"
+    "# `&browser` Headless CDP & JS Console Reference\n"
+    "\n"
+    "Colosseum drives the user's installed Edge, Chrome, Brave, or Chromium in headless mode "
+    "(`--headless=new`) over a loopback CDP WebSocket with zero Node/Playwright dependencies.\n"
+    "Set `COLOSSEUM_BROWSER=/path/to/binary` to override browser discovery.\n"
+    "\n"
+    "## Lifecycle & Automatic Cleanup\n"
+    "- Browser launches lazily on the first command using a private temporary `--user-data-dir` "
+    "under the OS temp directory.\n"
+    "- Always call `&browser close` when finished with a verification pass to free RAM promptly.\n"
+    "- Safety nets kill the entire browser process tree and delete its temp profile on agent "
+    "reset, subagent completion, workspace switch, normal exit (`atexit`), Windows Job Object "
+    "close (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and Linux parent death (`PR_SET_PDEATHSIG`).\n"
+    "\n"
+    "## Navigation & Viewport\n"
+    "- `&browser open <url> [w=1280] [h=800] [wait=<ms>] [timeout=15000] [selector=<css>] "
+    "[mobile] [nowait]` — navigates and returns a readiness line plus compact snapshot.\n"
+    "- `&browser back` | `&browser forward` | `&browser reload` — history/reload with wait.\n"
+    "- `&browser resize <w> <h> [mobile]` — updates viewport (`mobile` sets `deviceScaleFactor=2`).\n"
+    "- `&browser status` — reports URL, viewport, console/network error counts, and PID status.\n"
+    "- `&browser close` — terminates the browser process and removes the temp profile.\n"
+    "\n"
+    "## Waiting, Inspection & Interaction\n"
+    "- `open` and `shot` auto-wait for load, network idle (ignoring SSE/WS), fonts, visible "
+    "images, and paint; pass `nowait` to skip.\n"
+    "- `&browser wait [selector=<css>] [gone=<css>] [text=<str>] [idle] [ms=<N>|<N>] "
+    "[timeout=10000] [quiet=300]` — optional multiline body holds a JS predicate.\n"
+    "- `&browser snapshot [max=80] [nowait]` — compact accessibility/DOM tree with `@N` refs.\n"
+    "- `&browser click <ref|css> [snapshot]` — returns a compact summary unless URL changed or "
+    "`snapshot` is passed.\n"
+    "- `&browser hover <ref|css>` | `&browser select <ref|css> <value>`\n"
+    "- `&browser type <ref|css> [clear] [enter] [text=<str>|<text>]` — accepts inline text or "
+    "multiline body.\n"
+    "- `&browser key <Enter|Escape|Tab|ArrowDown|...>` | `&browser scroll <up|down|top|bottom|px>`\n"
+    "- `&browser console [clear]` — lists buffered console logs and HTTP/network errors.\n";
+
+static const char *const BUILTIN_BROWSER_SKILL_PART2 =
+    "\n"
+    "## JS Console (`&browser eval` / `&browser js`)\n"
+    "Runs arbitrary JavaScript in the page context like browser DevTools Console:\n"
+    "- **Inline or multiline:** `&browser js document.title` (also accepts `timeout=<ms>`, "
+    "500..60000, default 15000) or put multi-line scripts in the block body.\n"
+    "- **Top-level `await` & `return`:** `replMode` allows top-level `await`; scripts with "
+    "top-level `return` automatically retry wrapped in `(async () => { ... })()`.\n"
+    "- **DevTools Command Line API:** `$('sel')`, `$$('sel')`, `$x('xpath')`, `keys(obj)`, "
+    "`values(obj)`, and `console.log(...)` are available.\n"
+    "- **Captured console output:** `console.log`/`warn`/`error` emitted during execution are "
+    "prepended directly to the reply; if output was printed and the return value is `undefined`, "
+    "`undefined` is omitted; otherwise the return value is prefixed with `=> `.\n"
+    "- **Circular/DOM objects & stack traces:** non-JSON-serializable values (DOM elements, "
+    "`NodeList`, circular objects, `Error`) fall back to a safe preview instead of failing, and "
+    "uncaught exceptions include full `exception.description` stack traces.\n"
+    "\n"
+    "## Screenshots & Vision (`&browser shot` + `&look`)\n"
+    "- `&browser shot [full] [selector=<css>] [wait=<ms>] [timeout=8000] [nowait] [save=<path>]`\n"
+    "- `shot` **saves a PNG file to disk** without auto-attaching it to vision.\n"
+    "- To inspect it visually, pair with `&look <path>` in the same batch (when `&look` is "
+    "enabled). Respect workspace policy (`read_only` cannot use `save=`; `review_mode` may "
+    "write only to `.colosseum/tmp/` or the OS temp dir).\n"
+    "\n"
+    "## Recommended Verification Flow\n"
+    "Batch or chain in one session before closing:\n"
+    "1. `&browser open http://127.0.0.1:4096`\n"
+    "2. `&browser console` (check runtime/network errors)\n"
+    "3. `&browser js $$('button').map(b => b.textContent.trim())`\n"
+    "4. `&browser shot save=.colosseum/tmp/desktop.png` + `&look .colosseum/tmp/desktop.png`\n"
+    "5. `&browser resize 390 844 mobile` + `shot save=.colosseum/tmp/mobile.png` + `&look ...`\n"
+    "6. `&browser close`\n";
+
+static char *builtin_browser_skill_text(void) {
+    return g_strconcat(BUILTIN_BROWSER_SKILL_PART1, BUILTIN_BROWSER_SKILL_PART2, NULL);
+}
+
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "---\n"
     "name: colosseum-authoring\n"
@@ -435,9 +517,9 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART2 =
     "- `skill_save` writes a flat `<slug>.md` (or updates an existing `<slug>/SKILL.md` folder). "
     "For companion files in a skill folder, use the filesystem tools to create "
     "`.colosseum/skills/<slug>/SKILL.md` and sibling files.\n"
-    "- Built-in `colosseum-authoring` (this guide) is always listed and loadable anywhere with "
-    "`&skill colosseum-authoring`; `design-review` and `lua-runtime` are the other built-in "
-    "skills.\n"
+    "- Built-in skills are attached to their owning packs (visible and loadable only when that "
+    "pack/command is enabled): `colosseum-authoring` (`skills`), `design-review` (`subagents`), "
+    "`lua-runtime` (`exec`), and `browser` (`browser`).\n"
     "\n"
     "## 2. Packs (INI or Lua)\n"
     "\n"
@@ -764,14 +846,19 @@ ToolContext *tool_context_new(int root_fd, const char *root_path) {
     return tc;
 }
 
+void tool_context_close_browser(ToolContext *tc) {
+    if (!tc || !tc->browser) {
+        return;
+    }
+    browser_session_free(tc->browser);
+    tc->browser = NULL;
+}
+
 void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path) {
     if (!tc) {
         return;
     }
-    if (tc->browser) {
-        browser_session_free(tc->browser);
-        tc->browser = NULL;
-    }
+    tool_context_close_browser(tc);
     g_hash_table_remove_all(tc->bg_jobs);
     tool_context_reset_epoch(tc);
     g_ptr_array_set_size(tc->pending_images, 0);
@@ -785,10 +872,7 @@ void tool_context_free(ToolContext *tc) {
     if (!tc) {
         return;
     }
-    if (tc->browser) {
-        browser_session_free(tc->browser);
-        tc->browser = NULL;
-    }
+    tool_context_close_browser(tc);
     g_hash_table_unref(tc->bg_jobs);
     if (tc->owns_read_hashes && tc->read_hashes) {
         g_hash_table_unref(tc->read_hashes);
@@ -3962,8 +4046,12 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         }
     }
 
-    // 4. Built-in design-review skill (unless overridden by workspace/global/addon skill)
-    if (include_ws && !g_hash_table_contains(seen, "design-review")) {
+    // 4. Built-in design-review skill (attached to `subagents` pack; also allowed when `report`
+    //    is enabled in role=review subagents).
+    if (include_ws &&
+        (!prof || profile_has_pack_enabled(prof, PACK_SUBAGENTS) ||
+         profile_has_command(prof, "report")) &&
+        !g_hash_table_contains(seen, "design-review")) {
         g_autofree char *bi_name = NULL;
         g_autofree char *bi_desc = NULL;
         profile_parse_skill_markdown(BUILTIN_DESIGN_REVIEW_SKILL, &bi_name, &bi_desc);
@@ -3976,13 +4064,18 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
                   "subagents). Provides the 3-layer Colosseum design rubric and verdict format.");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
+        sk->pack_name = g_strdup("subagents");
         sk->size_bytes = strlen(BUILTIN_DESIGN_REVIEW_SKILL);
         g_ptr_array_add(out, sk);
     }
 
-    // 5. Built-in colosseum-authoring skill — always available in any workspace/mode with &skill,
-    //    even when workspace FS access is disabled, unless overridden by a disk/addon skill.
-    if (!g_hash_table_contains(seen, "colosseum-authoring")) {
+    // 5. Built-in colosseum-authoring skill (attached to `skills` pack & authoring commands).
+    bool has_authoring =
+        !prof ||
+        (profile_has_pack_enabled(prof, PACK_SKILLS) &&
+         (profile_has_command(prof, "skill_save") || profile_has_command(prof, "pack_save") ||
+          profile_has_command(prof, "persona_save") || profile_has_command(prof, "mcp_save")));
+    if (has_authoring && !g_hash_table_contains(seen, "colosseum-authoring")) {
         g_autofree char *authoring = builtin_authoring_skill_text();
         g_autofree char *bi_name = NULL;
         g_autofree char *bi_desc = NULL;
@@ -3996,12 +4089,15 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
                   "servers (&skill_save, &pack_save, &persona_save, &mcp_save).");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
+        sk->pack_name = g_strdup("skills");
         sk->size_bytes = strlen(authoring);
         g_ptr_array_add(out, sk);
     }
 
-    // 6. Built-in lua-runtime skill (when &lua is available)
-    if ((!prof || profile_has_command(prof, "lua")) && !g_hash_table_contains(seen, "lua-runtime")) {
+    // 6. Built-in lua-runtime skill (attached to `exec` pack & &lua command).
+    if ((!prof || (profile_has_pack_enabled(prof, PACK_EXEC) &&
+                   profile_has_command(prof, "lua"))) &&
+        !g_hash_table_contains(seen, "lua-runtime")) {
         g_autofree char *lua_doc = builtin_lua_runtime_skill_text();
         g_autofree char *bi_name = NULL;
         g_autofree char *bi_desc = NULL;
@@ -4016,7 +4112,30 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
                   "base64/hash, sleep_ms).");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
+        sk->pack_name = g_strdup("exec");
         sk->size_bytes = strlen(lua_doc);
+        g_ptr_array_add(out, sk);
+    }
+
+    // 7. Built-in browser skill (attached to `browser` pack & &browser command).
+    if ((!prof || (profile_has_pack_enabled(prof, PACK_BROWSER) &&
+                   profile_has_command(prof, "browser"))) &&
+        !g_hash_table_contains(seen, "browser")) {
+        g_autofree char *br_doc = builtin_browser_skill_text();
+        g_autofree char *bi_name = NULL;
+        g_autofree char *bi_desc = NULL;
+        profile_parse_skill_markdown(br_doc, &bi_name, &bi_desc);
+        SkillInfo *sk = g_new0(SkillInfo, 1);
+        sk->name = g_strdup((bi_name && *bi_name) ? bi_name : "browser");
+        sk->description = g_strdup(
+            (bi_desc && *bi_desc)
+                ? bi_desc
+                : "Load before using &browser for headless Edge/Chrome/Chromium automation, "
+                  "DOM/JS console inspection, screenshots, or interactive UI testing.");
+        sk->source = g_strdup("builtin");
+        sk->path = g_strdup("");
+        sk->pack_name = g_strdup("browser");
+        sk->size_bytes = strlen(br_doc);
         g_ptr_array_add(out, sk);
     }
 
@@ -4117,6 +4236,13 @@ static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *
             record_loaded_skill(tc, "lua-runtime");
             *kind = "out";
             return g_strdup_printf("skill lua-runtime\n%s", body ? body : lua_doc);
+        } else if (g_str_equal(sk->source, "builtin") &&
+                   g_ascii_strcasecmp(sk->name, "browser") == 0) {
+            g_autofree char *br_doc = builtin_browser_skill_text();
+            const char *body = profile_parse_skill_markdown(br_doc, NULL, NULL);
+            record_loaded_skill(tc, "browser");
+            *kind = "out";
+            return g_strdup_printf("skill browser\n%s", body ? body : br_doc);
         }
     }
 

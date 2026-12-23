@@ -3572,7 +3572,7 @@
     }
     grid.innerHTML = list.map((sk) => {
       const isDisk = sk.source === "global" || sk.source === "workspace";
-      const srcBadge = sk.source === "global" ? `<span class="pack-kind custom">global</span>` : sk.source === "workspace" ? `<span class="pack-kind">workspace</span>` : sk.source === "addon" ? `<span class="pack-kind">addon \xB7 ${esc(sk.pack_name || "")}</span>` : `<span class="pack-kind">built-in</span>`;
+      const srcBadge = sk.source === "global" ? `<span class="pack-kind custom">global</span>` : sk.source === "workspace" ? `<span class="pack-kind">workspace</span>` : sk.source === "addon" ? `<span class="pack-kind">addon \xB7 ${esc(sk.pack_name || "")}</span>` : sk.pack_name ? `<span class="pack-kind">built-in \xB7 ${esc(sk.pack_name)}</span>` : `<span class="pack-kind">built-in</span>`;
       const folderBadge = sk.is_folder ? `<span class="pack-kind">SKILL.md folder</span>` : "";
       const szBadge = sk.size_bytes ? `<span class="muted-text" style="font-size:11px;margin-left:auto">${esc(fmtBytes(sk.size_bytes))}</span>` : "";
       return `

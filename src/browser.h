@@ -13,7 +13,7 @@ char *browser_find_executable(void);
 void browser_session_free(BrowserSession *bs);
 
 // Execute `&browser <subcmd> ...` using the session stored lazily on `tc->browser`.
-// Subcommands: open | shot | wait | snapshot | click | type | key | scroll | resize | eval | console | status | close
+// Subcommands: open | shot | wait | snapshot | click | hover | select | type | key | scroll | back | forward | reload | resize | eval | js | console | status | close
 char *browser_execute_command(ToolContext *tc, const char *argument, const char *body,
                               const char **kind);
 

@@ -436,6 +436,32 @@ static void json_add_pack_skills_and_cmds(JsonBuilder *b, const ProtocolProfile 
                                           const PackInfo *pk) {
     json_builder_set_member_name(b, "skills");
     json_builder_begin_array(b);
+    if (pk->builtin) {
+        static const struct {
+            const char *pack;
+            const char *skill;
+            const char *summary;
+        } builtin_pack_skills[] = {
+            {"subagents", "design-review",
+             "3-layer Colosseum design rubric and verdict format for role=review subagents."},
+            {"skills", "colosseum-authoring",
+             "Reference for creating/updating skills, packs, personas, and MCP servers."},
+            {"exec", "lua-runtime",
+             "LuaJIT &lua runtime and colo.* API reference (regex, glob, http_batch, SQLite)."},
+            {"browser", "browser",
+             "Headless Edge/Chrome/Chromium CDP commands, flags, JS console, and shot+&look."},
+        };
+        for (size_t i = 0; i < G_N_ELEMENTS(builtin_pack_skills); i++) {
+            if (g_ascii_strcasecmp(pk->name, builtin_pack_skills[i].pack) == 0) {
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "name");
+                json_builder_add_string_value(b, builtin_pack_skills[i].skill);
+                json_builder_set_member_name(b, "summary");
+                json_builder_add_string_value(b, builtin_pack_skills[i].summary);
+                json_builder_end_object(b);
+            }
+        }
+    }
     for (guint j = 0; prof->addon_skills && j < prof->addon_skills->len; j++) {
         const AddonSkill *sk = prof->addon_skills->pdata[j];
         if (sk->pack_name && g_ascii_strcasecmp(sk->pack_name, pk->name) == 0) {

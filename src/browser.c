@@ -27,6 +27,9 @@ typedef SOCKET br_sock_t;
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 typedef int br_sock_t;
 #define BR_INVALID_SOCK (-1)
 #define br_close_sock(s) close(s)
@@ -56,6 +59,7 @@ struct BrowserSession {
     GHashTable *inflight_reqs; // char* requestId -> gint64* started_us
     GPtrArray *console_logs;   // char*
     GPtrArray *network_errors; // char*
+    guint64 console_seq;       // monotonic count of pushed console_logs entries
 #ifdef _WIN32
     HANDLE proc;
     HANDLE job;
@@ -67,6 +71,8 @@ struct BrowserSession {
 };
 
 static volatile gint g_browser_seq = 0;
+static GMutex g_live_browsers_lock;
+static GPtrArray *g_live_browsers = NULL;
 
 static void ring_push(GPtrArray *arr, char *line) {
     if (!arr || !line) {
@@ -77,6 +83,15 @@ static void ring_push(GPtrArray *arr, char *line) {
         g_ptr_array_remove_index(arr, 0);
     }
     g_ptr_array_add(arr, line);
+}
+
+static void br_push_console_log(BrowserSession *bs, char *line) {
+    if (!bs || !line) {
+        g_free(line);
+        return;
+    }
+    ring_push(bs->console_logs, line);
+    bs->console_seq++;
 }
 
 static bool br_cancelled(const ToolContext *tc) {
@@ -124,7 +139,7 @@ static void br_ws_close(BrowserSession *bs) {
     }
 }
 
-void browser_session_free(BrowserSession *bs) {
+static void br_kill_process_only(BrowserSession *bs) {
     if (!bs) {
         return;
     }
@@ -171,7 +186,40 @@ void browser_session_free(BrowserSession *bs) {
 #endif
     if (bs->profile_dir && *bs->profile_dir) {
         br_rm_tree(bs->profile_dir);
+        g_clear_pointer(&bs->profile_dir, g_free);
     }
+}
+
+static void br_cleanup_all_at_exit(void) {
+    g_mutex_lock(&g_live_browsers_lock);
+    if (g_live_browsers) {
+        for (guint i = 0; i < g_live_browsers->len; i++) {
+            br_kill_process_only(g_live_browsers->pdata[i]);
+        }
+        g_ptr_array_set_size(g_live_browsers, 0);
+    }
+    g_mutex_unlock(&g_live_browsers_lock);
+}
+
+static void br_registry_init(void) {
+    static gsize once = 0;
+    if (g_once_init_enter(&once)) {
+        g_live_browsers = g_ptr_array_new();
+        atexit(br_cleanup_all_at_exit);
+        g_once_init_leave(&once, 1);
+    }
+}
+
+void browser_session_free(BrowserSession *bs) {
+    if (!bs) {
+        return;
+    }
+    g_mutex_lock(&g_live_browsers_lock);
+    if (g_live_browsers) {
+        g_ptr_array_remove_fast(g_live_browsers, bs);
+    }
+    g_mutex_unlock(&g_live_browsers_lock);
+    br_kill_process_only(bs);
     g_free(bs->exe_path);
     g_free(bs->profile_dir);
     g_free(bs->ws_url);
@@ -193,6 +241,7 @@ void browser_session_free(BrowserSession *bs) {
 }
 
 static BrowserSession *browser_session_new(void) {
+    br_registry_init();
     BrowserSession *bs = g_new0(BrowserSession, 1);
     bs->sock = BR_INVALID_SOCK;
     bs->width = 1280;
@@ -206,6 +255,9 @@ static BrowserSession *browser_session_new(void) {
     bs->pid = -1;
     bs->stderr_r = -1;
 #endif
+    g_mutex_lock(&g_live_browsers_lock);
+    g_ptr_array_add(g_live_browsers, bs);
+    g_mutex_unlock(&g_live_browsers_lock);
     return bs;
 }
 
@@ -891,7 +943,7 @@ static void br_handle_event(BrowserSession *bs, const char *method, JsonObject *
                 }
             }
         }
-        ring_push(bs->console_logs, g_string_free(line, false));
+        br_push_console_log(bs, g_string_free(line, false));
     } else if (g_str_equal(method, "Runtime.exceptionThrown")) {
         JsonObject *det =
             (json_object_has_member(params, "exceptionDetails") &&
@@ -904,9 +956,10 @@ static void br_handle_event(BrowserSession *bs, const char *method, JsonObject *
             JSON_NODE_HOLDS_OBJECT(json_object_get_member(det, "exception"))) {
             ex_desc = br_jstr(json_object_get_object_member(det, "exception"), "description");
         }
-        ring_push(bs->console_logs,
-                  g_strdup_printf("[exception] %s%s%s", txt ? txt : "exception",
-                                  (ex_desc && *ex_desc) ? ": " : "", ex_desc ? ex_desc : ""));
+        br_push_console_log(bs,
+                            g_strdup_printf("[exception] %s%s%s", txt ? txt : "exception",
+                                            (ex_desc && *ex_desc) ? ": " : "",
+                                            ex_desc ? ex_desc : ""));
     } else if (g_str_equal(method, "Network.loadingFailed")) {
         const char *rid = br_jstr(params, "requestId");
         if (rid && g_hash_table_remove(bs->inflight_reqs, rid)) {
@@ -1311,6 +1364,9 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
     }
     if (pid == 0) {
         setsid();
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
         int dn = open("/dev/null", O_RDONLY);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -1422,6 +1478,150 @@ static char *br_json_escape_str(const char *s) {
     return g_strdup("\"\"");
 }
 
+static char *br_format_exception_details(JsonObject *ed) {
+    if (!ed) {
+        return g_strdup("JS exception");
+    }
+    const char *txt = br_jstr(ed, "text");
+    const char *ex_desc = NULL;
+    g_autofree char *ex_val = NULL;
+    if (json_object_has_member(ed, "exception") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(ed, "exception"))) {
+        JsonObject *ex = json_object_get_object_member(ed, "exception");
+        ex_desc = br_jstr(ex, "description");
+        if ((!ex_desc || !*ex_desc) && json_object_has_member(ex, "value")) {
+            JsonNode *vn = json_object_get_member(ex, "value");
+            if (vn && JSON_NODE_HOLDS_VALUE(vn) &&
+                json_node_get_value_type(vn) == G_TYPE_STRING) {
+                ex_val = g_strdup(json_node_get_string(vn));
+            } else {
+                ex_val = br_json_to_str(vn);
+            }
+        }
+    }
+    const char *detail = (ex_desc && *ex_desc) ? ex_desc : (ex_val && *ex_val ? ex_val : NULL);
+    if (detail) {
+        if (txt && *txt && g_ascii_strcasecmp(txt, "Uncaught") != 0 && !strstr(detail, txt)) {
+            return g_strdup_printf("%s: %s", txt, detail);
+        }
+        return g_strdup(detail);
+    }
+    if (json_object_has_member(ed, "lineNumber")) {
+        gint64 ln = json_object_get_int_member(ed, "lineNumber") + 1;
+        gint64 col = json_object_has_member(ed, "columnNumber")
+                         ? json_object_get_int_member(ed, "columnNumber") + 1
+                         : 1;
+        return g_strdup_printf("%s (line %" G_GINT64_FORMAT ", col %" G_GINT64_FORMAT ")",
+                               (txt && *txt) ? txt : "JS exception", ln, col);
+    }
+    return g_strdup((txt && *txt) ? txt : "JS exception");
+}
+
+static bool br_is_serialize_error(const char *msg) {
+    if (!msg || !*msg) {
+        return false;
+    }
+    g_autofree char *low = g_ascii_strdown(msg, -1);
+    return strstr(low, "object reference chain is too long") != NULL ||
+           strstr(low, "could not serialize") != NULL ||
+           strstr(low, "cannot be serialized") != NULL ||
+           strstr(low, "circular") != NULL;
+}
+
+static char *br_build_eval_params(const char *expr, bool return_by_value, bool repl_mode) {
+    g_autofree char *qexpr = br_json_escape_str(expr);
+    return g_strdup_printf(
+        "{\"expression\":%s,\"returnByValue\":%s,\"awaitPromise\":true,"
+        "\"includeCommandLineAPI\":true,\"replMode\":%s}",
+        qexpr, return_by_value ? "true" : "false", repl_mode ? "true" : "false");
+}
+
+static char *br_preview_remote_object(BrowserSession *bs, const ToolContext *tc,
+                                      JsonObject *rv, int timeout_ms) {
+    if (!rv) {
+        return g_strdup("undefined");
+    }
+    const char *oid = br_jstr(rv, "objectId");
+    const char *desc = br_jstr(rv, "description");
+    const char *cls = br_jstr(rv, "className");
+    const char *t = br_jstr(rv, "type");
+    char *out = NULL;
+    if (oid && *oid) {
+        static const char *const PREVIEW_FN =
+            "function() {"
+            "  const v = this;"
+            "  if (v === null) return 'null';"
+            "  if (v === undefined) return 'undefined';"
+            "  if (typeof v === 'bigint') return v.toString() + 'n';"
+            "  if (typeof v === 'symbol') return v.toString();"
+            "  if (typeof v === 'function') return v.toString().slice(0, 400);"
+            "  if (v instanceof Error) return v.stack || (v.name + ': ' + v.message);"
+            "  if (typeof Element !== 'undefined' && v instanceof Element) {"
+            "    const tag = v.tagName.toLowerCase();"
+            "    const id = v.id ? '#' + v.id : '';"
+            "    const cl = (typeof v.className === 'string' && v.className.trim())"
+            "      ? '.' + v.className.trim().split(/\\s+/).slice(0, 3).join('.') : '';"
+            "    const tx = (v.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 120);"
+            "    return '<' + tag + id + cl + '>' + (tx ? ' ' + JSON.stringify(tx) : '');"
+            "  }"
+            "  if (typeof NodeList !== 'undefined' && (v instanceof NodeList || v instanceof HTMLCollection)) {"
+            "    return v.constructor.name + '(' + v.length + ') [' + Array.from(v).slice(0, 10).map(e =>"
+            "      e && e.tagName ? e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') : String(e)).join(', ') +"
+            "      (v.length > 10 ? ', ...' : '') + ']';"
+            "  }"
+            "  const seen = new WeakSet();"
+            "  try {"
+            "    return JSON.stringify(v, (k, val) => {"
+            "      if (typeof val === 'bigint') return val.toString() + 'n';"
+            "      if (typeof Element !== 'undefined' && val instanceof Element) {"
+            "        return '<' + val.tagName.toLowerCase() + (val.id ? '#' + val.id : '') + '>';"
+            "      }"
+            "      if (typeof val === 'function') return '[Function ' + (val.name || 'anonymous') + ']';"
+            "      if (val && typeof val === 'object') {"
+            "        if (seen.has(val)) return '[Circular]';"
+            "        seen.add(val);"
+            "      }"
+            "      return val;"
+            "    }, 2);"
+            "  } catch (e) {"
+            "    return Object.prototype.toString.call(v);"
+            "  }"
+            "}";
+        g_autofree char *qoid = br_json_escape_str(oid);
+        g_autofree char *qfn = br_json_escape_str(PREVIEW_FN);
+        g_autofree char *params = g_strdup_printf(
+            "{\"objectId\":%s,\"functionDeclaration\":%s,\"returnByValue\":true}", qoid, qfn);
+        JsonNode *pres = NULL;
+        if (br_cdp_call(bs, tc, "Runtime.callFunctionOn", params, MIN(timeout_ms, 5000), &pres,
+                        NULL) &&
+            pres && JSON_NODE_HOLDS_OBJECT(pres)) {
+            JsonObject *po = json_node_get_object(pres);
+            if (json_object_has_member(po, "result") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(po, "result"))) {
+                JsonObject *pr = json_object_get_object_member(po, "result");
+                if (json_object_has_member(pr, "value")) {
+                    JsonNode *vn = json_object_get_member(pr, "value");
+                    if (vn && JSON_NODE_HOLDS_VALUE(vn) &&
+                        json_node_get_value_type(vn) == G_TYPE_STRING) {
+                        out = g_strdup(json_node_get_string(vn));
+                    } else {
+                        out = br_json_to_str(vn);
+                    }
+                }
+            }
+        }
+        if (pres) {
+            json_node_free(pres);
+        }
+        g_autofree char *rel = g_strdup_printf("{\"objectId\":%s}", qoid);
+        br_cdp_call(bs, tc, "Runtime.releaseObject", rel, 3000, NULL, NULL);
+    }
+    if (!out) {
+        out = g_strdup((desc && *desc) ? desc : ((cls && *cls) ? cls : (t ? t : "undefined")));
+    }
+    return out;
+}
+
 static bool br_eval_js(BrowserSession *bs, const ToolContext *tc, const char *expr, int timeout_ms,
                        char **val_out, char **err_out) {
     g_autofree char *qexpr = br_json_escape_str(expr);
@@ -1438,9 +1638,8 @@ static bool br_eval_js(BrowserSession *bs, const ToolContext *tc, const char *ex
         if (json_object_has_member(ro, "exceptionDetails") &&
             JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "exceptionDetails"))) {
             JsonObject *ed = json_object_get_object_member(ro, "exceptionDetails");
-            const char *txt = br_jstr(ed, "text");
             if (err_out) {
-                *err_out = g_strdup(txt ? txt : "JS exception");
+                *err_out = br_format_exception_details(ed);
             }
             ok = false;
         } else if (val_out && json_object_has_member(ro, "result") &&
@@ -1465,6 +1664,174 @@ static bool br_eval_js(BrowserSession *bs, const ToolContext *tc, const char *ex
         json_node_free(res);
     }
     return ok;
+}
+
+static bool br_eval_console(BrowserSession *bs, const ToolContext *tc, const char *code,
+                            int timeout_ms, char **out_val, char **err_out) {
+    if (out_val) {
+        *out_val = NULL;
+    }
+    if (err_out) {
+        *err_out = NULL;
+    }
+    if (!bs || !bs->ws_open) {
+        if (err_out) {
+            *err_out = g_strdup("browser session not connected");
+        }
+        return false;
+    }
+
+    br_drain_events(bs, tc);
+    guint64 seq_before = bs->console_seq;
+
+    bool repl_mode = true;
+    g_autofree char *wrapped = NULL;
+    const char *active_expr = code ? code : "";
+    bool need_object_preview = false;
+    bool eval_ok = true;
+    g_autofree char *eval_err = NULL;
+    JsonNode *res = NULL;
+
+    // Attempt 1: exact expression with DevTools Command Line API + replMode (top-level await)
+    {
+        g_autofree char *params = br_build_eval_params(active_expr, true, repl_mode);
+        g_autofree char *cerr = NULL;
+        if (!br_cdp_call(bs, tc, "Runtime.evaluate", params, timeout_ms, &res, &cerr)) {
+            if (br_is_serialize_error(cerr)) {
+                need_object_preview = true;
+            } else {
+                eval_ok = false;
+                eval_err = g_steal_pointer(&cerr);
+            }
+        }
+    }
+
+    // Retry wrapped in async IIFE on top-level `return` statement
+    if (eval_ok && !need_object_preview && res && JSON_NODE_HOLDS_OBJECT(res)) {
+        JsonObject *ro = json_node_get_object(res);
+        if (json_object_has_member(ro, "exceptionDetails") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "exceptionDetails"))) {
+            g_autofree char *ex =
+                br_format_exception_details(json_object_get_object_member(ro, "exceptionDetails"));
+            if (ex && strstr(ex, "Illegal return statement") != NULL) {
+                json_node_free(res);
+                res = NULL;
+                wrapped = g_strdup_printf("(async () => {\n%s\n})()", active_expr);
+                active_expr = wrapped;
+                repl_mode = false;
+                g_autofree char *params = br_build_eval_params(active_expr, true, repl_mode);
+                g_autofree char *cerr = NULL;
+                if (!br_cdp_call(bs, tc, "Runtime.evaluate", params, timeout_ms, &res, &cerr)) {
+                    if (br_is_serialize_error(cerr)) {
+                        need_object_preview = true;
+                    } else {
+                        eval_ok = false;
+                        eval_err = g_steal_pointer(&cerr);
+                    }
+                }
+            } else {
+                eval_ok = false;
+                eval_err = g_steal_pointer(&ex);
+            }
+        }
+    }
+
+    // If result failed to serialize (circular / DOM node), re-run with returnByValue:false
+    if (need_object_preview) {
+        if (res) {
+            json_node_free(res);
+            res = NULL;
+        }
+        g_autofree char *params = br_build_eval_params(active_expr, false, repl_mode);
+        g_autofree char *cerr = NULL;
+        if (!br_cdp_call(bs, tc, "Runtime.evaluate", params, timeout_ms, &res, &cerr)) {
+            eval_ok = false;
+            eval_err = g_steal_pointer(&cerr);
+        } else if (res && JSON_NODE_HOLDS_OBJECT(res)) {
+            JsonObject *ro = json_node_get_object(res);
+            if (json_object_has_member(ro, "exceptionDetails") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "exceptionDetails"))) {
+                eval_ok = false;
+                eval_err = br_format_exception_details(
+                    json_object_get_object_member(ro, "exceptionDetails"));
+            }
+        }
+    }
+
+    g_autofree char *val_str = NULL;
+    bool is_undefined = false;
+    if (eval_ok && res && JSON_NODE_HOLDS_OBJECT(res)) {
+        JsonObject *ro = json_node_get_object(res);
+        if (json_object_has_member(ro, "result") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "result"))) {
+            JsonObject *rv = json_object_get_object_member(ro, "result");
+            if (need_object_preview && json_object_has_member(rv, "objectId")) {
+                val_str = br_preview_remote_object(bs, tc, rv, timeout_ms);
+            } else if (json_object_has_member(rv, "value")) {
+                JsonNode *vn = json_object_get_member(rv, "value");
+                if (vn && JSON_NODE_HOLDS_VALUE(vn) &&
+                    json_node_get_value_type(vn) == G_TYPE_STRING) {
+                    val_str = g_strdup(json_node_get_string(vn));
+                } else {
+                    val_str = br_json_to_str(vn);
+                }
+            } else {
+                const char *desc = br_jstr(rv, "description");
+                const char *t = br_jstr(rv, "type");
+                if ((!desc || !*desc) && t && g_str_equal(t, "undefined")) {
+                    is_undefined = true;
+                    val_str = g_strdup("undefined");
+                } else if (json_object_has_member(rv, "objectId")) {
+                    val_str = br_preview_remote_object(bs, tc, rv, timeout_ms);
+                } else {
+                    val_str = g_strdup(desc ? desc : (t ? t : "undefined"));
+                }
+            }
+        }
+    }
+    if (res) {
+        json_node_free(res);
+    }
+
+    br_pump_events(bs, tc, 30, false);
+    br_drain_events(bs, tc);
+
+    g_autoptr(GString) console_out = g_string_new(NULL);
+    guint64 delta = bs->console_seq >= seq_before ? (bs->console_seq - seq_before) : 0;
+    if (delta > 0 && bs->console_logs && bs->console_logs->len > 0) {
+        guint count = (guint)MIN(delta, (guint64)bs->console_logs->len);
+        guint start = bs->console_logs->len - count;
+        for (guint i = start; i < bs->console_logs->len; i++) {
+            g_string_append_printf(console_out, "%s%s", console_out->len ? "\n" : "",
+                                   (const char *)bs->console_logs->pdata[i]);
+        }
+    }
+
+    if (!eval_ok) {
+        if (err_out) {
+            if (console_out->len > 0) {
+                *err_out = g_strdup_printf("%s\n%s", console_out->str,
+                                           eval_err ? eval_err : "JS exception");
+            } else {
+                *err_out = g_strdup(eval_err ? eval_err : "JS exception");
+            }
+        }
+        return false;
+    }
+
+    if (out_val) {
+        if (console_out->len > 0) {
+            if (is_undefined) {
+                *out_val = g_strdup(console_out->str);
+            } else {
+                *out_val = g_strdup_printf("%s\n=> %s", console_out->str,
+                                           val_str ? val_str : "undefined");
+            }
+        } else {
+            *out_val = g_strdup(val_str ? val_str : "undefined");
+        }
+    }
+    return true;
 }
 
 static char *br_selector_js_expr(const char *target) {
@@ -2751,17 +3118,45 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                                bs->mobile ? " (mobile)" : "");
     }
 
-    if (g_ascii_strcasecmp(sub, "eval") == 0) {
-        if (!body || !*body) {
-            return g_strdup("browser eval: empty JavaScript body");
+    if (g_ascii_strcasecmp(sub, "eval") == 0 || g_ascii_strcasecmp(sub, "js") == 0) {
+        int timeout_ms = 15000;
+        const char *p = argument ? argument : "";
+        while (*p && g_ascii_isspace((guchar)*p)) {
+            p++;
+        }
+        // Skip subcommand token ("eval" or "js")
+        while (*p && !g_ascii_isspace((guchar)*p)) {
+            p++;
+        }
+        while (*p && g_ascii_isspace((guchar)*p)) {
+            p++;
+        }
+        // Optional leading timeout=<ms> flag
+        if (g_str_has_prefix(p, "timeout=")) {
+            const char *eq = p + 8;
+            char *endp = NULL;
+            long tv = strtol(eq, &endp, 10);
+            if (endp > eq && (*endp == '\0' || g_ascii_isspace((guchar)*endp))) {
+                timeout_ms = CLAMP((int)tv, 500, 60000);
+                p = endp;
+                while (*p && g_ascii_isspace((guchar)*p)) {
+                    p++;
+                }
+            }
+        }
+        const char *code = (body && *body) ? body : (*p ? p : NULL);
+        if (!code || !*code) {
+            return g_strdup(
+                "browser eval/js: empty JavaScript (pass inline expression or body)");
         }
         g_autofree char *val = NULL;
-        if (!br_eval_js(bs, tc, body, 15000, &val, &err)) {
-            return g_strdup_printf("browser eval error: %s", err ? err : "failed");
+        if (!br_eval_console(bs, tc, code, timeout_ms, &val, &err)) {
+            g_autofree char *esc_err = tools_escape_sigils(err ? err : "failed");
+            return g_strdup_printf("browser %s error: %s", sub, esc_err);
         }
         *kind = "out";
         g_autofree char *esc = tools_escape_sigils(val ? val : "undefined");
-        return g_strdup_printf("browser eval\n%s", esc);
+        return g_strdup_printf("browser %s\n%s", sub, esc);
     }
 
     if (g_ascii_strcasecmp(sub, "console") == 0) {
@@ -2789,6 +3184,6 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
 
     return g_strdup_printf(
         "browser: unknown subcommand '%s' (use open, shot, wait, snapshot, click, hover, select, "
-        "type, key, scroll, back, forward, reload, resize, eval, console, status, close)",
+        "type, key, scroll, back, forward, reload, resize, eval, js, console, status, close)",
         sub);
 }

@@ -1009,6 +1009,7 @@ void agent_reset(Agent *a) {
     g_mutex_unlock(&a->swarm_lock);
     g_atomic_int_inc(&a->swarm_seq);
     g_clear_pointer(&a->last_compact_summary, g_free);
+    tool_context_close_browser(a->tools);
     tool_context_reset_epoch(a->tools);
     g_ptr_array_set_size(a->user_requests, 0);
     g_ptr_array_set_size(a->recent_actions, 0);
@@ -2042,8 +2043,7 @@ static void sub_on_status(const char *status, void *userdata) {
     }
 }
 
-static gpointer subagent_thread_fn(gpointer data) {
-    SubAgent *sub = data;
+static gpointer subagent_thread_run(SubAgent *sub) {
     int noreport_nudges = 0, empty_report_nudges = 0, parse_errors = 0, empty_errors = 0;
     bool overflow_retried = false, media_retried = false;
     const int max_steps = 40;
@@ -2346,6 +2346,13 @@ static gpointer subagent_thread_fn(gpointer data) {
     g_mutex_unlock(&sub->lock);
     deliver_subagent_report(sub, "status=partial", "Subagent reached max step budget.");
     return NULL;
+}
+
+static gpointer subagent_thread_fn(gpointer data) {
+    SubAgent *sub = data;
+    gpointer res = subagent_thread_run(sub);
+    tool_context_close_browser(sub->tools);
+    return res;
 }
 
 static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const char **kind) {

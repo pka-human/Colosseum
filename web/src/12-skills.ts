@@ -32,6 +32,8 @@
             ? `<span class="pack-kind">workspace</span>`
             : sk.source === "addon"
             ? `<span class="pack-kind">addon · ${esc(sk.pack_name || "")}</span>`
+            : sk.pack_name
+            ? `<span class="pack-kind">built-in · ${esc(sk.pack_name)}</span>`
             : `<span class="pack-kind">built-in</span>`;
         const folderBadge = sk.is_folder ? `<span class="pack-kind">SKILL.md folder</span>` : "";
         const szBadge = sk.size_bytes ? `<span class="muted-text" style="font-size:11px;margin-left:auto">${esc(fmtBytes(sk.size_bytes))}</span>` : "";

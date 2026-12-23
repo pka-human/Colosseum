@@ -429,18 +429,11 @@ char *prompt_build(const ProtocolProfile *p) {
         if (has_browser) {
             g_string_append(
                 out,
-                "- **Built-in browser (`&browser`):** Drives the user's installed "
-                "Edge/Chrome/Chromium headlessly over CDP with zero Node/Playwright setup. "
-                "`open` and `shot` automatically wait for load, network idle (ignoring SSE/WS), "
-                "fonts, visible images, and paint (`nowait` skips; `wait` waits for "
-                "`selector=`/`gone=`/`text=`/`idle`/JS/ms). For web/UI work, verify your result "
-                "live: `&browser open <url>` -> `&browser console` (check runtime/network "
-                "errors) -> `&browser shot save=<path>` (saves PNG to disk — pair with `&look "
-                "<path>` in the same batch if `&look` is enabled and you need to inspect it "
-                "visually) -> `&browser resize 390 844 mobile` + `shot` -> `&browser close`. Use "
-                "`&browser snapshot`, `click`, `hover`, `select`, `type`, `key`, `scroll`, "
-                "`back`, `forward`, `reload`, and `eval` for interactive checks. `click` returns "
-                "a compact summary unless the URL changed or `snapshot` is passed.\n");
+                "- **Built-in browser (`&browser`):** Headless system Edge/Chrome/Chromium over "
+                "CDP (zero Node/Playwright) with a full JS console (`eval`/`js`), auto-wait, "
+                "save-only `shot` (pair with `&look <path>` to inspect visually), and automatic "
+                "cleanup. Load `&skill browser` before first use for exact subcommands, flags, "
+                "and JS console recipes.\n");
         }
         g_string_append(out, "\n");
     }
