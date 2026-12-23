@@ -428,12 +428,14 @@ char *prompt_build(const ProtocolProfile *p) {
             g_string_append(
                 out,
                 "- **Built-in browser (`&browser`):** Drives the user's installed "
-                "Edge/Chrome/Chromium headlessly over CDP with zero Node/Playwright setup. For "
-                "web/UI work, verify your result live: `&browser open <url>` -> `&browser console` "
-                "(check runtime/network errors) -> `&browser shot` (captures PNG directly into "
-                "vision) -> `&browser resize 390 844 mobile` + `shot` -> `&browser close`. Use "
-                "`&browser snapshot`, `click`, `type`, `key`, `scroll`, and `eval` for interactive "
-                "checks.\n");
+                "Edge/Chrome/Chromium headlessly over CDP with zero Node/Playwright setup. "
+                "`open` and `shot` automatically wait for load, network idle (ignoring SSE/WS), "
+                "fonts, visible images, and paint (`nowait` skips; `wait` waits for "
+                "`selector=`/`gone=`/`text=`/`idle`/JS/ms). For web/UI work, verify your result "
+                "live: `&browser open <url>` -> `&browser console` (check runtime/network "
+                "errors) -> `&browser shot` (captures PNG directly into vision) -> `&browser "
+                "resize 390 844 mobile` + `shot` -> `&browser close`. Use `&browser snapshot`, "
+                "`click`, `type`, `key`, `scroll`, and `eval` for interactive checks.\n");
         }
         g_string_append(out, "\n");
     }

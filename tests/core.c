@@ -4662,7 +4662,13 @@ static void self_modification_test(void) {
     g_assert_cmpstr(a->profile->active_mode, ==, "agent-coding");
     g_string_free(per_on.body, true);
 
-    // 2e. pack_save Lua with enable=false, then pack_enable activates it live.
+    // 2e. pack_save Lua with enable=false, then pack_enable activates it live (and persists).
+    Block dp_off = {.name = "pack_enable", .argument = "demo-pack off", .body = g_string_new("")};
+    g_autofree char *dp_off_out = agent_exec_runtime_command(a, &dp_off, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(dp_off_out, "persisted to"));
+    g_string_free(dp_off.body, true);
+
     const char *lua_pack =
         "return {\n"
         "  name = 'lua-kit',\n"
@@ -4687,10 +4693,50 @@ static void self_modification_test(void) {
     g_assert_nonnull(lp);
     g_assert_false(lp->enabled);
     g_assert_false(profile_has_command(a->profile, "lua_echo"));
+
+    // pack_enable list shows both disabled custom packs (demo-pack and lua-kit).
+    Block pk_list = {.name = "pack_enable", .argument = "list", .body = g_string_new("")};
+    g_autofree char *pk_list_out = agent_exec_runtime_command(a, &pk_list, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(pk_list_out, "demo-pack [disabled"));
+    g_assert_nonnull(strstr(pk_list_out, "lua-kit [disabled"));
+    g_string_free(pk_list.body, true);
+
+    // Reload a fresh profile from disk and confirm both persisted as disabled + appear in §env.
+    {
+        ProtocolProfile *reloaded = profile_new_default();
+        profile_load_default_packs(reloaded, tmp);
+        PackInfo *rdp = profile_find_pack(reloaded, "demo-pack");
+        PackInfo *rlp = profile_find_pack(reloaded, "lua-kit");
+        g_assert_nonnull(rdp);
+        g_assert_nonnull(rlp);
+        g_assert_false(rdp->enabled);
+        g_assert_false(rlp->enabled);
+        Session s2;
+        g_assert_true(session_open(&s2, tmp, ":memory:"));
+        g_assert_true(session_note(&s2, "hi"));
+        Agent *a2 = agent_new(&s2, cfg, reloaded);
+        agent_rebuild_from_session(a2);
+        bool saw_env_packs = false;
+        for (guint i = 0; a2->history && i < a2->history->len; i++) {
+            const LlmMessage *m = a2->history->pdata[i];
+            if (m && m->content && strstr(m->content, "§env") &&
+                strstr(m->content, "\npacks:\n") &&
+                strstr(m->content, "demo-pack [disabled]")) {
+                saw_env_packs = true;
+                break;
+            }
+        }
+        g_assert_true(saw_env_packs);
+        agent_free(a2);
+        session_close(&s2);
+    }
+
     Block lp_on = {.name = "pack_enable", .argument = "lua-kit", .body = g_string_new("")};
     g_autofree char *lp_on_out = agent_exec_runtime_command(a, &lp_on, NULL, &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(lp_on_out, "enabled (live)"));
+    g_assert_nonnull(strstr(lp_on_out, "persisted to"));
     g_assert_true(profile_has_command(a->profile, "lua_echo"));
     Block echo_blk = {.name = "lua_echo", .argument = "hi", .body = g_string_new("")};
     g_autofree char *echo_out = tool_execute_with_profile(a->tools, a->profile, &echo_blk, &kind);
@@ -4698,6 +4744,39 @@ static void self_modification_test(void) {
     g_assert_nonnull(strstr(echo_out, "echo:hi"));
     g_string_free(lp_on.body, true);
     g_string_free(echo_blk.body, true);
+
+    // Confirm lua-kit stayed enabled on disk across reload.
+    {
+        ProtocolProfile *reloaded2 = profile_new_default();
+        profile_load_default_packs(reloaded2, tmp);
+        PackInfo *rlp2 = profile_find_pack(reloaded2, "lua-kit");
+        g_assert_nonnull(rlp2);
+        g_assert_true(rlp2->enabled);
+        profile_free(reloaded2);
+    }
+
+    // 2f. mcp_save and mcp_enable must preserve the cached system prompt prefix (KV cache).
+    const char *mcp_json = "{\"description\":\"Echo MCP\",\"command\":\"echo\",\"args\":[\"ok\"]}";
+    Block ms_blk = {.name = "mcp_save",
+                    .argument = "kv-mcp scope=workspace enable=true",
+                    .body = g_string_new(mcp_json)};
+    g_autofree char *ms_out = agent_exec_runtime_command(a, &ms_blk, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(ms_out, "Runtime MCP update"));
+    g_assert_nonnull(strstr(ms_out, "KV cache"));
+    g_assert_cmpstr(sys_msg->content, ==, prefix_before);
+    g_string_free(ms_blk.body, true);
+
+    Block me_off = {.name = "mcp_enable",
+                    .argument = "kv-mcp off",
+                    .body = g_string_new("")};
+    g_autofree char *me_off_out = agent_exec_runtime_command(a, &me_off, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(me_off_out, "Runtime MCP update"));
+    g_assert_nonnull(strstr(me_off_out, "DISABLED"));
+    g_assert_nonnull(strstr(me_off_out, "KV cache"));
+    g_assert_cmpstr(sys_msg->content, ==, prefix_before);
+    g_string_free(me_off.body, true);
 
     agent_free(a);
     config_free(cfg);
@@ -5518,11 +5597,411 @@ static void browser_cdp_test(void) {
     tool_context_free(tc);
 }
 
+typedef struct {
+    test_sock_t lfd;
+    test_sock_t cfd;
+    GMutex send_mu;
+    volatile gint stop;
+    volatile gint eval_count;
+    volatile gint shot_count;
+    volatile gint selector_polls;
+    volatile gint fail_next_nav;
+    volatile gint req_api_finished;
+    volatile gint req_shot_finished;
+    volatile gint req_hung_active;
+} MockCdpReadiness;
+
+static void mock_send_locked(MockCdpReadiness *mr, const char *txt) {
+    g_mutex_lock(&mr->send_mu);
+    if (mr->cfd != TEST_INVALID_SOCK) {
+        ws_send_server_text(mr->cfd, txt);
+    }
+    g_mutex_unlock(&mr->send_mu);
+}
+
+static gpointer mock_delayed_finish_nav(gpointer data) {
+    MockCdpReadiness *mr = data;
+    g_usleep(120000);
+    mock_send_locked(mr, "{\"method\":\"Page.loadEventFired\",\"params\":{}}");
+    mock_send_locked(mr, "{\"method\":\"Page.frameStoppedLoading\",\"params\":{\"frameId\":\"F1\"}}");
+    g_usleep(60000);
+    mock_send_locked(mr, "{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"req-api\"}}");
+    g_atomic_int_set(&mr->req_api_finished, 1);
+    return NULL;
+}
+
+static gpointer mock_delayed_finish_shot(gpointer data) {
+    MockCdpReadiness *mr = data;
+    g_usleep(180000);
+    mock_send_locked(mr, "{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"req-shot\"}}");
+    g_atomic_int_set(&mr->req_shot_finished, 1);
+    return NULL;
+}
+
+static gpointer mock_cdp_readiness_thread(gpointer data) {
+    MockCdpReadiness *mr = data;
+    test_sock_t cfd = accept(mr->lfd, NULL, NULL);
+    if (cfd == TEST_INVALID_SOCK) return NULL;
+    char req[4096] = {0};
+    if (test_sock_read(cfd, req, sizeof req - 1) <= 0) {
+        test_sock_close(cfd);
+        return NULL;
+    }
+    const char *resp =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: dummy\r\n\r\n";
+    test_sock_write_all(cfd, resp, strlen(resp));
+    g_mutex_lock(&mr->send_mu);
+    mr->cfd = cfd;
+    g_mutex_unlock(&mr->send_mu);
+
+    GPtrArray *threads = g_ptr_array_new();
+    char msg[16384];
+    while (!g_atomic_int_get(&mr->stop) && ws_read_client_text(cfd, msg, sizeof msg)) {
+        g_autoptr(JsonParser) p = json_parser_new();
+        if (!json_parser_load_from_data(p, msg, -1, NULL)) continue;
+        JsonObject *o = json_node_get_object(json_parser_get_root(p));
+        int id = (int)json_object_get_int_member(o, "id");
+        const char *method = json_object_get_string_member(o, "method");
+        JsonObject *params = (json_object_has_member(o, "params") &&
+                              JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "params")))
+                                 ? json_object_get_object_member(o, "params")
+                                 : NULL;
+        g_autofree char *reply = NULL;
+        if (g_str_equal(method, "Page.navigate")) {
+            if (g_atomic_int_get(&mr->fail_next_nav)) {
+                g_atomic_int_set(&mr->fail_next_nav, 0);
+                reply = g_strdup_printf(
+                    "{\"id\":%d,\"result\":{\"frameId\":\"F1\",\"errorText\":\"net::ERR_CONNECTION_REFUSED\"}}",
+                    id);
+            } else {
+                mock_send_locked(mr, "{\"method\":\"Page.frameStartedLoading\",\"params\":{\"frameId\":\"F1\"}}");
+                mock_send_locked(
+                    mr,
+                    "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-sse\","
+                    "\"type\":\"EventSource\",\"request\":{\"url\":\"http://127.0.0.1/events\"}}}");
+                mock_send_locked(
+                    mr,
+                    "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-api\","
+                    "\"type\":\"Fetch\",\"request\":{\"url\":\"http://127.0.0.1/api\"}}}");
+                reply = g_strdup_printf(
+                    "{\"id\":%d,\"result\":{\"frameId\":\"F1\",\"loaderId\":\"L1\"}}", id);
+                mock_send_locked(mr, reply);
+                g_clear_pointer(&reply, g_free);
+                g_ptr_array_add(threads, g_thread_new("nav-fin", mock_delayed_finish_nav, mr));
+            }
+        } else if (g_str_equal(method, "Runtime.evaluate")) {
+            const char *expr = (params && json_object_has_member(params, "expression"))
+                                   ? json_object_get_string_member(params, "expression")
+                                   : "";
+            if (strstr(expr, "arm-shot-delay")) {
+                mock_send_locked(
+                    mr,
+                    "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-shot\","
+                    "\"type\":\"Fetch\",\"request\":{\"url\":\"http://127.0.0.1/data\"}}}");
+                g_ptr_array_add(threads, g_thread_new("shot-fin", mock_delayed_finish_shot, mr));
+                reply = g_strdup_printf(
+                    "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"armed\"}}}",
+                    id);
+            } else if (strstr(expr, "arm-hung-req")) {
+                g_atomic_int_set(&mr->req_hung_active, 1);
+                mock_send_locked(
+                    mr,
+                    "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-hung\","
+                    "\"type\":\"Fetch\",\"request\":{\"url\":\"http://127.0.0.1/hung\"}}}");
+                reply = g_strdup_printf(
+                    "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"hung\"}}}",
+                    id);
+            } else if (strstr(expr, "clear-hung-req")) {
+                g_atomic_int_set(&mr->req_hung_active, 0);
+                mock_send_locked(
+                    mr,
+                    "{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"req-hung\"}}");
+                reply = g_strdup_printf(
+                    "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"cleared\"}}}",
+                    id);
+            } else {
+                g_atomic_int_inc(&mr->eval_count);
+                if (strstr(expr, "readyState") && strstr(expr, "pendingImages")) {
+                    reply = g_strdup_printf(
+                        "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":"
+                        "\"{\\\"readyState\\\":\\\"complete\\\",\\\"fontsReady\\\":true,\\\"pendingImages\\\":0}\"}}}",
+                        id);
+                } else if (strstr(expr, "data-colo-ref")) {
+                    reply = g_strdup_printf(
+                        "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":"
+                        "\"{\\\"url\\\":\\\"http://127.0.0.1/app\\\",\\\"title\\\":\\\"App\\\","
+                        "\\\"vw\\\":1280,\\\"vh\\\":800,\\\"sw\\\":1280,\\\"sh\\\":800,"
+                        "\\\"elements\\\":[],\\\"text\\\":\\\"ok\\\"}\"}}}",
+                        id);
+                } else if (strstr(expr, ".ready")) {
+                    gint n = g_atomic_int_add(&mr->selector_polls, 1) + 1;
+                    reply = g_strdup_printf(
+                        "{\"id\":%d,\"result\":{\"result\":{\"type\":\"boolean\",\"value\":%s}}}",
+                        id, n >= 2 ? "true" : "false");
+                } else if (strstr(expr, ".spinner") || strstr(expr, "requestAnimationFrame")) {
+                    reply = g_strdup_printf(
+                        "{\"id\":%d,\"result\":{\"result\":{\"type\":\"boolean\",\"value\":true}}}",
+                        id);
+                } else {
+                    reply = g_strdup_printf(
+                        "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}}",
+                        id);
+                }
+            }
+        } else if (g_str_equal(method, "Page.captureScreenshot")) {
+            g_atomic_int_inc(&mr->shot_count);
+            reply = g_strdup_printf(
+                "{\"id\":%d,\"result\":{\"data\":"
+                "\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\"}}",
+                id);
+        } else {
+            reply = g_strdup_printf("{\"id\":%d,\"result\":{}}", id);
+        }
+        if (reply) {
+            mock_send_locked(mr, reply);
+        }
+    }
+    g_mutex_lock(&mr->send_mu);
+    mr->cfd = TEST_INVALID_SOCK;
+    g_mutex_unlock(&mr->send_mu);
+    test_sock_close(cfd);
+    for (guint i = 0; i < threads->len; i++) {
+        g_thread_join(threads->pdata[i]);
+    }
+    g_ptr_array_free(threads, TRUE);
+    return NULL;
+}
+
+static void browser_readiness_test(void) {
+    g_autofree char *dir = g_dir_make_tmp("colosseum-cdp-ready-XXXXXX", NULL);
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 4), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockCdpReadiness mr = {.lfd = lfd, .cfd = TEST_INVALID_SOCK};
+    g_mutex_init(&mr.send_mu);
+    GThread *th = g_thread_new("mock-cdp-ready", mock_cdp_readiness_thread, &mr);
+
+    ToolContext *tc = tool_context_new(-1, dir);
+    g_autofree char *ws_url = g_strdup_printf("ws://127.0.0.1:%d/devtools/page/1", port);
+    g_autofree char *err = NULL;
+    g_assert_true(browser_attach_ws_for_test(tc, ws_url, &err));
+
+    const char *kind = NULL;
+
+    // 1. open waits for loadEventFired + req-api while ignoring EventSource req-sse
+    g_autofree char *open_out =
+        browser_execute_command(tc, "open http://127.0.0.1/app timeout=4000", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_cmpint(g_atomic_int_get(&mr.req_api_finished), ==, 1);
+    g_assert_nonnull(strstr(open_out, "ready: settled"));
+
+    // 2. open fails immediately on Page.navigate errorText
+    g_atomic_int_set(&mr.fail_next_nav, 1);
+    g_autofree char *nav_err =
+        browser_execute_command(tc, "open http://127.0.0.1:1/bad", "", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(nav_err, "ERR_CONNECTION_REFUSED"));
+
+    // 3. shot auto-waits for delayed req-shot; shot nowait skips Runtime.evaluate
+    g_autofree char *arm1 = browser_execute_command(tc, "eval", "'arm-shot-delay'", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_autofree char *shot1 = browser_execute_command(tc, "shot timeout=4000", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_cmpint(g_atomic_int_get(&mr.req_shot_finished), ==, 1);
+    g_assert_null(strstr(shot1, "warning:"));
+    GPtrArray *imgs1 = tool_context_take_images(tc);
+    g_assert_nonnull(imgs1);
+    g_assert_cmpuint(imgs1->len, ==, 1);
+    g_ptr_array_unref(imgs1);
+
+    gint evals_before = g_atomic_int_get(&mr.eval_count);
+    g_autofree char *shot_nw = browser_execute_command(tc, "shot nowait", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_cmpint(g_atomic_int_get(&mr.eval_count), ==, evals_before);
+    GPtrArray *imgs2 = tool_context_take_images(tc);
+    g_assert_nonnull(imgs2);
+    g_assert_cmpuint(imgs2->len, ==, 1);
+    g_ptr_array_unref(imgs2);
+
+    // 4. shot timeout=500 with hung request still attaches PNG with warning
+    g_autofree char *arm2 = browser_execute_command(tc, "eval", "'arm-hung-req'", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_autofree char *shot_warn = browser_execute_command(tc, "shot timeout=500", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(shot_warn, "attached"));
+    g_assert_nonnull(strstr(shot_warn, "warning:"));
+    g_assert_nonnull(strstr(shot_warn, "pending request"));
+    GPtrArray *imgs3 = tool_context_take_images(tc);
+    g_assert_nonnull(imgs3);
+    g_assert_cmpuint(imgs3->len, ==, 1);
+    g_ptr_array_unref(imgs3);
+
+    g_autofree char *clr = browser_execute_command(tc, "eval", "'clear-hung-req'", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+
+    // 5. wait selector, gone, idle, and fixed delay
+    g_autofree char *w_sel =
+        browser_execute_command(tc, "wait selector=.ready timeout=2000", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w_sel, "matched .ready"));
+    g_assert_cmpint(g_atomic_int_get(&mr.selector_polls), >=, 2);
+
+    g_autofree char *w_gone =
+        browser_execute_command(tc, "wait gone=.spinner timeout=2000", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w_gone, "matched .spinner"));
+
+    g_autofree char *w_idle = browser_execute_command(tc, "wait idle timeout=2000", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w_idle, "settled"));
+
+    g_autofree char *w_ms = browser_execute_command(tc, "wait 50", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(w_ms, "done"));
+
+    g_atomic_int_set(&mr.stop, 1);
+    g_autofree char *close_out = browser_execute_command(tc, "close", "", &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_thread_join(th);
+    test_sock_close(lfd);
+    g_mutex_clear(&mr.send_mu);
+    tool_context_free(tc);
+}
+
+typedef struct {
+    test_sock_t lfd;
+    volatile gint stop;
+    volatile gint req_count;
+    volatile gint saw_inm;
+} MockModelsDevSrv;
+
+static gpointer mock_models_dev_thread(gpointer data) {
+    MockModelsDevSrv *ms = data;
+    while (!g_atomic_int_get(&ms->stop)) {
+        struct pollfd pfd = {.fd = ms->lfd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) continue;
+        test_sock_t cfd = accept(ms->lfd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) continue;
+        char buf[8192] = {0};
+        int n = (int)test_sock_read(cfd, buf, sizeof buf - 1);
+        if (n > 0) {
+            g_atomic_int_inc(&ms->req_count);
+            g_autofree char *low = g_ascii_strdown(buf, n);
+            if (strstr(low, "if-none-match:") && strstr(low, "\"test-etag-1\"")) {
+                g_atomic_int_set(&ms->saw_inm, 1);
+                const char *r304 =
+                    "HTTP/1.1 304 Not Modified\r\n"
+                    "ETag: \"test-etag-1\"\r\n"
+                    "Connection: close\r\n\r\n";
+                test_sock_write_all(cfd, r304, strlen(r304));
+            } else {
+                const char *body =
+                    "{\"vendor\":{\"models\":{\"vendor/future-model-9\":{"
+                    "\"id\":\"vendor/future-model-9\","
+                    "\"reasoning\":true,"
+                    "\"limit\":{\"context\":512000,\"output\":65536},"
+                    "\"modalities\":{\"input\":[\"text\",\"image\"]},"
+                    "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\",\"max\"]}]"
+                    "}}}}";
+                g_autofree char *http = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "ETag: \"test-etag-1\"\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n%s",
+                    strlen(body), body);
+                test_sock_write_all(cfd, http, strlen(http));
+            }
+        }
+        test_sock_close(cfd);
+    }
+    return NULL;
+}
+
+static void models_db_live_cache_test(void) {
+    const char *orig_cache = g_getenv("XDG_CACHE_HOME");
+    g_autofree char *saved_cache = orig_cache ? g_strdup(orig_cache) : NULL;
+    g_autofree char *tmp_cache = g_dir_make_tmp("colosseum-models-cache-XXXXXX", NULL);
+    g_setenv("XDG_CACHE_HOME", tmp_cache, TRUE);
+    models_db_live_reset_for_test();
+
+    test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    g_assert_cmpint(bind(lfd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_assert_cmpint(listen(lfd, 4), ==, 0);
+    socklen_t alen = sizeof addr;
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    MockModelsDevSrv ms = {.lfd = lfd};
+    GThread *th = g_thread_new("mock-models-dev", mock_models_dev_thread, &ms);
+
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/api.json", port);
+    g_autofree char *err = NULL;
+    g_assert_true(models_db_refresh_sync_url(url, &err));
+    g_assert_null(err);
+
+    g_autofree char *tsv = g_build_filename(tmp_cache, "colosseum", "models-catalog.tsv", NULL);
+    g_assert_true(g_file_test(tsv, G_FILE_TEST_IS_REGULAR));
+
+    ModelDbEntry entry = {0};
+    g_assert_true(models_db_find("future-model-9", &entry));
+    g_assert_cmpuint(entry.context_window, ==, 512000u);
+    g_assert_cmpuint(entry.max_output, ==, 65536u);
+    g_assert_true((entry.flags & MODEL_FLAG_EFFORT_MAX) != 0);
+    g_assert_true((entry.flags & MODEL_FLAG_VISION) != 0);
+    g_assert_cmpint(llm_infer_context_window("future-model-9"), ==, 512000);
+
+    ColoConfig cfg = {.provider_kind = "openai", .model = "future-model-9"};
+    g_autoptr(GPtrArray) levels = llm_supported_effort_levels(&cfg);
+    g_assert_true(str_arr_has(levels, "off"));
+    g_assert_true(str_arr_has(levels, "low"));
+    g_assert_true(str_arr_has(levels, "high"));
+    g_assert_true(str_arr_has(levels, "max"));
+    g_assert_false(str_arr_has(levels, "medium"));
+
+    // Second refresh sends If-None-Match and receives 304 Not Modified.
+    g_assert_true(models_db_refresh_sync_url(url, &err));
+    g_assert_cmpint(g_atomic_int_get(&ms.saw_inm), ==, 1);
+
+    // Reset in-memory table and verify offline reload from disk TSV + compiled fallback.
+    models_db_live_reset_for_test();
+    memset(&entry, 0, sizeof entry);
+    g_assert_true(models_db_find("future-model-9", &entry));
+    g_assert_cmpuint(entry.context_window, ==, 512000u);
+    memset(&entry, 0, sizeof entry);
+    g_assert_true(models_db_find("gpt-6.3-astra", &entry));
+    g_assert_cmpuint(entry.context_window, >=, 4096u);
+
+    g_atomic_int_set(&ms.stop, 1);
+    g_thread_join(th);
+    test_sock_close(lfd);
+    models_db_live_reset_for_test();
+    if (saved_cache) {
+        g_setenv("XDG_CACHE_HOME", saved_cache, TRUE);
+    } else {
+        g_unsetenv("XDG_CACHE_HOME");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    g_setenv("COLOSSEUM_NO_MODELS_DEV", "1", FALSE);
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
@@ -5576,5 +6055,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/agent/queue-grouping-and-interrupts", queue_grouping_and_interrupts_test);
     g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);
+    g_test_add_func("/tools/browser-readiness", browser_readiness_test);
+    g_test_add_func("/llm/models-db-live-cache", models_db_live_cache_test);
     return g_test_run();
 }

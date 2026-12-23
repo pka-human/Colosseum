@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef enum {
@@ -35,3 +36,19 @@ const ModelDbEntry *models_db_lookup(const char *model_id);
 // Look up a model's context window in the embedded models.dev-derived catalog.
 // Returns 0 when the model is not present.
 int models_db_context_window(const char *model_id);
+
+// Thread-safe value-copy lookup checking the live cached models.dev catalog first and falling
+// back to the compiled models_db.c snapshot. Sets `out->id = NULL` on live hits.
+bool models_db_find(const char *model_id, ModelDbEntry *out);
+
+// Trigger at most one detached background refresh from models.dev/api.json when the disk cache
+// is missing/older than 24h or `missing_model_id` is absent from the catalog (10 min cooldown).
+// Disabled when COLOSSEUM_NO_MODELS_DEV is "1" or "true".
+void models_db_refresh_async(const char *missing_model_id);
+
+// Synchronously fetch, parse, persist, and swap the live models.dev catalog using ETag
+// revalidation. When `url` is NULL, uses COLOSSEUM_MODELS_DEV_URL or https://models.dev/api.json.
+bool models_db_refresh_sync_url(const char *url, char **err_out);
+
+// Clear the in-memory live catalog and cooldown state (for unit tests verifying disk reload).
+void models_db_live_reset_for_test(void);

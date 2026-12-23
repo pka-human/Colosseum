@@ -596,6 +596,47 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
             g_string_append_printf(s, "\nskills:\n%s", skills);
         }
     }
+    if (prof && prof->packs) {
+        bool any_custom = false;
+        for (guint i = 0; i < prof->packs->len; i++) {
+            const PackInfo *pk = prof->packs->pdata[i];
+            if (!pk || pk->builtin || pk->is_persona) {
+                continue;
+            }
+            if (!any_custom) {
+                g_string_append(s, "\npacks:\n");
+                any_custom = true;
+            }
+            bool is_ws = false;
+            if (pk->source_path && *pk->source_path) {
+                g_autofree char *sp = g_strdup(pk->source_path);
+                for (char *p = sp; *p; p++) {
+                    if (*p == '\\') *p = '/';
+                }
+                if (strstr(sp, "/.colosseum/") != NULL) {
+                    is_ws = true;
+                } else if (root_path && *root_path) {
+                    g_autofree char *rp = g_strdup(root_path);
+                    for (char *p = rp; *p; p++) {
+                        if (*p == '\\') *p = '/';
+                    }
+                    is_ws = g_str_has_prefix(sp, rp);
+                }
+            }
+            g_string_append_printf(s, "  - %s [%s] (%s) - %s%s%s\n", pk->name ? pk->name : "",
+                                   pk->enabled ? "enabled" : "disabled",
+                                   is_ws ? "workspace" : "global",
+                                   (pk->description && *pk->description) ? pk->description : "pack",
+                                   pk->enabled ? "" : " (enable with &pack_enable ",
+                                   pk->enabled ? "" : (pk->name ? pk->name : ""));
+            if (!pk->enabled) {
+                if (s->len > 0 && s->str[s->len - 1] == '\n') {
+                    g_string_truncate(s, s->len - 1);
+                }
+                g_string_append(s, ")\n");
+            }
+        }
+    }
     return g_string_free(s, false);
 }
 
@@ -3507,7 +3548,7 @@ static char *selfmod_err(const char **kind, const char *msg) {
     return g_strdup(msg);
 }
 
-static const char *selfmod_workspace_root(Agent *a) {
+static const char *selfmod_workspace_root(const Agent *a) {
     if (a && a->session && a->session->path && *a->session->path) {
         return a->session->path;
     }
@@ -3785,6 +3826,14 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
     }
     if (has_enable) {
         profile_set_pack_enabled(a->profile, installed_name, enable_val);
+        PackInfo *epk = profile_find_pack(a->profile, installed_name);
+        if (epk && epk->source_path && *epk->source_path) {
+            profile_save_pack_file(a->profile, installed_name, epk->source_path, NULL, 0);
+        }
+        if (enable_val && a->config && config_is_pack_disabled(a->config, installed_name)) {
+            config_set_pack_disabled(a->config, installed_name, false);
+            config_save(a->config, NULL);
+        }
     }
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     bool live = pk && pk->enabled;
@@ -3802,12 +3851,93 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
         installed_name, ws ? "workspace" : "global", path, installed_name);
 }
 
+static bool pack_is_workspace_scoped(const Agent *a, const PackInfo *pk) {
+    if (!pk || !pk->source_path || !*pk->source_path) {
+        return false;
+    }
+    g_autofree char *sp = g_strdup(pk->source_path);
+    for (char *p = sp; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    if (strstr(sp, "/.colosseum/") != NULL) {
+        return true;
+    }
+    const char *ws_root = selfmod_workspace_root(a);
+    if (ws_root && *ws_root) {
+        g_autofree char *rp = g_strdup(ws_root);
+        for (char *p = rp; *p; p++) {
+            if (*p == '\\') *p = '/';
+        }
+        return g_str_has_prefix(sp, rp);
+    }
+    return false;
+}
+
+static char *do_selfmod_pack_list(Agent *a, const char **kind) {
+    if (!a || !a->profile) {
+        return selfmod_err(kind, "pack_enable: no active profile");
+    }
+    GString *out = g_string_new("packs:");
+    for (int group = 0; group < 3; group++) {
+        bool any = false;
+        for (guint i = 0; a->profile->packs && i < a->profile->packs->len; i++) {
+            const PackInfo *pk = a->profile->packs->pdata[i];
+            if (!pk) continue;
+            bool match = (group == 0 && !pk->builtin && !pk->is_persona) ||
+                         (group == 1 && pk->builtin) ||
+                         (group == 2 && pk->is_persona);
+            if (!match) continue;
+            if (!any) {
+                g_string_append(out, group == 0 ? "\ncustom:"
+                                     : group == 1 ? "\nbuiltin (user-controlled):"
+                                                  : "\npersonas (user-only via /mode):");
+                any = true;
+            }
+            if (group == 0) {
+                g_string_append_printf(out, "\n  - %s [%s, custom, %s] - %s", pk->name,
+                                       pk->enabled ? "enabled" : "disabled",
+                                       pack_is_workspace_scoped(a, pk) ? "workspace" : "global",
+                                       (pk->description && *pk->description) ? pk->description : "");
+                GString *cmds = g_string_new(NULL);
+                for (guint j = 0; a->profile->commands && j < a->profile->commands->len; j++) {
+                    const CommandSpec *c = a->profile->commands->pdata[j];
+                    if (c->custom && c->pack_name &&
+                        g_ascii_strcasecmp(c->pack_name, pk->name) == 0) {
+                        g_string_append_printf(cmds, "%s&%s", cmds->len ? ", " : "", c->name);
+                    }
+                }
+                if (cmds->len > 0) {
+                    g_string_append_printf(out, " (commands: %s)", cmds->str);
+                }
+                g_string_free(cmds, true);
+            } else if (group == 1) {
+                g_string_append_printf(out, "\n  - %s [%s, builtin, user-controlled] - %s",
+                                       pk->name, pk->enabled ? "enabled" : "disabled",
+                                       (pk->description && *pk->description) ? pk->description : "");
+            } else {
+                bool active = a->profile->active_mode &&
+                              g_ascii_strcasecmp(a->profile->active_mode, pk->name) == 0;
+                g_string_append_printf(out, "\n  - %s [%s, persona, user-only via /mode] - %s",
+                                       pk->name, active ? "active" : "inactive",
+                                       (pk->description && *pk->description) ? pk->description : "");
+            }
+        }
+    }
+    *kind = "out";
+    return g_string_free(out, false);
+}
+
 static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind) {
     if (!a || !a->profile) {
         return selfmod_err(kind, "pack_enable: no active profile");
     }
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
-    if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
+    if (!toks->len ||
+        (toks->len == 1 && g_ascii_strcasecmp(toks->pdata[0], "list") == 0 &&
+         !profile_find_pack(a->profile, "list"))) {
+        return do_selfmod_pack_list(a, kind);
+    }
+    if (!profile_valid_slug(toks->pdata[0])) {
         return selfmod_err(kind, "pack_enable: missing or invalid pack name");
     }
     const char *name = toks->pdata[0];
@@ -3852,11 +3982,25 @@ static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind
         *kind = "err";
         return g_strdup_printf("pack_enable: failed to change pack %s", pk->name);
     }
+    char perr[256] = {0};
+    bool persisted = false;
+    if (pk->source_path && *pk->source_path) {
+        persisted = profile_save_pack_file(a->profile, pk->name, pk->source_path, perr, sizeof perr);
+    }
+    if (enable && a->config && config_is_pack_disabled(a->config, pk->name)) {
+        config_set_pack_disabled(a->config, pk->name, false);
+        config_save(a->config, NULL);
+    }
     g_autofree char *note = selfmod_pack_runtime_note(a, pk->name, enable);
     *kind = "out";
+    g_autofree char *pnote =
+        persisted ? g_strdup_printf(" persisted to %s;", pk->source_path)
+                  : (pk->source_path && *pk->source_path && perr[0]
+                         ? g_strdup_printf(" warning: could not persist (%s);", perr)
+                         : g_strdup(""));
     return g_strdup_printf(
-        "pack %s %s (live); system prompt prefix preserved (KV cache stays warm).%s", pk->name,
-        enable ? "enabled" : "disabled", note ? note : "");
+        "pack %s %s (live);%s system prompt prefix preserved (KV cache stays warm).%s", pk->name,
+        enable ? "enabled" : "disabled", pnote, note ? note : "");
 }
 
 static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body,
@@ -3945,6 +4089,24 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
         "/mode %s (or WebUI -> Packs & Personas Studio -> Personas).",
         installed_name, ws ? "workspace" : "global", path,
         a->profile->active_mode ? a->profile->active_mode : "", installed_name);
+}
+
+static char *selfmod_mcp_runtime_note(const char *name, bool enabled) {
+    g_autoptr(GPtrArray) servers = mcp_snapshot_servers();
+    const McpServerInfo *found = NULL;
+    for (guint i = 0; servers && i < servers->len; i++) {
+        const McpServerInfo *s = servers->pdata[i];
+        if (s->name && g_ascii_strcasecmp(s->name, name) == 0) {
+            found = s;
+            break;
+        }
+    }
+    const char *transport = (found && found->transport == MCP_TRANSPORT_HTTP) ? "http" : "stdio";
+    const char *desc = (found && found->description && *found->description) ? found->description : "";
+    return g_strdup_printf(
+        "\nRuntime MCP update (authoritative until next compaction; earlier prompt prefix kept "
+        "unchanged to preserve the KV cache):\nmcp %s: %s (%s%s%s)",
+        name, enabled ? "ENABLED" : "DISABLED", transport, *desc ? ", " : "", desc);
 }
 
 static char *do_selfmod_mcp_save(Agent *a, const char *arg, const char *body,
@@ -4042,17 +4204,20 @@ static char *do_selfmod_mcp_save(Agent *a, const char *arg, const char *body,
             "mcp_save: imported %d server definition(s), but '%s' was not among them", imported,
             name);
     }
-    agent_refresh_system_prompt(a);
     g_autofree char *path = ws ? mcp_workspace_config_path(ws_root) : mcp_user_config_path();
+    g_autofree char *note = selfmod_mcp_runtime_note(name, found->enabled);
     *kind = "out";
     return g_strdup_printf(
-        "mcp %s saved (%s scope): %s\nlive: %s. Verify with `&mcp tools %s`; %s", name,
-        ws ? "workspace" : "global", path ? path : "",
-        found->enabled ? "enabled" : "disabled (activate with &mcp_enable)",
-        name, found->enabled ? "tools are available now." : "enable it to expose its tools.");
+        "mcp %s saved (%s scope): %s\nlive: %s; system prompt prefix preserved (KV cache stays "
+        "warm). Verify with `&mcp tools %s`; %s%s",
+        name, ws ? "workspace" : "global", path ? path : "",
+        found->enabled ? "enabled" : "disabled (activate with &mcp_enable)", name,
+        found->enabled ? "tools are available now." : "enable it to expose its tools.",
+        note ? note : "");
 }
 
 static char *do_selfmod_mcp_enable(Agent *a, const char *arg, const char **kind) {
+    (void)a;
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
         return selfmod_err(kind, "mcp_enable: missing or invalid MCP server name");
@@ -4083,13 +4248,14 @@ static char *do_selfmod_mcp_enable(Agent *a, const char *arg, const char **kind)
         return g_strdup_printf("mcp_enable: %s",
                                errbuf[0] ? errbuf : "failed to update MCP server");
     }
-    if (a) {
-        agent_refresh_system_prompt(a);
-    }
+    g_autofree char *note = selfmod_mcp_runtime_note(name, enable);
     *kind = "out";
     return g_strdup_printf(
-        "mcp %s %s (live). %s", name, enable ? "enabled" : "disabled",
-        enable ? "Its tools are now available through &mcp." : "Its tools are hidden until re-enabled.");
+        "mcp %s %s (live); system prompt prefix preserved (KV cache stays warm). %s%s", name,
+        enable ? "enabled" : "disabled",
+        enable ? "Its tools are now available through &mcp."
+               : "Its tools are hidden until re-enabled.",
+        note ? note : "");
 }
 
 char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallbacks *cb,

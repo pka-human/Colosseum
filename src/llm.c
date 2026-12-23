@@ -1264,7 +1264,8 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
             json_builder_add_int_value(b, max_tokens);
         }
         if (want_thinking) {
-            const ModelDbEntry *db = models_db_lookup(cfg->model);
+            ModelDbEntry db = {0};
+            bool has_db = models_db_find(cfg->model, &db);
             json_builder_set_member_name(b, "thinkingConfig");
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "includeThoughts");
@@ -1278,8 +1279,8 @@ static char *build_google_payload(const ColoConfig *cfg, GPtrArray *messages, bo
                 } else if (g_str_equal(eff, "medium")) {
                     lvl = "MEDIUM";
                 } else if (g_str_equal(eff, "xhigh") || g_str_equal(eff, "max")) {
-                    bool high_only = db && (db->flags & MODEL_FLAG_EFFORT_HIGH) &&
-                                     !(db->flags & MODEL_FLAG_EFFORT_XHIGH);
+                    bool high_only = has_db && (db.flags & MODEL_FLAG_EFFORT_HIGH) &&
+                                     !(db.flags & MODEL_FLAG_EFFORT_XHIGH);
                     lvl = high_only ? "HIGH" : "XHIGH";
                 } else {
                     lvl = "HIGH";
@@ -2144,12 +2145,12 @@ static bool initial_anthropic_adaptive(const char *url, const char *model) {
     if (proto_cache_has(g_anthropic_legacy_thinking_models, url, model)) {
         return false;
     }
-    const ModelDbEntry *db = models_db_lookup(model);
-    if (db) {
-        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
+    ModelDbEntry db = {0};
+    if (models_db_find(model, &db)) {
+        if (db.flags & MODEL_FLAG_ANY_EFFORT) {
             return true;
         }
-        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+        if (db.flags & MODEL_FLAG_BUDGET_TOKENS) {
             return false;
         }
     }
@@ -2169,12 +2170,12 @@ static bool initial_google_thinking_level(const char *url, const char *model) {
     if (proto_cache_has(g_google_budget_thinking_models, url, model)) {
         return false;
     }
-    const ModelDbEntry *db = models_db_lookup(model);
-    if (db) {
-        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
+    ModelDbEntry db = {0};
+    if (models_db_find(model, &db)) {
+        if (db.flags & MODEL_FLAG_ANY_EFFORT) {
             return true;
         }
-        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+        if (db.flags & MODEL_FLAG_BUDGET_TOKENS) {
             return false;
         }
     }
@@ -2195,8 +2196,8 @@ static bool initial_openai_max_completion(const char *url, const char *model) {
     if (!is_official_openai_url(url)) {
         return false;
     }
-    const ModelDbEntry *db = models_db_lookup(model);
-    if (db && (db->flags & MODEL_FLAG_REASONING)) {
+    ModelDbEntry db = {0};
+    if (models_db_find(model, &db) && (db.flags & MODEL_FLAG_REASONING)) {
         return true;
     }
     g_autofree char *low = g_ascii_strdown(model ? model : "", -1);
@@ -2342,14 +2343,15 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
                        !is_no_effort_model(url, cfg->model);
     g_autofree char *cur_effort = send_effort ? resolve_initial_effort(cfg) : NULL;
-    const ModelDbEntry *db = models_db_lookup(cfg->model);
+    ModelDbEntry db = {0};
+    bool has_db = models_db_find(cfg->model, &db);
     bool send_effort_none = (proto == LLM_PROTO_OPENAI) && cfg->effort &&
-                            g_str_equal(cfg->effort, "off") && db &&
-                            (db->flags & MODEL_FLAG_EFFORT_NONE) &&
+                            g_str_equal(cfg->effort, "off") && has_db &&
+                            (db.flags & MODEL_FLAG_EFFORT_NONE) &&
                             !proto_cache_has(g_no_effort_none_models, url, cfg->model);
     bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && !is_official_openai_url(url) &&
                                   cfg->effort && g_str_equal(cfg->effort, "off") &&
-                                  !send_effort_none && db && (db->flags & MODEL_FLAG_TOGGLE) &&
+                                  !send_effort_none && has_db && (db.flags & MODEL_FLAG_TOGGLE) &&
                                   !proto_cache_has(g_no_disable_reasoning_models, url, cfg->model);
     bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
     bool use_thinking_level =
@@ -2772,19 +2774,19 @@ GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg) {
     GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
     add_unique_effort(out, "off");
 
-    // 2. Embedded models.dev capabilities catalog.
-    const ModelDbEntry *db = (cfg && cfg->model) ? models_db_lookup(cfg->model) : NULL;
-    if (db) {
-        if (db->flags & MODEL_FLAG_ANY_EFFORT) {
-            if (db->flags & MODEL_FLAG_EFFORT_MINIMAL) add_unique_effort(out, "minimal");
-            if (db->flags & MODEL_FLAG_EFFORT_LOW) add_unique_effort(out, "low");
-            if (db->flags & MODEL_FLAG_EFFORT_MEDIUM) add_unique_effort(out, "medium");
-            if (db->flags & MODEL_FLAG_EFFORT_HIGH) add_unique_effort(out, "high");
-            if (db->flags & MODEL_FLAG_EFFORT_XHIGH) add_unique_effort(out, "xhigh");
-            if (db->flags & MODEL_FLAG_EFFORT_MAX) add_unique_effort(out, "max");
+    // 2. Live/embedded models.dev capabilities catalog.
+    ModelDbEntry db = {0};
+    if (cfg && cfg->model && models_db_find(cfg->model, &db)) {
+        if (db.flags & MODEL_FLAG_ANY_EFFORT) {
+            if (db.flags & MODEL_FLAG_EFFORT_MINIMAL) add_unique_effort(out, "minimal");
+            if (db.flags & MODEL_FLAG_EFFORT_LOW) add_unique_effort(out, "low");
+            if (db.flags & MODEL_FLAG_EFFORT_MEDIUM) add_unique_effort(out, "medium");
+            if (db.flags & MODEL_FLAG_EFFORT_HIGH) add_unique_effort(out, "high");
+            if (db.flags & MODEL_FLAG_EFFORT_XHIGH) add_unique_effort(out, "xhigh");
+            if (db.flags & MODEL_FLAG_EFFORT_MAX) add_unique_effort(out, "max");
             return out;
         }
-        if (db->flags & MODEL_FLAG_BUDGET_TOKENS) {
+        if (db.flags & MODEL_FLAG_BUDGET_TOKENS) {
             add_unique_effort(out, "low");
             add_unique_effort(out, "medium");
             add_unique_effort(out, "high");
@@ -2952,11 +2954,11 @@ int llm_infer_context_window(const char *model_id) {
         }
     }
 
-    // 2. Embedded models.dev catalog (current model metadata; used when the provider's
+    // 2. Live/embedded models.dev catalog (current model metadata; used when the provider's
     //    /models endpoint does not report a context window).
-    int db_ctx = models_db_context_window(model_id);
-    if (db_ctx >= 4096) {
-        return db_ctx;
+    ModelDbEntry db = {0};
+    if (models_db_find(model_id, &db) && db.context_window >= 4096) {
+        return (int)db.context_window;
     }
 
     // 3. Known model families (fallback when not present in the catalog)
@@ -3097,11 +3099,32 @@ typedef struct {
     ColoConfig *cfg;
 } CtxProbeJob;
 
+static bool has_cached_model_efforts(const char *base_url, const char *model_id) {
+    if (!model_id || !*model_id) {
+        return false;
+    }
+    bool found = false;
+    g_mutex_lock(&g_effort_cache_lock);
+    if (g_effort_cache) {
+        g_autofree char *k = ctx_cache_key(base_url, model_id);
+        found = g_hash_table_contains(g_effort_cache, k);
+    }
+    g_mutex_unlock(&g_effort_cache_lock);
+    return found;
+}
+
 static gpointer ctx_probe_thread(gpointer data) {
     CtxProbeJob *job = data;
     GPtrArray *models = NULL;
     if (llm_fetch_models(job->cfg, &models, NULL) && models) {
         g_ptr_array_unref(models);
+    }
+    if (job->cfg->model && *job->cfg->model) {
+        bool have_ctx = llm_lookup_model_context(job->cfg->base_url, job->cfg->model) >= 4096;
+        bool have_eff = has_cached_model_efforts(job->cfg->base_url, job->cfg->model);
+        if (!have_ctx || !have_eff) {
+            models_db_refresh_async(job->cfg->model);
+        }
     }
     config_free(job->cfg);
     g_free(job);

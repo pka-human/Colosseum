@@ -41,15 +41,19 @@ struct BrowserSession {
     char *profile_dir;
     char *ws_url;
     char *current_url;
+    char *main_frame_id;
     int width;
     int height;
     bool mobile;
     int next_id;
     int shot_seq;
     bool load_fired;
+    bool page_loading;
     bool ws_open;
+    gint64 last_net_activity_us;
     br_sock_t sock;
     GByteArray *ws_rx;
+    GHashTable *inflight_reqs; // char* requestId -> gint64* started_us
     GPtrArray *console_logs;   // char*
     GPtrArray *network_errors; // char*
 #ifdef _WIN32
@@ -108,6 +112,13 @@ static void br_ws_close(BrowserSession *bs) {
         bs->sock = BR_INVALID_SOCK;
     }
     bs->ws_open = false;
+    bs->page_loading = false;
+    bs->load_fired = false;
+    bs->last_net_activity_us = 0;
+    g_clear_pointer(&bs->main_frame_id, g_free);
+    if (bs->inflight_reqs) {
+        g_hash_table_remove_all(bs->inflight_reqs);
+    }
     if (bs->ws_rx) {
         g_byte_array_set_size(bs->ws_rx, 0);
     }
@@ -165,6 +176,10 @@ void browser_session_free(BrowserSession *bs) {
     g_free(bs->profile_dir);
     g_free(bs->ws_url);
     g_free(bs->current_url);
+    g_free(bs->main_frame_id);
+    if (bs->inflight_reqs) {
+        g_hash_table_unref(bs->inflight_reqs);
+    }
     if (bs->ws_rx) {
         g_byte_array_free(bs->ws_rx, TRUE);
     }
@@ -184,6 +199,7 @@ static BrowserSession *browser_session_new(void) {
     bs->height = 800;
     bs->next_id = 1;
     bs->ws_rx = g_byte_array_new();
+    bs->inflight_reqs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     bs->console_logs = g_ptr_array_new_with_free_func(g_free);
     bs->network_errors = g_ptr_array_new_with_free_func(g_free);
 #ifndef _WIN32
@@ -723,18 +739,136 @@ static char *br_json_to_str(JsonNode *n) {
     return json_generator_to_data(gen, NULL);
 }
 
+static bool br_is_main_frame(const BrowserSession *bs, const char *frame_id) {
+    return !bs->main_frame_id || !frame_id || g_str_equal(bs->main_frame_id, frame_id);
+}
+
+static void br_prune_stale_reqs(BrowserSession *bs, gint64 max_age_us) {
+    if (!bs || !bs->inflight_reqs || g_hash_table_size(bs->inflight_reqs) == 0) {
+        return;
+    }
+    gint64 now = g_get_monotonic_time();
+    GHashTableIter iter;
+    gpointer k, v;
+    g_hash_table_iter_init(&iter, bs->inflight_reqs);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        gint64 started = v ? *(const gint64 *)v : 0;
+        if (started > 0 && now - started > max_age_us) {
+            g_hash_table_iter_remove(&iter);
+        }
+    }
+}
+
 static void br_handle_event(BrowserSession *bs, const char *method, JsonObject *params) {
     if (!bs || !method) {
         return;
     }
+    gint64 now = g_get_monotonic_time();
     if (g_str_equal(method, "Page.loadEventFired")) {
         bs->load_fired = true;
+        bs->page_loading = false;
+        bs->last_net_activity_us = now;
         return;
     }
     if (!params) {
         return;
     }
-    if (g_str_equal(method, "Runtime.consoleAPICalled")) {
+    if (g_str_equal(method, "Page.frameStartedLoading")) {
+        const char *fid = br_jstr(params, "frameId");
+        if (br_is_main_frame(bs, fid)) {
+            bs->page_loading = true;
+            bs->load_fired = false;
+        }
+    } else if (g_str_equal(method, "Page.frameStoppedLoading")) {
+        const char *fid = br_jstr(params, "frameId");
+        if (br_is_main_frame(bs, fid)) {
+            bs->page_loading = false;
+            bs->load_fired = true;
+            bs->last_net_activity_us = now;
+        }
+    } else if (g_str_equal(method, "Page.frameNavigated")) {
+        if (json_object_has_member(params, "frame") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(params, "frame"))) {
+            JsonObject *frame = json_object_get_object_member(params, "frame");
+            const char *parent = br_jstr(frame, "parentId");
+            if (!parent || !*parent) {
+                const char *fid = br_jstr(frame, "id");
+                if (fid && *fid) {
+                    g_free(bs->main_frame_id);
+                    bs->main_frame_id = g_strdup(fid);
+                }
+                const char *furl = br_jstr(frame, "url");
+                if (furl && *furl) {
+                    g_free(bs->current_url);
+                    bs->current_url = g_strdup(furl);
+                }
+            }
+        }
+    } else if (g_str_equal(method, "Page.navigatedWithinDocument")) {
+        const char *fid = br_jstr(params, "frameId");
+        if (br_is_main_frame(bs, fid)) {
+            bs->page_loading = false;
+            bs->load_fired = true;
+        }
+        const char *nurl = br_jstr(params, "url");
+        if (nurl && *nurl && br_is_main_frame(bs, fid)) {
+            g_free(bs->current_url);
+            bs->current_url = g_strdup(nurl);
+        }
+    } else if (g_str_equal(method, "Network.requestWillBeSent")) {
+        const char *rid = br_jstr(params, "requestId");
+        const char *rtype = br_jstr(params, "type");
+        if (!rid || !*rid) {
+            return;
+        }
+        if (rtype && (g_ascii_strcasecmp(rtype, "EventSource") == 0 ||
+                      g_ascii_strcasecmp(rtype, "WebSocket") == 0 ||
+                      g_ascii_strcasecmp(rtype, "Ping") == 0)) {
+            return;
+        }
+        if (json_object_has_member(params, "request") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(params, "request"))) {
+            JsonObject *req = json_object_get_object_member(params, "request");
+            const char *rurl = br_jstr(req, "url");
+            if (rurl && (g_str_has_prefix(rurl, "data:") || g_str_has_prefix(rurl, "blob:") ||
+                         g_str_has_prefix(rurl, "about:") ||
+                         g_str_has_prefix(rurl, "javascript:"))) {
+                return;
+            }
+            if (json_object_has_member(req, "headers") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(req, "headers"))) {
+                JsonObject *hdrs = json_object_get_object_member(req, "headers");
+                GList *members = json_object_get_members(hdrs);
+                bool is_sse = false;
+                for (GList *l = members; l; l = l->next) {
+                    const char *hk = l->data;
+                    if (hk && g_ascii_strcasecmp(hk, "accept") == 0) {
+                        const char *hv = br_jstr(hdrs, hk);
+                        if (hv) {
+                            g_autofree char *low = g_ascii_strdown(hv, -1);
+                            if (strstr(low, "text/event-stream") != NULL) {
+                                is_sse = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                g_list_free(members);
+                if (is_sse) {
+                    return;
+                }
+            }
+        }
+        gint64 *ts = g_new(gint64, 1);
+        *ts = now;
+        g_hash_table_replace(bs->inflight_reqs, g_strdup(rid), ts);
+        bs->last_net_activity_us = now;
+    } else if (g_str_equal(method, "Network.loadingFinished")) {
+        const char *rid = br_jstr(params, "requestId");
+        if (rid && g_hash_table_remove(bs->inflight_reqs, rid)) {
+            bs->last_net_activity_us = now;
+        }
+    } else if (g_str_equal(method, "Runtime.consoleAPICalled")) {
         const char *ctype = br_jstr(params, "type");
         GString *line = g_string_new(NULL);
         g_string_append_printf(line, "[%s]", ctype ? ctype : "log");
@@ -774,17 +908,29 @@ static void br_handle_event(BrowserSession *bs, const char *method, JsonObject *
                   g_strdup_printf("[exception] %s%s%s", txt ? txt : "exception",
                                   (ex_desc && *ex_desc) ? ": " : "", ex_desc ? ex_desc : ""));
     } else if (g_str_equal(method, "Network.loadingFailed")) {
+        const char *rid = br_jstr(params, "requestId");
+        if (rid && g_hash_table_remove(bs->inflight_reqs, rid)) {
+            bs->last_net_activity_us = now;
+        }
         const char *err_txt = br_jstr(params, "errorText");
         const char *type = br_jstr(params, "type");
         ring_push(bs->network_errors,
                   g_strdup_printf("[net-fail %s] %s", type ? type : "req",
                                   err_txt ? err_txt : "failed"));
     } else if (g_str_equal(method, "Network.responseReceived")) {
+        const char *rid = br_jstr(params, "requestId");
         if (json_object_has_member(params, "response") &&
             JSON_NODE_HOLDS_OBJECT(json_object_get_member(params, "response"))) {
             JsonObject *resp = json_object_get_object_member(params, "response");
             gint64 status =
                 json_object_has_member(resp, "status") ? json_object_get_int_member(resp, "status") : 0;
+            const char *mime = br_jstr(resp, "mimeType");
+            if (rid && (status == 101 ||
+                        (mime && g_ascii_strcasecmp(mime, "text/event-stream") == 0))) {
+                if (g_hash_table_remove(bs->inflight_reqs, rid)) {
+                    bs->last_net_activity_us = now;
+                }
+            }
             if (status >= 400) {
                 const char *url = br_jstr(resp, "url");
                 ring_push(bs->network_errors,
@@ -865,6 +1011,66 @@ static bool br_yielded(const ToolContext *tc) {
     return tc && tc->should_yield && tc->should_yield(tc->yield_userdata);
 }
 
+static bool br_sock_readable_now(br_sock_t sock) {
+    if (sock == BR_INVALID_SOCK) {
+        return false;
+    }
+#ifdef _WIN32
+    fd_set rset;
+    FD_ZERO(&rset);
+    FD_SET(sock, &rset);
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 0};
+    return select(0, &rset, NULL, NULL, &tv) > 0;
+#else
+    struct pollfd pfd = {.fd = sock, .events = POLLIN};
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+#endif
+}
+
+static void br_dispatch_json_msg(BrowserSession *bs, const char *msg) {
+    if (!bs || !msg || !*msg) {
+        return;
+    }
+    g_autoptr(JsonParser) p = json_parser_new();
+    if (!json_parser_load_from_data(p, msg, -1, NULL)) {
+        return;
+    }
+    JsonNode *root = json_parser_get_root(p);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        return;
+    }
+    JsonObject *ro = json_node_get_object(root);
+    const char *em = br_jstr(ro, "method");
+    if (em) {
+        JsonObject *params = (json_object_has_member(ro, "params") &&
+                              JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "params")))
+                                 ? json_object_get_object_member(ro, "params")
+                                 : NULL;
+        br_handle_event(bs, em, params);
+    }
+}
+
+static void br_drain_events(BrowserSession *bs, const ToolContext *tc) {
+    if (!bs || !bs->ws_open) {
+        return;
+    }
+    gint64 cap_end = g_get_monotonic_time() + 200 * 1000;
+    for (int i = 0; i < 256 && bs->ws_open && !br_cancelled(tc) &&
+                    g_get_monotonic_time() < cap_end;
+         i++) {
+        if (bs->ws_rx->len == 0 && !br_sock_readable_now(bs->sock)) {
+            break;
+        }
+        gint64 slice_end = g_get_monotonic_time() + 20 * 1000;
+        g_autofree char *msg = NULL;
+        g_autofree char *err = NULL;
+        if (!br_ws_read_text(bs, tc, slice_end, &msg, &err)) {
+            break;
+        }
+        br_dispatch_json_msg(bs, msg);
+    }
+}
+
 static void br_pump_events(BrowserSession *bs, const ToolContext *tc, int wait_ms,
                            bool stop_on_load) {
     gint64 deadline = g_get_monotonic_time() + (gint64)wait_ms * 1000;
@@ -883,22 +1089,7 @@ static void br_pump_events(BrowserSession *bs, const ToolContext *tc, int wait_m
             }
             continue;
         }
-        g_autoptr(JsonParser) p = json_parser_new();
-        if (json_parser_load_from_data(p, msg, -1, NULL)) {
-            JsonNode *root = json_parser_get_root(p);
-            if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-                JsonObject *ro = json_node_get_object(root);
-                const char *em = br_jstr(ro, "method");
-                if (em) {
-                    JsonObject *params =
-                        (json_object_has_member(ro, "params") &&
-                         JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "params")))
-                            ? json_object_get_object_member(ro, "params")
-                            : NULL;
-                    br_handle_event(bs, em, params);
-                }
-            }
-        }
+        br_dispatch_json_msg(bs, msg);
     }
 }
 
@@ -1298,6 +1489,306 @@ static char *br_selector_js_expr(const char *target) {
     return g_strdup(t);
 }
 
+static void br_wait_raf(BrowserSession *bs, const ToolContext *tc) {
+    if (!bs || !bs->ws_open || br_cancelled(tc) || br_yielded(tc)) {
+        return;
+    }
+    const char *js =
+        "new Promise(r => {"
+        "  const t = setTimeout(r, 400);"
+        "  requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(true); }));"
+        "})";
+    br_eval_js(bs, tc, js, 1000, NULL, NULL);
+}
+
+typedef struct {
+    bool settled;
+    bool yielded;
+    bool cancelled;
+    bool load_incomplete;
+    bool fonts_pending;
+    guint pending_net;
+    guint pending_images;
+    gint64 elapsed_ms;
+    char ready_state[24];
+} BrowserSettleInfo;
+
+static char *br_format_settle_warning(const BrowserSettleInfo *si) {
+    if (!si || si->settled) {
+        return NULL;
+    }
+    if (si->cancelled) {
+        return g_strdup("cancelled");
+    }
+    if (si->yielded) {
+        return g_strdup("yielded early");
+    }
+    GPtrArray *parts = g_ptr_array_new_with_free_func(g_free);
+    if (si->load_incomplete) {
+        g_ptr_array_add(parts, g_strdup_printf("readyState=%s",
+                                                 si->ready_state[0] ? si->ready_state : "loading"));
+    }
+    if (si->pending_net == 1) {
+        g_ptr_array_add(parts, g_strdup("1 pending request"));
+    } else if (si->pending_net > 1) {
+        g_ptr_array_add(parts, g_strdup_printf("%u pending requests", si->pending_net));
+    }
+    if (si->pending_images == 1) {
+        g_ptr_array_add(parts, g_strdup("1 pending image"));
+    } else if (si->pending_images > 1) {
+        g_ptr_array_add(parts, g_strdup_printf("%u pending images", si->pending_images));
+    }
+    if (si->fonts_pending) {
+        g_ptr_array_add(parts, g_strdup("fonts loading"));
+    }
+    if (parts->len == 0) {
+        g_ptr_array_free(parts, TRUE);
+        return g_strdup("timed out");
+    }
+    g_ptr_array_add(parts, NULL);
+    char *joined = g_strjoinv(", ", (char **)parts->pdata);
+    g_ptr_array_free(parts, TRUE);
+    return joined;
+}
+
+static void br_wait_net_idle_loop(BrowserSession *bs, const ToolContext *tc, gint64 deadline_us,
+                                  int quiet_ms) {
+    while (bs->ws_open && !br_cancelled(tc) && !br_yielded(tc)) {
+        br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+        gint64 now = g_get_monotonic_time();
+        guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+        bool quiet_ok = (quiet_ms <= 0 || bs->last_net_activity_us == 0 ||
+                         (now - bs->last_net_activity_us) >= (gint64)quiet_ms * 1000);
+        if (!bs->page_loading && inflight == 0 && quiet_ok) {
+            break;
+        }
+        if (now >= deadline_us) {
+            break;
+        }
+        int slice_ms = (int)CLAMP((deadline_us - now) / 1000, 10, 50);
+        br_pump_events(bs, tc, slice_ms, false);
+    }
+}
+
+static void br_wait_settled(BrowserSession *bs, const ToolContext *tc, int timeout_ms, int quiet_ms,
+                            BrowserSettleInfo *out) {
+    BrowserSettleInfo local = {0};
+    BrowserSettleInfo *si = out ? out : &local;
+    memset(si, 0, sizeof *si);
+    if (!bs || !bs->ws_open) {
+        si->settled = true;
+        return;
+    }
+
+    gint64 t0 = g_get_monotonic_time();
+    int budget_ms = MAX(100, timeout_ms);
+    gint64 deadline = t0 + (gint64)budget_ms * 1000;
+    gint64 net_deadline = (budget_ms >= 3000) ? (deadline - 1500 * 1000) : deadline;
+
+    // Phase 1: load + network idle (excluding SSE/WebSocket/Ping/data:)
+    br_drain_events(bs, tc);
+    br_wait_net_idle_loop(bs, tc, net_deadline, quiet_ms);
+
+    if (br_cancelled(tc)) {
+        si->cancelled = true;
+    } else if (br_yielded(tc)) {
+        si->yielded = true;
+    }
+
+    // Phase 2: in-page readyState, fonts.ready, visible non-lazy images load+decode, 2x rAF
+    if (bs->ws_open && !si->cancelled && !si->yielded) {
+        gint64 rem_ms = (deadline - g_get_monotonic_time()) / 1000;
+        int js_budget = (int)CLAMP(rem_ms, 500, 8000);
+        g_autofree char *js = g_strdup_printf(
+            "(async () => {"
+            "  const budget = %d, start = performance.now();"
+            "  const rem = () => Math.max(0, budget - (performance.now() - start));"
+            "  const race = (p, ms) => Promise.race([p, new Promise(r => setTimeout(r, Math.max(0, ms)))]);"
+            "  if (document.readyState !== 'complete' && rem() > 0) {"
+            "    await race(new Promise(r => {"
+            "      if (document.readyState === 'complete') r();"
+            "      else window.addEventListener('load', r, {once:true});"
+            "    }), rem());"
+            "  }"
+            "  let fontsReady = true;"
+            "  if (document.fonts && document.fonts.status !== 'loaded' && rem() > 0) {"
+            "    await race(document.fonts.ready.catch(() => {}), Math.min(rem(), 3000));"
+            "    fontsReady = (document.fonts.status === 'loaded');"
+            "  }"
+            "  const vh = window.innerHeight || 800;"
+            "  const needImg = (img) => {"
+            "    if (!img || !(img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset'))) return false;"
+            "    const r = img.getBoundingClientRect(), st = getComputedStyle(img);"
+            "    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;"
+            "    if (img.loading === 'lazy' && (r.bottom < -100 || r.top > vh + 200)) return false;"
+            "    return true;"
+            "  };"
+            "  const imgs = Array.from(document.images || []).filter(needImg);"
+            "  const loading = imgs.filter(i => !i.complete);"
+            "  if (loading.length > 0 && rem() > 0) {"
+            "    await race(Promise.all(loading.map(i => new Promise(r => {"
+            "      i.addEventListener('load', r, {once:true});"
+            "      i.addEventListener('error', r, {once:true});"
+            "    }))), Math.min(rem(), 4000));"
+            "  }"
+            "  const dec = imgs.filter(i => i.complete && i.naturalWidth > 0 && typeof i.decode === 'function');"
+            "  if (dec.length > 0 && rem() > 0) {"
+            "    await race(Promise.all(dec.map(i => i.decode().catch(() => {}))), Math.min(rem(), 1500));"
+            "  }"
+            "  const pendingImages = Array.from(document.images || []).filter(i => needImg(i) && !i.complete).length;"
+            "  if (rem() > 0) {"
+            "    await race(new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), Math.min(rem(), 500));"
+            "  }"
+            "  return JSON.stringify({readyState: document.readyState, fontsReady, pendingImages});"
+            "})()",
+            js_budget);
+        g_autofree char *res_str = NULL;
+        if (br_eval_js(bs, tc, js, js_budget + 1000, &res_str, NULL) && res_str && *res_str) {
+            g_autoptr(JsonParser) p = json_parser_new();
+            if (json_parser_load_from_data(p, res_str, -1, NULL)) {
+                JsonNode *root = json_parser_get_root(p);
+                if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+                    JsonObject *ro = json_node_get_object(root);
+                    const char *rs = br_jstr(ro, "readyState");
+                    if (rs && *rs) {
+                        g_strlcpy(si->ready_state, rs, sizeof si->ready_state);
+                        if (!g_str_equal(rs, "complete")) {
+                            si->load_incomplete = true;
+                        }
+                    }
+                    if (json_object_has_member(ro, "fontsReady") &&
+                        !json_object_get_null_member(ro, "fontsReady")) {
+                        JsonNode *fn = json_object_get_member(ro, "fontsReady");
+                        if (JSON_NODE_HOLDS_VALUE(fn) &&
+                            json_node_get_value_type(fn) == G_TYPE_BOOLEAN &&
+                            !json_node_get_boolean(fn)) {
+                            si->fonts_pending = true;
+                        }
+                    }
+                    if (json_object_has_member(ro, "pendingImages") &&
+                        !json_object_get_null_member(ro, "pendingImages")) {
+                        gint64 pi = json_object_get_int_member(ro, "pendingImages");
+                        if (pi > 0) {
+                            si->pending_images = (guint)pi;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Follow-up drain & bounded retry if Phase 2 triggered new requests
+    br_drain_events(bs, tc);
+    br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+    guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+    if (!si->cancelled && !si->yielded && bs->ws_open && inflight > 0) {
+        gint64 now = g_get_monotonic_time();
+        if (deadline - now > 400 * 1000) {
+            br_wait_net_idle_loop(bs, tc, deadline, MIN(quiet_ms, 200));
+            br_wait_raf(bs, tc);
+            br_drain_events(bs, tc);
+            br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+        }
+    }
+
+    if (br_cancelled(tc)) {
+        si->cancelled = true;
+    } else if (br_yielded(tc)) {
+        si->yielded = true;
+    }
+    si->pending_net = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+    if (bs->page_loading && !si->load_incomplete) {
+        si->load_incomplete = true;
+        if (!si->ready_state[0]) {
+            g_strlcpy(si->ready_state, "loading", sizeof si->ready_state);
+        }
+    }
+    si->elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    si->settled = !si->cancelled && !si->yielded && !si->load_incomplete && !si->fonts_pending &&
+                  si->pending_net == 0 && si->pending_images == 0;
+}
+
+typedef enum {
+    BR_WAIT_SELECTOR,
+    BR_WAIT_GONE,
+    BR_WAIT_TEXT,
+    BR_WAIT_JS,
+} BrWaitMode;
+
+static bool br_wait_condition(BrowserSession *bs, const ToolContext *tc, BrWaitMode mode,
+                              const char *arg, int timeout_ms, bool *yielded_out,
+                              char **err_out) {
+    if (yielded_out) {
+        *yielded_out = false;
+    }
+    if (!bs || !bs->ws_open) {
+        if (err_out) *err_out = g_strdup("browser session not connected");
+        return false;
+    }
+    g_autofree char *js = NULL;
+    if (mode == BR_WAIT_SELECTOR) {
+        g_autofree char *sel = br_selector_js_expr(arg);
+        g_autofree char *qsel = br_json_escape_str(sel);
+        js = g_strdup_printf(
+            "(() => {"
+            "  const el = document.querySelector(%s);"
+            "  if (!el) return false;"
+            "  const r = el.getBoundingClientRect(), st = getComputedStyle(el);"
+            "  return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';"
+            "})()",
+            qsel);
+    } else if (mode == BR_WAIT_GONE) {
+        g_autofree char *sel = br_selector_js_expr(arg);
+        g_autofree char *qsel = br_json_escape_str(sel);
+        js = g_strdup_printf(
+            "(() => {"
+            "  const els = document.querySelectorAll(%s);"
+            "  for (const el of els) {"
+            "    const r = el.getBoundingClientRect(), st = getComputedStyle(el);"
+            "    if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none') return false;"
+            "  }"
+            "  return true;"
+            "})()",
+            qsel);
+    } else if (mode == BR_WAIT_TEXT) {
+        g_autofree char *qtxt = br_json_escape_str(arg);
+        js = g_strdup_printf(
+            "(() => ((document.body && document.body.innerText) || '').includes(%s))()", qtxt);
+    } else {
+        js = g_strdup_printf(
+            "(async () => { try { return Boolean(await (%s)); } catch (e) { return false; } })()",
+            arg ? arg : "false");
+    }
+
+    gint64 deadline = g_get_monotonic_time() + (gint64)MAX(50, timeout_ms) * 1000;
+    for (;;) {
+        if (br_cancelled(tc)) {
+            if (err_out) *err_out = g_strdup("cancelled");
+            return false;
+        }
+        if (br_yielded(tc)) {
+            if (yielded_out) *yielded_out = true;
+            return false;
+        }
+        g_autofree char *val = NULL;
+        g_autofree char *eval_err = NULL;
+        if (br_eval_js(bs, tc, js, 5000, &val, &eval_err) && val && g_str_equal(val, "true")) {
+            return true;
+        }
+        if (!bs->ws_open) {
+            if (err_out) *err_out = eval_err ? g_steal_pointer(&eval_err) : g_strdup("browser WebSocket closed");
+            return false;
+        }
+        gint64 now = g_get_monotonic_time();
+        if (now >= deadline) {
+            if (err_out) *err_out = g_strdup("timed out");
+            return false;
+        }
+        int step_ms = (int)CLAMP((deadline - now) / 1000, 10, 100);
+        br_pump_events(bs, tc, step_ms, false);
+    }
+}
+
 static char *br_take_snapshot(BrowserSession *bs, const ToolContext *tc, int max_els) {
     g_autofree char *js = g_strdup_printf(
         "(() => {"
@@ -1432,10 +1923,12 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
     g_autoptr(GPtrArray) toks = tools_tokenize(argument ? argument : "");
     if (!toks || toks->len == 0) {
         return g_strdup(
-            "browser usage: &browser open <url> | shot [full] [selector=<css>] [detail=low|high] "
-            "[save=<path>] | snapshot | click <ref|css> | type <ref|css> [clear] [enter] | "
-            "key <name> | scroll <dir|px> | resize <w> <h> [mobile] | eval | console [clear] | "
-            "status | close");
+            "browser usage: &browser open <url> [w=1280] [h=800] [wait=<ms>] [timeout=15000] "
+            "[selector=<css>] [mobile] | shot [full] [selector=<css>] [wait=<ms>] [timeout=8000] "
+            "[nowait] [detail=low|high] [save=<path>] | wait [selector=<css>] [gone=<css>] "
+            "[text=<str>] [idle] [ms=<N>|<N>] [timeout=10000] [quiet=300] | snapshot [max=80] "
+            "[nowait] | click <ref|css> | type <ref|css> [clear] [enter] | key <name> | "
+            "scroll <dir|px> | resize <w> <h> [mobile] | eval | console [clear] | status | close");
     }
     const char *sub = toks->pdata[0];
 
@@ -1456,11 +1949,16 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             return g_strdup_printf("browser status: idle (detected=%s)",
                                    exe ? exe : "none — install Edge/Chrome/Chromium");
         }
+        br_drain_events(bs, tc);
+        br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+        guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
         return g_strdup_printf(
-            "browser status: running (exe=%s, url=%s, viewport=%dx%d%s, console=%u, net_errors=%u)",
+            "browser status: running (exe=%s, url=%s, viewport=%dx%d%s, loading=%s, inflight=%u, "
+            "console=%u, net_errors=%u)",
             bs->exe_path ? bs->exe_path : (exe ? exe : "attached"),
             bs->current_url ? bs->current_url : "about:blank", bs->width, bs->height,
-            bs->mobile ? " mobile" : "", bs->console_logs->len, bs->network_errors->len);
+            bs->mobile ? " mobile" : "", bs->page_loading ? "yes" : "no", inflight,
+            bs->console_logs->len, bs->network_errors->len);
     }
 
     g_autofree char *err = NULL;
@@ -1471,10 +1969,15 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
 
     if (g_ascii_strcasecmp(sub, "open") == 0) {
         if (toks->len < 2) {
-            return g_strdup("browser open: usage: &browser open <url> [w=1280] [h=800] [wait=400]");
+            return g_strdup(
+                "browser open: usage: &browser open <url> [w=1280] [h=800] [wait=<ms>] "
+                "[timeout=15000] [selector=<css>] [mobile]");
         }
         const char *url = toks->pdata[1];
-        int wait_ms = 400;
+        const char *selector = NULL;
+        int extra_wait_ms = 0;
+        bool has_wait = false;
+        int timeout_ms = 15000;
         bool resized = false;
         for (guint i = 2; i < toks->len; i++) {
             const char *t = toks->pdata[i];
@@ -1485,7 +1988,12 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                 bs->height = CLAMP(atoi(t + 2), 240, 4096);
                 resized = true;
             } else if (g_str_has_prefix(t, "wait=")) {
-                wait_ms = CLAMP(atoi(t + 5), 0, 10000);
+                extra_wait_ms = CLAMP(atoi(t + 5), 0, 10000);
+                has_wait = true;
+            } else if (g_str_has_prefix(t, "timeout=")) {
+                timeout_ms = CLAMP(atoi(t + 8), 500, 60000);
+            } else if (g_str_has_prefix(t, "selector=")) {
+                selector = t + 9;
             } else if (g_str_equal(t, "mobile")) {
                 bs->mobile = true;
                 resized = true;
@@ -1497,7 +2005,12 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                 bs->height, bs->mobile ? 2 : 1, bs->mobile ? "true" : "false");
             br_cdp_call(bs, tc, "Emulation.setDeviceMetricsOverride", vp, 10000, NULL, NULL);
         }
+        if (bs->inflight_reqs) {
+            g_hash_table_remove_all(bs->inflight_reqs);
+        }
         bs->load_fired = false;
+        bs->page_loading = false;
+        bs->last_net_activity_us = g_get_monotonic_time();
         g_autofree char *qurl = br_json_escape_str(url);
         g_autofree char *params = g_strdup_printf("{\"url\":%s}", qurl);
         JsonNode *res = NULL;
@@ -1505,24 +2018,180 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             if (res) json_node_free(res);
             return g_strdup_printf("browser open: %s", err ? err : "navigation failed");
         }
+        if (res && JSON_NODE_HOLDS_OBJECT(res)) {
+            JsonObject *ro = json_node_get_object(res);
+            const char *nav_err = br_jstr(ro, "errorText");
+            if (nav_err && *nav_err) {
+                g_autofree char *ne = g_strdup(nav_err);
+                json_node_free(res);
+                return g_strdup_printf("browser open: navigation failed: %s", ne);
+            }
+            const char *fid = br_jstr(ro, "frameId");
+            if (fid && *fid) {
+                g_free(bs->main_frame_id);
+                bs->main_frame_id = g_strdup(fid);
+            }
+            const char *lid = br_jstr(ro, "loaderId");
+            if (lid && *lid) {
+                if (!bs->load_fired) {
+                    bs->page_loading = true;
+                }
+            } else if (fid && *fid) {
+                // Same-document (hash/fragment) navigation
+                bs->page_loading = false;
+                bs->load_fired = true;
+            }
+        }
         if (res) json_node_free(res);
         g_free(bs->current_url);
         bs->current_url = g_strdup(url);
-        br_pump_events(bs, tc, 15000, true);
-        if (wait_ms > 0) {
-            br_pump_events(bs, tc, wait_ms, false);
+
+        gint64 open_t0 = g_get_monotonic_time();
+        BrowserSettleInfo si = {0};
+        br_wait_settled(bs, tc, timeout_ms, (has_wait && extra_wait_ms == 0) ? 0 : 300, &si);
+        if (has_wait && extra_wait_ms > 0 && !br_cancelled(tc) && !br_yielded(tc)) {
+            br_pump_events(bs, tc, extra_wait_ms, false);
+            br_drain_events(bs, tc);
+            br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+            guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+            if (bs->page_loading || inflight > 0) {
+                br_wait_settled(bs, tc, MIN(timeout_ms, 5000), 200, &si);
+            }
         }
+        g_autofree char *warn = br_format_settle_warning(&si);
+        if (selector && *selector && !br_cancelled(tc) && !br_yielded(tc)) {
+            gint64 used_ms = (g_get_monotonic_time() - open_t0) / 1000;
+            int rem_ms = (int)MAX(500, timeout_ms - used_ms);
+            bool yld = false;
+            g_autofree char *serr = NULL;
+            if (br_wait_condition(bs, tc, BR_WAIT_SELECTOR, selector, rem_ms, &yld, &serr)) {
+                br_wait_raf(bs, tc);
+            } else if (!yld) {
+                g_autofree char *smsg = g_strdup_printf("selector '%s' not visible", selector);
+                char *combined = warn ? g_strdup_printf("%s, %s", warn, smsg) : g_strdup(smsg);
+                g_free(warn);
+                warn = combined;
+            } else if (!warn) {
+                warn = g_strdup("yielded early");
+            }
+        }
+        gint64 total_ms = (g_get_monotonic_time() - open_t0) / 1000;
+        g_autofree char *ready_line = warn ? g_strdup_printf("ready: partial (%s)", warn)
+                                           : g_strdup_printf("ready: settled (%" G_GINT64_FORMAT "ms)",
+                                                             total_ms);
         g_autofree char *snap = br_take_snapshot(bs, tc, 80);
         *kind = "out";
         g_autofree char *esc = tools_escape_sigils(snap);
-        return g_strdup_printf("browser open %s\n%s", url, esc);
+        return g_strdup_printf("browser open %s\n%s\n%s", url, ready_line, esc);
+    }
+
+    if (g_ascii_strcasecmp(sub, "wait") == 0) {
+        const char *selector = NULL;
+        const char *gone = NULL;
+        const char *text = NULL;
+        int fixed_ms = -1;
+        int timeout_ms = 10000;
+        int quiet_ms = 300;
+        bool want_idle = false;
+        for (guint i = 1; i < toks->len; i++) {
+            const char *t = toks->pdata[i];
+            if (g_str_has_prefix(t, "selector=")) {
+                selector = t + 9;
+            } else if (g_str_has_prefix(t, "gone=")) {
+                gone = t + 5;
+            } else if (g_str_has_prefix(t, "text=")) {
+                text = t + 5;
+            } else if (g_str_has_prefix(t, "ms=")) {
+                fixed_ms = CLAMP(atoi(t + 3), 0, 30000);
+            } else if (g_str_has_prefix(t, "timeout=")) {
+                timeout_ms = CLAMP(atoi(t + 8), 100, 60000);
+            } else if (g_str_has_prefix(t, "quiet=")) {
+                quiet_ms = CLAMP(atoi(t + 6), 0, 5000);
+            } else if (g_ascii_strcasecmp(t, "idle") == 0) {
+                want_idle = true;
+            } else if (g_ascii_isdigit((guchar)t[0])) {
+                fixed_ms = CLAMP(atoi(t), 0, 30000);
+            }
+        }
+        gint64 wt0 = g_get_monotonic_time();
+        if (fixed_ms >= 0 && !selector && !gone && !text && !want_idle && (!body || !*body)) {
+            br_pump_events(bs, tc, fixed_ms, false);
+            gint64 ems = (g_get_monotonic_time() - wt0) / 1000;
+            if (br_cancelled(tc)) {
+                return g_strdup("browser wait: cancelled");
+            }
+            *kind = "out";
+            return g_strdup_printf("browser wait: %s (%" G_GINT64_FORMAT "ms)",
+                                   br_yielded(tc) ? "yielded early" : "done", ems);
+        }
+        if (selector || gone || text || (!want_idle && body && *body)) {
+            BrWaitMode mode = BR_WAIT_JS;
+            const char *arg = body;
+            const char *label = "js";
+            if (selector) {
+                mode = BR_WAIT_SELECTOR;
+                arg = selector;
+                label = selector;
+            } else if (gone) {
+                mode = BR_WAIT_GONE;
+                arg = gone;
+                label = gone;
+            } else if (text) {
+                mode = BR_WAIT_TEXT;
+                arg = text;
+                label = text;
+            }
+            bool yld = false;
+            g_autofree char *werr = NULL;
+            bool ok = br_wait_condition(bs, tc, mode, arg, timeout_ms, &yld, &werr);
+            gint64 ems = (g_get_monotonic_time() - wt0) / 1000;
+            if (ok) {
+                br_wait_raf(bs, tc);
+                *kind = "out";
+                return g_strdup_printf("browser wait: matched %s (%" G_GINT64_FORMAT "ms)", label,
+                                       ems);
+            }
+            if (yld) {
+                *kind = "out";
+                return g_strdup_printf("browser wait: yielded early waiting for %s (%" G_GINT64_FORMAT "ms)",
+                                       label, ems);
+            }
+            return g_strdup_printf("browser wait: %s waiting for %s (%" G_GINT64_FORMAT "ms)",
+                                   werr ? werr : "timed out", label, ems);
+        }
+        // Default: wait idle
+        BrowserSettleInfo si = {0};
+        br_wait_settled(bs, tc, timeout_ms, quiet_ms, &si);
+        if (si.cancelled) {
+            return g_strdup("browser wait: cancelled");
+        }
+        *kind = "out";
+        if (si.settled) {
+            return g_strdup_printf("browser wait: idle (settled in %" G_GINT64_FORMAT "ms)",
+                                   si.elapsed_ms);
+        }
+        g_autofree char *warn = br_format_settle_warning(&si);
+        return g_strdup_printf("browser wait: partial (%s, %" G_GINT64_FORMAT "ms)",
+                               warn ? warn : "timed out", si.elapsed_ms);
     }
 
     if (g_ascii_strcasecmp(sub, "snapshot") == 0) {
         int max_els = 80;
+        bool nowait = false;
         for (guint i = 1; i < toks->len; i++) {
-            if (g_str_has_prefix(toks->pdata[i], "max=")) {
-                max_els = atoi((const char *)toks->pdata[i] + 4);
+            const char *t = toks->pdata[i];
+            if (g_str_has_prefix(t, "max=")) {
+                max_els = atoi(t + 4);
+            } else if (g_str_equal(t, "nowait")) {
+                nowait = true;
+            }
+        }
+        if (!nowait) {
+            br_drain_events(bs, tc);
+            br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+            guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+            if (bs->page_loading || inflight > 0) {
+                br_wait_settled(bs, tc, 5000, 200, NULL);
             }
         }
         g_autofree char *snap = br_take_snapshot(bs, tc, max_els);
@@ -1533,6 +2202,10 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
 
     if (g_ascii_strcasecmp(sub, "shot") == 0 || g_ascii_strcasecmp(sub, "screenshot") == 0) {
         bool full = false;
+        bool nowait = false;
+        bool has_wait = false;
+        int extra_wait_ms = 0;
+        int timeout_ms = 8000;
         const char *selector = NULL;
         const char *detail = NULL;
         const char *save_path = NULL;
@@ -1540,6 +2213,13 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             const char *t = toks->pdata[i];
             if (g_str_equal(t, "full")) {
                 full = true;
+            } else if (g_str_equal(t, "nowait")) {
+                nowait = true;
+            } else if (g_str_has_prefix(t, "wait=")) {
+                extra_wait_ms = CLAMP(atoi(t + 5), 0, 10000);
+                has_wait = true;
+            } else if (g_str_has_prefix(t, "timeout=")) {
+                timeout_ms = CLAMP(atoi(t + 8), 200, 60000);
             } else if (g_str_has_prefix(t, "selector=")) {
                 selector = t + 9;
             } else if (g_str_has_prefix(t, "detail=")) {
@@ -1548,15 +2228,36 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                 save_path = t + 5;
             }
         }
+        BrowserSettleInfo si = {.settled = true};
+        if (!nowait) {
+            br_wait_settled(bs, tc, timeout_ms, 250, &si);
+            if (has_wait && extra_wait_ms > 0 && !br_cancelled(tc) && !br_yielded(tc)) {
+                br_pump_events(bs, tc, extra_wait_ms, false);
+                br_drain_events(bs, tc);
+                br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+                guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+                if (bs->page_loading || inflight > 0) {
+                    br_wait_settled(bs, tc, MIN(timeout_ms, 3000), 150, &si);
+                }
+            }
+        }
+        if (br_cancelled(tc)) {
+            return g_strdup("browser shot: cancelled");
+        }
         g_autofree char *clip_json = NULL;
         if (selector && *selector) {
+            if (!nowait && !br_yielded(tc)) {
+                bool yld = false;
+                br_wait_condition(bs, tc, BR_WAIT_SELECTOR, selector, timeout_ms, &yld, NULL);
+            }
             g_autofree char *sel = br_selector_js_expr(selector);
             g_autofree char *qsel = br_json_escape_str(sel);
             g_autofree char *js = g_strdup_printf(
-                "(() => {"
+                "(async () => {"
                 "  const el = document.querySelector(%s);"
                 "  if (!el) return null;"
-                "  el.scrollIntoView({block:'center'});"
+                "  el.scrollIntoView({block:'center',behavior:'instant'});"
+                "  await new Promise(r => requestAnimationFrame(r));"
                 "  const r = el.getBoundingClientRect();"
                 "  return JSON.stringify({x:Math.max(0,r.left+window.scrollX),y:Math.max(0,r.top+window.scrollY),width:Math.max(1,r.width),height:Math.max(1,r.height),scale:1});"
                 "})()",
@@ -1568,7 +2269,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             clip_json = g_steal_pointer(&cval);
         }
         GString *params = g_string_new("{\"format\":\"png\"");
-        if (full && !clip_json) {
+        if (full || clip_json) {
             g_string_append(params, ",\"captureBeyondViewport\":true");
         }
         if (clip_json) {
@@ -1639,9 +2340,12 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                                    out_path, (size_t)png_len, ierr);
         }
         *kind = "out";
+        g_autofree char *warn = (!nowait && !si.settled) ? br_format_settle_warning(&si) : NULL;
         return g_strdup_printf(
-            "browser shot: attached %s (%zu bytes, %dx%d%s) to vision", out_path, (size_t)png_len,
-            bs->width, bs->height, full ? " full" : (bs->mobile ? " mobile" : ""));
+            "browser shot: attached %s (%zu bytes, %dx%d%s) to vision%s%s", out_path,
+            (size_t)png_len, bs->width, bs->height,
+            full ? " full" : (bs->mobile ? " mobile" : ""), warn ? ", warning: " : "",
+            warn ? warn : "");
     }
 
     if (g_ascii_strcasecmp(sub, "click") == 0) {
@@ -1661,8 +2365,18 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             qsel);
         g_autofree char *pt_js = NULL;
         if (!br_eval_js(bs, tc, js, 10000, &pt_js, &err) || !pt_js || g_str_equal(pt_js, "null")) {
-            return g_strdup_printf("browser click: element not found: %s",
-                                   (const char *)toks->pdata[1]);
+            bool yld = false;
+            if (!br_wait_condition(bs, tc, BR_WAIT_SELECTOR, toks->pdata[1], 3000, &yld, NULL)) {
+                return g_strdup_printf("browser click: element not found: %s",
+                                       (const char *)toks->pdata[1]);
+            }
+            g_clear_pointer(&pt_js, g_free);
+            g_clear_pointer(&err, g_free);
+            if (!br_eval_js(bs, tc, js, 10000, &pt_js, &err) || !pt_js ||
+                g_str_equal(pt_js, "null")) {
+                return g_strdup_printf("browser click: element not found: %s",
+                                       (const char *)toks->pdata[1]);
+            }
         }
         g_autoptr(JsonParser) p = json_parser_new();
         if (!json_parser_load_from_data(p, pt_js, -1, NULL)) {
@@ -1681,7 +2395,15 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         br_cdp_call(bs, tc, "Input.dispatchMouseEvent", mv, 5000, NULL, NULL);
         br_cdp_call(bs, tc, "Input.dispatchMouseEvent", dn, 5000, NULL, NULL);
         br_cdp_call(bs, tc, "Input.dispatchMouseEvent", up, 5000, NULL, NULL);
-        br_pump_events(bs, tc, 250, false);
+        br_pump_events(bs, tc, 150, false);
+        br_drain_events(bs, tc);
+        br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+        guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+        if (bs->page_loading || inflight > 0) {
+            br_wait_settled(bs, tc, 8000, 250, NULL);
+        } else {
+            br_wait_raf(bs, tc);
+        }
         *kind = "out";
         g_autofree char *snap = br_take_snapshot(bs, tc, 60);
         g_autofree char *esc = tools_escape_sigils(snap);
@@ -1731,7 +2453,13 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         }
         if (do_enter) {
             br_dispatch_key(bs, tc, "Enter", NULL);
-            br_pump_events(bs, tc, 200, false);
+            br_pump_events(bs, tc, 150, false);
+            br_drain_events(bs, tc);
+            br_prune_stale_reqs(bs, 25 * G_USEC_PER_SEC);
+            guint inflight = bs->inflight_reqs ? g_hash_table_size(bs->inflight_reqs) : 0;
+            if (bs->page_loading || inflight > 0) {
+                br_wait_settled(bs, tc, 8000, 250, NULL);
+            }
         }
         *kind = "out";
         return g_strdup_printf("browser type %s (%zu chars%s%s)", (const char *)toks->pdata[1],
@@ -1769,7 +2497,8 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (!br_eval_js(bs, tc, js, 5000, &pos, &err)) {
             return g_strdup_printf("browser scroll: %s", err ? err : "failed");
         }
-        br_pump_events(bs, tc, 120, false);
+        br_pump_events(bs, tc, 100, false);
+        br_wait_raf(bs, tc);
         *kind = "out";
         return g_strdup_printf("browser scroll %s -> %s", dir, pos ? pos : "ok");
     }
@@ -1787,7 +2516,8 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (!br_cdp_call(bs, tc, "Emulation.setDeviceMetricsOverride", vp, 10000, NULL, &err)) {
             return g_strdup_printf("browser resize: %s", err ? err : "failed");
         }
-        br_pump_events(bs, tc, 150, false);
+        br_pump_events(bs, tc, 100, false);
+        br_wait_raf(bs, tc);
         *kind = "out";
         return g_strdup_printf("browser resize: %dx%d%s", bs->width, bs->height,
                                bs->mobile ? " (mobile)" : "");
@@ -1830,7 +2560,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
     }
 
     return g_strdup_printf(
-        "browser: unknown subcommand '%s' (use open, shot, snapshot, click, type, key, scroll, "
-        "resize, eval, console, status, close)",
+        "browser: unknown subcommand '%s' (use open, shot, wait, snapshot, click, type, key, "
+        "scroll, resize, eval, console, status, close)",
         sub);
 }

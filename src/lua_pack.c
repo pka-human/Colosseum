@@ -2307,14 +2307,40 @@ bool lua_pack_set_file_enabled(const char *path, bool enabled) {
     if (!g_file_get_contents(path, &src, NULL, NULL) || !src) {
         return false;
     }
-    g_autoptr(GRegex) re =
-        g_regex_new("(\\benabled\\s*=\\s*)(true|false)", 0, 0, NULL);
-    g_autofree char *rep = g_strdup_printf("\\1%s", enabled ? "true" : "false");
-    if (g_regex_match(re, src, 0, NULL)) {
-        g_autofree char *updated = g_regex_replace(re, src, -1, 0, rep, 0, NULL);
-        if (updated) {
-            return g_file_set_contents_full(path, updated, -1, G_FILE_SET_CONTENTS_CONSISTENT,
-                                            0600, NULL);
+    // Search only before any `commands =` block so per-command `enabled = ...` fields are untouched.
+    size_t search_len = strlen(src);
+    g_autoptr(GRegex) re_cmds = g_regex_new("\\bcommands\\s*=", 0, 0, NULL);
+    g_autoptr(GMatchInfo) mi_cmds = NULL;
+    if (re_cmds && g_regex_match(re_cmds, src, 0, &mi_cmds)) {
+        gint cstart = -1, cend = -1;
+        if (g_match_info_fetch_pos(mi_cmds, 0, &cstart, &cend) && cstart >= 0) {
+            search_len = (size_t)cstart;
+        }
+    }
+    g_autoptr(GRegex) re_en = g_regex_new("(\\benabled\\s*=\\s*)(true|false)", 0, 0, NULL);
+    g_autoptr(GMatchInfo) mi_en = NULL;
+    if (re_en && g_regex_match_full(re_en, src, (gssize)search_len, 0, 0, &mi_en, NULL)) {
+        gint s1 = -1, e1 = -1, s2 = -1, e2 = -1;
+        if (g_match_info_fetch_pos(mi_en, 1, &s1, &e1) &&
+            g_match_info_fetch_pos(mi_en, 2, &s2, &e2) && s2 >= 0 && e2 >= s2) {
+            g_autoptr(GString) updated = g_string_new_len(src, (gssize)s2);
+            g_string_append(updated, enabled ? "true" : "false");
+            g_string_append(updated, src + e2);
+            return g_file_set_contents_full(path, updated->str, (gssize)updated->len,
+                                            G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+        }
+    }
+    // No top-level `enabled =` found: insert it right after `return {`.
+    g_autoptr(GRegex) re_ret = g_regex_new("\\breturn\\s*\\{", 0, 0, NULL);
+    g_autoptr(GMatchInfo) mi_ret = NULL;
+    if (re_ret && g_regex_match(re_ret, src, 0, &mi_ret)) {
+        gint rstart = -1, rend = -1;
+        if (g_match_info_fetch_pos(mi_ret, 0, &rstart, &rend) && rend >= 0) {
+            g_autoptr(GString) updated = g_string_new_len(src, (gssize)rend);
+            g_string_append_printf(updated, "\n  enabled = %s,", enabled ? "true" : "false");
+            g_string_append(updated, src + rend);
+            return g_file_set_contents_full(path, updated->str, (gssize)updated->len,
+                                            G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
         }
     }
     return false;

@@ -23,7 +23,7 @@ Colosseum is a native C23 AI coding agent harness (`colo` and headless `colo-ser
   - `themes.{h,c}` — 30 shared dark/light themes + custom themes.
   - `updater.{h,c}` — GitHub Releases self-updater (atomic Unix rename + `execv`, native Windows NTFS rename + child-wait proxy).
   - `workspace.c` — Workspace directory access & secret policy.
-  - `models_db.{h,c}` — Generated model capabilities catalog (`scripts/update-models-db.mjs` from `models.dev/api.json`: context window, max output, reasoning/effort/toggle/budget/vision flags).
+  - `models_db.{h,c}` + `models_db_live.c` — Generated model capabilities catalog (`scripts/update-models-db.mjs` from `models.dev/api.json`: context window, max output, reasoning/effort/toggle/budget/vision flags) plus runtime 24h ETag-cached `models.dev/api.json` fetcher (`<cache>/colosseum/models-catalog.tsv`, 10 min cooldown, disable with `COLOSSEUM_NO_MODELS_DEV=1`) with compiled `models_db.c` fallback.
 - `tui/` — OpenTUI v0.9.9 terminal UI (`terminal.c`, `view.c`, `commands.c`, `chat.c`, `art.c`, `diff.c`, `image.c`, `rich.c`, `selection.c`, `ui.h`).
 - `web/` — Embedded Web UI (`index.html`, `styles.css`, `src/*.ts` concatenated by `build.mjs` into committed `app.js`).
 - `packaging/windows/` — Windows installer (`installer/installer.c`), launchers (`colo.cmd`, `colo-web.cmd`), PowerShell scripts, icon/resource.
@@ -73,7 +73,7 @@ ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-asan --output-on-failure
 - **Cross-platform parity:** Code in `src/` and `tui/` must build and behave cleanly on Linux, macOS, and Windows (MSYS2). Guard platform-specific APIs with `#ifdef _WIN32` / `#elif defined(__APPLE__)`. Avoid POSIX-only shell assumptions in default tools.
 - **`COLOSSEUM_VERSION` scoping:** Do not make `COLOSSEUM_VERSION` a global `add_compile_definitions(...)` in `CMakeLists.txt`. Keep it scoped via `set_source_files_properties(...)` to files that reference it so version bumps preserve `ccache` hits across the rest of the build.
 - **Protocol `&` / `§` & KV-cache stability:**
-  - Never mutate the system prompt or epoch prefix mid-epoch (preserve KV-cache hits).
+  - Never mutate the system prompt or epoch prefix mid-epoch (preserve KV-cache hits). `&pack_save`, `&pack_enable`, `&mcp_save`, and `&mcp_enable` must NOT call `agent_refresh_system_prompt()` mid-epoch; return a runtime delta note in the tool reply instead. `&pack_enable` persists custom pack toggles to the pack manifest on disk (and supports `list`); `§env` lists custom packs including disabled ones.
   - Escape all tool/external output with `tools_escape_sigils()` before appending to harness replies so external data cannot forge `§` markers.
   - Never append consecutive `user` messages to LLM history; merge tool outputs, steering `§user` / `§parent` messages, and notes into one harness reply.
   - Subagent `make_subagent_profile()` inherits enabled packs while disabling meta/self-authoring/recursion commands (`sub`, `submsg`, `subfree`, `substatus`, `timer`, `wait`, `ask`, `*_save`, `*_enable`).

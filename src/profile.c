@@ -152,9 +152,10 @@ static const BuiltinCmd builtins[] = {
      "Body: complete non-persona pack manifest (.ini or .lua). Validates and installs the pack; "
      "when enabled it becomes live immediately. Load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
-    {"pack_enable", "&pack_enable <name> [off]",
-     "Enable (or disable with off) an installed custom pack in the live profile. Personas and "
-     "built-in packs are user-controlled and rejected.",
+    {"pack_enable", "&pack_enable list | <name> [off]",
+     "List all packs (including disabled custom packs), or enable/disable an installed custom "
+     "pack live and persistently on disk without invalidating the KV cache. Personas and built-in "
+     "packs are user-controlled and rejected.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"persona_save", "&persona_save <name> [scope=global|workspace] [format=ini|lua]",
      "Body: complete persona manifest (.ini or .lua with persona=true). Validates and saves ONLY; "
@@ -162,11 +163,12 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
      "Body: JSON for one MCP server (stdio command/args/env or http url/headers), or a standard "
-     "mcpServers JSON object. Validates, installs, reloads, and optionally enables it live. Load "
-     "colosseum-authoring first.",
+     "mcpServers JSON object. Validates, installs, reloads, and optionally enables it live "
+     "(preserving the KV cache). Load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"mcp_enable", "&mcp_enable <name> [off]",
-     "Enable (or disable with off) an installed MCP server live in the current workspace.",
+     "Enable (or disable with off) an installed MCP server live in the current workspace "
+     "(preserving the KV cache).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"mcp",
      "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
@@ -174,13 +176,16 @@ static const BuiltinCmd builtins[] = {
      "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
     {"browser",
-     "&browser open <url> [w=1280] [h=800] [wait=400] | shot [full] [selector=<css>] "
-     "[detail=low|high] [save=<path>] | snapshot [max=80] | click <ref|css> | "
+     "&browser open <url> [w=1280] [h=800] [wait=<ms>] [timeout=15000] [selector=<css>] [mobile] "
+     "| shot [full] [selector=<css>] [wait=<ms>] [timeout=8000] [nowait] [detail=low|high] "
+     "[save=<path>] | wait [selector=<css>] [gone=<css>] [text=<str>] [idle] [ms=<N>|<N>] "
+     "[timeout=10000] [quiet=300] | snapshot [max=80] [nowait] | click <ref|css> | "
      "type <ref|css> [clear] [enter] | key <name> | scroll <dir|px> | resize <w> <h> [mobile] | "
      "eval | console [clear] | status | close",
      "Built-in zero-dependency headless browser using system Edge/Chrome/Chromium CDP (no Node or "
-     "Playwright needed). Body holds text for `type` or JS for `eval`. `shot` attaches PNG "
-     "directly to vision.",
+     "Playwright needed). `open`/`shot` auto-wait for load, network idle (ignoring SSE/WS), "
+     "fonts, visible images, and paint (use `nowait` to skip). Body holds text for `type` or JS "
+     "for `eval`/`wait`. `shot` attaches PNG directly to vision.",
      CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
@@ -2131,7 +2136,7 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_key_file_set_string(kf, grp, "description", c->description ? c->description : "");
         g_key_file_set_boolean(kf, grp, "header", c->takes_header);
         g_key_file_set_boolean(kf, grp, "body", c->takes_body);
-        g_key_file_set_boolean(kf, grp, "enabled", c->enabled);
+        g_key_file_set_boolean(kf, grp, "enabled", pk->enabled ? c->enabled : TRUE);
         if (c->timeout_sec >= 0 && c->timeout_sec != 30) {
             g_key_file_set_integer(kf, grp, "timeout", c->timeout_sec);
         }
