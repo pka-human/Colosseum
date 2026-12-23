@@ -2,6 +2,12 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.1] - 2026-12-23
+
+### Fixed
+- **TUI Studio use-after-free crash when toggling packs or MCP servers:** Snapshotted card fields before calling `studio_rebuild_cards()` in `studio_primary_action()` (`tui/studio.c`), preventing freed `c->name` reads (garbled pack names and crashes on repeated toggles), plus self-alias-safe status/banner updates, tab-switch status clearing, bounds checks on mouse hits, null guards on built-in skill forking, and filename cursor sync on Lua/INI format switch.
+- **PTY regression test:** Extended `studio_and_providers_ui` in `tests/terminal.py` to unlock built-in packs via `custom` mode and repeatedly toggle `core` and `fs`, verifying exact status messages across OpenTUI cell-diff renders.
+
 ## [1.10.0] - 2026-12-23
 
 ### Added
