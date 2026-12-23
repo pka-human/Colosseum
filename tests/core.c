@@ -5985,6 +5985,22 @@ static void models_db_live_cache_test(void) {
     g_assert_true(models_db_find("gpt-6.3-astra", &entry));
     g_assert_cmpuint(entry.context_window, >=, 4096u);
 
+    // Schema mismatch on disk TSV is rejected (do not serve stale flags or send old ETag).
+    g_assert_true(g_file_set_contents(
+        tsv, "# schema=0 fetched=4000000000 etag=\"old\"\nfuture-model-9\t512000\t65536\t0\n", -1,
+        NULL));
+    models_db_live_reset_for_test();
+    memset(&entry, 0, sizeof entry);
+    g_assert_false(models_db_find("future-model-9", &entry));
+
+    // Disk TSV older than compiled models_db.c snapshot must not shadow compiled entries.
+    g_assert_true(g_file_set_contents(
+        tsv, "# schema=1 fetched=1000000 etag=\"old\"\ngpt-6.3-astra\t8192\t1024\t0\n", -1, NULL));
+    models_db_live_reset_for_test();
+    memset(&entry, 0, sizeof entry);
+    g_assert_true(models_db_find("gpt-6.3-astra", &entry));
+    g_assert_cmpuint(entry.context_window, >, 8192u);
+
     g_atomic_int_set(&ms.stop, 1);
     g_thread_join(th);
     test_sock_close(lfd);

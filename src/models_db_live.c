@@ -120,8 +120,8 @@ static bool write_catalog_tsv(const char *path, gint64 fetched_sec, const char *
         return false;
     }
     g_autoptr(GString) buf = g_string_sized_new(len * 48 + 128);
-    g_string_append_printf(buf, "# fetched=%" G_GINT64_FORMAT " etag=%s\n", fetched_sec,
-                           (etag && *etag) ? etag : "");
+    g_string_append_printf(buf, "# schema=%d fetched=%" G_GINT64_FORMAT " etag=%s\n",
+                           MODELS_DB_CACHE_SCHEMA, fetched_sec, (etag && *etag) ? etag : "");
     for (size_t i = 0; i < len; i++) {
         g_string_append_printf(buf, "%s\t%u\t%u\t%x\n", entries[i].id,
                                (unsigned)entries[i].context_window,
@@ -165,10 +165,24 @@ static void load_disk_locked(void) {
         if (llen > 0) {
             g_autofree char *line = g_strndup(p, llen);
             if (first_line && line[0] == '#') {
+                int schema = 0;
+                const char *sp = strstr(line, "schema=");
+                if (sp) {
+                    schema = (int)g_ascii_strtoll(sp + 7, NULL, 10);
+                }
+                gint64 fetched = 0;
                 const char *fp = strstr(line, "fetched=");
                 if (fp) {
-                    g_live_fetched_sec = g_ascii_strtoll(fp + 8, NULL, 10);
+                    fetched = g_ascii_strtoll(fp + 8, NULL, 10);
                 }
+                if (schema != MODELS_DB_CACHE_SCHEMA || fetched < models_db_snapshot_sec()) {
+                    // Reject incompatible schema or disk cache older than compiled models_db.c;
+                    // clear ETag so next refresh downloads fresh JSON instead of getting 304.
+                    g_live_fetched_sec = 0;
+                    g_clear_pointer(&g_live_etag, g_free);
+                    return;
+                }
+                g_live_fetched_sec = fetched;
                 const char *ep = strstr(line, "etag=");
                 if (ep) {
                     g_free(g_live_etag);
@@ -177,6 +191,11 @@ static void load_disk_locked(void) {
                         g_clear_pointer(&g_live_etag, g_free);
                     }
                 }
+            } else if (first_line) {
+                // Headerless legacy TSV file: ignore and trigger clean refresh.
+                g_live_fetched_sec = 0;
+                g_clear_pointer(&g_live_etag, g_free);
+                return;
             } else if (line[0] != '#') {
                 g_auto(GStrv) parts = g_strsplit(line, "\t", 4);
                 if (parts && parts[0] && *parts[0] && parts[1] && parts[2] && parts[3]) {
@@ -231,7 +250,9 @@ bool models_db_find(const char *model_id, ModelDbEntry *out) {
     }
     ensure_disk_loaded();
     g_rw_lock_reader_lock(&g_live_lock);
-    const LiveEntry *live = lookup_live_variants(g_live_entries, g_live_len, model_id);
+    const LiveEntry *live = (g_live_fetched_sec >= models_db_snapshot_sec())
+                                ? lookup_live_variants(g_live_entries, g_live_len, model_id)
+                                : NULL;
     if (live) {
         if (out) {
             out->id = NULL;

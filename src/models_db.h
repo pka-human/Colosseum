@@ -17,6 +17,8 @@ typedef enum {
     MODEL_FLAG_VISION = 1u << 10,
 } ModelDbFlags;
 
+#define MODELS_DB_CACHE_SCHEMA 1
+
 #define MODEL_FLAG_ANY_EFFORT                                                                      \
     (MODEL_FLAG_EFFORT_MINIMAL | MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_MEDIUM |                \
      MODEL_FLAG_EFFORT_HIGH | MODEL_FLAG_EFFORT_XHIGH | MODEL_FLAG_EFFORT_MAX)
@@ -36,6 +38,9 @@ const ModelDbEntry *models_db_lookup(const char *model_id);
 // Look up a model's context window in the embedded models.dev-derived catalog.
 // Returns 0 when the model is not present.
 int models_db_context_window(const char *model_id);
+
+// UTC Unix timestamp (seconds) of the compiled models_db.c snapshot date.
+int64_t models_db_snapshot_sec(void);
 
 // Thread-safe value-copy lookup checking the live cached models.dev catalog first and falling
 // back to the compiled models_db.c snapshot. Sets `out->id = NULL` on live hits.

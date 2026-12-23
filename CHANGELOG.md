@@ -2,6 +2,28 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.9.0] - 2026-12-23
+
+### Added
+- **Built-in LuaJIT runtime (`&lua`):** Execute inline LuaJIT code or `.lua` scripts directly in-process with captured `print()`, JSON-encoded table returns, blocked `ffi`, intercepted `os.exit()`, workspace-policy/read-only/review/owns enforcement, and `/undo` hooks before writes. Added extended `colo.*` helpers (`regex_match`/`find_all`/`replace` via PCRE2, `stat`, `glob`, parallel `http_batch` via `curl_multi`, `sqlite`, `json_array`/pretty `json_encode`, `base64_encode`/`decode`, `hash`, `now_ms`, cancellable/yieldable `sleep_ms`) and the built-in `lua-runtime` skill.
+- **Built-in headless Chromium CDP browser (`&browser`):** Zero-dependency browser automation over loopback WebSocket driving installed Edge/Chrome/Chromium (`open`, `shot`, `wait`, `snapshot`, `click`, `type`, `key`, `scroll`, `resize`, `eval`, `console`, `status`, `close`) with direct PNG vision attachment and Windows Job Object process cleanup. `open` and `shot` now auto-wait for main-frame load, network idle (ignoring `EventSource`/`WebSocket`/`Ping`/`data:`/`blob:`/`about:`/`javascript:`/`text/event-stream` and HTTP `101`, pruning requests older than 25s), `document.readyState === 'complete'`, `document.fonts.ready`, visible non-lazy `<img>` load/decode, and 2× `requestAnimationFrame` paint commit (`nowait` skips; timeouts still attach the PNG with a warning). Added `&browser wait [selector=|gone=|text=|idle|ms=|<N>]` (or JS predicate body) and immediate `Page.navigate` error reporting.
+- **Live `models.dev` runtime catalog & extended capabilities:** Added `src/models_db_live.c` providing a 24h ETag-cached (`If-None-Match` → `304`) runtime catalog at `<cache>/colosseum/models-catalog.tsv` (10 min cooldown, disable via `COLOSSEUM_NO_MODELS_DEV=1`) with schema versioning (`MODELS_DB_CACHE_SCHEMA`), compiled-snapshot freshness precedence (`models_db_snapshot_sec()`), and offline fallback to the embedded `src/models_db.c` catalog. Extended model flags (`REASONING`, `EFFORT_NONE..MAX`, `TOGGLE`, `BUDGET_TOKENS`, `VISION`) and protocol-aware reasoning requests + HTTP 400/422 fallbacks for Anthropic (`adaptive` + `output_config.effort` ↔ `budget_tokens`), Google (`thinkingLevel` ↔ `thinkingBudget`), and OpenAI (`max_completion_tokens` ↔ `max_tokens`, `reasoning_effort: "none"`, toggle fallback).
+- **Grouped steering queue & cooperative interruption:** Multiple queued user messages are stored discretely and merged into one `§user` message on delivery. Cooperative `should_yield` interruption lets incoming user/parent messages interrupt `&wait`, `&lua`, `&browser`, and `&bash` without killing running work (`&bash` promotes live processes to `job<N>` with intermediate output). Added live subagent `&submsg` steering inbox that delivers updates on the subagent's next harness reply and holds premature `&report`.
+- **Pack visibility & persistence:** Added `&pack_enable list` (and no-arg listing) showing enabled/disabled custom packs, built-in packs, and personas, plus a `packs:` section in `§env` listing custom packs (including disabled ones with enable hints). `&pack_enable` and `&pack_save ... enable=...` now persist state to `.ini`/`.lua` manifests on disk and clear `disabled_packs` when re-enabling.
+- **Agent guidelines (`AGENTS.md`):** Added repository map, build/test commands, and architectural invariants for coding agents.
+
+### Changed
+- **Default reasoning effort & discovery:** Raised default effort from `low` to `medium`, added dynamic `/models` effort discovery, and added `resolve_initial_effort()` tier snapping (e.g., `medium` → `high` for models like `deepseek-v4.1-flash:free` that omit `medium`).
+- **Brand mark & icon sync:** Moved the rounded-square outer rim strictly outside the dark tile with a clearly visible stroke while preserving the original full-bleed cropped-rings proportions across WebUI, Docs, Windows installer, and regenerated `colosseum.ico`.
+- **Provider neutrality & skill triggers:** Removed third-party commercial aggregator references from code, presets, and hints; sharpened built-in skill `description:` fields (`lua-runtime`, `design-review`, `colosseum-authoring`) and strengthened `colosseum-authoring` guidance to write explicit when-to-load triggers.
+- **CI/CD modernization:** Restored `macos-latest` builds, upgraded `actions/cache@v4` to `actions/cache@v6` (Node.js 24), added `ccache`/OpenTUI/MSYS2 caching and `ImageVersion`-rotating Homebrew cache keys on macOS, scoped `COLOSSEUM_VERSION` to the 6 files referencing it, and raised workflow timeouts.
+
+### Fixed
+- **Windows self-update restart:** Eliminated overlapping TUI processes on interactive Windows updates by swapping running binaries in place via NTFS `MoveFileExW` into `.update-old-<pid>/`, launching the updated executable inheriting the console, ignoring Ctrl+C in the parent proxy, and waiting for the child's exit code.
+- **KV-cache preservation for MCP self-mod:** Removed `agent_refresh_system_prompt()` calls from `&mcp_save` and `&mcp_enable`; both now preserve the cached system prompt prefix and return a `Runtime MCP update` delta in the tool reply.
+- **Pack manifest persistence edge cases:** Updated `lua_pack_set_file_enabled()` to modify only a top-level `enabled = ...` before `commands =` (inserting after `return {` when omitted), and updated `profile_save_pack_file()` so saving a disabled INI pack no longer marks its sub-commands permanently disabled.
+- **Glob matching:** Fixed zero-segment `/**/` matching in `tools_glob_match()` (e.g., `src/**/*.c` now matches `src/a.c`).
+
 ## [1.8.0] - 2026-12-22
 
 ### Added

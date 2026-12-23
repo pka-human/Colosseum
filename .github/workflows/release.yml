@@ -62,12 +62,19 @@ jobs:
           path: ${{ runner.temp }}/opentui-cache
           key: opentui-${{ matrix.target }}-${{ hashFiles('cmake/OpenTUI.cmake') }}
 
+      - name: Compute Homebrew cache key (macOS)
+        if: runner.os == 'macOS'
+        id: brew-key
+        run: echo "key=brew-v2-${{ matrix.target }}-${ImageVersion:-$(date -u +%Y-%m)}" >> "$GITHUB_OUTPUT"
+
       - name: Cache Homebrew downloads (macOS)
         if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-v1-${{ matrix.target }}-cmake-ninja-pkg-config-glib-sqlite-curl-json-glib-cmark-luajit-ccache
+          key: ${{ steps.brew-key.outputs.key }}-cmake-ninja-pkg-config-glib-sqlite-curl-json-glib-cmark-luajit-ccache
+          restore-keys: |
+            brew-v2-${{ matrix.target }}-
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'

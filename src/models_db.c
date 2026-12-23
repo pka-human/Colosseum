@@ -1470,6 +1470,7 @@ static const ModelDbEntry kModelDb[] = {
     {"entrim/glm-5.3", 1048576u, 943717u, 0xf9u},
     {"entrim/glm-5.3-flash", 1048576u, 943717u, 0x4f9u},
     {"ergo", 1048576u, 131072u, 0xf9u},
+    {"ergo-1-0", 1048576u, 131072u, 0x1u},
     {"ergo-1.0", 1048576u, 131072u, 0x1u},
     {"ergo-1.0-abliterated", 1048576u, 1048576u, 0x1u},
     {"ergo-1.0-tee", 1048576u, 131072u, 0x1u},
@@ -5237,4 +5238,8 @@ const ModelDbEntry *models_db_lookup(const char *model_id) {
 int models_db_context_window(const char *model_id) {
     const ModelDbEntry *e = models_db_lookup(model_id);
     return e ? (int)e->context_window : 0;
+}
+
+int64_t models_db_snapshot_sec(void) {
+    return 1797984000LL;
 }
