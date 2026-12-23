@@ -2,6 +2,26 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.0] - 2026-12-23
+
+### Added
+- **TUI Studio tile hub & fullscreen code/AI editor:** Added `/studio` (`/addons`, `/packs`, `/personas`, `/skills`, `/mcp`, and clicking `packs:N/M` in the header) featuring a responsive 2-column/1-column tile hub with full keyboard & mouse navigation (`1..4`/`Tab`, arrows/`hjkl`, wheel, action chips), pack command drill-down, async MCP server testing, and a fullscreen syntax-highlighted Lua/INI/Markdown/JSON editor (`src/builder.{h,c}`, `tui/studio.c`) with live validation, format/scope toggles, line numbers, and a split-pane sandboxed AI Builder (`^B`).
+- **Enhanced TUI Providers, per-role routing & User-Agent:** Added a 4th **Custom User-Agent** field to `/connect` and upgraded `/providers` with interactive **Per-task models** routing (`1:Main`, `2:Explore`, `3:Work`, `4:Review`, `5:Title`) plus global settings chips (`Effort [F]`, inline `UA [U]`, inline `Ctx [X]`, `Thoughts [T]`, `Title`).
+- **Browser JS Console (`&browser eval` / `&browser js`) & built-in `browser` skill:** Upgraded `&browser eval` (with `js` alias, inline expression, and `timeout=<ms>`) to a full DevTools-style JS Console with Command Line API (`$()`, `$$()`, `$x()`, `keys()`, `values()`), `replMode` top-level `await`, automatic async IIFE retry on `Illegal return statement`, monotonic `console_seq` log capture, safe circular/DOM previews, and full exception stack traces. Added built-in `browser` skill (`&skill browser`).
+- **Windows installer & uninstaller console/silent modes:** Added `--console`/`-c`, `--silent`/`--quiet`/`/S`/`/Q`/`/verysilent`, `--verbose`, `--yes`, `--purge`/`--remove-settings`, `--dir`/`/D=`, `--launch`, `--no-desktop`, `--help`, standalone `--version`, `QuietUninstallString` registry registration, and synchronous NTFS-safe `Uninstall.exe` temp relaunch. Added `-Silent`, `-Purge`, and `-Desktop` switches (plus shortcut/registry cleanup) to `install.ps1` and `uninstall.ps1`.
+
+### Changed
+- **Pack-gated built-in skills & leaner system prompt:** Attached all 4 built-in skills to their owning packs (`design-review` → `subagents`, `colosseum-authoring` → `skills`, `lua-runtime` → `exec`, `browser` → `browser`), exposed them in the Packs API & `built-in · <pack>` WebUI badges, and slimmed `&browser` in `src/prompt.c` and `src/profile.c` to point to `&skill browser`.
+- **Save-only `&browser shot`:** Screenshots now save to disk without auto-attaching to vision (pair with `&look <path>` in the same batch when visual inspection is desired).
+- **Model catalog & SubQ 1.4:** Updated SubQ 1.4 context window detection (`4194304`) and bumped `MODELS_DB_CACHE_SCHEMA` to `2`.
+- **Disconnected provider UX:** Sending a plain message while disconnected opens the Connect Provider modal and preserves the typed draft across `Esc` in both TUI and WebUI.
+- **Unix installer & docs:** Switched Unix installer logos to solid full-block `█` glyphs and added an interactive `--purge` checkbox plus Windows CLI flags info to `docs/index.html`.
+
+### Fixed
+- **Zero-leak headless browser cleanup:** Added Linux `prctl(PR_SET_PDEATHSIG, SIGKILL)`, a process-wide `atexit` live-browser registry, and `tool_context_close_browser()` on `agent_reset()` and every subagent exit path.
+- **Prompt restore & friendly errors:** Restored the user prompt to the composer when cancelling or hitting an error before any model output, and improved human-readable retry/error messages.
+- **WebUI & TUI polish:** Fixed provider modal dropdown/combobox clipping, kept live thinking blocks pinned above streamed text, and added/fixed syntax highlighting (including INI/JSON/Markdown) and unclipped numbered code gutters across WebUI and TUI.
+
 ## [1.9.0] - 2026-12-23
 
 ### Added
