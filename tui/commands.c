@@ -1004,7 +1004,7 @@ static void maybe_start_auto_title(UI *u, const char *user_text, const char *gla
     tw->thread = g_thread_new("auto-title", run_title_thread, tw);
 }
 
-static void dispatch_user_message(UI *u, const char *s);
+static bool dispatch_user_message(UI *u, const char *s);
 
 static gpointer run_model_fetch(gpointer data) {
     ModelFetchJob *job = data;
@@ -2371,13 +2371,13 @@ static void run_slash_string(UI *u, const char *cmd_str) {
     submit(u);
 }
 
-static void dispatch_user_message(UI *u, const char *s) {
+static bool dispatch_user_message(UI *u, const char *s) {
     g_clear_pointer(&u->redo_entries, g_ptr_array_unref);
     g_clear_pointer(&u->redo_prompt, g_free);
     if (*s == '&') {
         open_page(u, CHAT);
         start_local_turn(u, s);
-        return;
+        return true;
     }
     if (!config_is_connected(u->config)) {
         if (u->input->len == 0 && s && *s) {
@@ -2385,7 +2385,7 @@ static void dispatch_user_message(UI *u, const char *s) {
             u->cursor = u->input->len;
         }
         open_page(u, CONNECT);
-        return;
+        return false;
     }
     open_page(u, CHAT);
     // Keep @file tags in the stored/displayed turn; the model gets normalized paths only.
@@ -2393,7 +2393,7 @@ static void dispatch_user_message(UI *u, const char *s) {
     if (!session_note_ex(u->session, s, normalized)) {
         notice(u, u->session->error);
         refresh(u);
-        return;
+        return true;
     }
     refresh(u);
     if (config_is_gladius(u->config)) {
@@ -2404,6 +2404,7 @@ static void dispatch_user_message(UI *u, const char *s) {
         maybe_start_auto_title(u, normalized, NULL);
     }
     start_agent_turn(u, WORK_AGENT_USER, normalized, NULL);
+    return true;
 }
 
 void submit(UI *u) {
@@ -2458,7 +2459,9 @@ void submit(UI *u) {
         u->chat_scroll = 0;
         u->anchor_turn = 0;
         u->anchor_cmd = 0;
-        dispatch_user_message(u, s);
+        if (!dispatch_user_message(u, s)) {
+            return;
+        }
     } else {
         g_autofree char *copy = g_strdup(s);
         char *arg = strchr(copy, ' ');

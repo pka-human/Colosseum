@@ -895,7 +895,9 @@ def editing_and_ctrl_keys(exe, root, env):
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
+        until('offline draft')
         until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'\x15')
         until('Message, @file, or /command')
 
