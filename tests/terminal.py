@@ -1454,28 +1454,34 @@ def studio_and_providers_ui(exe, root, env):
         until('built-in')
         until('\x1b[?2026l')
         pending.clear()
-        # Toggle packs repeatedly to catch use-after-free on StudioCard.name
+        # Toggle packs repeatedly to catch use-after-free on StudioCard.name.
+        # Alternate between 'core' and 'fs' (different lengths) so every cell after
+        # "Pack '" changes and OpenTUI's cell-diff renderer emits the full name+state.
         os.write(master, b' ')
         until("Pack 'core' disabled.")
-        until('\x1b[?2026l')
-        pending.clear()
-        os.write(master, b' ')
-        until("Pack 'core' enabled.")
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'l')
         until('\x1b[?2026l')
         pending.clear()
-        for expected in (
-            "Pack 'fs' disabled.",
-            "Pack 'fs' enabled.",
-            "Pack 'fs' disabled.",
-            "Pack 'fs' enabled.",
-        ):
-            os.write(master, b' ')
-            until(expected)
-            until('\x1b[?2026l')
-            pending.clear()
+        os.write(master, b' ')
+        until("fs' disabled.")
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'h')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b' ')
+        until("core' enabled.")
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b'l')
+        until('\x1b[?2026l')
+        pending.clear()
+        os.write(master, b' ')
+        until("fs' enabled.")
+        until('\x1b[?2026l')
+        pending.clear()
         os.write(master, b'4')
         until('Nothing here yet')
         until('\x1b[?2026l')
