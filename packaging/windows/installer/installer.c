@@ -984,7 +984,7 @@ static bool resolve_latest_release(wchar_t *ver_out, int ver_cap, wchar_t *zip_u
     const char *ver_s = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
 
     char zip_url[1024] = {0};
-    char zip_name[256] = {0};
+    char zip_name[1024] = {0};
     char sums_url[1024] = {0};
     const char *scan = json;
     char cand[1024];
