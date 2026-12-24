@@ -105,25 +105,25 @@ jobs:
             fi
           fi
 
-      - name: Setup MSYS2 UCRT64 (Windows)
+      - name: Setup MSYS2 CLANG64 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: CLANG64
           update: true
           cache: true
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-ccache
-            mingw-w64-ucrt-x86_64-glib2
-            mingw-w64-ucrt-x86_64-sqlite3
-            mingw-w64-ucrt-x86_64-curl
-            mingw-w64-ucrt-x86_64-json-glib
-            mingw-w64-ucrt-x86_64-cmark
-            mingw-w64-ucrt-x86_64-luajit
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-ccache
+            mingw-w64-clang-x86_64-glib2
+            mingw-w64-clang-x86_64-sqlite3
+            mingw-w64-clang-x86_64-curl
+            mingw-w64-clang-x86_64-json-glib
+            mingw-w64-clang-x86_64-cmark
+            mingw-w64-clang-x86_64-luajit
             diffutils
             patch
 

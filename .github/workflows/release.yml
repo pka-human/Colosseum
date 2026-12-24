@@ -120,26 +120,26 @@ jobs:
             fi
           fi
 
-      - name: Setup MSYS2 UCRT64 (Windows)
+      - name: Setup MSYS2 CLANG64 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: CLANG64
           update: true
           cache: true
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-ccache
-            mingw-w64-ucrt-x86_64-glib2
-            mingw-w64-ucrt-x86_64-sqlite3
-            mingw-w64-ucrt-x86_64-curl
-            mingw-w64-ucrt-x86_64-json-glib
-            mingw-w64-ucrt-x86_64-cmark
-            mingw-w64-ucrt-x86_64-luajit
-            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-ccache
+            mingw-w64-clang-x86_64-glib2
+            mingw-w64-clang-x86_64-sqlite3
+            mingw-w64-clang-x86_64-curl
+            mingw-w64-clang-x86_64-json-glib
+            mingw-w64-clang-x86_64-cmark
+            mingw-w64-clang-x86_64-luajit
+            mingw-w64-clang-x86_64-zlib
             diffutils
             patch
             zip
@@ -576,20 +576,20 @@ jobs:
           mkdir -p "${BIN}"
           cmake --install build --component full --prefix "${BIN}"
 
-          # Copy all MSYS2 UCRT64 runtime DLLs, GLib spawn helpers, and CA bundle fallback.
+          # Copy all MSYS2 CLANG64 runtime DLLs, GLib spawn helpers, and CA bundle fallback.
           ldd "${BIN}/colo.exe" "${BIN}/opentui.dll" \
-            | awk '$3 ~ /^\/ucrt64\// {print $3}' \
+            | awk '$3 ~ /^\/clang64\// {print $3}' \
             | sort -u \
             | while read -r dll; do
                 cp -L "$dll" "${BIN}/"
               done
-          for helper in /ucrt64/bin/gspawn-win64-helper.exe /ucrt64/bin/gspawn-win64-helper-console.exe; do
+          for helper in /clang64/bin/gspawn-win64-helper.exe /clang64/bin/gspawn-win64-helper-console.exe; do
             if [ -f "$helper" ]; then
               cp -L "$helper" "${BIN}/"
             fi
           done
-          if [ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]; then
-            cp -L /ucrt64/etc/ssl/certs/ca-bundle.crt "${BIN}/ca-bundle.crt"
+          if [ -f /clang64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp -L /clang64/etc/ssl/certs/ca-bundle.crt "${BIN}/ca-bundle.crt"
           elif [ -f /usr/ssl/certs/ca-bundle.crt ]; then
             cp -L /usr/ssl/certs/ca-bundle.crt "${BIN}/ca-bundle.crt"
           fi
@@ -598,7 +598,7 @@ jobs:
              packaging/windows/install.ps1 packaging/windows/uninstall.ps1 \
              README.md LICENSE "${STAGE}/"
 
-          # Verify standalone execution without /ucrt64/bin on PATH.
+          # Verify standalone execution without /clang64/bin on PATH.
           env -i SYSTEMROOT="${SYSTEMROOT:-C:/Windows}" WINDIR="${WINDIR:-C:/Windows}" \
             PATH="/c/Windows/System32:/c/Windows" "${BIN}/colo.exe" --version
 
@@ -610,18 +610,18 @@ jobs:
           mkdir -p "${SRV_STAGE}"
           cmake --install build --component server --prefix "${SRV_STAGE}"
           ldd "${SRV_STAGE}/colo-server.exe" \
-            | awk '$3 ~ /^\/ucrt64\// {print $3}' \
+            | awk '$3 ~ /^\/clang64\// {print $3}' \
             | sort -u \
             | while read -r dll; do
                 cp -L "$dll" "${SRV_STAGE}/"
               done
-          for helper in /ucrt64/bin/gspawn-win64-helper.exe /ucrt64/bin/gspawn-win64-helper-console.exe; do
+          for helper in /clang64/bin/gspawn-win64-helper.exe /clang64/bin/gspawn-win64-helper-console.exe; do
             if [ -f "$helper" ]; then
               cp -L "$helper" "${SRV_STAGE}/"
             fi
           done
-          if [ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]; then
-            cp -L /ucrt64/etc/ssl/certs/ca-bundle.crt "${SRV_STAGE}/ca-bundle.crt"
+          if [ -f /clang64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp -L /clang64/etc/ssl/certs/ca-bundle.crt "${SRV_STAGE}/ca-bundle.crt"
           elif [ -f /usr/ssl/certs/ca-bundle.crt ]; then
             cp -L /usr/ssl/certs/ca-bundle.crt "${SRV_STAGE}/ca-bundle.crt"
           fi
@@ -637,13 +637,13 @@ jobs:
           # 3. Lightweight Version-Agnostic Online Windows Setup Installer (~350 KB, always installs latest release)
           mkdir -p build/installer
           windres packaging/windows/installer/installer.rc -O coff -o build/installer/installer.res
-          gcc -O2 -Wall -Wextra -municode -mwindows \
+          clang -O2 -Wall -Wextra -municode -mwindows \
             packaging/windows/installer/installer.c build/installer/installer.res \
             -o "dist/colosseum-${TARGET}-setup.exe" \
             -Wl,-Bstatic -lz -Wl,-Bdynamic \
             -lwinhttp -lbcrypt -lgdiplus -ldwmapi -lcomctl32 -lole32 -lshell32 -luuid -ladvapi32 -lgdi32 -luser32
           # Verify installer has zero MSYS2 DLL dependencies
-          if ldd "dist/colosseum-${TARGET}-setup.exe" | grep -qi '/ucrt64/'; then
+          if ldd "dist/colosseum-${TARGET}-setup.exe" | grep -qi '/clang64/'; then
             echo "Installer unexpectedly depends on MSYS2 DLLs!"
             ldd "dist/colosseum-${TARGET}-setup.exe"
             exit 1
