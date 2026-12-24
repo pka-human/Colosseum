@@ -9,7 +9,7 @@ static void append_order_list(GString *out, const ProtocolProfile *p) {
         any = true;
     }
     if (p->enable_status) {
-        g_string_append_printf(out, "%s`&status` (when helpful)", any ? ", " : "");
+        g_string_append_printf(out, "%s`&status` (on action turns)", any ? ", " : "");
         any = true;
     }
     if (p->enable_plan) {
@@ -75,6 +75,13 @@ char *prompt_build(const ProtocolProfile *p) {
 
     // # Message format
     g_string_append(out, "# Message format\n");
+    g_string_append(
+        out,
+        "- **Plain-text `&` protocol ONLY (no native tool-calling API):** No JSON/XML/tag-based "
+        "function-calling runtime is attached to this conversation. Commands execute ONLY when "
+        "written as raw plain-text lines starting with `&<name>` at column 0 in your normal "
+        "assistant response. Any XML/tag/JSON tool-call syntax will NOT execute and is rejected as "
+        "a syntax error.\n");
     g_string_append(out, "- Every message is a sequence of `&` command blocks ending with `&end` "
                          "on its own line.\n");
     g_string_append(out, "- **Order:** ");
@@ -104,7 +111,8 @@ char *prompt_build(const ProtocolProfile *p) {
     g_string_append(
         out,
         "- **Turn handoff:** After `&end`, the harness executes your batch in order and replies in "
-        "the next message. Keep this exact `&` format on every turn.\n\n");
+        "the next message. Keep this exact plain-text `&` format on every turn — including "
+        "immediately after a long `&plan` or `&todo` block.\n\n");
 
     // # Hard rules
     g_string_append(
@@ -114,8 +122,9 @@ char *prompt_build(const ProtocolProfile *p) {
         "with `§` — `§` belongs exclusively to the harness.\n"
         "- **No harness simulation:** Never write `§out`, `§err`, `§state`, `§user`, or predicted "
         "command output before the harness returns it.\n"
-        "- **No closing or XML/DSML tags:** Blocks end at the next `&` command or `&end`. Never "
-        "output `</&bash>`, `</parameter>`, `<invoke>`, `<tool_call>`, or `<｜DSML｜>`.\n"
+        "- **No XML, markup, or closing tags:** Blocks end automatically at the next `&` command "
+        "or `&end`. Never wrap commands, arguments, or bodies in XML/HTML/DSML/JSON tool-call "
+        "tags, invoke/parameter tags, or closing tags.\n"
         "- **No preamble or narration between commands:** Never write bare prose before the first "
         "`&` command — start immediately on line 1 with `&` at column 0. Text after a command line "
         "becomes part of its body.");
@@ -187,7 +196,11 @@ char *prompt_build(const ProtocolProfile *p) {
                     "for real discoveries, tradeoffs, or blockers, and pair it with your next "
                     "action commands — `&say` NEVER ends your turn. Use `&final` only once the "
                     "entire request is genuinely complete.\n",
-                    p->enable_status ? "Use `&status` for short progress labels. " : "");
+                    p->enable_status
+                        ? "Include a concise `&status` (<8 words, user's language) on action turns "
+                          "whenever starting a step or changing focus so the user sees live "
+                          "progress (skip `&status` in `&final`). "
+                        : "");
             }
         }
         if (p->enable_ask) {
@@ -283,13 +296,13 @@ char *prompt_build(const ProtocolProfile *p) {
             "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
             "including a new follow-up request in the same session after an older `[x]` list), "
             "inspect first with read-only commands if needed, then batch `&plan`/`&todo` with the "
-            "first actions in one kickoff message. Write `&plan` in English as a **detailed, "
-            "actionable execution blueprint for yourself** (it guides your work and carries into "
-            "compaction summaries): specify the goal and design approach, exact files and symbols "
+            "first actions in one kickoff message. Write `&plan` in English as a **concise, "
+            "actionable execution blueprint** (it guides your work and carries into "
+            "compaction summaries): specify the goal and design approach, key files and symbols "
             "to inspect or modify, ordered concrete implementation steps, key invariants/edge "
             "cases to preserve, and exact verification/test commands to run. Update `&plan` "
             "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
-            "language with at most one `[~]` item, include an updated `&todo` in the same batch "
+            "language with at most one `[~]` item, update `&todo` in the same batch "
             "whenever a step finishes and the next begins so live progress stays accurate, and "
             "mark all items `[x]` before `&final`.\n\n");
     }
@@ -444,30 +457,72 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(out, "# Examples\n\n");
     }
     if (sample) {
-        g_string_append(out, "Action batch:\n");
-        if (p->thoughts == THOUGHTS_REQUIRED) {
-            g_string_append(out, "&thoughts\nRun the next step and wait for the harness reply.\n");
-        }
-        if (p->enable_status) {
-            g_string_append(out, "&status Running action\n");
-        }
-        if (g_str_equal(sample->name, "read")) {
-            g_string_append(out, "&read README.md:1-40\n");
-        } else if (sample->takes_header) {
-            g_string_append_printf(out, "&%s <args>\n", sample->name);
-            if (sample->takes_body) {
-                g_string_append(out, "<body content>\n");
+        if (has_fs && has_exec && (p->enable_plan || p->enable_todo)) {
+            g_string_append(
+                out,
+                "Multi-step kickoff batch (plain `&` lines straight through, ending with `&end`):\n");
+            if (p->thoughts == THOUGHTS_REQUIRED) {
+                g_string_append(out,
+                                "&thoughts\nInspect workspace and run the first step.\n");
             }
+            if (p->enable_status) {
+                g_string_append(out, "&status Inspecting workspace and tooling\n");
+            }
+            if (p->enable_plan) {
+                g_string_append(out, "&plan\nGoal: build feature X.\n"
+                                     "1. Inspect workspace and load needed skills.\n"
+                                     "2. Implement core files, then verify.\n");
+            }
+            if (p->enable_todo) {
+                g_string_append(out, "&todo\n[~] Inspect workspace\n"
+                                     "[ ] Implement core files\n"
+                                     "[ ] Run checks and verify\n");
+            }
+            if (has_skills && has_browser) {
+                g_string_append(out, "&skill browser\n");
+            }
+            if (profile_has_command(p, "read")) {
+                g_string_append(out, "&read README.md:1-40\n");
+            }
+            if (profile_has_command(p, "bash")) {
+                g_string_append(out, "&bash 20\npython --version\n");
+            }
+            g_string_append(out, "&end\n\n");
         } else {
-            g_string_append_printf(out, "&%s\n", sample->name);
+            g_string_append(out, "Action batch:\n");
+            if (p->thoughts == THOUGHTS_REQUIRED) {
+                g_string_append(out,
+                                "&thoughts\nRun the next step and wait for the harness reply.\n");
+            }
+            if (p->enable_status) {
+                g_string_append(out, "&status Running action\n");
+            }
+            if (g_str_equal(sample->name, "read")) {
+                g_string_append(out, "&read README.md:1-40\n");
+            } else if (sample->takes_header) {
+                g_string_append_printf(out, "&%s <args>\n", sample->name);
+                if (sample->takes_body) {
+                    g_string_append(out, "<body content>\n");
+                }
+            } else {
+                g_string_append_printf(out, "&%s\n", sample->name);
+            }
+            g_string_append(out, "&end\n\n");
         }
-        g_string_append(out, "&end\n\n");
     }
     if (p->enable_say) {
         if (p->require_final_say) {
-            g_string_append_printf(
-                out, "Final report (ends turn):\n&final\n%s\n&end\n\n",
-                has_fs ? "Done. Updated `file.ext:10` and verified." : "Done. Task completed.");
+            if (p->enable_todo && has_fs && has_exec) {
+                g_string_append(
+                    out, "Final report (ends turn):\n"
+                         "&todo\n[x] Inspect workspace\n[x] Implement core files\n"
+                         "[x] Run checks and verify\n"
+                         "&final\nDone. Updated `file.ext:10` and verified.\n&end\n\n");
+            } else {
+                g_string_append_printf(
+                    out, "Final report (ends turn):\n&final\n%s\n&end\n\n",
+                    has_fs ? "Done. Updated `file.ext:10` and verified." : "Done. Task completed.");
+            }
         } else {
             g_string_append_printf(
                 out, "Final report:\n&say\n%s\n&end\n\n",
@@ -479,8 +534,9 @@ char *prompt_build(const ProtocolProfile *p) {
     g_string_append(
         out,
         "# End of message\n"
-        "Every message MUST end with `&end` on its own line. Stop generating immediately after "
-        "`&end`. Never write `§`, predicted output, or closing tags.\n");
+        "Every message MUST be plain-text `&` blocks ending with `&end` on its own line. Stop "
+        "generating immediately after `&end`. Never write `§`, predicted output, or XML/DSML/JSON "
+        "tool-call tags.\n");
 
     return g_string_free(out, false);
 }

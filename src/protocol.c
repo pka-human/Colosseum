@@ -39,6 +39,78 @@ static const CommandSpec *keyword(const ProtocolProfile *profile, const char *p)
     size_t n = word_length(p);
     return profile_find_command(profile, p, n);
 }
+static bool line_starts_with_leaked_tool_markup(const char *line) {
+    if (!line) {
+        return false;
+    }
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '<') {
+        return false;
+    }
+    static const char *const prefixes[] = {
+        "<\xef\xbd\x9c" "DSML",       // <｜DSML...
+        "<\xef\xbd\x9c\xef\xbd\x9c" "DSML", // <｜｜DSML...
+        "</\xef\xbd\x9c" "DSML",      // </｜DSML...
+        "</\xef\xbd\x9c\xef\xbd\x9c" "DSML", // </｜｜DSML...
+        "<|DSML",
+        "<||DSML",
+        "</|DSML",
+        "</||DSML",
+        "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call", // <｜tool▁call...
+        "<tool_call>",
+        "</tool_call>",
+        "<|tool_call",
+        "<|tool_calls_section_begin|>",
+        "<function_calls>",
+        "</function_calls>",
+        "<invoke name=",
+        "</invoke>",
+        "<parameter name=",
+        "</parameter>",
+        "<minimax:tool_call>",
+        "<|call:",
+        "<tool_use>",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(prefixes); i++) {
+        if (g_str_has_prefix(p, prefixes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool protocol_has_leaked_tool_markup(const char *raw) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    static const char *const markers[] = {
+        "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c",       // matches <｜DSML｜, <｜｜DSML｜｜, </｜DSML｜, </｜｜DSML｜｜
+        "|DSML|",                                    // matches <|DSML|, <||DSML||, </|DSML|
+        "\xef\xbd\x9c" "tool\xe2\x96\x81" "call",       // DeepSeek V3/R1 <｜tool▁calls▁begin｜> / <｜tool▁call▁begin｜>
+        "<tool_call>",
+        "</tool_call>",
+        "<|tool_call",
+        "<|tool_calls_section_begin|>",
+        "<function_calls>",
+        "</function_calls>",
+        "<invoke name=",
+        "</invoke>",
+        "<minimax:tool_call>",
+        "<|call:",
+        "<tool_use>",
+        "</parameter>",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(markers); i++) {
+        if (strstr(raw, markers[i]) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool close_spelling(const ProtocolProfile *profile, const char *p) {
     if (*p++ != '&') {
         return false;
@@ -268,8 +340,8 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             lenient && current &&
             (g_str_equal(current->name, "write") || g_str_equal(current->name, "edit") ||
              g_str_equal(current->name, "patch") || g_str_equal(current->name, "bash") ||
-             g_str_equal(current->name, "bg") || g_str_equal(current->name, "sub") ||
-             g_str_equal(current->name, "submsg"));
+             g_str_equal(current->name, "bg") || g_str_equal(current->name, "lua") ||
+             g_str_equal(current->name, "sub") || g_str_equal(current->name, "submsg"));
         if (in_code_body && spec && !spec->enabled) {
             spec = NULL;
         }
@@ -316,6 +388,12 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                 (g_str_equal(text, "&search") || g_str_equal(text, "&replace"));
             if (!in_edit_marker && !in_code_body && close_spelling(profile, text) && !partial_line) {
                 diagnostic(b, "parse", line, "possible misspelled command");
+                return b;
+            }
+            if (!in_code_body && !partial_line && line_starts_with_leaked_tool_markup(text)) {
+                diagnostic(b, "parse", line,
+                           "native XML/DSML tool-call markup is not supported; use plain-text "
+                           "&command blocks at column 0");
                 return b;
             }
             if (!current) {

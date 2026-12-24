@@ -85,6 +85,7 @@
       }
       const copyCall = tgt(ev).closest("[data-copy-call]");
       if (copyCall) {
+        ev.preventDefault();
         ev.stopPropagation();
         const box = copyCall.closest("[data-raw-call]");
         copyText((box && box.dataset.rawCall) || "");

@@ -154,6 +154,79 @@ bool updater_auto_check_disabled(void) {
                  g_ascii_strcasecmp(v, "yes") == 0);
 }
 
+char *updater_sanitize_exe_path(const char *path) {
+    if (!path || !*path) {
+        return NULL;
+    }
+    char *out = g_strdup(path);
+    const char *del = " (deleted)";
+    size_t dlen = strlen(del);
+    size_t len = strlen(out);
+    while (len > dlen && g_str_has_suffix(out, del)) {
+        len -= dlen;
+        out[len] = '\0';
+    }
+    if (!*out) {
+        g_free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static char *updater_resolve_self_exe(void) {
+    g_mutex_lock(&g_upd_lock);
+    char *saved = g_saved_self_exe ? updater_sanitize_exe_path(g_saved_self_exe) : NULL;
+    char *argv0 = (g_saved_argc > 0 && g_saved_argv && g_saved_argv[0]) ? g_strdup(g_saved_argv[0])
+                                                                        : NULL;
+    g_mutex_unlock(&g_upd_lock);
+
+#ifdef _WIN32
+    if (saved && *saved) {
+        g_free(argv0);
+        return saved;
+    }
+    g_free(saved);
+    g_free(argv0);
+    return updater_self_exe_path();
+#else
+    if (saved && *saved && access(saved, X_OK) == 0) {
+        g_free(argv0);
+        return saved;
+    }
+    char *live = updater_self_exe_path();
+    if (live && *live && access(live, X_OK) == 0) {
+        g_free(saved);
+        g_free(argv0);
+        return live;
+    }
+    if (argv0 && *argv0) {
+        char *found = g_path_is_absolute(argv0) ? g_strdup(argv0) : g_find_program_in_path(argv0);
+        if (found && access(found, X_OK) == 0) {
+            g_free(saved);
+            g_free(live);
+            g_free(argv0);
+            return found;
+        }
+        g_free(found);
+    }
+    char *by_name = g_find_program_in_path(COLO_BIN_NAME);
+    if (by_name && access(by_name, X_OK) == 0) {
+        g_free(saved);
+        g_free(live);
+        g_free(argv0);
+        return by_name;
+    }
+    g_free(by_name);
+    g_free(argv0);
+    if (saved && *saved) {
+        g_free(live);
+        return saved;
+    }
+    g_free(saved);
+    return live;
+#endif
+}
+
 char *updater_self_exe_path(void) {
 #ifdef _WIN32
     wchar_t wbuf[32768];
@@ -185,12 +258,7 @@ char *updater_self_exe_path(void) {
         buf[n] = '\0';
         // After atomic rename() during in-place self-update on Linux, /proc/self/exe ends with
         // " (deleted)" even though the new binary is now at the original path.
-        const char *del = " (deleted)";
-        size_t dlen = strlen(del);
-        if ((size_t)n > dlen && g_str_has_suffix(buf, del)) {
-            buf[(size_t)n - dlen] = '\0';
-        }
-        return g_strdup(buf);
+        return updater_sanitize_exe_path(buf);
     }
     return NULL;
 #endif
@@ -620,6 +688,35 @@ static char *find_extracted_binary_root(const char *stage_dir, const char *bin_n
 }
 
 #ifndef _WIN32
+static bool copy_file_atomic_unix(const char *src, const char *dst, mode_t mode, char **err_out) {
+    g_autofree char *data = NULL;
+    gsize len = 0;
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_get_contents(src, &data, &len, &gerr)) {
+        if (err_out) {
+            *err_out = g_strdup(gerr ? gerr->message : "Read failed");
+        }
+        return false;
+    }
+    g_autofree char *tmp = g_strdup_printf("%s.colo-new.%d", dst, (int)getpid());
+    if (!g_file_set_contents(tmp, data, (gssize)len, &gerr)) {
+        g_unlink(tmp);
+        if (err_out) {
+            *err_out = g_strdup(gerr ? gerr->message : "Write failed");
+        }
+        return false;
+    }
+    chmod(tmp, mode & 0777);
+    if (rename(tmp, dst) != 0) {
+        g_unlink(tmp);
+        if (err_out) {
+            *err_out = g_strdup_printf("Failed to replace %s: %s", dst, g_strerror(errno));
+        }
+        return false;
+    }
+    return true;
+}
+
 static bool copy_tree_atomic_unix(const char *src_dir, const char *dst_dir, char **err_out) {
     if (g_mkdir_with_parents(dst_dir, 0755) != 0) {
         if (err_out) {
@@ -637,6 +734,9 @@ static bool copy_tree_atomic_unix(const char *src_dir, const char *dst_dir, char
     }
     const char *name;
     bool ok = true;
+    g_autofree char *deferred_bin_src = NULL;
+    g_autofree char *deferred_bin_dst = NULL;
+    mode_t deferred_bin_mode = 0755;
     while (ok && (name = g_dir_read_name(d)) != NULL) {
         g_autofree char *src = g_build_filename(src_dir, name, NULL);
         g_autofree char *dst = g_build_filename(dst_dir, name, NULL);
@@ -648,39 +748,56 @@ static bool copy_tree_atomic_unix(const char *src_dir, const char *dst_dir, char
             ok = copy_tree_atomic_unix(src, dst, err_out);
             continue;
         }
+        if (S_ISLNK(st.st_mode)) {
+            char target[PATH_MAX];
+            ssize_t tlen = readlink(src, target, sizeof target - 1);
+            if (tlen < 0) {
+                if (err_out) {
+                    *err_out = g_strdup_printf("Cannot read symlink %s: %s", src, g_strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            target[tlen] = '\0';
+            g_autofree char *tmp = g_strdup_printf("%s.colo-new.%d", dst, (int)getpid());
+            g_unlink(tmp);
+            if (symlink(target, tmp) != 0) {
+                if (err_out) {
+                    *err_out = g_strdup_printf("Cannot create symlink %s: %s", tmp,
+                                               g_strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            if (rename(tmp, dst) != 0) {
+                g_unlink(tmp);
+                if (err_out) {
+                    *err_out = g_strdup_printf("Failed to replace symlink %s: %s", dst,
+                                               g_strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            continue;
+        }
         if (!S_ISREG(st.st_mode)) {
             continue;
         }
-        g_autofree char *data = NULL;
-        gsize len = 0;
-        g_autoptr(GError) gerr = NULL;
-        if (!g_file_get_contents(src, &data, &len, &gerr)) {
-            if (err_out) {
-                *err_out = g_strdup(gerr ? gerr->message : "Read failed");
-            }
-            ok = false;
-            break;
+        // Defer replacing the main executable until all libraries and companion files are in place.
+        if (g_str_equal(name, COLO_BIN_NAME)) {
+            g_free(deferred_bin_src);
+            g_free(deferred_bin_dst);
+            deferred_bin_src = g_steal_pointer(&src);
+            deferred_bin_dst = g_steal_pointer(&dst);
+            deferred_bin_mode = st.st_mode;
+            continue;
         }
-        g_autofree char *tmp = g_strdup_printf("%s.colo-new.%d", dst, (int)getpid());
-        if (!g_file_set_contents(tmp, data, (gssize)len, &gerr)) {
-            g_unlink(tmp);
-            if (err_out) {
-                *err_out = g_strdup(gerr ? gerr->message : "Write failed");
-            }
-            ok = false;
-            break;
-        }
-        chmod(tmp, st.st_mode & 0777);
-        if (rename(tmp, dst) != 0) {
-            g_unlink(tmp);
-            if (err_out) {
-                *err_out = g_strdup_printf("Failed to replace %s: %s", dst, g_strerror(errno));
-            }
-            ok = false;
-            break;
-        }
+        ok = copy_file_atomic_unix(src, dst, st.st_mode, err_out);
     }
     g_dir_close(d);
+    if (ok && deferred_bin_src && deferred_bin_dst) {
+        ok = copy_file_atomic_unix(deferred_bin_src, deferred_bin_dst, deferred_bin_mode, err_out);
+    }
     return ok;
 }
 #endif
@@ -739,7 +856,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         return false;
     }
 
-    g_autofree char *self_exe = updater_self_exe_path();
+    g_autofree char *self_exe = updater_resolve_self_exe();
     if (!self_exe || !*self_exe) {
         if (err_out) {
             *err_out = g_strdup("Cannot determine current executable path");
@@ -1095,13 +1212,7 @@ void updater_cleanup_old_binaries(void) {}
 #endif
 
 bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui, char **err_out) {
-    g_mutex_lock(&g_upd_lock);
-    g_autofree char *self_exe = g_saved_self_exe ? g_strdup(g_saved_self_exe) : NULL;
-    g_mutex_unlock(&g_upd_lock);
-    if (!self_exe || !*self_exe) {
-        g_free(self_exe);
-        self_exe = updater_self_exe_path();
-    }
+    g_autofree char *self_exe = updater_resolve_self_exe();
     if (!self_exe || !*self_exe) {
         if (err_out) {
             *err_out = g_strdup("Cannot resolve executable path for restart");

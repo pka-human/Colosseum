@@ -135,6 +135,399 @@
     return `<div class="act-diff">${out.join("")}</div>`;
   }
 
+  function previewToolSummaryArg(cmdName: string, cmdArg: string, cmdBody: string) {
+    const cleanArg = (cmdArg || "").trim();
+    const rawBody = cmdBody || "";
+    if (cmdName === "&bash" || cmdName === "&bg") {
+      if (rawBody.trim()) {
+        const nonEmpty = rawBody
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const firstCode = nonEmpty.find((l) => !l.startsWith("#")) || nonEmpty[0] || "";
+        return {
+          arg: firstCode,
+          title: rawBody.trim().slice(0, 600),
+          metaPill: cleanArg ? (/^\d+$/.test(cleanArg) ? `${cleanArg}s` : cleanArg) : "",
+        };
+      }
+      return { arg: cleanArg, title: cleanArg, metaPill: "" };
+    }
+    if (cmdName === "&lua") {
+      if (!cleanArg && rawBody.trim()) {
+        const nonEmpty = rawBody
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const first = nonEmpty[0] || "";
+        return { arg: first, title: rawBody.trim().slice(0, 600), metaPill: "" };
+      }
+      return { arg: cleanArg, title: cleanArg, metaPill: "" };
+    }
+    if (cmdName === "&grep" && rawBody.trim()) {
+      const first = rawBody.split(/\r?\n/)[0].trim();
+      const pat = first ? `/${first}/` : "";
+      const joined = cleanArg && pat ? `${cleanArg} · ${pat}` : cleanArg || pat;
+      return { arg: joined, title: joined, metaPill: "" };
+    }
+    return { arg: cleanArg, title: cleanArg, metaPill: "" };
+  }
+
+  function renderToolPanel(opts: {
+    label: string;
+    meta?: string;
+    bodyHtml: string;
+    foldKey?: string;
+    foldLines?: number;
+    foldThreshold?: number;
+    isErr?: boolean;
+    extraCls?: string;
+  }) {
+    const isErr = !!opts.isErr;
+    const cls = `act-panel${isErr ? " is-err" : ""}${opts.extraCls ? ` ${opts.extraCls}` : ""}`;
+    const metaText = opts.meta || (opts.foldLines ? `${opts.foldLines} line${opts.foldLines === 1 ? "" : "s"}` : "");
+    const shouldFold = !!(
+      opts.foldKey &&
+      opts.foldLines &&
+      opts.foldThreshold &&
+      opts.foldLines > opts.foldThreshold
+    );
+    if (shouldFold) {
+      const open = state.openKeys.has(opts.foldKey!);
+      return `<details class="${cls} act-fold" data-key="${opts.foldKey}"${open ? " open" : ""}><summary class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}<span class="chev" aria-hidden="true"></span></summary>${opts.bodyHtml}</details>`;
+    }
+    return `<div class="${cls}"><div class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}</div>${opts.bodyHtml}</div>`;
+  }
+
+  function parseToolHeadMeta(cmdName: string, resHead: string) {
+    if (!resHead) return "";
+    if (cmdName === "&lua") {
+      const m = resHead.match(/\(([^)]+)\)/);
+      return m ? m[1] : "";
+    }
+    if (cmdName === "&bash" || cmdName === "&bg") {
+      const em = resHead.match(/exit\s+(-?\d+)(?:,\s*([^)]+)|\s+\(([^)]+)\))?/);
+      if (em) {
+        const dur = em[2] || em[3] || "";
+        return `exit ${em[1]}${dur ? ` · ${dur}` : ""}`;
+      }
+    }
+    return "";
+  }
+
+  function renderToolCardBody(opts: {
+    cmdName: string;
+    cmdArg: string;
+    cmdBody: string;
+    resHead: string;
+    resRest: string;
+    resBody: string;
+    isErr: boolean;
+    diffBody: string;
+    cmdKey: string;
+    isLive?: boolean;
+  }) {
+    const { cmdName, cmdArg, cmdBody, resHead, resRest, resBody, isErr, diffBody, cmdKey, isLive } = opts;
+    const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
+    const parts: string[] = [];
+    const trimStr = (s: string, cap: number) => (s.length > cap ? s.slice(0, cap) + "\n… (truncated)" : s);
+    const outErrCls = isErr ? " is-err" : "";
+
+    const pushOutPanel = (label: string, text: string, foldThreshold: number, extraMeta = "", mode: "pre" | "md" | "json" = "pre") => {
+      if (!text) return;
+      const lc = countLines(text);
+      const trimmed = trimStr(text, 16000);
+      const metaBits: string[] = [];
+      if (extraMeta) metaBits.push(extraMeta);
+      if (lc > 0) metaBits.push(`${lc} line${lc === 1 ? "" : "s"}`);
+      const bodyHtml =
+        mode === "md" && !isErr
+          ? `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`
+          : mode === "json" && !isErr
+          ? renderCodeViewer(trimmed, "json", { numbered: false })
+          : `<pre class="act-code${outErrCls}">${esc(trimmed)}</pre>`;
+      parts.push(
+        renderToolPanel({
+          label,
+          meta: metaBits.join(" · "),
+          bodyHtml,
+          foldKey: `${cmdKey}-out`,
+          foldLines: lc,
+          foldThreshold,
+          isErr,
+        })
+      );
+    };
+
+    if (cmdName === "&lua") {
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: "Lua script",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 20000), "lua", { numbered: true }),
+            foldKey: `${cmdKey}-code`,
+            foldLines: lc,
+            foldThreshold: 24,
+          })
+        );
+      }
+      if (resBody) {
+        const headMeta = parseToolHeadMeta(cmdName, resHead);
+        const outText = resRest || resHead;
+        pushOutPanel(isErr ? "Error" : "Output", outText, 16, headMeta);
+      }
+    } else if (cmdName === "&write" || cmdName === "&append") {
+      if (cmdBody) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: filePathArg || "File content",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 20000), filePathArg, { numbered: true }),
+            foldKey: `${cmdKey}-code`,
+            foldLines: lc,
+            foldThreshold: 24,
+          })
+        );
+      }
+      if (isErr && resBody) {
+        pushOutPanel("Error", resBody, 20);
+      } else if (resHead) {
+        parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&edit") {
+      if (diffBody && !isErr) {
+        parts.push(
+          renderToolPanel({
+            label: filePathArg ? `Diff · ${filePathArg}` : "Diff",
+            bodyHtml: `<div class="act-diff">${renderDiffLines(diffBody, filePathArg)}</div>`,
+          })
+        );
+      } else if (cmdBody) {
+        parts.push(
+          renderToolPanel({
+            label: filePathArg ? `Edit · ${filePathArg}` : "Edit",
+            bodyHtml: renderEditBody(cmdBody, filePathArg),
+          })
+        );
+      }
+      if (isErr && resBody) {
+        pushOutPanel("Error", resBody, 20);
+      } else if (!isErr && resHead) {
+        parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&patch") {
+      if (cmdBody) {
+        parts.push(
+          renderToolPanel({
+            label: filePathArg ? `Patch · ${filePathArg}` : "Patch",
+            bodyHtml: `<div class="act-diff">${renderDiffLines(trimStr(cmdBody, 20000), filePathArg)}</div>`,
+          })
+        );
+      }
+      if (isErr && resBody) {
+        pushOutPanel("Error", resBody, 20);
+      } else if (!isErr && resHead) {
+        parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&bash" || cmdName === "&bg") {
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        const shellMeta = cmdArg ? (/^\d+$/.test(cmdArg.trim()) ? `${cmdArg.trim()}s` : cmdArg.trim()) : "";
+        parts.push(
+          renderToolPanel({
+            label: "Shell",
+            meta: shellMeta,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "sh", { numbered: false }),
+            foldKey: `${cmdKey}-in`,
+            foldLines: lc,
+            foldThreshold: 20,
+          })
+        );
+      }
+      if (resRest) {
+        pushOutPanel(isErr ? "Error" : "Output", resRest, 20, parseToolHeadMeta(cmdName, resHead));
+      } else if (isErr && resHead) {
+        pushOutPanel("Error", resHead, 20);
+      }
+    } else if (cmdName === "&read") {
+      if (resRest) {
+        const lc = countLines(resRest);
+        const trimmed = trimStr(resRest, 20000);
+        const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
+        const bodyHtml = isDiff
+          ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
+          : renderReadOutput(trimmed, filePathArg);
+        parts.push(
+          renderToolPanel({
+            label: resHead || filePathArg || "File",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml,
+            foldKey: `${cmdKey}-out`,
+            foldLines: lc,
+            foldThreshold: 24,
+          })
+        );
+      } else if (resHead) {
+        parts.push(`<div class="act-note${outErrCls}">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&grep") {
+      if (cmdBody.trim()) {
+        parts.push(
+          `<div class="act-inline-kv"><span class="act-inline-k">Pattern</span><code>${esc(cmdBody.trim())}</code></div>`
+        );
+      }
+      if (resRest) {
+        pushOutPanel(isErr ? "Error" : "Matches", resRest, 20);
+      } else if (resHead) {
+        if (isErr) {
+          pushOutPanel("Error", resBody, 20);
+        } else {
+          parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+        }
+      }
+    } else if (cmdName === "&fetch" || cmdName === "&digest") {
+      if (cmdBody.trim()) {
+        parts.push(
+          renderToolPanel({
+            label:
+              cmdName === "&fetch"
+                ? "Extract prompt · aux reader"
+                : "Digest question · aux reader",
+            bodyHtml: `<div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`,
+          })
+        );
+      }
+      if (isErr && resBody) {
+        pushOutPanel("Error", resBody, 20);
+      } else if (resRest) {
+        const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
+        pushOutPanel(
+          looksRaw ? "Raw response" : "Extracted response",
+          resRest,
+          20,
+          "",
+          looksRaw ? "pre" : "md"
+        );
+      } else if (resHead) {
+        parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&mcp") {
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: "Arguments",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "json", { numbered: false }),
+            foldKey: `${cmdKey}-in`,
+            foldLines: lc,
+            foldThreshold: 20,
+          })
+        );
+      }
+      if (resBody) {
+        const outText = resRest || resBody;
+        const looksJson = /^\s*[\[{]/.test(outText);
+        pushOutPanel(isErr ? "Error" : "Output", outText, 20, "", looksJson ? "json" : "pre");
+      }
+    } else if (cmdName === "&browser") {
+      if (cmdBody.trim()) {
+        const isJs = /^(eval|js)\b/.test(cmdArg.trim());
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: isJs ? "JavaScript" : "Input",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: isJs
+              ? renderCodeViewer(trimStr(cmdBody, 16000), "js", { numbered: true })
+              : `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            foldKey: `${cmdKey}-in`,
+            foldLines: lc,
+            foldThreshold: 20,
+          })
+        );
+      }
+      if (resBody) {
+        pushOutPanel(isErr ? "Error" : "Output", resRest || resBody, 20);
+      }
+    } else if (cmdName === "&sub" || cmdName === "&submsg") {
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: cmdName === "&sub" ? "Brief" : "Message",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            foldKey: `${cmdKey}-in`,
+            foldLines: lc,
+            foldThreshold: 18,
+          })
+        );
+      }
+      if (resBody) {
+        if (!resRest && !isErr) {
+          parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+        } else {
+          pushOutPanel(isErr ? "Error" : "Output", resRest || resBody, 20);
+        }
+      }
+    } else if (cmdName === "&skill") {
+      if (resBody) {
+        const outText = resRest || resBody;
+        const lc = countLines(outText);
+        parts.push(
+          renderToolPanel({
+            label: resHead || "Skill",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: isErr
+              ? `<pre class="act-code is-err">${esc(trimStr(outText, 16000))}</pre>`
+              : renderCodeViewer(trimStr(outText, 16000), "md", { numbered: false }),
+            foldKey: `${cmdKey}-out`,
+            foldLines: lc,
+            foldThreshold: 16,
+            isErr,
+          })
+        );
+      }
+    } else {
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: "Input",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            foldKey: `${cmdKey}-in`,
+            foldLines: lc,
+            foldThreshold: 20,
+          })
+        );
+      }
+      if (resRest || (resBody && countLines(resBody) > 1)) {
+        pushOutPanel(isErr ? "Error" : resHead || "Output", resRest || resBody, 20);
+      } else if (resHead) {
+        parts.push(`<div class="act-note${outErrCls}">${esc(resHead)}</div>`);
+      }
+    }
+
+    if (diffBody && cmdName !== "&edit") {
+      parts.push(
+        renderToolPanel({
+          label: "Diff",
+          bodyHtml: `<div class="act-diff">${renderDiffLines(diffBody, filePathArg)}</div>`,
+        })
+      );
+    }
+
+    if (!parts.length && isLive) {
+      parts.push(`<div class="act-note">Running…</div>`);
+    }
+    return parts.join("");
+  }
+
   function renderActivityDetails(sid: any, entry: any) {
     const orderedTurns =
       entry && entry.allTurns && entry.allTurns.length
@@ -192,14 +585,14 @@
                 diffEv = evs[++i];
               }
 
-              const isErr = resEv && resEv.kind === "err";
+              const isErr = !!(resEv && resEv.kind === "err");
               const resBody = resEv ? resEv.body || "" : "";
               const rnl = resBody.indexOf("\n");
               const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
               const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
               const cmdKey = `cmd-${sid}-${turn}-${i}`;
-              const rawCallLines = countLines(rawCall);
               const cmdOpen = state.openKeys.has(cmdKey) || (cmdTotal === 1 && !state.openKeys.has(`closed:${cmdKey}`));
+              const preview = previewToolSummaryArg(cmdName, cmdArg, cmdBody);
 
               // Build subtle right-side result pill
               let badge = "";
@@ -210,10 +603,13 @@
                 const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
                 badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
               } else if (cmdName === "&bash" || cmdName === "&bg") {
-                const em = resHead.match(/exit\s+(-?\d+)(?:\s+\(([^)]+)\))?/);
+                const em = resHead.match(/exit\s+(-?\d+)(?:,\s*([^)]+)|\s+\(([^)]+)\))?/);
                 if (em) {
                   const bad = em[1] !== "0";
-                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${em[2] ? ` · ${esc(em[2])}` : ""}</span>`;
+                  const dur = em[2] || em[3] || "";
+                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${dur ? ` · ${esc(dur)}` : ""}</span>`;
+                } else if (preview.metaPill) {
+                  badge = `<span class="step-meta">${esc(preview.metaPill)}</span>`;
                 }
               } else if (resRest) {
                 const lc = countLines(resRest);
@@ -223,136 +619,26 @@
                 badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
               }
 
-              // Always expose the exact literal tool call text sent by the agent (matching TUI).
-              const rawSnippet = rawCall.length > 16000 ? rawCall.slice(0, 16000) + "\n… (truncated)" : rawCall;
-              const rawCallBox = `
-                <div class="act-call-box" data-raw-call="${esc(rawCall)}">
-                  <div class="act-call-hdr">
-                    <span>Tool call</span>
-                    <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
-                  </div>
-                  <pre class="act-code cmd-in">${esc(rawSnippet)}</pre>
-                </div>`;
-              let inner = "";
-              if (rawCallLines > 28 && (cmdName === "&write" || cmdName === "&patch" || cmdName === "&lua")) {
-                const openRaw = state.openKeys.has(`${cmdKey}-raw`);
-                inner += `<details class="act-fold" data-key="${cmdKey}-raw"${openRaw ? " open" : ""}><summary><span>Raw tool call (${esc(cmdName)})</span><span class="muted-text">${rawCallLines} lines</span></summary>${rawCallBox}</details>`;
-              } else {
-                inner += rawCallBox;
-              }
-
-              // Assemble formatted result / diff view below the literal tool call
-              const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
-              if (cmdName === "&edit" && cmdBody) {
-                inner += renderEditBody(cmdBody, filePathArg);
-              } else if (cmdName === "&lua") {
-                if (cmdBody) {
-                  const lc = countLines(cmdBody);
-                  const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
-                  const codeHtml = renderCodeViewer(trimmed, "lua", { numbered: true });
-                  if (lc > 10) {
-                    const openCode = state.openKeys.has(`${cmdKey}-code`);
-                    inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>Lua script</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
-                  } else {
-                    inner += codeHtml;
-                  }
-                }
-                if (resBody) {
-                  const rlc = countLines(resBody);
-                  const rtrim = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
-                  if (rlc > 10) {
-                    const openOut = state.openKeys.has(`${cmdKey}-out`);
-                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openOut ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${rlc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre></details>`;
-                  } else {
-                    inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(rtrim)}</pre>`;
-                  }
-                }
-              } else if (cmdName === "&patch" && cmdBody) {
-                inner += `<div class="act-diff">${renderDiffLines(cmdBody, filePathArg)}</div>`;
-              } else if (cmdName === "&bash" || cmdName === "&bg") {
-                if (resRest) {
-                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
-                  inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
-                } else if (isErr && resHead) {
-                  inner += `<pre class="act-code is-err">${esc(resHead)}</pre>`;
-                }
-              } else if (cmdName === "&write" || cmdName === "&append") {
-                if (cmdBody) {
-                  const lc = countLines(cmdBody);
-                  const trimmed = cmdBody.length > 20000 ? cmdBody.slice(0, 20000) + "\n… (truncated)" : cmdBody;
-                  const codeHtml = renderCodeViewer(trimmed, filePathArg, { numbered: true });
-                  if (lc > 10) {
-                    const openCode = state.openKeys.has(`${cmdKey}-code`);
-                    inner += `<details class="act-fold" data-key="${cmdKey}-code"${openCode ? " open" : ""}><summary><span>${esc(resHead || "File content")}</span><span class="muted-text">${lc} lines</span></summary>${codeHtml}</details>`;
-                  } else {
-                    inner += codeHtml;
-                  }
-                }
-                if (isErr && resBody) inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
-              } else if (cmdName === "&read") {
-                if (resRest) {
-                  const lc = countLines(resRest);
-                  const trimmed = resRest.length > 20000 ? resRest.slice(0, 20000) + "\n… (truncated)" : resRest;
-                  const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
-                  const bodyHtml = isDiff
-                    ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>`
-                    : renderReadOutput(trimmed, filePathArg);
-                  if (lc > 10) {
-                    const openCode = state.openKeys.has(`${cmdKey}-out`);
-                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary>${bodyHtml}</details>`;
-                  } else {
-                    inner += bodyHtml;
-                  }
-                } else if (resHead) {
-                  inner += `<div class="act-note${isErr ? " is-err" : ""}">${esc(resHead)}</div>`;
-                }
-              } else if (cmdName === "&fetch" || cmdName === "&digest") {
-                if (cmdBody && cmdBody.trim()) {
-                  const qLbl =
-                    cmdName === "&fetch"
-                      ? "Extract prompt → auxiliary reader LLM (keeps main context compact)"
-                      : "Digest question → auxiliary reader LLM";
-                  inner += `<div class="act-sublabel">${qLbl}</div><div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`;
-                }
-                if (isErr && resBody) {
-                  inner += `<pre class="act-code is-err">${esc(resBody)}</pre>`;
-                } else if (resRest) {
-                  const lc = countLines(resRest);
-                  const trimmed = resRest.length > 16000 ? resRest.slice(0, 16000) + "\n… (truncated)" : resRest;
-                  const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
-                  const outEl = looksRaw
-                    ? `<pre class="act-code">${esc(trimmed)}</pre>`
-                    : `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`;
-                  if (lc > 10) {
-                    const openCode = state.openKeys.has(`${cmdKey}-out`);
-                    inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(looksRaw ? "Raw response" : "Extracted response")}</span><span class="muted-text">${lc} lines</span></summary>${outEl}</details>`;
-                  } else {
-                    inner += outEl;
-                  }
-                } else if (resHead) {
-                  inner += `<div class="act-note">${esc(resHead)}</div>`;
-                }
-              } else if (resBody) {
-                const lc = countLines(resBody);
-                const trimmed = resBody.length > 16000 ? resBody.slice(0, 16000) + "\n… (truncated)" : resBody;
-                if (lc > 10) {
-                  const openCode = state.openKeys.has(`${cmdKey}-out`);
-                  inner += `<details class="act-fold" data-key="${cmdKey}-out"${openCode ? " open" : ""}><summary><span>${esc(resHead)}</span><span class="muted-text">${lc} lines</span></summary><pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre></details>`;
-                } else {
-                  inner += `<pre class="act-code${isErr ? " is-err" : ""}">${esc(trimmed)}</pre>`;
-                }
-              }
-              if (diffEv && diffEv.body) {
-                inner += `<div class="act-diff">${renderDiffLines(diffEv.body, filePathArg)}</div>`;
-              }
+              const inner = renderToolCardBody({
+                cmdName,
+                cmdArg,
+                cmdBody,
+                resHead,
+                resRest,
+                resBody,
+                isErr,
+                diffBody: diffEv && diffEv.body ? diffEv.body : "",
+                cmdKey,
+              });
 
               stepParts.push(`
-                <details class="act-cmd" data-key="${cmdKey}"${cmdOpen ? " open" : ""}>
-                  <summary class="act-cmd-head" title="Click to inspect exact tool call &amp; output">
+                <details class="act-cmd" data-key="${cmdKey}" data-raw-call="${esc(rawCall)}"${cmdOpen ? " open" : ""}>
+                  <summary class="act-cmd-head" title="Click to inspect tool call &amp; output">
                     <span class="step-dot ${isErr ? "err" : "ok"}"></span>
                     <span class="act-cmd-verb">${esc(cmdName)}</span>
-                    ${cmdArg ? `<span class="act-cmd-arg" title="${esc(cmdArg)}">${esc(cmdArg)}</span>` : ""}
+                    ${preview.arg ? `<span class="act-cmd-arg" title="${esc(preview.title)}">${esc(preview.arg)}</span>` : ""}
                     ${badge}
+                    <button type="button" class="tiny-copy-btn act-cmd-copy" data-copy-call title="Copy tool call" aria-label="Copy tool call">${ICON_COPY}</button>
                     <span class="chev" aria-hidden="true"></span>
                   </summary>
                   <div class="act-cmd-body">${inner}</div>

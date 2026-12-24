@@ -144,56 +144,45 @@
   function liveToolRowHtml(t: any, idx: number) {
     const key = `live-${idx}`;
     const open = state.openKeys.has(key);
-    const out = t.output ? String(t.output).replace(/^[^\n]*\n?/, "") : "";
-    const lines = countLines(out);
+    const cmdName = `&${t.name}`;
+    const cmdArg = t.argument || "";
+    const cmdBody = t.body || "";
+    const resBody = t.output ? String(t.output) : "";
+    const rnl = resBody.indexOf("\n");
+    const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
+    const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
+    const lines = countLines(resRest);
     const st = !t.kind ? "run" : t.kind === "err" ? "err" : "ok";
+    const isErr = st === "err";
+    const preview = previewToolSummaryArg(cmdName, cmdArg, cmdBody);
     const meta =
       st === "run"
         ? `<span class="step-meta running">running</span>`
-        : st === "err"
+        : isErr
         ? `<span class="step-meta err">error</span>`
         : lines
         ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
+        : preview.metaPill
+        ? `<span class="step-meta">${esc(preview.metaPill)}</span>`
         : "";
-    const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${t.argument ? `<span class="act-cmd-arg" title="${esc(t.argument)}">${esc(t.argument)}</span>` : ""}${meta}`;
-    const rawLiveCall = `&${t.name}${t.argument ? " " + t.argument : ""}${t.body ? "\n" + t.body : ""}`;
-    const rawLiveBox = `
-      <div class="act-call-box" data-raw-call="${esc(rawLiveCall)}">
-        <div class="act-call-hdr">
-          <span>Tool call</span>
-          <button type="button" class="tiny-copy-btn" data-copy-call title="Copy literal tool call" aria-label="Copy literal tool call">${ICON_COPY}</button>
-        </div>
-        <pre class="act-code cmd-in">${esc(rawLiveCall.slice(0, 8000))}</pre>
-      </div>`;
-    const isAuxReader = t.name === "fetch" || t.name === "digest";
-    const filePathArg = ((t.argument || "").split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
-    let formattedBodyHtml = "";
-    if (t.body && t.body.trim()) {
-      if (t.name === "edit") {
-        formattedBodyHtml = renderEditBody(t.body, filePathArg);
-      } else if (t.name === "lua") {
-        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12000), "lua", { numbered: true });
-      } else if (t.name === "write" || t.name === "append") {
-        formattedBodyHtml = renderCodeViewer(t.body.slice(0, 12000), filePathArg, { numbered: true });
-      } else if (t.name === "patch") {
-        formattedBodyHtml = `<div class="act-diff">${renderDiffLines(t.body.slice(0, 12000), filePathArg)}</div>`;
-      }
-    }
-    const bodyNote =
-      isAuxReader && t.body && t.body.trim()
-        ? `<div class="act-sublabel">${t.name === "fetch" ? "Extract prompt → auxiliary reader LLM" : "Digest question → auxiliary reader LLM"}</div><div class="act-query">${esc(t.body.trim().slice(0, 1000))}</div>`
-        : "";
-    const outHtml = out
-      ? t.name === "read" && st !== "err"
-        ? renderReadOutput(out.slice(0, 12000), filePathArg)
-        : isAuxReader && st !== "err"
-        ? `<div class="act-md msg-body">${renderMarkdown(out.slice(0, 12000))}</div>`
-        : `<pre class="act-code${st === "err" ? " is-err" : ""}">${esc(out.slice(0, 12000))}</pre>`
-      : "";
+    const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${preview.arg ? `<span class="act-cmd-arg" title="${esc(preview.title)}">${esc(preview.arg)}</span>` : ""}${meta}`;
+    const rawLiveCall = `${cmdName}${cmdArg ? " " + cmdArg : ""}${cmdBody ? "\n" + cmdBody : ""}`;
+    const inner = renderToolCardBody({
+      cmdName,
+      cmdArg,
+      cmdBody,
+      resHead,
+      resRest,
+      resBody,
+      isErr,
+      diffBody: "",
+      cmdKey: key,
+      isLive: st === "run",
+    });
     return `
-      <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
-        <summary class="act-cmd-head" title="Click to inspect tool call">${head}<span class="chev" aria-hidden="true"></span></summary>
-        <div class="act-cmd-body">${formattedBodyHtml ? "" : rawLiveBox}${formattedBodyHtml}${bodyNote}${outHtml}</div>
+      <details class="act-cmd live" data-key="${key}" data-raw-call="${esc(rawLiveCall)}"${open ? " open" : ""}>
+        <summary class="act-cmd-head" title="Click to inspect tool call &amp; output">${head}<button type="button" class="tiny-copy-btn act-cmd-copy" data-copy-call title="Copy tool call" aria-label="Copy tool call">${ICON_COPY}</button><span class="chev" aria-hidden="true"></span></summary>
+        <div class="act-cmd-body">${inner}</div>
       </details>`;
   }
 

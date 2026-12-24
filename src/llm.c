@@ -67,6 +67,11 @@ void llm_configure_curl_ssl(void *curl_handle) {
                 ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
                 if (n > 0) {
                     buf[n] = '\0';
+                    const char *del = " (deleted)";
+                    size_t dlen = strlen(del);
+                    if ((size_t)n > dlen && g_str_has_suffix(buf, del)) {
+                        buf[(size_t)n - dlen] = '\0';
+                    }
                     g_autofree char *dir = g_path_get_dirname(buf);
                     g_autofree char *cand = g_build_filename(dir, "ca-bundle.crt", NULL);
                     if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) {

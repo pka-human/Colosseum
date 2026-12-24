@@ -35,6 +35,7 @@ typedef void (*UpdateProgressCb)(UpdateState state, int pct, const char *msg, vo
 
 void updater_set_launch_args(int argc, char **argv);
 void updater_cleanup_old_binaries(void);
+char *updater_sanitize_exe_path(const char *path);
 char *updater_self_exe_path(void);
 const char *updater_platform_target(void);
 const char *updater_state_name(UpdateState state);

@@ -276,13 +276,13 @@ static void todo_rows(UI *u, GPtrArray *rows, int width, bool selectable) {
         }
         char state = (*p)[1];
         Style style = {
-            .indent = 3, .color = TEXT, .ink = MUTED, .mark = "☐", .selectable = selectable};
+            .indent = 3, .color = TEXT, .ink = MUTED, .mark = "○", .selectable = selectable};
         if (state == '~') {
-            style.mark = "▣";
+            style.mark = "◐";
             style.ink = ACCENT;
         }
         if (state == 'x') {
-            style.mark = "☑";
+            style.mark = "✓";
             style.ink = ADDED;
             style.color = MUTED;
         }

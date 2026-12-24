@@ -512,7 +512,10 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a3 = g_strdup_printf(
             "%s&end",
-            sy ? "&say\nUpdated `version.txt:1` from `1` to `2` and verified (`2`).\n" : "");
+            sy ? (prof->require_final_say
+                      ? "&final\nUpdated `version.txt:1` from `1` to `2` and verified (`2`).\n"
+                      : "&say\nUpdated `version.txt:1` from `1` to `2` and verified (`2`).\n")
+               : "");
         append_message_to(history, "assistant", a3, NULL);
     }
 }
@@ -2188,7 +2191,15 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
-            g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
+            if (protocol_has_leaked_tool_markup(raw)) {
+                g_string_append(
+                    reply,
+                    "§err parse: native XML/DSML tool-call markup is not supported and nothing "
+                    "ran. Use ONLY plain-text &<name> lines at column 0 (e.g. &read, &grep, &edit, "
+                    "&bash, &report status=done) ending with &end.\n");
+            } else {
+                g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
+            }
             sub_append_trace(sub, "step %d: parse error (%s)", step + 1, batch->detail);
             if (parse_errors >= 3) {
                 batch_free(batch);
@@ -5490,30 +5501,6 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     return true;
 }
 
-static bool looks_like_leaked_tool_markup(const char *raw) {
-    if (!raw || !*raw) {
-        return false;
-    }
-    static const char *const markers[] = {
-        ("<\xef\xbd\x9c" "DSML\xef\xbd\x9c"), // fullwidth-bar DSML (DeepSeek)
-        "<|DSML|",
-        "<tool_call>",
-        "<|tool_call",
-        "<|tool_calls_section_begin|>",
-        "<function_calls>",
-        "<invoke ",
-        "<minimax:tool_call>",
-        "<|call:",
-        "<tool_use>",
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(markers); i++) {
-        if (strstr(raw, markers[i]) != NULL) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool has_line_start_command_sigil(const char *raw) {
     if (!raw || !*raw) {
         return false;
@@ -5572,9 +5559,24 @@ static char *first_active_todo_line(const char *todo) {
     return NULL;
 }
 
+static char *first_pending_todo_line(const char *todo) {
+    if (!todo || !*todo) {
+        return NULL;
+    }
+    for (const char *p = todo; p && *p;) {
+        if (g_str_has_prefix(p, "[ ] ")) {
+            const char *nl = strchr(p, '\n');
+            return nl ? g_strndup(p, (size_t)(nl - p)) : g_strdup(p);
+        }
+        const char *nl = strchr(p, '\n');
+        p = nl ? nl + 1 : NULL;
+    }
+    return NULL;
+}
+
 static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
     int parse_errors = 0, empty_errors = 0, cut_errors = 0, nosay_errors = 0, say_only_nudges = 0;
-    int action_steps_since_todo = 0;
+    int action_steps_since_todo = 0, action_steps_since_status = 0;
     bool cycle_had_actions = false, cycle_final = false, todo_nudged = false;
     bool overflow_retried = false, media_retried = false;
 
@@ -5722,7 +5724,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         Finish fin = resp->finish;
 
         bool leaked_markup = batch->issue && g_str_equal(batch->issue, "parse") &&
-                             !batch->only_end && looks_like_leaked_tool_markup(raw);
+                             !batch->only_end && protocol_has_leaked_tool_markup(raw);
 
         if (batch->issue && g_str_equal(batch->issue, "parse") && !batch->only_end &&
             !leaked_markup && a->profile->enable_say && !strstr(raw, "§") &&
@@ -5778,16 +5780,18 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         g_autoptr(GPtrArray) tool_events = g_ptr_array_new_with_free_func(tool_event_free);
         g_autoptr(GString) reply = g_string_new(NULL);
         bool had_actions = false, had_non_cleanup_actions = false, has_say = false,
-             has_final = false, has_ask = false, has_todo = false;
+             has_final = false, has_ask = false, has_todo = false, has_status = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
             if (leaked_markup) {
                 g_string_append(
                     reply,
-                    "§err parse: native XML/DSML tool-call markup is not supported here. Use "
-                    "Colosseum plain-text &command blocks at column 0 (e.g. &read, &grep, &edit, "
-                    "&bash, &final) ending with &end.\n");
+                    "§err parse: native XML/DSML tool-call markup is not supported and nothing "
+                    "ran. No native function-calling API is attached here. Resend your batch "
+                    "using ONLY plain-text &<name> lines at column 0 (e.g. &status ..., &skill "
+                    "..., &read ..., &bash <sec> with script on following lines, &write <path>, "
+                    "&final) ending with &end on the last line.\n");
             } else {
                 g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
             }
@@ -5815,6 +5819,10 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                         g_ptr_array_remove_index(a->recent_thoughts, 0);
                     }
                     g_ptr_array_add(a->recent_thoughts, g_strdup(blk->body->str));
+                    continue;
+                }
+                if (g_str_equal(blk->name, "status")) {
+                    has_status = true;
                     continue;
                 }
                 if (g_str_equal(blk->name, "todo")) {
@@ -5995,13 +6003,14 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         }
         if (has_todo) {
             action_steps_since_todo = 0;
-        } else if (had_actions) {
+        } else if (had_non_cleanup_actions) {
             action_steps_since_todo++;
-            if (a->profile->enable_todo && !has_ask &&
-                (action_steps_since_todo == 4 ||
-                 (action_steps_since_todo > 4 && (action_steps_since_todo - 4) % 6 == 0))) {
+            if (a->profile->enable_todo && !has_ask && !has_final &&
+                (action_steps_since_todo == 3 ||
+                 (action_steps_since_todo > 3 && (action_steps_since_todo - 3) % 4 == 0))) {
                 g_autofree char *cur_todo = session_latest(a->session, "todo");
                 g_autofree char *active_item = first_active_todo_line(cur_todo);
+                g_autofree char *pending_item = active_item ? NULL : first_pending_todo_line(cur_todo);
                 if (active_item) {
                     g_string_append_printf(
                         reply,
@@ -6009,6 +6018,13 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                         "Update &todo in your next action batch (mark finished items [x] and "
                         "advance [~]).\n",
                         action_steps_since_todo, active_item);
+                } else if (pending_item) {
+                    g_string_append_printf(
+                        reply,
+                        "§remind todo: %d steps since last &todo update (no active [~] item; next "
+                        "pending: `%s`). Update &todo in your next action batch (mark current item "
+                        "[~] and completed items [x]).\n",
+                        action_steps_since_todo, pending_item);
                 } else if (!*cur_todo) {
                     g_string_append(
                         reply,
@@ -6020,6 +6036,21 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                         "§remind todo: the stored &todo is from an earlier task (all [x]). "
                         "Send a fresh &todo for the current multi-step task in your next batch.\n");
                 }
+            }
+        }
+        if (has_status) {
+            action_steps_since_status = 0;
+        } else if (had_non_cleanup_actions) {
+            action_steps_since_status++;
+            if (a->profile->enable_status && !has_ask && !has_final &&
+                (action_steps_since_status == 2 ||
+                 (action_steps_since_status > 2 && (action_steps_since_status - 2) % 4 == 0))) {
+                g_string_append_printf(
+                    reply,
+                    "§remind status: %d action steps without a &status line. Include a brief "
+                    "&status (<8 words, user's language) in your next action batch so the user "
+                    "can follow live progress.\n",
+                    action_steps_since_status);
             }
         }
 

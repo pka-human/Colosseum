@@ -387,7 +387,7 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
-    g_assert_nonnull(strstr(prompt, "detailed, actionable execution blueprint"));
+    g_assert_nonnull(strstr(prompt, "concise, actionable execution blueprint"));
 
     const char *look_msg = "&status Inspecting UI\n&look .colosseum/tmp/shot.png detail=high\n&end\n";
     Batch *b = protocol_parse_with_profile(look_msg, strlen(look_msg), COMPLETE, def);
@@ -1422,6 +1422,17 @@ static gpointer mock_sse_thread(gpointer data) {
             if (hdr_end && req->len >= hdr_end + content_len) {
                 break;
             }
+        }
+        const char *line_end = strstr(req->str, "\r\n");
+        const char *models_at = strstr(req->str, "/models");
+        if (models_at && (!line_end || models_at < line_end)) {
+            const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+                             "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+            ssize_t u_ = test_sock_write(cfd, nf, strlen(nf));
+            (void)u_;
+            test_sock_close(cfd);
+            g_string_free(req, true);
+            continue;
         }
         const char *json_body = (hdr_end && req->len >= hdr_end) ? req->str + hdr_end : "";
 
@@ -6192,6 +6203,263 @@ static void models_db_live_cache_test(void) {
     }
 }
 
+static void dsml_markup_and_recovery_test(void) {
+    // Double-bar, single-bar, ASCII-bar DSML and XML tool-call markers are all detected.
+    const char *dsml_double =
+        "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls>\n"
+        "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c invoke name=\"skill\">\n"
+        "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c parameter name=\"name\" string=\"true\">browser"
+        "</\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c parameter>\n"
+        "</\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c invoke>\n"
+        "</\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls>";
+    const char *dsml_single = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>\n</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>";
+    g_assert_true(protocol_has_leaked_tool_markup(dsml_double));
+    g_assert_true(protocol_has_leaked_tool_markup(dsml_single));
+    g_assert_true(protocol_has_leaked_tool_markup("<|DSML|calls>"));
+    g_assert_true(protocol_has_leaked_tool_markup("<tool_call>foo</tool_call>"));
+    g_assert_true(protocol_has_leaked_tool_markup("<function_calls><invoke name=\"bash\"></invoke></function_calls>"));
+    g_assert_false(protocol_has_leaked_tool_markup("&status ok\n&read README.md\n&end"));
+    g_assert_false(protocol_has_leaked_tool_markup("Normal reply with <b>bold</b> HTML."));
+
+    ProtocolProfile *def = profile_new_default();
+    // 1. Standalone DSML is rejected as a parse error.
+    Batch *b = protocol_parse_with_profile(dsml_double, strlen(dsml_double), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    g_assert_cmpuint(b->blocks->len, ==, 0);
+    batch_free(b);
+
+    // 2. Mixed valid prefix (&status/&plan/&todo) followed by DSML is also rejected cleanly.
+    g_autofree char *mixed = g_strdup_printf(
+        "&status Planning\n&plan\nStep 1\n&todo\n[~] First step\n%s\n&end", dsml_double);
+    b = protocol_parse_with_profile(mixed, strlen(mixed), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    g_assert_cmpuint(b->blocks->len, ==, 0);
+    batch_free(b);
+
+    // 3. Code bodies (&write, &lua) containing DSML literals are still accepted.
+    g_autofree char *in_write = g_strdup_printf(
+        "&write detector.c\nconst char *m = \"%s\";\n&end", "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls>");
+    b = protocol_parse_with_profile(in_write, strlen(in_write), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 1);
+    batch_free(b);
+
+    g_autofree char *in_lua = g_strdup_printf(
+        "&lua\nlocal s = \"%s\"\nprint(s)\n&end", "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls>");
+    b = protocol_parse_with_profile(in_lua, strlen(in_lua), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 1);
+    batch_free(b);
+    profile_free(def);
+
+    // 4. Live agent loop rejects DSML (does NOT wrap in &final), sends §err parse, and recovers.
+    g_autofree char *tmp = g_dir_make_tmp("colo-dsml-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockSseServer srv = {.listen_fd = fd,
+                         .port = ntohs(addr.sin_port),
+                         .replies = g_ptr_array_new(),
+                         .requests = g_ptr_array_new_with_free_func(g_free)};
+    g_mutex_init(&srv.lock);
+    MockReply r1 = {200, (char *)dsml_double};
+    MockReply r2 = {200, "&final\nRecovered cleanly.\n&end"};
+    g_ptr_array_add(srv.replies, &r1);
+    g_ptr_array_add(srv.replies, &r2);
+    GThread *th = g_thread_new("mock-dsml", mock_sse_thread, &srv);
+
+    ColoConfig *cfg = config_load();
+    g_free(cfg->base_url);
+    g_free(cfg->api_key);
+    g_free(cfg->model);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    cfg->api_key = g_strdup("test-key");
+    cfg->model = g_strdup("mock-model");
+    cfg->max_tokens = 4096;
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    Agent *a = agent_new(&s, cfg, prof);
+    AgentOutcome out = agent_run_user(a, "Create a game", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpuint(srv.requests->len, ==, 2);
+    const char *req2 = srv.requests->pdata[1];
+    g_assert_nonnull(strstr(req2, "DSML tool-call markup is not supported"));
+    g_assert_nonnull(strstr(req2, "plain-text"));
+    g_autofree char *latest_say = session_latest(&s, "say");
+    g_assert_cmpstr(latest_say, ==, "Recovered cleanly.");
+
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(th);
+    test_sock_close(fd);
+    g_ptr_array_unref(srv.replies);
+    g_ptr_array_unref(srv.requests);
+    g_mutex_clear(&srv.lock);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void todo_and_status_reminders_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-remind-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+    g_autofree char *note_path = g_build_filename(tmp, "note.txt", NULL);
+    g_assert_true(g_file_set_contents(note_path, "hello\n", -1, NULL));
+
+    // Part 1: status reminder fires at step 2, resets on &status; todo reminder fires at step 3.
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockSseServer srv = {.listen_fd = fd,
+                         .port = ntohs(addr.sin_port),
+                         .replies = g_ptr_array_new(),
+                         .requests = g_ptr_array_new_with_free_func(g_free)};
+    g_mutex_init(&srv.lock);
+    MockReply r1 = {200, "&read note.txt\n&end"};
+    MockReply r2 = {200, "&read note.txt\n&end"};
+    MockReply r3 = {200, "&status Checking again\n&read note.txt\n&end"};
+    MockReply r4 = {200, "&final\nDone.\n&end"};
+    g_ptr_array_add(srv.replies, &r1);
+    g_ptr_array_add(srv.replies, &r2);
+    g_ptr_array_add(srv.replies, &r3);
+    g_ptr_array_add(srv.replies, &r4);
+    GThread *th = g_thread_new("mock-remind", mock_sse_thread, &srv);
+
+    ColoConfig *cfg = config_load();
+    g_free(cfg->base_url);
+    g_free(cfg->api_key);
+    g_free(cfg->model);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+    cfg->api_key = g_strdup("test-key");
+    cfg->model = g_strdup("mock-model");
+    cfg->max_tokens = 4096;
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    Agent *a = agent_new(&s, cfg, prof);
+    AgentOutcome out = agent_run_user(a, "Multi-step task", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpuint(srv.requests->len, ==, 4);
+    // After step 1: no status or todo reminder yet.
+    g_assert_null(strstr(srv.requests->pdata[1], "remind status:"));
+    g_assert_null(strstr(srv.requests->pdata[1], "remind todo:"));
+    // After step 2: status reminder fires (no todo reminder yet).
+    g_assert_nonnull(strstr(srv.requests->pdata[2], "remind status:"));
+    g_assert_null(strstr(srv.requests->pdata[2], "remind todo:"));
+    // After step 3 (had &status, still no &todo): todo reminder fires.
+    g_assert_nonnull(strstr(srv.requests->pdata[3], "remind todo:"));
+    // Only the single earlier status reminder from step 2 should exist (step 3 reset it).
+    const char *first_sr = strstr(srv.requests->pdata[3], "remind status:");
+    g_assert_nonnull(first_sr);
+    g_assert_null(strstr(first_sr + 14, "remind status:"));
+    agent_free(a);
+    session_close(&s);
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(th);
+    test_sock_close(fd);
+    g_ptr_array_unref(srv.replies);
+    g_ptr_array_unref(srv.requests);
+    g_mutex_clear(&srv.lock);
+
+    // Part 2: pending-only [ ] todo (no [~] item) triggers specific "no active [~] item" nudge.
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    addr.sin_port = 0;
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockSseServer srv2 = {.listen_fd = fd,
+                          .port = ntohs(addr.sin_port),
+                          .replies = g_ptr_array_new(),
+                          .requests = g_ptr_array_new_with_free_func(g_free)};
+    g_mutex_init(&srv2.lock);
+    MockReply p1 = {200, "&todo\n[ ] Step A\n[ ] Step B\n&read note.txt\n&end"};
+    MockReply p2 = {200, "&read note.txt\n&end"};
+    MockReply p3 = {200, "&read note.txt\n&end"};
+    MockReply p4 = {200, "&read note.txt\n&end"};
+    MockReply p5 = {200, "&todo\n[x] Step A\n[x] Step B\n&final\nDone.\n&end"};
+    g_ptr_array_add(srv2.replies, &p1);
+    g_ptr_array_add(srv2.replies, &p2);
+    g_ptr_array_add(srv2.replies, &p3);
+    g_ptr_array_add(srv2.replies, &p4);
+    g_ptr_array_add(srv2.replies, &p5);
+    th = g_thread_new("mock-remind-pending", mock_sse_thread, &srv2);
+
+    g_free(cfg->base_url);
+    cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv2.port);
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = agent_default_profile(cfg);
+    a = agent_new(&s, cfg, prof);
+    out = agent_run_user(a, "Pending todo task", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpuint(srv2.requests->len, ==, 5);
+    g_assert_nonnull(strstr(srv2.requests->pdata[4], "no active [~] item"));
+    g_assert_nonnull(strstr(srv2.requests->pdata[4], "[ ] Step A"));
+
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    g_atomic_int_set(&srv2.stop, 1);
+    g_thread_join(th);
+    test_sock_close(fd);
+    g_ptr_array_unref(srv2.replies);
+    g_ptr_array_unref(srv2.requests);
+    g_mutex_clear(&srv2.lock);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void updater_sanitize_exe_path_test(void) {
+    g_autofree char *clean =
+        updater_sanitize_exe_path("/home/burmalda/.local/lib/colosseum/colo (deleted)");
+    g_assert_cmpstr(clean, ==, "/home/burmalda/.local/lib/colosseum/colo");
+    g_autofree char *dup =
+        updater_sanitize_exe_path("/home/user/.local/lib/colosseum/colo (deleted) (deleted)");
+    g_assert_cmpstr(dup, ==, "/home/user/.local/lib/colosseum/colo");
+    g_autofree char *normal = updater_sanitize_exe_path("/usr/local/bin/colo");
+    g_assert_cmpstr(normal, ==, "/usr/local/bin/colo");
+    g_assert_null(updater_sanitize_exe_path(NULL));
+    g_assert_null(updater_sanitize_exe_path(""));
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6200,6 +6468,9 @@ int main(int argc, char **argv) {
     g_setenv("COLOSSEUM_NO_MODELS_DEV", "1", FALSE);
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
+    g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);
+    g_test_add_func("/agent/todo-and-status-reminders", todo_and_status_reminders_test);
+    g_test_add_func("/updater/sanitize-exe-path", updater_sanitize_exe_path_test);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/protocol/composable-profiles", composable_profiles);
     g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);
