@@ -1819,6 +1819,33 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
   white-space: nowrap;
   flex-shrink: 0;
 }
+.act-panel-copy {
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+  flex-shrink: 0;
+}
+.act-panel-hdr:hover .act-panel-copy,
+.act-panel-hdr:focus-within .act-panel-copy,
+.act-panel-copy:focus-visible,
+.act-panel-copy.copied { opacity: 1; }
+.work-expand-btn {
+  opacity: 0;
+  border: none;
+  background: var(--surface-2);
+  color: var(--text-quiet);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.work-summary[open] > .work-summary-head .work-expand-btn,
+.work-summary-head:hover .work-expand-btn,
+.work-expand-btn:focus-visible { opacity: 1; }
+.work-expand-btn:hover { background: var(--surface-3); color: var(--text); }
 .act-panel-hdr .chev { margin-left: 0; }
 .act-panel > .act-code,
 .act-panel > .act-diff,
@@ -1852,25 +1879,6 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
   padding: 0;
   word-break: break-all;
 }
-.act-call-box {
-  border-radius: var(--radius-sm);
-  background: var(--surface-sunken);
-  overflow: hidden;
-}
-.act-call-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 12px;
-  background: var(--surface-1);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-quiet);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.act-call-box .act-code { border: none; border-radius: 0; background: transparent; }
 .act-code {
   margin: 0;
   padding: 10px 12px;
@@ -1927,14 +1935,6 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
 .act-diff .diff-del { background: color-mix(in srgb, var(--removed) 10%, transparent); }
 .act-note { font-size: 11.5px; font-family: var(--font-mono); color: var(--text-quiet); }
 .act-note.is-err { color: var(--removed); }
-.act-sublabel {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-quiet);
-  text-transform: uppercase;
-  margin-top: 2px;
-}
 .act-query {
   padding: 8px 12px;
   border-radius: var(--radius-xs);

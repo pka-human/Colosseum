@@ -350,6 +350,15 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         }
         if (ended) {
             if (lenient) {
+                if (spec && spec->group == CMD_GROUP_END) {
+                    char *end_tail = text + 1 + strlen(spec->name);
+                    while (*end_tail == ' ' || *end_tail == '\t') {
+                        end_tail++;
+                    }
+                    if (!*end_tail) {
+                        continue;
+                    }
+                }
                 // Ignore trailing text after &end in lenient mode (commands before &end execute).
                 b->trailing_after_end = true;
                 if (!b->trailing_preview) {

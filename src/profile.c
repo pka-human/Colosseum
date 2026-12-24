@@ -141,34 +141,26 @@ static const BuiltinCmd builtins[] = {
     {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"skill_save", "&skill_save <name> [scope=global|workspace]",
-     "Body: full SKILL.md (YAML frontmatter name:/description: + Markdown). Save or update a "
-     "skill for yourself; load it immediately with &skill <name>. Load colosseum-authoring first.",
+     "Save a SKILL.md (YAML frontmatter + Markdown); load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"skill_delete", "&skill_delete <name> [scope=global|workspace]",
-     "Delete an installed global or workspace skill.",
+     "Delete a global or workspace skill.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"pack_save",
      "&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]",
-     "Body: complete non-persona pack manifest (.ini or .lua). Validates and installs the pack; "
-     "when enabled it becomes live immediately. Load colosseum-authoring first.",
+     "Validate and save a custom .ini/.lua pack; load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"pack_enable", "&pack_enable list | <name> [off]",
-     "List all packs (including disabled custom packs), or enable/disable an installed custom "
-     "pack live and persistently on disk without invalidating the KV cache. Personas and built-in "
-     "packs are user-controlled and rejected.",
+     "List packs or toggle an installed custom pack live (built-in/personas rejected).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"persona_save", "&persona_save <name> [scope=global|workspace] [format=ini|lua]",
-     "Body: complete persona manifest (.ini or .lua with persona=true). Validates and saves ONLY; "
-     "personas are never activated live by the agent. Load colosseum-authoring first.",
+     "Save a persona manifest only (activated by user via /mode); load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
-     "Body: JSON for one MCP server (stdio command/args/env or http url/headers), or a standard "
-     "mcpServers JSON object. Validates, installs, reloads, and optionally enables it live "
-     "(preserving the KV cache). Load colosseum-authoring first.",
+     "Save and reload an MCP server JSON config; load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
     {"mcp_enable", "&mcp_enable <name> [off]",
-     "Enable (or disable with off) an installed MCP server live in the current workspace "
-     "(preserving the KV cache).",
+     "Toggle an installed MCP server live in this workspace.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
     {"mcp",
      "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "

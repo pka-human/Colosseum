@@ -182,10 +182,15 @@
     foldThreshold?: number;
     isErr?: boolean;
     extraCls?: string;
+    copyText?: string;
   }) {
     const isErr = !!opts.isErr;
     const cls = `act-panel${isErr ? " is-err" : ""}${opts.extraCls ? ` ${opts.extraCls}` : ""}`;
     const metaText = opts.meta || (opts.foldLines ? `${opts.foldLines} line${opts.foldLines === 1 ? "" : "s"}` : "");
+    const copyAttr = opts.copyText ? ` data-panel-copy="${esc(opts.copyText)}"` : "";
+    const copyBtn = opts.copyText
+      ? `<button type="button" class="tiny-copy-btn act-panel-copy" data-copy-panel title="Copy content" aria-label="Copy content">${ICON_COPY}</button>`
+      : "";
     const shouldFold = !!(
       opts.foldKey &&
       opts.foldLines &&
@@ -194,9 +199,9 @@
     );
     if (shouldFold) {
       const open = state.openKeys.has(opts.foldKey!);
-      return `<details class="${cls} act-fold" data-key="${opts.foldKey}"${open ? " open" : ""}><summary class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}<span class="chev" aria-hidden="true"></span></summary>${opts.bodyHtml}</details>`;
+      return `<details class="${cls} act-fold" data-key="${opts.foldKey}"${copyAttr}${open ? " open" : ""}><summary class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}${copyBtn}<span class="chev" aria-hidden="true"></span></summary>${opts.bodyHtml}</details>`;
     }
-    return `<div class="${cls}"><div class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}</div>${opts.bodyHtml}</div>`;
+    return `<div class="${cls}"${copyAttr}><div class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}${copyBtn}</div>${opts.bodyHtml}</div>`;
   }
 
   function parseToolHeadMeta(cmdName: string, resHead: string) {
@@ -255,6 +260,7 @@
           foldLines: lc,
           foldThreshold,
           isErr,
+          copyText: text,
         })
       );
     };
@@ -270,6 +276,7 @@
             foldKey: `${cmdKey}-code`,
             foldLines: lc,
             foldThreshold: 24,
+            copyText: cmdBody,
           })
         );
       }
@@ -289,6 +296,7 @@
             foldKey: `${cmdKey}-code`,
             foldLines: lc,
             foldThreshold: 24,
+            copyText: cmdBody,
           })
         );
       }
@@ -303,6 +311,7 @@
           renderToolPanel({
             label: filePathArg ? `Diff · ${filePathArg}` : "Diff",
             bodyHtml: `<div class="act-diff">${renderDiffLines(diffBody, filePathArg)}</div>`,
+            copyText: diffBody,
           })
         );
       } else if (cmdBody) {
@@ -310,6 +319,7 @@
           renderToolPanel({
             label: filePathArg ? `Edit · ${filePathArg}` : "Edit",
             bodyHtml: renderEditBody(cmdBody, filePathArg),
+            copyText: cmdBody,
           })
         );
       }
@@ -324,6 +334,7 @@
           renderToolPanel({
             label: filePathArg ? `Patch · ${filePathArg}` : "Patch",
             bodyHtml: `<div class="act-diff">${renderDiffLines(trimStr(cmdBody, 20000), filePathArg)}</div>`,
+            copyText: cmdBody,
           })
         );
       }
@@ -344,6 +355,7 @@
             foldKey: `${cmdKey}-in`,
             foldLines: lc,
             foldThreshold: 20,
+            copyText: cmdBody,
           })
         );
       }
@@ -368,6 +380,7 @@
             foldKey: `${cmdKey}-out`,
             foldLines: lc,
             foldThreshold: 24,
+            copyText: resRest,
           })
         );
       } else if (resHead) {
@@ -397,6 +410,7 @@
                 ? "Extract prompt · aux reader"
                 : "Digest question · aux reader",
             bodyHtml: `<div class="act-query">${esc(cmdBody.trim().slice(0, 4000))}</div>`,
+            copyText: cmdBody.trim(),
           })
         );
       }
@@ -425,6 +439,7 @@
             foldKey: `${cmdKey}-in`,
             foldLines: lc,
             foldThreshold: 20,
+            copyText: cmdBody,
           })
         );
       }
@@ -447,6 +462,7 @@
             foldKey: `${cmdKey}-in`,
             foldLines: lc,
             foldThreshold: 20,
+            copyText: cmdBody,
           })
         );
       }
@@ -464,6 +480,7 @@
             foldKey: `${cmdKey}-in`,
             foldLines: lc,
             foldThreshold: 18,
+            copyText: cmdBody,
           })
         );
       }
@@ -489,6 +506,7 @@
             foldLines: lc,
             foldThreshold: 16,
             isErr,
+            copyText: outText,
           })
         );
       }
@@ -503,6 +521,7 @@
             foldKey: `${cmdKey}-in`,
             foldLines: lc,
             foldThreshold: 20,
+            copyText: cmdBody,
           })
         );
       }
@@ -518,6 +537,7 @@
         renderToolPanel({
           label: "Diff",
           bodyHtml: `<div class="act-diff">${renderDiffLines(diffBody, filePathArg)}</div>`,
+          copyText: diffBody,
         })
       );
     }
@@ -839,12 +859,14 @@
     const inner = seg.items
       .map((it: any) => (it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html))
       .join("");
+    const allOpen = statusItems.every((it: any) => state.openKeys.has(it.entry.key));
     return `
       <details class="work-summary${totalErrors > 0 ? " has-err" : ""}" data-key="${summaryKey}"${open ? " open" : ""}>
         <summary class="work-summary-head">
           <span class="sb-chev" aria-hidden="true"></span>
           <span class="work-summary-title">${esc(title)}</span>
           ${metaParts.length ? `<span class="work-summary-meta">${metaParts.join(" · ")}</span>` : ""}
+          <button type="button" class="work-expand-btn" data-work-toggle-all title="Expand or collapse all steps">${allOpen ? "Collapse all" : "Expand all"}</button>
         </summary>
         <div class="work-summary-body">${inner}</div>
       </details>`;

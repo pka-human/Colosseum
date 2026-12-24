@@ -970,54 +970,7 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                                      (Style){.color = MUTED, .indent = 2, .selectable = false});
                             }
                         }
-                        if (g_str_has_prefix(head, "&sub ") && body && body[1]) {
-                const char *np = head + 5;
-                while (*np == ' ') {
-                    np++;
-                }
-                size_t nlen = strcspn(np, " \t");
-                g_autofree char *sname = nlen ? g_strndup(np, nlen) : g_strdup("subagent");
-                g_autofree char *srole = extract_kv_attr(head, "role");
-                g_autofree char *sowns = extract_kv_attr(head, "owns");
-                g_autofree char *sround = NULL;
-                const Event *next = (i + 1 < details->len) ? details->pdata[i + 1] : NULL;
-                bool absorb_next = next && !strcmp(next->kind, "out") &&
-                                   g_str_has_prefix(next->body, "sub ") &&
-                                   strstr(next->body, sname);
-                if (absorb_next) {
-                    sround = extract_kv_attr(next->body, "round");
-                }
-                int blines = count_lines_in(body + 1);
-                bool default_open = blines <= 6;
-                bool open = toggled ? !default_open : default_open;
-                GString *meta = g_string_new(srole ? srole : "work");
-                if (sround && *sround) {
-                    g_string_append_printf(meta, " #%s", sround);
-                }
-                if (sowns && *sowns) {
-                    g_string_append_printf(meta, " · owns %s", sowns);
-                }
-                g_autofree char *hdr = g_strdup_printf(
-                    "subagent %s  [%s]  (%d line%s · click to %s)", sname, meta->str, blines,
-                    blines == 1 ? "" : "s", open ? "fold" : "expand");
-                g_string_free(meta, true);
-                wrap(rows, hdr, width,
-                     (Style){.mark = open ? "   ▾" : "   ▸",
-                             .color = TEXT,
-                             .ink = ACCENT,
-                             .indent = 2,
-                             .cmd_id = cmd_key,
-                             .selectable = false});
-                if (open) {
-                    formatted(rows, body + 1, width, (Style){.indent = 2, .selectable = true},
-                              false);
-                }
-                if (absorb_next) {
-                    i++;
-                }
-                continue;
-            }
-            if (body && body[1]) {
+                        if (body && body[1]) {
                             wrap(rows, body + 1, width,
                                  (Style){.color = MUTED, .indent = 2, .selectable = true});
                         }

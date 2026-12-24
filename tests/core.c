@@ -6460,6 +6460,103 @@ static void updater_sanitize_exe_path_test(void) {
     g_assert_null(updater_sanitize_exe_path(""));
 }
 
+static void dup_end_and_wal_and_etag_test(void) {
+    // 1. Lenient duplicate &end is harmless; trailing command still warns; strict rejects it.
+    ProtocolProfile *def = profile_new_default();
+    const char *dup_end = "&status ok\n&read a\n&end\n&end\n";
+    Batch *b = protocol_parse_with_profile(dup_end, strlen(dup_end), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_false(b->trailing_after_end);
+    g_assert_cmpuint(b->blocks->len, ==, 2);
+    batch_free(b);
+
+    const char *trailing = "&status ok\n&read a\n&end\n&read b\n";
+    b = protocol_parse_with_profile(trailing, strlen(trailing), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_true(b->trailing_after_end);
+    batch_free(b);
+
+    ProtocolProfile *strict = profile_new_local();
+    const char *strict_dup = "&say a\n&end\n&end\n";
+    b = protocol_parse_with_profile(strict_dup, strlen(strict_dup), COMPLETE, strict);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    batch_free(b);
+    profile_free(strict);
+
+    // 2. File-backed session_open() enables SQLite WAL journal mode.
+    g_autofree char *tmp = g_dir_make_tmp("colo-wal-etag-XXXXXX", NULL);
+    g_autofree char *db_path = g_build_filename(tmp, "test.sqlite3", NULL);
+    Session s;
+    g_assert_true(session_open(&s, tmp, db_path));
+    sqlite3_stmt *q = NULL;
+    g_assert_cmpint(sqlite3_prepare_v2(s.db, "PRAGMA journal_mode;", -1, &q, NULL), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_step(q), ==, SQLITE_ROW);
+    const char *jm = (const char *)sqlite3_column_text(q, 0);
+    g_assert_cmpstr(jm, ==, "wal");
+    sqlite3_finalize(q);
+
+    // 3. Embedded Web UI serves ETag on 200 and returns 304 Not Modified on If-None-Match.
+    ColoConfig *cfg = config_load();
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = false};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, def, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    g_assert_cmpint(port, >, 0);
+
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = htons((uint16_t)port)};
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    const char *req1 = "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    test_sock_write_all(fd, req1, strlen(req1));
+    GString *r1 = g_string_new(NULL);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(r1, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(r1->str, "HTTP/1.1 200 OK"));
+    const char *eh = strstr(r1->str, "\r\nETag: ");
+    g_assert_nonnull(eh);
+    eh += strlen("\r\nETag: ");
+    const char *ee = strstr(eh, "\r\n");
+    g_assert_nonnull(ee);
+    g_autofree char *etag = g_strndup(eh, (size_t)(ee - eh));
+    g_string_free(r1, true);
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_autofree char *req2 = g_strdup_printf(
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: %s\r\nConnection: close\r\n\r\n",
+        etag);
+    test_sock_write_all(fd, req2, strlen(req2));
+    GString *r2 = g_string_new(NULL);
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(r2, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(r2->str, "HTTP/1.1 304 Not Modified"));
+    const char *sep = strstr(r2->str, "\r\n\r\n");
+    g_assert_nonnull(sep);
+    g_assert_cmpuint(strlen(sep + 4), ==, 0);
+    g_string_free(r2, true);
+
+    colo_server_stop(srv);
+    colo_server_free(srv);
+    config_free(cfg);
+    session_close(&s);
+    profile_free(def);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6471,6 +6568,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);
     g_test_add_func("/agent/todo-and-status-reminders", todo_and_status_reminders_test);
     g_test_add_func("/updater/sanitize-exe-path", updater_sanitize_exe_path_test);
+    g_test_add_func("/optimizations/dup-end-wal-etag", dup_end_and_wal_and_etag_test);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/protocol/composable-profiles", composable_profiles);
     g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);

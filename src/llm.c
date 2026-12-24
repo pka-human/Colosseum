@@ -89,12 +89,50 @@ void llm_configure_curl_ssl(void *curl_handle) {
 #endif
 }
 
+static GMutex g_curl_share_locks[CURL_LOCK_DATA_LAST + 1];
+static CURLSH *g_llm_curl_share = NULL;
+
+static void curl_share_lock_cb(CURL *handle, curl_lock_data data, curl_lock_access access,
+                               void *userptr) {
+    (void)handle;
+    (void)access;
+    (void)userptr;
+    if ((size_t)data < G_N_ELEMENTS(g_curl_share_locks)) {
+        g_mutex_lock(&g_curl_share_locks[data]);
+    }
+}
+
+static void curl_share_unlock_cb(CURL *handle, curl_lock_data data, void *userptr) {
+    (void)handle;
+    (void)userptr;
+    if ((size_t)data < G_N_ELEMENTS(g_curl_share_locks)) {
+        g_mutex_unlock(&g_curl_share_locks[data]);
+    }
+}
+
 static void ensure_curl_init(void) {
     static gsize inited = 0;
     if (g_once_init_enter(&inited)) {
         curl_global_init(CURL_GLOBAL_DEFAULT);
+        for (size_t i = 0; i < G_N_ELEMENTS(g_curl_share_locks); i++) {
+            g_mutex_init(&g_curl_share_locks[i]);
+        }
+        CURLSH *sh = curl_share_init();
+        if (sh) {
+            curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
+            curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
+            curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+            curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+            g_llm_curl_share = sh;
+        }
         g_once_init_leave(&inited, 1);
     }
+}
+
+static CURLSH *get_llm_curl_share(void) {
+    ensure_curl_init();
+    return g_llm_curl_share;
 }
 
 LlmMessage *llm_message_new(const char *role, const char *content) {
@@ -1941,6 +1979,17 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
         return resp;
     }
     llm_configure_curl_ssl(curl);
+    CURLSH *sh = get_llm_curl_share();
+    if (sh) {
+        curl_easy_setopt(curl, CURLOPT_SHARE, sh);
+    }
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+#ifdef CURLOPT_TCP_KEEPIDLE
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+#endif
+#ifdef CURLOPT_TCP_KEEPINTVL
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
+#endif
     StreamState st = {
         .proto = proto,
         .line_buf = g_string_new(NULL),
@@ -3341,6 +3390,10 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
             return false;
         }
         llm_configure_curl_ssl(curl);
+        CURLSH *sh = get_llm_curl_share();
+        if (sh) {
+            curl_easy_setopt(curl, CURLOPT_SHARE, sh);
+        }
         g_string_set_size(buf, 0);
         struct curl_slist *headers = NULL;
         headers = curl_slist_append(headers, "Accept: application/json");

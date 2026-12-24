@@ -8,12 +8,16 @@
 #ifdef COLOSSEUM_SERVER_ONLY
 static const unsigned char web_index_html_data[] = {0};
 static const size_t web_index_html_size = 0;
+static const char web_index_html_etag[] = "\"0\"";
 static const unsigned char web_styles_css_data[] = {0};
 static const size_t web_styles_css_size = 0;
+static const char web_styles_css_etag[] = "\"0\"";
 static const unsigned char web_app_js_data[] = {0};
 static const size_t web_app_js_size = 0;
+static const char web_app_js_etag[] = "\"0\"";
 static const unsigned char web_mark_svg_data[] = {0};
 static const size_t web_mark_svg_size = 0;
+static const char web_mark_svg_etag[] = "\"0\"";
 static const unsigned char docs_addons_md_data[] = {0};
 static const size_t docs_addons_md_size = 0;
 static const unsigned char docs_skills_md_data[] = {0};
@@ -1328,6 +1332,8 @@ static const char *status_text(int code) {
         return "Accepted";
     case 204:
         return "No Content";
+    case 304:
+        return "Not Modified";
     case 400:
         return "Bad Request";
     case 401:
@@ -1345,24 +1351,36 @@ static const char *status_text(int code) {
     }
 }
 
-static void send_response(ColoServer *srv, srv_sock_t fd, int code, const char *ctype,
-                          const void *data, size_t len) {
+static void send_response_etag(ColoServer *srv, srv_sock_t fd, int code, const char *ctype,
+                               const char *etag, const void *data, size_t len) {
     const char *cors = (srv->cors_origin && *srv->cors_origin) ? srv->cors_origin : "*";
     g_autoptr(GString) hdr = g_string_new(NULL);
+    g_string_append_printf(hdr, "HTTP/1.1 %d %s\r\n", code, status_text(code));
+    if (code != 304) {
+        g_string_append_printf(hdr,
+                               "Content-Type: %s\r\n"
+                               "Content-Length: %zu\r\n",
+                               ctype, len);
+    }
+    if (etag && *etag) {
+        g_string_append_printf(hdr, "ETag: %s\r\n", etag);
+    }
     g_string_append_printf(hdr,
-                           "HTTP/1.1 %d %s\r\n"
-                           "Content-Type: %s\r\n"
-                           "Content-Length: %zu\r\n"
                            "Cache-Control: no-cache\r\n"
                            "Access-Control-Allow-Origin: %s\r\n"
                            "Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n"
                            "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n"
                            "Connection: close\r\n\r\n",
-                           code, status_text(code), ctype, len, cors);
+                           cors);
     sock_send_all(fd, hdr->str, hdr->len);
-    if (data && len > 0) {
+    if (code != 304 && data && len > 0) {
         sock_send_all(fd, data, len);
     }
+}
+
+static void send_response(ColoServer *srv, srv_sock_t fd, int code, const char *ctype,
+                          const void *data, size_t len) {
+    send_response_etag(srv, fd, code, ctype, NULL, data, len);
 }
 
 static void send_json(ColoServer *srv, srv_sock_t fd, int code, const char *json) {
@@ -1568,7 +1586,8 @@ static char *run_git_cmd(const char *cwd, char *const argv[]) {
 
 // ---------- Endpoint Handlers ----------
 
-static void handle_static(ColoServer *srv, srv_sock_t fd, const char *path) {
+static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
+    const char *path = req->path;
     if (srv->api_only) {
         g_mutex_lock(&srv->lock);
         const char *amode =
@@ -1631,27 +1650,32 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const char *path) {
     const char *ctype = "text/plain; charset=utf-8";
     const unsigned char *embedded = NULL;
     size_t embedded_size = 0;
+    const char *embedded_etag = NULL;
 
     if (g_str_equal(path, "/") || g_str_equal(path, "/index.html")) {
         asset_name = "index.html";
         ctype = "text/html; charset=utf-8";
         embedded = web_index_html_data;
         embedded_size = web_index_html_size;
+        embedded_etag = web_index_html_etag;
     } else if (g_str_equal(path, "/styles.css")) {
         asset_name = "styles.css";
         ctype = "text/css; charset=utf-8";
         embedded = web_styles_css_data;
         embedded_size = web_styles_css_size;
+        embedded_etag = web_styles_css_etag;
     } else if (g_str_equal(path, "/app.js")) {
         asset_name = "app.js";
         ctype = "application/javascript; charset=utf-8";
         embedded = web_app_js_data;
         embedded_size = web_app_js_size;
+        embedded_etag = web_app_js_etag;
     } else if (g_str_equal(path, "/mark.svg") || g_str_equal(path, "/favicon.svg")) {
         asset_name = "mark.svg";
         ctype = "image/svg+xml";
         embedded = web_mark_svg_data;
         embedded_size = web_mark_svg_size;
+        embedded_etag = web_mark_svg_etag;
     } else {
         send_json_error(srv, fd, 404, "Not found");
         return;
@@ -1666,7 +1690,12 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const char *path) {
             return;
         }
     }
-    send_response(srv, fd, 200, ctype, embedded, embedded_size);
+    const char *inm = req->headers ? g_hash_table_lookup(req->headers, "if-none-match") : NULL;
+    if (inm && embedded_etag && *embedded_etag && strstr(inm, embedded_etag) != NULL) {
+        send_response_etag(srv, fd, 304, ctype, embedded_etag, NULL, 0);
+        return;
+    }
+    send_response_etag(srv, fd, 200, ctype, embedded_etag, embedded, embedded_size);
 }
 
 static void handle_sse(ColoServer *srv, srv_sock_t fd, int session_filter) {
@@ -6568,7 +6597,7 @@ static gpointer conn_thread(gpointer data) {
         if (g_str_has_prefix(req.path, "/api/")) {
             handle_api(task->srv, task->fd, &req);
         } else {
-            handle_static(task->srv, task->fd, req.path);
+            handle_static(task->srv, task->fd, &req);
         }
         http_req_free(&req);
     }

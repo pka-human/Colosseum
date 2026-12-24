@@ -83,6 +83,51 @@
         flashCopied(copyCode);
         return;
       }
+      const copyPanel = tgt(ev).closest("[data-copy-panel]");
+      if (copyPanel) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const panel = copyPanel.closest("[data-panel-copy]");
+        copyText((panel && panel.dataset.panelCopy) || "");
+        flashCopied(copyPanel);
+        return;
+      }
+      const toggleAll = tgt(ev).closest("[data-work-toggle-all]");
+      if (toggleAll) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const summary = toggleAll.closest("details.work-summary");
+        if (summary) {
+          summary.open = true;
+          if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
+          const blocks = qselAll(summary, "details.status-block");
+          const shouldOpen = blocks.some((b: HTMLDetailsElement) => !b.open);
+          blocks.forEach((b: HTMLDetailsElement) => {
+            b.open = shouldOpen;
+            const k = b.dataset.key;
+            if (k) {
+              if (shouldOpen) {
+                state.openKeys.add(k);
+                state.openKeys.delete(`closed:${k}`);
+                if (state.activeSession) {
+                  const turns = (b.dataset.turns || "").split(",").map(Number).filter(Boolean);
+                  const entry = state.statusEntries.get(k);
+                  const detailEl = qsel(b, ".sb-details");
+                  if (detailEl && entry) {
+                    detailEl.innerHTML = renderActivityDetails(state.activeSession.id, entry);
+                  }
+                  if (turns.length) ensureTurnsLoaded(state.activeSession.id, turns, b);
+                }
+              } else {
+                state.openKeys.delete(k);
+              }
+            }
+          });
+          toggleAll.textContent = shouldOpen ? "Collapse all" : "Expand all";
+          scrollChatBottom();
+        }
+        return;
+      }
       const copyCall = tgt(ev).closest("[data-copy-call]");
       if (copyCall) {
         ev.preventDefault();

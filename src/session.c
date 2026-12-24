@@ -200,6 +200,10 @@ bool session_open(Session *s, const char *root, const char *database) {
         s->db_path = g_strdup(database);
     }
     sqlite3_busy_timeout(s->db, 2500);
+    if (s->db_path) {
+        sqlite3_exec(s->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", NULL, NULL,
+                     NULL);
+    }
     if (!sql(
             s,
             "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
