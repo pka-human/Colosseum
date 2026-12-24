@@ -1111,6 +1111,11 @@ static int run_cli_update(bool check_only) {
 int main(int argc, char **argv) {
 #ifdef _WIN32
     win_enable_utf8_console();
+    g_auto(GStrv) win_argv = g_win32_get_command_line();
+    if (win_argv && win_argv[0]) {
+        argc = (int)g_strv_length(win_argv);
+        argv = win_argv;
+    }
 #endif
     setlocale(LC_ALL, "");
     umask(0077);
