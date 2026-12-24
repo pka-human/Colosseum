@@ -2,6 +2,26 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.3] - 2026-12-24
+
+### Added
+- **WebUI panel copy & multi-step Expand/Collapse all:** Added per-panel copy buttons (`.act-panel-copy`) inside expanded tool-call panels (scripts, shell commands, code, output, diffs) and an `Expand all` / `Collapse all` toggle button (`.work-expand-btn`) on multi-step tool-action groups (`web/src/07-chat.ts`, `web/src/09-chat-actions.ts`, `web/styles.css`, `web/app.js`).
+- **Proactive `&status` & `&todo` reminders:** Added automatic harness nudges when an agent omits `&status` across multi-step runs (every 2 action steps, or 4 steps after the last update) and tightened `&todo` tracking reminders (3-step cadence on missing/stale lists plus pending-only `[ ]` gap detection) in `src/agent.c`.
+- **Embedded WebUI HTTP `ETag` / `304 Not Modified` caching:** Embedded SHA-256 weak ETags in `cmake/EmbedWebAssets.cmake` and served `ETag` + `If-None-Match` → `304 Not Modified` responses from `src/server.c`.
+- **Regression tests:** Added unit tests in `tests/core.c` covering DSML rejection/recovery, `&todo`/`&status` reminders, Linux updater path sanitization, duplicate `&end` tolerance, SQLite WAL mode, and embedded asset `ETag`/`304` handling.
+
+### Changed
+- **Unified, deduplicated WebUI tool-call cards:** Removed the redundant `TOOL CALL` code block above specialized panels across both committed and live streaming views (`web/src/07-chat.ts`, `web/src/08-live.ts`, `web/styles.css`, `web/app.js`), added inline shell/Lua/grep header previews, and compacted syntax-highlighted code panels.
+- **Plain-text TUI todo glyphs:** Replaced the emoji-rendered `☑` checkmark in `tui/view.c` with crisp plain-text status glyphs (`○` pending, `◐` in progress, `✓` done) matching Markdown task lists.
+- **Runtime & protocol optimizations:** Enabled SQLite `WAL` mode + `synchronous=NORMAL` in `src/session.c`, added thread-safe `libcurl` `CURLSH` pooling (`CONNECT`/`DNS`/`SSL_SESSION`) with `CURLOPT_TCP_KEEPALIVE` in `src/llm.c`, and trimmed verbose self-authoring command descriptions in `src/profile.c` alongside tighter `# Message format` / `# Hard rules` guidance in `src/prompt.c`.
+- **Windows CI & Release toolchain:** Switched `.github/workflows/ci.yml` and `.github/workflows/release.yml` Windows builds from MSYS2 `UCRT64` GCC to `CLANG64` Clang (keeping Linux on GCC and macOS on Apple Clang), and added `__pycache__/` / `*.py[cod]` to `.gitignore`.
+
+### Fixed
+- **DeepSeek DSML tool-call leakage:** Detected and rejected `<｜｜DSML｜｜ ...>` XML/DSML fragments in `src/protocol.c` (`PARSE_REJECT_DSML`) and `src/agent.c` so leaked DSML is never swallowed into `&plan`/`&todo` bodies or wrapped as `&final`, returning a targeted recovery hint with `&` syntax.
+- **Linux self-update restart failure (`(deleted)` exe path):** Added `updater_sanitize_exe_path()` and `updater_resolve_self_exe()` in `src/updater.{h,c}`, preserved symlinked targets during atomic updates, and deferred replacing the running binary until the end of `copy_tree_atomic_unix()` so `execv()` restarts cleanly.
+- **Windows UTF-8 CLI arguments:** Decoded Windows CLI `argv` via `g_win32_get_command_line()` in `src/main.c` so non-ASCII `--prompt`, `--system-prompt`, and file paths work reliably regardless of the ANSI code page.
+- **Duplicate `&end` & dead-code cleanup:** Ignored harmless duplicate `&end\n&end` in lenient protocol mode (`src/protocol.c`), removed an unreachable `&sub` branch inside `&look` in `tui/view.c`, and pruned unused WebUI CSS rules.
+
 ## [1.10.2] - 2026-12-23
 
 ### Fixed
@@ -251,6 +271,7 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 ### Fixed
 - Windows WebUI auto-update failing at the restart step.
 - `.colosseum` folder appearing on the Desktop (spill/undo data moved to temp/state dirs; shortcut working dir fixed).
+
 ## [1.5.1] - 2026-12-15
 
 ### Fixed
@@ -415,7 +436,32 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
+[1.10.3]: https://github.com/pka-human/Colosseum/compare/v1.10.2...v1.10.3
+[1.10.2]: https://github.com/pka-human/Colosseum/compare/v1.10.1...v1.10.2
+[1.10.1]: https://github.com/pka-human/Colosseum/compare/v1.10.0...v1.10.1
+[1.10.0]: https://github.com/pka-human/Colosseum/compare/v1.9.0...v1.10.0
+[1.9.0]: https://github.com/pka-human/Colosseum/compare/v1.8.0...v1.9.0
+[1.8.0]: https://github.com/pka-human/Colosseum/compare/v1.7.4...v1.8.0
+[1.7.4]: https://github.com/pka-human/Colosseum/compare/v1.7.3...v1.7.4
+[1.7.3]: https://github.com/pka-human/Colosseum/compare/v1.7.2...v1.7.3
+[1.7.2]: https://github.com/pka-human/Colosseum/compare/v1.7.1...v1.7.2
+[1.7.1]: https://github.com/pka-human/Colosseum/compare/v1.7.0...v1.7.1
+[1.7.0]: https://github.com/pka-human/Colosseum/compare/v1.6.10...v1.7.0
+[1.6.10]: https://github.com/pka-human/Colosseum/compare/v1.6.9...v1.6.10
+[1.6.9]: https://github.com/pka-human/Colosseum/compare/v1.6.8...v1.6.9
+[1.6.8]: https://github.com/pka-human/Colosseum/compare/v1.6.7...v1.6.8
+[1.6.7]: https://github.com/pka-human/Colosseum/compare/v1.6.6...v1.6.7
+[1.6.6]: https://github.com/pka-human/Colosseum/compare/v1.6.5...v1.6.6
+[1.6.5]: https://github.com/pka-human/Colosseum/compare/v1.6.4...v1.6.5
+[1.6.4]: https://github.com/pka-human/Colosseum/compare/v1.6.3...v1.6.4
+[1.6.3]: https://github.com/pka-human/Colosseum/compare/v1.6.2...v1.6.3
+[1.6.2]: https://github.com/pka-human/Colosseum/compare/v1.6.1...v1.6.2
+[1.6.1]: https://github.com/pka-human/Colosseum/compare/v1.6.0...v1.6.1
+[1.6.0]: https://github.com/pka-human/Colosseum/compare/v1.5.1...v1.6.0
+[1.5.1]: https://github.com/pka-human/Colosseum/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/pka-human/Colosseum/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/pka-human/Colosseum/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/pka-human/Colosseum/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/pka-human/Colosseum/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/pka-human/Colosseum/compare/66706d1...v1.1.0
+[1.0.0]: https://github.com/pka-human/Colosseum/tree/66706d1
