@@ -2,6 +2,24 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.5] - 2026-12-25
+
+### Added
+- **WebUI `&look` image preview gallery & lightbox:** Added inline image thumbnails inside expanded `&look` tool cards with click-to-zoom lightbox (`#image-lightbox-modal`, fit / 1:1 toggle), backed by a secure raster-only `GET /api/look-image` endpoint (`src/server.c`, `web/index.html`, `web/styles.css`, `web/src/07-chat.ts`, `web/src/09-chat-actions.ts`, `web/src/19-main.ts`) enforcing workspace/OS-temp canonical boundaries, `.git`/`.env` blocking, 8 MiB limit, and strict magic-byte validation (SVG rejected).
+- **Real file line numbers & collapsible LCS diffs (WebUI + TUI):** `do_edit()` (`src/tools.c`) now reports real 1-based edit start lines (`(L42)` / `(L42, L118)`). Both WebUI (2-column old/new gutter, click-to-expand) and TUI (`tui/view.c`) now render LCS line diffs for `&edit` and collapse long unchanged context runs (>6 lines, or >4 edge lines in `&search`/`&replace`) with 3 lines of surrounding context.
+- **Two-stage critic workflow & proactive `AGENTS.md` guidance:** Updated `src/prompt.c` and `BUILTIN_DESIGN_REVIEW_SKILL` (`src/tools.c`) with explicit self-check → fresh independent critic (`&sub critic role=review`) verification before `&final`, interactive app/game QA rubric (desktop 1280×800 + mobile 390×844), proactive `AGENTS.md` creation/maintenance rules for real multi-file projects, automatic `§ctx (AGENTS.md)` inheritance for fresh subagents, and subagent step-budget warnings (`4 steps left` / `FINAL STEP`) in `src/agent.c`.
+
+### Changed
+- **Lightweight, performance & memory optimizations:** Enabled esbuild minification in `web/build.mjs` (`web/app.js` `394,940 → 245,866` bytes, `-37.7%`); added Release dead-code & symbol stripping (`-ffunction-sections -fdata-sections -Wl,--gc-sections,-s` / `-Wl,-dead_strip` in `CMakeLists.txt`, reducing `colo.exe` `-232 KB` and `colo-server.exe` `-84 KB`); tightened SQLite pragmas (`cache_size=-512`, `temp_store=MEMORY`, `wal_autocheckpoint=200`), added `events_kind_turn` index, and called `sqlite3_db_release_memory()` (`src/session.c`); replaced per-request HTTP thread spawning with a bounded `GThreadPool` + `TCP_NODELAY` + single-buffer `<=16 KB` responses (`src/server.c`); cached the compiled `GRegex` in `llm_infer_context_window()` (`src/llm.c`); and stripped base64 screenshots from idle/finished subagent histories (`src/agent.c`).
+- **Consistent WebUI tool-call cards & line numbering:** Removed copy buttons from collapsed tool summary headers (kept flush right inside panel headers), enabled consistent line numbering across tool code, skill, shell, JSON, MCP, subagent, output, and error panels (`web/src/02-text.ts`, `web/src/07-chat.ts`), eliminated the vertical gutter gap above line 1 in code & diff panels (`web/styles.css`), and updated summary badges to show call-body line counts for call-body commands (`&lua`, `&write`, `&edit`, `&patch`, `&browser js`, etc.) in both `07-chat.ts` and `08-live.ts`.
+- **Expanded `§ctx` loader:** Updated `build_ctx_section()` (`src/agent.c`) to check `AGENTS.md`, `.colosseum/AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, and `.colosseum/ctx` with UTF-8-safe 16 KB truncation (never bisecting multi-byte characters).
+
+### Fixed
+- **Lua PCRE2 regex `'u'` flag:** Fixed `parse_regex_flags()` (`src/lua_pack.c`) mapping lowercase `'u'` to `G_REGEX_UNGREEDY` instead of uppercase `'U'`; `'u'` is now a safe UTF-8 no-op (GLib `GRegex` is always UTF-8), and synced `lua-runtime` skill & `docs/addons.md` (`m.groups[i]` string array, `http_batch` timeout units, recursive basename `colo.glob`).
+- **Persistent per-script `colo.sqlite(":memory:", ...)`:** Retained the `:memory:` SQLite handle on `LuaExecCtx` (`src/lua_pack.c`) across calls within a single Lua execution and cleaned it up on exit via `lua_exec_ctx_cleanup()`.
+- **WebUI tool-row chevron alignment:** Fixed `.act-cmd-head` and `.act-panel-hdr` flex alignment (`web/styles.css`) so trailing chevrons and copy buttons always sit flush right even when no meta chip is present (e.g., `&browser console`, `&browser status`, `Skill`).
+- **Windows absolute paths in TUI `&look` previews:** Fixed `resolve_image_path()` (`tui/image.c`) and `resolve_look_path()` (`tui/view.c`) to recognize Windows drive paths (e.g., `C:/...`).
+
 ## [1.10.4] - 2026-12-24
 
 ### Changed
@@ -449,6 +467,7 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
+[1.10.5]: https://github.com/pka-human/Colosseum/compare/v1.10.4...v1.10.5
 [1.10.4]: https://github.com/pka-human/Colosseum/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/pka-human/Colosseum/compare/v1.10.2...v1.10.3
 [1.10.2]: https://github.com/pka-human/Colosseum/compare/v1.10.1...v1.10.2
