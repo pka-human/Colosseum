@@ -387,11 +387,15 @@ char *prompt_build(const ProtocolProfile *p) {
                     out,
                     "- **Batch aggressively with `&lua` (built-in LuaJIT):** Use `&lua` (inline or "
                     "`file=<path.lua>`) to scan/aggregate multiple files, run PCRE2 regex, parse "
-                    "JSON/logs, query SQLite, or send parallel HTTP requests in one round-trip "
-                    "(starts in <1 ms, no Python/Node/jq). `print()` is captured and returned "
-                    "tables are JSON-encoded; `ffi` is disabled and `os.exit` exits only the "
-                    "script. Load `&skill lua-runtime` for exact `colo.*` signatures, return "
-                    "shapes, and recipes.\n");
+                    "JSON/logs, query SQLite, send parallel HTTP requests, or apply **mechanical "
+                    "bulk edits across many files** (repetitive pattern/regex transforms via "
+                    "`colo.glob` + `colo.regex_replace` + `colo.write`, undo-safe) in one "
+                    "round-trip instead of burning many turns or spawning subagents (starts in "
+                    "<1 ms, no Python/Node/jq). Keep `&edit`/`&patch`/`&write` for normal targeted "
+                    "code edits — only edit via `&lua` for uniform bulk transforms. `print()` is "
+                    "captured and returned tables are JSON-encoded; `ffi` is disabled and "
+                    "`os.exit` exits only the script. Load `&skill lua-runtime` for exact `colo.*` "
+                    "signatures, return shapes, and recipes.\n");
             }
             g_string_append(
                 out,

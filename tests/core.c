@@ -6660,6 +6660,8 @@ static void critic_and_agents_md_test(void) {
     g_assert_nonnull(strstr(sys, "Two-stage verification & Critique (`role=review`)"));
     g_assert_nonnull(strstr(sys, "Self-check first"));
     g_assert_nonnull(strstr(sys, "Independent critic after self-check"));
+    g_assert_nonnull(strstr(sys, "mechanical bulk edits across many files"));
+    g_assert_nonnull(strstr(sys, "Keep `&edit`/`&patch`/`&write` for normal targeted code edits"));
     profile_free(prof);
 
     // 2. Fresh review subagent spawns cleanly with AGENTS.md in workspace (36 KB fits without

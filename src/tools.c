@@ -297,6 +297,18 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
     "3. **Inspect SQLite without CLI `sqlite3`:**\n"
     "   ```lua\n"
     "   return colo.sqlite('data.db', 'SELECT id, name FROM items WHERE active = ?', {1})\n"
+    "   ```\n"
+    "4. **Mechanical bulk edit across many files** (only for uniform/repetitive transforms — "
+    "keep `&edit`/`&patch` for normal targeted code edits; `colo.write` triggers `/undo` "
+    "snapshots automatically):\n"
+    "   ```lua\n"
+    "   local changed = colo.json_array()\n"
+    "   for _, f in ipairs(colo.glob('src/**/*.ts')) do\n"
+    "     local s = colo.read(f)\n"
+    "     local n = s and colo.regex_replace(s, 'oldPrefix(\\\\w+)', 'newPrefix\\\\1')\n"
+    "     if n and n ~= s then assert(colo.write(f, n)); changed[#changed+1] = f end\n"
+    "   end\n"
+    "   return {changed_count=#changed, files=changed}\n"
     "   ```\n";
 
 static char *builtin_lua_runtime_skill_text(void) {
