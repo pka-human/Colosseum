@@ -2,6 +2,17 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.6] - 2026-12-25
+
+### Changed
+- **Fast single-syscall `colo.glob` & `max_depth` (`src/lua_pack.c`):** Replaced `g_dir_open`/`g_dir_read_name` + 3 per-entry `g_file_test()` syscalls with `FindFirstFileExW(..., FindExInfoBasic, ..., FIND_FIRST_EX_LARGE_FETCH)` on Windows (stack UTF-8 buffer, skipping `FILE_ATTRIBUTE_REPARSE_POINT`) and `opendir`/`readdir` using `d_type` (with `lstat` fallback only for `DT_UNKNOWN`) on POSIX. Added optional `max_depth` (`0..64`, default `32`), periodic cancel/yield/timeout checks every 256 entries, synced `lua-runtime` skill (`src/tools.c`) and `docs/addons.md`, and added unit tests for `max_results`/`max_depth`.
+- **Raised `AGENTS.md` / `§ctx` size cap (`src/agent.c`):** Increased `agent_build_ctx_section()` limit from `16 KB` to `40 KB` (`40000` bytes) with clean UTF-8 and newline-boundary truncation, covered by unit tests at 36 KB and 42 KB.
+- **Clarified `&lua` bulk-processing & bulk-edit guidance (`src/prompt.c`, `src/tools.c`):** Updated `# Working rules` and added recipe #4 in `lua-runtime` so agents use `&lua` (`colo.glob` + `colo.regex_replace` + `colo.write`, undo-safe) for uniform/mechanical bulk edits across many files instead of burning turns or spawning subagents, while keeping `&edit`/`&patch`/`&write` for normal targeted code edits.
+
+### Fixed
+- **Smart bottom-pinned auto-scroll (WebUI + TUI):** Tightened main WebUI chat stick threshold to `<= 24px` (`web/src/09-chat-actions.ts`), added sticky-bottom `scroll` tracking (`<= 24px`) to Skills AI Builder (`#sk-ai-log`, `web/src/12-skills.ts`), Pack/Persona AI Builder (`#pi-ai-log`, `web/src/13-pack-editor.ts`), and `/btw` (`#btw-messages`, `web/src/20-slash-btw.ts`), and wired up the previously unused `ai_log_scroll` in TUI Studio AI Builder (`tui/studio.c`) with scroll preservation, header indicator, mouse wheel, and `PgUp`/`PgDn`/`End`.
+- **Memory leak & static-analysis audit fixes:** Freed leaked `g_path_get_basename(img)` in `tui/chat.c`; explicitly released GLib heap allocations before `luaL_error()` longjmps (which skip `__attribute__((cleanup))`) in `l_colo_exec`, `l_colo_regex_find_all`, `l_colo_glob`, and `l_colo_sqlite` (`src/lua_pack.c`); and added defensive `NULL` guards in `agent_sync_profile()` and `extract_timer_label()` (`src/agent.c`).
+
 ## [1.10.5] - 2026-12-25
 
 ### Added
