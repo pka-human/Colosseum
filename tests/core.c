@@ -6557,6 +6557,65 @@ static void dup_end_and_wal_and_etag_test(void) {
     profile_free(def);
 }
 
+static void session1_fixes_test(void) {
+    // 1. Model-aware max_tokens ceiling: upgrades default 32768 / 0 for high-output models while
+    //    preserving explicit low budgets (title/aux/server) and explicit high user overrides.
+    ColoConfig *cfg = g_new0(ColoConfig, 1);
+    g_free(cfg->model);
+    cfg->model = g_strdup("deepseek-v4.1-flash");
+    g_free(cfg->effort);
+    cfg->effort = g_strdup("high");
+
+    cfg->max_tokens = 32768;
+    g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
+                    ==, 131072);
+    cfg->max_tokens = 0;
+    g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
+                    ==, 131072);
+    cfg->max_tokens = 4096;
+    g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
+                    ==, 4096);
+    cfg->max_tokens = 96000;
+    g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
+                    ==, 96000);
+    config_free(cfg);
+
+    // 2. browser_urls_same_document distinguishes fragment-only navigation from full navigation.
+    g_assert_true(browser_urls_same_document("file:///a.html", "file:///a.html#s1"));
+    g_assert_true(browser_urls_same_document("https://example.com/p#a", "https://example.com/p#b"));
+    g_assert_false(browser_urls_same_document("file:///a.html", "file:///b.html"));
+    g_assert_false(browser_urls_same_document(NULL, "file:///a.html"));
+    g_assert_false(browser_urls_same_document("file:///a.html", ""));
+
+    // 3. &write accepts unquoted spaces in PARSE_LENIENT but still requires quotes in PARSE_STRICT;
+    //    &read still requires quotes in PARSE_LENIENT.
+    const char *wraw = "&write C:/Users/User/Desktop/NEON DEPTH/index.html\n<!doctype html>\n&end\n";
+    ProtocolProfile *lenient = profile_new_default();
+    lenient->parse_mode = PARSE_LENIENT;
+    Batch *wb_len = protocol_parse_with_profile(wraw, strlen(wraw), COMPLETE, lenient);
+    g_assert_null(wb_len->issue);
+    g_assert_cmpuint(wb_len->blocks->len, ==, 1);
+    Block *wblk = wb_len->blocks->pdata[0];
+    g_assert_cmpstr(wblk->name, ==, "write");
+    g_assert_cmpstr(wblk->argument, ==, "C:/Users/User/Desktop/NEON DEPTH/index.html");
+    batch_free(wb_len);
+
+    const char *rraw = "&read C:/a b.txt\n&end\n";
+    Batch *rb_len = protocol_parse_with_profile(rraw, strlen(rraw), COMPLETE, lenient);
+    g_assert_nonnull(rb_len->issue);
+    g_assert_nonnull(strstr(rb_len->detail, "double quotes"));
+    batch_free(rb_len);
+    profile_free(lenient);
+
+    ProtocolProfile *strict = profile_new_default();
+    strict->parse_mode = PARSE_STRICT;
+    Batch *wb_str = protocol_parse_with_profile(wraw, strlen(wraw), COMPLETE, strict);
+    g_assert_nonnull(wb_str->issue);
+    g_assert_nonnull(strstr(wb_str->detail, "double quotes"));
+    batch_free(wb_str);
+    profile_free(strict);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6624,5 +6683,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/skills/builtin-pack-gating", builtin_skills_pack_gating_test);
     g_test_add_func("/studio/validation-and-templates", studio_validation_and_templates_test);
     g_test_add_func("/llm/models-db-live-cache", models_db_live_cache_test);
+    g_test_add_func("/session1-fixes/max-tokens-browser-write", session1_fixes_test);
     return g_test_run();
 }

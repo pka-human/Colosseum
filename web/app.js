@@ -1979,14 +1979,9 @@
   function renderToolPanel(opts) {
     const isErr = !!opts.isErr;
     const cls = `act-panel${isErr ? " is-err" : ""}${opts.extraCls ? ` ${opts.extraCls}` : ""}`;
-    const metaText = opts.meta || (opts.foldLines ? `${opts.foldLines} line${opts.foldLines === 1 ? "" : "s"}` : "");
+    const metaText = opts.meta || "";
     const copyAttr = opts.copyText ? ` data-panel-copy="${esc(opts.copyText)}"` : "";
     const copyBtn = opts.copyText ? `<button type="button" class="tiny-copy-btn act-panel-copy" data-copy-panel title="Copy content" aria-label="Copy content">${ICON_COPY}</button>` : "";
-    const shouldFold = !!(opts.foldKey && opts.foldLines && opts.foldThreshold && opts.foldLines > opts.foldThreshold);
-    if (shouldFold) {
-      const open = state.openKeys.has(opts.foldKey);
-      return `<details class="${cls} act-fold" data-key="${opts.foldKey}"${copyAttr}${open ? " open" : ""}><summary class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}${copyBtn}<span class="chev" aria-hidden="true"></span></summary>${opts.bodyHtml}</details>`;
-    }
     return `<div class="${cls}"${copyAttr}><div class="act-panel-hdr"><span class="act-panel-title">${esc(opts.label)}</span>${metaText ? `<span class="act-panel-meta">${esc(metaText)}</span>` : ""}${copyBtn}</div>${opts.bodyHtml}</div>`;
   }
   function parseToolHeadMeta(cmdName, resHead) {
@@ -2005,12 +2000,12 @@
     return "";
   }
   function renderToolCardBody(opts) {
-    const { cmdName, cmdArg, cmdBody, resHead, resRest, resBody, isErr, diffBody, cmdKey, isLive } = opts;
+    const { cmdName, cmdArg, cmdBody, resHead, resRest, resBody, isErr, diffBody, isLive } = opts;
     const filePathArg = (cmdArg.split(/\s+/)[0] || "").replace(/^["']|["']$/g, "");
     const parts = [];
     const trimStr = (s, cap) => s.length > cap ? s.slice(0, cap) + "\n\u2026 (truncated)" : s;
     const outErrCls = isErr ? " is-err" : "";
-    const pushOutPanel = (label, text, foldThreshold, extraMeta = "", mode = "pre") => {
+    const pushOutPanel = (label, text, extraMeta = "", mode = "pre") => {
       if (!text) return;
       const lc = countLines(text);
       const trimmed = trimStr(text, 16e3);
@@ -2023,9 +2018,6 @@
           label,
           meta: metaBits.join(" \xB7 "),
           bodyHtml,
-          foldKey: `${cmdKey}-out`,
-          foldLines: lc,
-          foldThreshold,
           isErr,
           copyText: text
         })
@@ -2039,9 +2031,6 @@
             label: "Lua script",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: renderCodeViewer(trimStr(cmdBody, 2e4), "lua", { numbered: true }),
-            foldKey: `${cmdKey}-code`,
-            foldLines: lc,
-            foldThreshold: 24,
             copyText: cmdBody
           })
         );
@@ -2049,25 +2038,20 @@
       if (resBody) {
         const headMeta = parseToolHeadMeta(cmdName, resHead);
         const outText = resRest || resHead;
-        pushOutPanel(isErr ? "Error" : "Output", outText, 16, headMeta);
+        pushOutPanel(isErr ? "Error" : "Output", outText, headMeta);
       }
     } else if (cmdName === "&write" || cmdName === "&append") {
       if (cmdBody) {
-        const lc = countLines(cmdBody);
         parts.push(
           renderToolPanel({
-            label: filePathArg || "File content",
-            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            label: "Content",
             bodyHtml: renderCodeViewer(trimStr(cmdBody, 2e4), filePathArg, { numbered: true }),
-            foldKey: `${cmdKey}-code`,
-            foldLines: lc,
-            foldThreshold: 24,
             copyText: cmdBody
           })
         );
       }
       if (isErr && resBody) {
-        pushOutPanel("Error", resBody, 20);
+        pushOutPanel("Error", resBody);
       } else if (resHead) {
         parts.push(`<div class="act-note">${esc(resHead)}</div>`);
       }
@@ -2090,7 +2074,7 @@
         );
       }
       if (isErr && resBody) {
-        pushOutPanel("Error", resBody, 20);
+        pushOutPanel("Error", resBody);
       } else if (!isErr && resHead) {
         parts.push(`<div class="act-note">${esc(resHead)}</div>`);
       }
@@ -2105,45 +2089,38 @@
         );
       }
       if (isErr && resBody) {
-        pushOutPanel("Error", resBody, 20);
+        pushOutPanel("Error", resBody);
       } else if (!isErr && resHead) {
         parts.push(`<div class="act-note">${esc(resHead)}</div>`);
       }
     } else if (cmdName === "&bash" || cmdName === "&bg") {
       if (cmdBody.trim()) {
-        const lc = countLines(cmdBody);
         const shellMeta = cmdArg ? /^\d+$/.test(cmdArg.trim()) ? `${cmdArg.trim()}s` : cmdArg.trim() : "";
         parts.push(
           renderToolPanel({
             label: "Shell",
             meta: shellMeta,
             bodyHtml: renderCodeViewer(trimStr(cmdBody, 16e3), "sh", { numbered: false }),
-            foldKey: `${cmdKey}-in`,
-            foldLines: lc,
-            foldThreshold: 20,
             copyText: cmdBody
           })
         );
       }
       if (resRest) {
-        pushOutPanel(isErr ? "Error" : "Output", resRest, 20, parseToolHeadMeta(cmdName, resHead));
+        pushOutPanel(isErr ? "Error" : "Output", resRest, parseToolHeadMeta(cmdName, resHead));
       } else if (isErr && resHead) {
-        pushOutPanel("Error", resHead, 20);
+        pushOutPanel("Error", resHead);
       }
     } else if (cmdName === "&read") {
       if (resRest) {
-        const lc = countLines(resRest);
         const trimmed = trimStr(resRest, 2e4);
         const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
+        const rangeMatch = resHead.match(/\b(lines=\S+)/);
+        const readLabel = rangeMatch ? `File \xB7 ${rangeMatch[1]}` : "File";
         const bodyHtml = isDiff ? `<div class="act-diff">${renderDiffLines(trimmed, filePathArg)}</div>` : renderReadOutput(trimmed, filePathArg);
         parts.push(
           renderToolPanel({
-            label: resHead || filePathArg || "File",
-            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            label: readLabel,
             bodyHtml,
-            foldKey: `${cmdKey}-out`,
-            foldLines: lc,
-            foldThreshold: 24,
             copyText: resRest
           })
         );
@@ -2157,10 +2134,10 @@
         );
       }
       if (resRest) {
-        pushOutPanel(isErr ? "Error" : "Matches", resRest, 20);
+        pushOutPanel(isErr ? "Error" : "Matches", resRest);
       } else if (resHead) {
         if (isErr) {
-          pushOutPanel("Error", resBody, 20);
+          pushOutPanel("Error", resBody);
         } else {
           parts.push(`<div class="act-note">${esc(resHead)}</div>`);
         }
@@ -2176,13 +2153,12 @@
         );
       }
       if (isErr && resBody) {
-        pushOutPanel("Error", resBody, 20);
+        pushOutPanel("Error", resBody);
       } else if (resRest) {
         const looksRaw = /\braw\b/.test(cmdArg) || !cmdBody.trim();
         pushOutPanel(
           looksRaw ? "Raw response" : "Extracted response",
           resRest,
-          20,
           "",
           looksRaw ? "pre" : "md"
         );
@@ -2197,9 +2173,6 @@
             label: "Arguments",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: renderCodeViewer(trimStr(cmdBody, 16e3), "json", { numbered: false }),
-            foldKey: `${cmdKey}-in`,
-            foldLines: lc,
-            foldThreshold: 20,
             copyText: cmdBody
           })
         );
@@ -2207,7 +2180,7 @@
       if (resBody) {
         const outText = resRest || resBody;
         const looksJson = /^\s*[\[{]/.test(outText);
-        pushOutPanel(isErr ? "Error" : "Output", outText, 20, "", looksJson ? "json" : "pre");
+        pushOutPanel(isErr ? "Error" : "Output", outText, "", looksJson ? "json" : "pre");
       }
     } else if (cmdName === "&browser") {
       if (cmdBody.trim()) {
@@ -2218,15 +2191,12 @@
             label: isJs ? "JavaScript" : "Input",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: isJs ? renderCodeViewer(trimStr(cmdBody, 16e3), "js", { numbered: true }) : `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16e3))}</pre>`,
-            foldKey: `${cmdKey}-in`,
-            foldLines: lc,
-            foldThreshold: 20,
             copyText: cmdBody
           })
         );
       }
       if (resBody) {
-        pushOutPanel(isErr ? "Error" : "Output", resRest || resBody, 20);
+        pushOutPanel(isErr ? "Error" : "Output", resRest || resBody);
       }
     } else if (cmdName === "&sub" || cmdName === "&submsg") {
       if (cmdBody.trim()) {
@@ -2236,9 +2206,6 @@
             label: cmdName === "&sub" ? "Brief" : "Message",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16e3))}</pre>`,
-            foldKey: `${cmdKey}-in`,
-            foldLines: lc,
-            foldThreshold: 18,
             copyText: cmdBody
           })
         );
@@ -2247,21 +2214,16 @@
         if (!resRest && !isErr) {
           parts.push(`<div class="act-note">${esc(resHead)}</div>`);
         } else {
-          pushOutPanel(isErr ? "Error" : "Output", resRest || resBody, 20);
+          pushOutPanel(isErr ? "Error" : "Output", resRest || resBody);
         }
       }
     } else if (cmdName === "&skill") {
       if (resBody) {
         const outText = resRest || resBody;
-        const lc = countLines(outText);
         parts.push(
           renderToolPanel({
-            label: resHead || "Skill",
-            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            label: "Skill",
             bodyHtml: isErr ? `<pre class="act-code is-err">${esc(trimStr(outText, 16e3))}</pre>` : renderCodeViewer(trimStr(outText, 16e3), "md", { numbered: false }),
-            foldKey: `${cmdKey}-out`,
-            foldLines: lc,
-            foldThreshold: 16,
             isErr,
             copyText: outText
           })
@@ -2275,15 +2237,12 @@
             label: "Input",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16e3))}</pre>`,
-            foldKey: `${cmdKey}-in`,
-            foldLines: lc,
-            foldThreshold: 20,
             copyText: cmdBody
           })
         );
       }
       if (resRest || resBody && countLines(resBody) > 1) {
-        pushOutPanel(isErr ? "Error" : resHead || "Output", resRest || resBody, 20);
+        pushOutPanel(isErr ? "Error" : resHead || "Output", resRest || resBody);
       } else if (resHead) {
         parts.push(`<div class="act-note${outErrCls}">${esc(resHead)}</div>`);
       }
@@ -2388,8 +2347,7 @@
                 resRest,
                 resBody,
                 isErr,
-                diffBody: diffEv && diffEv.body ? diffEv.body : "",
-                cmdKey
+                diffBody: diffEv && diffEv.body ? diffEv.body : ""
               });
               stepParts.push(`
                 <details class="act-cmd" data-key="${cmdKey}" data-raw-call="${esc(rawCall)}"${cmdOpen ? " open" : ""}>
@@ -2571,7 +2529,7 @@
     const dur = fmtDuration(totalMs);
     if (dur) metaParts.push(esc(dur));
     const inner = seg.items.map((it) => it.kind === "status" ? renderStatusBlock(sid, it.entry, false) : it.html).join("");
-    const allOpen = statusItems.every((it) => state.openKeys.has(it.entry.key));
+    const allOpen = open && statusItems.every((it) => state.openKeys.has(it.entry.key));
     return `
       <details class="work-summary${totalErrors > 0 ? " has-err" : ""}" data-key="${summaryKey}"${open ? " open" : ""}>
         <summary class="work-summary-head">
@@ -2737,7 +2695,6 @@
       resBody,
       isErr,
       diffBody: "",
-      cmdKey: key,
       isLive: st === "run"
     });
     return `
@@ -2783,6 +2740,15 @@
         </div>
         <div class="live-subagents" data-live-subagents hidden></div>
       </div>`;
+    const tWinInit = qsel(el, "[data-live-think-win]");
+    if (tWinInit) {
+      tWinInit.dataset.stick = "1";
+      tWinInit.addEventListener("scroll", () => {
+        if (!state.liveThinkOpen) return;
+        const gap = tWinInit.scrollHeight - tWinInit.scrollTop - tWinInit.clientHeight;
+        tWinInit.dataset.stick = gap <= 24 ? "1" : "0";
+      });
+    }
   }
   function fmtSubElapsed(ms) {
     if (!ms || ms < 100) return "";
@@ -2902,6 +2868,7 @@
         const tMeta = qsel(el, "[data-live-think-meta]");
         const tHint = qsel(el, "[data-live-think-hint]");
         const tWin = qsel(el, "[data-live-think-win]");
+        const wasOpen = thinkBox.classList.contains("open");
         thinkBox.classList.toggle("open", state.liveThinkOpen);
         if (tSpin) tSpin.hidden = thinkDone;
         if (tDot) tDot.hidden = !thinkDone;
@@ -2913,9 +2880,15 @@
         const hintStr = state.liveThinkOpen ? "fold" : "expand";
         if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
         if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
+        const justOpened = !wasOpen && state.liveThinkOpen;
+        const atBottom = tWin.scrollHeight - tWin.scrollTop - tWin.clientHeight <= 24;
+        const shouldStick = !state.liveThinkOpen || justOpened || tWin.dataset.stick !== "0" && atBottom;
         const thinkChanged = tWin.textContent !== state.streamReasoning;
         if (thinkChanged) tWin.textContent = state.streamReasoning;
-        if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+        if (justOpened || !state.liveThinkOpen) tWin.dataset.stick = "1";
+        if (thinkChanged && shouldStick || justOpened || !state.liveThinkOpen && wasOpen) {
+          tWin.scrollTop = tWin.scrollHeight;
+        }
       }
     }
     const rail = qsel(el, "[data-live-rail]");
@@ -3076,6 +3049,14 @@
       scrollChatBottom(true);
       jump.hidden = true;
     });
+    const syncWorkExpandBtn = (summary) => {
+      if (!summary) return;
+      const btn = qsel(summary, "[data-work-toggle-all]");
+      if (!btn) return;
+      const blocks = qselAll(summary, "details.status-block");
+      const allExpanded = summary.open && blocks.length > 0 && blocks.every((b) => b.open);
+      btn.textContent = allExpanded ? "Collapse all" : "Expand all";
+    };
     sc.addEventListener(
       "toggle",
       (ev) => {
@@ -3098,6 +3079,11 @@
           if (d.classList.contains("act-cmd")) {
             state.openKeys.add(`closed:${d.dataset.key}`);
           }
+        }
+        if (d.classList.contains("work-summary")) {
+          syncWorkExpandBtn(d);
+        } else if (d.classList.contains("status-block")) {
+          syncWorkExpandBtn(d.closest("details.work-summary"));
         }
         scrollChatBottom();
       },
@@ -3126,10 +3112,13 @@
         ev.stopPropagation();
         const summary = toggleAll.closest("details.work-summary");
         if (summary) {
-          summary.open = true;
-          if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
           const blocks = qselAll(summary, "details.status-block");
-          const shouldOpen = blocks.some((b) => !b.open);
+          const allExpanded = summary.open && blocks.length > 0 && blocks.every((b) => b.open);
+          const shouldOpen = !allExpanded;
+          if (shouldOpen) {
+            summary.open = true;
+            if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
+          }
           blocks.forEach((b) => {
             b.open = shouldOpen;
             const k = b.dataset.key;
@@ -3151,7 +3140,7 @@
               }
             }
           });
-          toggleAll.textContent = shouldOpen ? "Collapse all" : "Expand all";
+          syncWorkExpandBtn(summary);
           scrollChatBottom();
         }
         return;
@@ -4210,8 +4199,9 @@
         if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
         if (tHint && tHint.textContent !== hi) tHint.textContent = hi;
         if (tWin && tWin.textContent !== live.reasoning) {
+          const atBottom = !state.skillAiThinkOpen || tWin.scrollHeight - tWin.scrollTop - tWin.clientHeight <= 24;
           tWin.textContent = live.reasoning;
-          if (!state.skillAiThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+          if (atBottom) tWin.scrollTop = tWin.scrollHeight;
         }
       }
     }
@@ -5008,8 +4998,9 @@ body = |
         if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
         if (tHint && tHint.textContent !== hi) tHint.textContent = hi;
         if (tWin && tWin.textContent !== live.reasoning) {
+          const atBottom = !state.aiBuilderThinkOpen || tWin.scrollHeight - tWin.scrollTop - tWin.clientHeight <= 24;
           tWin.textContent = live.reasoning;
-          if (!state.aiBuilderThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+          if (atBottom) tWin.scrollTop = tWin.scrollHeight;
         }
       }
     }

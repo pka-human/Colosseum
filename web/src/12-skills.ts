@@ -398,8 +398,11 @@
         if (tMeta && tMeta.textContent !== cm) tMeta.textContent = cm;
         if (tHint && tHint.textContent !== hi) tHint.textContent = hi;
         if (tWin && tWin.textContent !== live.reasoning) {
+          const atBottom =
+            !state.skillAiThinkOpen ||
+            tWin.scrollHeight - tWin.scrollTop - tWin.clientHeight <= 24;
           tWin.textContent = live.reasoning;
-          if (!state.skillAiThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+          if (atBottom) tWin.scrollTop = tWin.scrollHeight;
         }
       }
     }

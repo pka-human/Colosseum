@@ -17,6 +17,9 @@ void browser_session_free(BrowserSession *bs);
 char *browser_execute_command(ToolContext *tc, const char *argument, const char *body,
                               const char **kind);
 
+// Returns true when both URLs are non-empty and match up to the first '#' fragment.
+bool browser_urls_same_document(const char *a, const char *b);
+
 // Test helper: attach an already-running loopback CDP WebSocket endpoint (ws://127.0.0.1:PORT/...)
 // to `tc->browser` without spawning a system browser binary.
 bool browser_attach_ws_for_test(ToolContext *tc, const char *ws_url, char **err_out);

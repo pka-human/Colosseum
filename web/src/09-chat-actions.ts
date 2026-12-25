@@ -45,6 +45,16 @@
     });
 
     // Remember which blocks the user expanded, and lazy-load full turn commands on status-block open.
+    const syncWorkExpandBtn = (summary: HTMLDetailsElement | null) => {
+      if (!summary) return;
+      const btn = qsel(summary, "[data-work-toggle-all]");
+      if (!btn) return;
+      const blocks = qselAll(summary, "details.status-block");
+      const allExpanded =
+        summary.open && blocks.length > 0 && blocks.every((b: HTMLDetailsElement) => b.open);
+      btn.textContent = allExpanded ? "Collapse all" : "Expand all";
+    };
+
     sc.addEventListener(
       "toggle",
       (ev: Event) => {
@@ -67,6 +77,11 @@
           if (d.classList.contains("act-cmd")) {
             state.openKeys.add(`closed:${d.dataset.key}`);
           }
+        }
+        if (d.classList.contains("work-summary")) {
+          syncWorkExpandBtn(d);
+        } else if (d.classList.contains("status-block")) {
+          syncWorkExpandBtn(d.closest("details.work-summary"));
         }
         // Expanding/collapsing changes the content height: stay pinned to the bottom when the
         // user was already there, otherwise leave the reading position untouched.
@@ -98,10 +113,14 @@
         ev.stopPropagation();
         const summary = toggleAll.closest("details.work-summary");
         if (summary) {
-          summary.open = true;
-          if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
           const blocks = qselAll(summary, "details.status-block");
-          const shouldOpen = blocks.some((b: HTMLDetailsElement) => !b.open);
+          const allExpanded =
+            summary.open && blocks.length > 0 && blocks.every((b: HTMLDetailsElement) => b.open);
+          const shouldOpen = !allExpanded;
+          if (shouldOpen) {
+            summary.open = true;
+            if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
+          }
           blocks.forEach((b: HTMLDetailsElement) => {
             b.open = shouldOpen;
             const k = b.dataset.key;
@@ -123,7 +142,7 @@
               }
             }
           });
-          toggleAll.textContent = shouldOpen ? "Collapse all" : "Expand all";
+          syncWorkExpandBtn(summary);
           scrollChatBottom();
         }
         return;

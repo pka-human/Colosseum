@@ -141,5 +141,9 @@ void llm_remember_model_efforts(const char *base_url, const char *model_id, GPtr
 GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg);
 const char *llm_effort_description(const char *level);
 
+// Model-aware output token ceiling (upgrades default 32768/0 for higher-output models and honors
+// any cached per-(url, model) lowered cap learned from HTTP 400/422 fallbacks).
+int llm_effective_max_tokens(const ColoConfig *cfg, const char *url);
+
 // Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
 void llm_configure_curl_ssl(void *curl_handle);

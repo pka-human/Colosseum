@@ -1798,11 +1798,6 @@ summary.act-cmd-head:focus-within .act-cmd-copy,
   border-bottom: 1px solid color-mix(in srgb, var(--hairline) 65%, transparent);
   list-style: none;
 }
-details.act-panel:not([open]) > summary.act-panel-hdr { border-bottom-color: transparent; }
-.act-panel-hdr::-webkit-details-marker { display: none; }
-details.act-panel > summary.act-panel-hdr { cursor: pointer; }
-details.act-panel > summary.act-panel-hdr:hover { background: var(--surface-2); }
-details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg); }
 .act-panel-title {
   color: var(--text-soft);
   font-weight: 500;
@@ -1820,7 +1815,7 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
   flex-shrink: 0;
 }
 .act-panel-copy {
-  opacity: 0;
+  opacity: 0.45;
   transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
   flex-shrink: 0;
 }
@@ -1829,7 +1824,7 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
 .act-panel-copy:focus-visible,
 .act-panel-copy.copied { opacity: 1; }
 .work-expand-btn {
-  opacity: 0;
+  opacity: 0.78;
   border: none;
   background: var(--surface-2);
   color: var(--text-quiet);
@@ -1846,7 +1841,6 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
 .work-summary-head:hover .work-expand-btn,
 .work-expand-btn:focus-visible { opacity: 1; }
 .work-expand-btn:hover { background: var(--surface-3); color: var(--text); }
-.act-panel-hdr .chev { margin-left: 0; }
 .act-panel > .act-code,
 .act-panel > .act-diff,
 .act-panel > .act-query,
@@ -1951,23 +1945,6 @@ details.act-panel[open] > summary.act-panel-hdr .chev { transform: rotate(90deg)
   max-height: 280px;
   overflow: auto;
 }
-.act-fold { border-radius: var(--radius-sm); background: var(--surface-sunken); overflow: hidden; }
-.act-fold > summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 10px;
-  font-family: var(--font-mono);
-  font-size: 11.2px;
-  color: var(--text-soft);
-  cursor: pointer;
-  list-style: none;
-}
-.act-fold > summary::-webkit-details-marker { display: none; }
-.act-fold > summary:hover { background: var(--surface-1); }
-.act-fold > .act-code, .act-fold > .act-diff { border-radius: 0; }
-.act-fold > .act-md { border: none; border-radius: 0; }
 .diff-sign { display: inline-block; width: 1ch; opacity: 0.75; user-select: none; }
 
 /* Compaction divider & answered asks */

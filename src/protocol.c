@@ -201,7 +201,7 @@ static bool valid_todo(GString *body, bool lenient) {
     }
     return active <= 1;
 }
-static const char *unquote_single_path(char **arg_ptr) {
+static const char *unquote_single_path(char **arg_ptr, bool allow_unquoted_spaces) {
     char *arg = *arg_ptr;
     if (*arg == '"') {
         GString *path = g_string_new(NULL);
@@ -216,6 +216,10 @@ static const char *unquote_single_path(char **arg_ptr) {
         *arg_ptr = g_string_free(path, false);
         if (!valid) {
             return "invalid quoted path";
+        }
+    } else if (allow_unquoted_spaces) {
+        if (strchr(arg, '"') || strchr(arg, '\t')) {
+            return "enclose paths containing quotes or tabs in double quotes";
         }
     } else if (strpbrk(arg, " \t\"")) {
         return "enclose paths containing spaces in double quotes";
@@ -251,7 +255,7 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
         if (b->body->len || !*b->argument) {
             return "&read takes one path";
         }
-        const char *qerr = unquote_single_path(&b->argument);
+        const char *qerr = unquote_single_path(&b->argument, false);
         if (qerr) {
             return qerr;
         }
@@ -260,7 +264,7 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
         if (!*b->argument) {
             return "&write takes one path";
         }
-        const char *qerr = unquote_single_path(&b->argument);
+        const char *qerr = unquote_single_path(&b->argument, lenient);
         if (qerr) {
             return qerr;
         }

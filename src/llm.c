@@ -2247,6 +2247,63 @@ static GHashTable *g_google_budget_thinking_models = NULL;
 static GHashTable *g_google_level_thinking_models = NULL;
 static GHashTable *g_openai_max_completion_models = NULL;
 static GHashTable *g_openai_legacy_max_tokens_models = NULL;
+static GHashTable *g_model_max_tokens_cap = NULL; // "url\nmodel" -> GINT_TO_POINTER(cap)
+
+static int model_max_tokens_cap_get(const char *url, const char *model) {
+    if (!url || !model) {
+        return 0;
+    }
+    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
+    g_mutex_lock(&g_no_effort_lock);
+    int cap = g_model_max_tokens_cap ? GPOINTER_TO_INT(g_hash_table_lookup(g_model_max_tokens_cap, key)) : 0;
+    g_mutex_unlock(&g_no_effort_lock);
+    return cap;
+}
+
+static void model_max_tokens_cap_set(const char *url, const char *model, int cap) {
+    if (!url || !model || cap <= 0) {
+        return;
+    }
+    g_mutex_lock(&g_no_effort_lock);
+    if (!g_model_max_tokens_cap) {
+        g_model_max_tokens_cap = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
+    int existing = GPOINTER_TO_INT(g_hash_table_lookup(g_model_max_tokens_cap, key));
+    if (existing == 0 || cap < existing) {
+        if (existing != 0 || g_hash_table_size(g_model_max_tokens_cap) < 256) {
+            g_hash_table_replace(g_model_max_tokens_cap, g_steal_pointer(&key), GINT_TO_POINTER(cap));
+        }
+    }
+    g_mutex_unlock(&g_no_effort_lock);
+}
+
+int llm_effective_max_tokens(const ColoConfig *cfg, const char *url) {
+    if (!cfg) {
+        return 32768;
+    }
+    // Preserve explicit small budgets (title gen, aux reader, server limits, custom low caps).
+    if (cfg->max_tokens > 0 && cfg->max_tokens < 32768) {
+        return cfg->max_tokens;
+    }
+    int target = 32768;
+    if (cfg->max_tokens > 32768) {
+        target = cfg->max_tokens;
+    } else {
+        ModelDbEntry db = {0};
+        bool has_db = (cfg->model && *cfg->model) && models_db_find(cfg->model, &db);
+        if (has_db && db.max_output > 32768) {
+            target = (int)MIN(db.max_output, 131072u);
+        } else if (!has_db && cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off")) {
+            target = 65536;
+        }
+    }
+    int cap = model_max_tokens_cap_get(url, cfg->model);
+    if (cap > 0 && cap < target) {
+        target = cap;
+    }
+    return target;
+}
 
 static bool proto_cache_has(GHashTable *tbl, const char *url, const char *model) {
     if (!url || !model) {
@@ -2542,7 +2599,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         (proto == LLM_PROTO_GOOGLE) && initial_google_thinking_level(url, cfg->model);
     bool use_max_completion_tokens =
         (proto == LLM_PROTO_OPENAI) && initial_openai_max_completion(url, cfg->model);
-    int max_tokens = cfg->max_tokens > 0 ? cfg->max_tokens : 32768;
+    int max_tokens = llm_effective_max_tokens(cfg, url);
 
     int max_retries = 6;
     if (cb && cb->max_retries < 0) {
@@ -2574,7 +2631,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         if (send_effort_none &&
             (resp->http_status == 400 || resp->http_status == 422 ||
              resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
-            param_fallbacks < 6) {
+            param_fallbacks < 8) {
             send_effort_none = false;
             proto_cache_add(&g_no_effort_none_models, url, cfg->model);
             param_fallbacks++;
@@ -2585,7 +2642,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         if (send_disable_reasoning &&
             (resp->http_status == 400 || resp->http_status == 422 ||
              resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
-            param_fallbacks < 6) {
+            param_fallbacks < 8) {
             send_disable_reasoning = false;
             proto_cache_add(&g_no_disable_reasoning_models, url, cfg->model);
             param_fallbacks++;
@@ -2594,7 +2651,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 
         // Targeted HTTP 400/422 fallback for incompatible optional parameters.
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
-            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 6) {
+            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             // Anthropic adaptive thinking <-> legacy budget_tokens fallback.
             if (proto == LLM_PROTO_ANTHROPIC && send_effort) {
                 if (use_adaptive && (err_mentions_ci(resp, "adaptive") ||
@@ -2674,7 +2731,11 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                 (err_mentions_ci(resp, "max_tokens") ||
                  err_mentions_ci(resp, "max_completion_tokens") ||
                  err_mentions_ci(resp, "max_output") || err_mentions_ci(resp, "output tokens"))) {
-                max_tokens = max_tokens > 16384 ? 16384 : 8192;
+                max_tokens = max_tokens > 65536 ? 65536
+                             : max_tokens > 32768 ? 32768
+                             : max_tokens > 16384 ? 16384
+                                                  : 8192;
+                model_max_tokens_cap_set(url, cfg->model, max_tokens);
                 param_fallbacks++;
                 continue;
             }

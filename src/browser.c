@@ -94,6 +94,29 @@ static void br_push_console_log(BrowserSession *bs, char *line) {
     bs->console_seq++;
 }
 
+bool browser_urls_same_document(const char *a, const char *b) {
+    if (!a || !*a || !b || !*b) {
+        return false;
+    }
+    const char *ha = strchr(a, '#');
+    const char *hb = strchr(b, '#');
+    size_t la = ha ? (size_t)(ha - a) : strlen(a);
+    size_t lb = hb ? (size_t)(hb - b) : strlen(b);
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
+static void br_clear_page_logs(BrowserSession *bs) {
+    if (!bs) {
+        return;
+    }
+    if (bs->console_logs) {
+        g_ptr_array_set_size(bs->console_logs, 0);
+    }
+    if (bs->network_errors) {
+        g_ptr_array_set_size(bs->network_errors, 0);
+    }
+}
+
 static bool br_cancelled(const ToolContext *tc) {
     return tc && tc->cancel_flag && g_atomic_int_get(tc->cancel_flag) != 0;
 }
@@ -2375,6 +2398,9 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (bs->inflight_reqs) {
             g_hash_table_remove_all(bs->inflight_reqs);
         }
+        if (!browser_urls_same_document(bs->current_url, url)) {
+            br_clear_page_logs(bs);
+        }
         bs->load_fired = false;
         bs->page_loading = false;
         bs->last_net_activity_us = g_get_monotonic_time();
@@ -2955,6 +2981,9 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (bs->inflight_reqs) {
             g_hash_table_remove_all(bs->inflight_reqs);
         }
+        if (!browser_urls_same_document(bs->current_url, turl)) {
+            br_clear_page_logs(bs);
+        }
         bs->load_fired = false;
         bs->page_loading = true;
         bs->last_net_activity_us = g_get_monotonic_time();
@@ -2978,6 +3007,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
         if (bs->inflight_reqs) {
             g_hash_table_remove_all(bs->inflight_reqs);
         }
+        br_clear_page_logs(bs);
         bs->load_fired = false;
         bs->page_loading = true;
         bs->last_net_activity_us = g_get_monotonic_time();

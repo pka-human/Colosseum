@@ -176,7 +176,6 @@
       resBody,
       isErr,
       diffBody: "",
-      cmdKey: key,
       isLive: st === "run",
     });
     return `
@@ -230,6 +229,15 @@
         </div>
         <div class="live-subagents" data-live-subagents hidden></div>
       </div>`;
+    const tWinInit = qsel(el, "[data-live-think-win]");
+    if (tWinInit) {
+      tWinInit.dataset.stick = "1";
+      tWinInit.addEventListener("scroll", () => {
+        if (!state.liveThinkOpen) return;
+        const gap = tWinInit.scrollHeight - tWinInit.scrollTop - tWinInit.clientHeight;
+        tWinInit.dataset.stick = gap <= 24 ? "1" : "0";
+      });
+    }
   }
 
   function fmtSubElapsed(ms: number) {
@@ -382,6 +390,7 @@
         const tMeta = qsel(el, "[data-live-think-meta]");
         const tHint = qsel(el, "[data-live-think-hint]");
         const tWin = qsel(el, "[data-live-think-win]");
+        const wasOpen = thinkBox.classList.contains("open");
         thinkBox.classList.toggle("open", state.liveThinkOpen);
         if (tSpin) tSpin.hidden = thinkDone;
         if (tDot) tDot.hidden = !thinkDone;
@@ -393,9 +402,16 @@
         const hintStr = state.liveThinkOpen ? "fold" : "expand";
         if (tMeta.textContent !== metaStr) tMeta.textContent = metaStr;
         if (tHint.textContent !== hintStr) tHint.textContent = hintStr;
+        const justOpened = !wasOpen && state.liveThinkOpen;
+        const atBottom = tWin.scrollHeight - tWin.scrollTop - tWin.clientHeight <= 24;
+        const shouldStick =
+          !state.liveThinkOpen || justOpened || (tWin.dataset.stick !== "0" && atBottom);
         const thinkChanged = tWin.textContent !== state.streamReasoning;
         if (thinkChanged) tWin.textContent = state.streamReasoning;
-        if (thinkChanged || state.liveThinkOpen) tWin.scrollTop = tWin.scrollHeight;
+        if (justOpened || !state.liveThinkOpen) tWin.dataset.stick = "1";
+        if ((thinkChanged && shouldStick) || justOpened || (!state.liveThinkOpen && wasOpen)) {
+          tWin.scrollTop = tWin.scrollHeight;
+        }
       }
     }
 

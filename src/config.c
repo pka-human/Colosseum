@@ -524,7 +524,7 @@ ColoConfig *config_load(void) {
             g_clear_error(&err);
             mt = g_key_file_get_integer(kf, "provider", "max_tokens", &err);
         }
-        if (!err && mt >= 256 && mt <= 262144) {
+        if (!err && (mt == 0 || (mt >= 256 && mt <= 262144))) {
             cfg->max_tokens = mt;
         }
         g_clear_error(&err);
