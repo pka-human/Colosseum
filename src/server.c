@@ -49,6 +49,7 @@ typedef SOCKET srv_sock_t;
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -109,6 +110,7 @@ struct ColoServer {
     bool busy;
     GThread *turn_thread;
     GThread *accept_thread;
+    GThreadPool *http_pool;
     int active_theme;
     char *live_status;
     char *stream_say;
@@ -1372,9 +1374,14 @@ static void send_response_etag(ColoServer *srv, srv_sock_t fd, int code, const c
                            "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n"
                            "Connection: close\r\n\r\n",
                            cors);
-    sock_send_all(fd, hdr->str, hdr->len);
-    if (code != 304 && data && len > 0) {
-        sock_send_all(fd, data, len);
+    if (code != 304 && data && len > 0 && len <= 16384) {
+        g_string_append_len(hdr, (const char *)data, (gssize)len);
+        sock_send_all(fd, hdr->str, hdr->len);
+    } else {
+        sock_send_all(fd, hdr->str, hdr->len);
+        if (code != 304 && data && len > 0) {
+            sock_send_all(fd, data, len);
+        }
     }
 }
 
@@ -7187,6 +7194,11 @@ int colo_server_port(const ColoServer *srv) {
     return srv ? srv->port : 0;
 }
 
+static void http_pool_worker(gpointer data, gpointer user_data) {
+    (void)user_data;
+    conn_thread(data);
+}
+
 static gpointer accept_loop_fn(gpointer data) {
     ColoServer *srv = data;
     while (!g_atomic_int_get(&srv->stop_flag)) {
@@ -7207,15 +7219,24 @@ static gpointer accept_loop_fn(gpointer data) {
 #ifndef _WIN32
         fcntl(cfd, F_SETFD, FD_CLOEXEC);
 #endif
+        int one = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
         ConnTask *t = g_new0(ConnTask, 1);
         t->srv = srv;
         t->fd = cfd;
-        GThread *th = g_thread_new("colo-http", conn_thread, t);
-        if (th) {
-            g_thread_unref(th);
+        if (srv->http_pool) {
+            if (!g_thread_pool_push(srv->http_pool, t, NULL)) {
+                srv_sock_close(cfd);
+                g_free(t);
+            }
         } else {
-            srv_sock_close(cfd);
-            g_free(t);
+            GThread *th = g_thread_new("colo-http", conn_thread, t);
+            if (th) {
+                g_thread_unref(th);
+            } else {
+                srv_sock_close(cfd);
+                g_free(t);
+            }
         }
     }
     return NULL;
@@ -7224,6 +7245,11 @@ static gpointer accept_loop_fn(gpointer data) {
 bool colo_server_start_async(ColoServer *srv) {
     if (!srv || srv->accept_thread) {
         return false;
+    }
+    if (!srv->http_pool) {
+        srv->http_pool = g_thread_pool_new(http_pool_worker, srv, 32, FALSE, NULL);
+        g_thread_pool_set_max_idle_time(10000);
+        g_thread_pool_set_max_unused_threads(4);
     }
     srv_ensure_scheduler(srv);
     srv->accept_thread = g_thread_new("colo-srv-accept", accept_loop_fn, srv);
@@ -7354,6 +7380,10 @@ void colo_server_free(ColoServer *srv) {
     if (srv->accept_thread) {
         g_thread_join(srv->accept_thread);
         srv->accept_thread = NULL;
+    }
+    if (srv->http_pool) {
+        g_thread_pool_free(srv->http_pool, TRUE, TRUE);
+        srv->http_pool = NULL;
     }
     if (srv->turn_thread) {
         g_thread_join(srv->turn_thread);

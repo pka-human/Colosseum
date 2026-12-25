@@ -6645,6 +6645,75 @@ static void session1_fixes_test(void) {
     profile_free(strict);
 }
 
+static void critic_and_agents_md_test(void) {
+    // 1. System prompt includes AGENTS.md maintenance and two-stage critic workflow.
+    ProtocolProfile *prof = profile_new_default();
+    g_autofree char *sys = prompt_build(prof);
+    g_assert_nonnull(strstr(sys, "Project memory (`AGENTS.md`)"));
+    g_assert_nonnull(strstr(sys, "without waiting to be asked"));
+    g_assert_nonnull(strstr(sys, "Two-stage verification & Critique (`role=review`)"));
+    g_assert_nonnull(strstr(sys, "Self-check first"));
+    g_assert_nonnull(strstr(sys, "Independent critic after self-check"));
+    profile_free(prof);
+
+    // 2. Fresh review subagent spawns cleanly with AGENTS.md in workspace, and design-review
+    //    skill covers interactive browser games + desktop & mobile viewports.
+    g_autofree char *dir = g_dir_make_tmp("colo-agents-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+    g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+    GString *agents_doc = g_string_new("# Test Repo Rules\n");
+    g_string_append(agents_doc, "Rule: всегда проверяй сборку.\n");
+    while (agents_doc->len < 17500) {
+        g_string_append(agents_doc, "Строка правил проекта для проверки UTF-8.\n");
+    }
+    g_autofree char *agents_path = g_build_filename(dir, "AGENTS.md", NULL);
+    g_assert_true(g_file_set_contents(agents_path, agents_doc->str, (gssize)agents_doc->len, NULL));
+    g_string_free(agents_doc, true);
+
+    Session sess;
+    g_assert_true(session_open(&sess, dir, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *ap = profile_new_default();
+    Agent *agent = agent_new(&sess, cfg, ap);
+
+    const char *kind = NULL;
+    Block sb = {.name = "sub",
+                .argument = "critic role=review",
+                .body = g_string_new("Review the UI after self-check.")};
+    g_autofree char *sres = agent_exec_runtime_command(agent, &sb, NULL, &kind);
+    g_string_free(sb.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sres, "role=review"));
+
+    // design-review skill mentions interactive game/app checks and mobile+desktop viewports.
+    ToolContext *tc = tool_context_new(sess.root, dir);
+    Block sk_blk = {.name = "skill", .argument = g_strdup("design-review"), .body = g_string_new("")};
+    g_autofree char *sk_out = tool_execute(tc, &sk_blk, &kind);
+    g_free(sk_blk.argument);
+    g_string_free(sk_blk.body, true);
+    tool_context_free(tc);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(sk_out, "browser games"));
+    g_assert_nonnull(strstr(sk_out, "1280x800"));
+    g_assert_nonnull(strstr(sk_out, "390x844"));
+
+    // Verify llm_infer_context_window cached regex works across repeated lookups.
+    g_assert_cmpint(llm_infer_context_window("foo-256k"), ==, 262144);
+    g_assert_cmpint(llm_infer_context_window("bar-128k"), ==, 131072);
+
+    agent_free(agent);
+    config_free(cfg);
+    session_close(&sess);
+    if (old_xdg) {
+        g_setenv("XDG_CONFIG_HOME", old_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    unlink(agents_path);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6655,6 +6724,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);
     g_test_add_func("/agent/todo-and-status-reminders", todo_and_status_reminders_test);
+    g_test_add_func("/agent/critic-and-agents-md", critic_and_agents_md_test);
     g_test_add_func("/updater/sanitize-exe-path", updater_sanitize_exe_path_test);
     g_test_add_func("/optimizations/dup-end-wal-etag", dup_end_and_wal_and_etag_test);
     g_test_add_func("/protocol/finish-at-every-byte", gate);

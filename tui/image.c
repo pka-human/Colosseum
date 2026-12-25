@@ -65,13 +65,18 @@ static char *resolve_image_path(const UI *u, const char *raw) {
     if (!raw || !*raw) {
         return NULL;
     }
-    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\' || raw[1] == '\0')) {
         const char *home = g_get_home_dir();
         return (home && *home) ? g_strconcat(home, raw + 1, NULL) : g_strdup(raw);
     }
-    if (raw[0] == '/') {
+    if (raw[0] == '/' || g_path_is_absolute(raw)) {
         return g_strdup(raw);
     }
+#ifdef _WIN32
+    if (g_ascii_isalpha((guchar)raw[0]) && raw[1] == ':') {
+        return g_strdup(raw);
+    }
+#endif
     return g_build_filename(u->session->path, raw, NULL);
 }
 

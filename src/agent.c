@@ -649,17 +649,39 @@ static char *build_env_section(const Agent *a) {
 }
 
 static char *build_ctx_section(const Agent *a) {
-    static const char *const files[] = {"AGENTS.md", "CONTEXT.md", ".colosseum/ctx"};
+    static const char *const files[] = {"AGENTS.md", ".colosseum/AGENTS.md", "CLAUDE.md",
+                                        "CONTEXT.md", ".colosseum/ctx"};
+    static const gsize max_bytes = 16000;
     for (size_t i = 0; i < G_N_ELEMENTS(files); i++) {
         g_autofree char *full = g_build_filename(a->session->path, files[i], NULL);
         g_autofree char *data = NULL;
         gsize len = 0;
         if (g_file_get_contents(full, &data, &len, NULL) && len > 0) {
-            if (len > 16000) {
-                data[16000] = '\0';
+            bool truncated = false;
+            gsize cut = len;
+            if (len > max_bytes) {
+                truncated = true;
+                cut = max_bytes;
+                // Step back off any UTF-8 continuation bytes so we never bisect a character.
+                while (cut > 0 && (((unsigned char)data[cut]) & 0xC0) == 0x80) {
+                    cut--;
+                }
+                // Prefer cutting cleanly at a newline if one is close to the limit.
+                gsize nl = cut;
+                while (nl > max_bytes - 512 && nl > 0 && data[nl - 1] != '\n') {
+                    nl--;
+                }
+                if (nl > max_bytes - 512 && nl > 0) {
+                    cut = nl;
+                }
             }
-            g_autofree char *valid = g_utf8_make_valid(data, -1);
+            g_autofree char *valid = g_utf8_make_valid(data, (gssize)cut);
             g_autofree char *esc = tools_escape_sigils(valid);
+            if (truncated) {
+                return g_strdup_printf(
+                    "§ctx (%s)\n%s\n[… truncated; use &read %s for full contents]", files[i], esc,
+                    files[i]);
+            }
             return g_strdup_printf("§ctx (%s)\n%s", files[i], esc);
         }
     }
@@ -2322,6 +2344,20 @@ static gpointer subagent_thread_run(SubAgent *sub) {
         }
         batch_free(batch);
 
+        int steps_rem = max_steps - 1 - step;
+        if (steps_rem == 4) {
+            g_string_append(
+                reply,
+                "§note: 4 steps left in your subagent budget — wrap up remaining checks and "
+                "prepare your &report.\n");
+        } else if (steps_rem == 1) {
+            g_string_append(
+                reply,
+                "§note: FINAL STEP in your subagent budget — stop running further actions and emit "
+                "&report status=done (with verdict=... if role=review) containing all your "
+                "findings now, followed by &end.\n");
+        }
+
         GPtrArray *images = tool_context_take_images(sub->tools);
         if (reply->len > 0) {
             g_strchomp(reply->str);
@@ -2363,6 +2399,10 @@ static gpointer subagent_thread_fn(gpointer data) {
     SubAgent *sub = data;
     gpointer res = subagent_thread_run(sub);
     tool_context_close_browser(sub->tools);
+    // Release multi-MB screenshot payloads from RAM as soon as the subagent finishes/idles.
+    g_mutex_lock(&sub->lock);
+    strip_all_history_images(sub->history);
+    g_mutex_unlock(&sub->lock);
     return res;
 }
 
@@ -2515,8 +2555,11 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     g_autofree char *env =
         build_env_section_ex(a->session->path, sub->cfg, sub->profile, a->stats.epoch, name, role,
                              1, owns);
+    g_autofree char *ctx = do_fork ? NULL : build_ctx_section(a);
     g_autofree char *esc_brief = tools_escape_sigils(brief);
-    g_autofree char *first_msg = g_strdup_printf("%s\n§parent\n%s", env, esc_brief);
+    g_autofree char *first_msg =
+        ctx ? g_strdup_printf("%s\n%s\n§parent\n%s", env, ctx, esc_brief)
+            : g_strdup_printf("%s\n§parent\n%s", env, esc_brief);
 
     if (do_fork) {
         for (guint i = 0; i < a->history->len; i++) {

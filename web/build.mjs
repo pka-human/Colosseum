@@ -25,6 +25,6 @@ const body = files.map((f) => readFileSync(join(srcDir, f), "utf8")).join("");
 // single-file script; the IIFE repeats it for its own scope.
 const source = `"use strict";\n(() => {\n  "use strict";\n${body}})();\n`;
 
-const { code } = transformSync(source, { loader: "ts", target: "es2020" });
+const { code } = transformSync(source, { loader: "ts", target: "es2020", minify: true });
 writeFileSync(join(here, "app.js"), code);
 console.log(`app.js <- ${files.length} parts (${code.length} bytes)`);

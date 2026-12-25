@@ -370,7 +370,16 @@ char *prompt_build(const ProtocolProfile *p) {
                 "running redundant searches or re-inspecting already-understood files.\n"
                 "- **Paths:** Relative to `cwd` (preferred for project files) or absolute paths (`~/` expanded).\n"
                 "- **Code style & comments:** Match surrounding conventions and comment density; "
-                "add comments sparingly, only for non-obvious behavior.\n");
+                "add comments sparingly, only for non-obvious behavior.\n"
+                "- **Project memory (`AGENTS.md`):** Follow any `AGENTS.md` / `CLAUDE.md` rules "
+                "injected in `§ctx` strictly. When working on a real multi-file project (never in "
+                "throwaway scratch dirs, Desktop, or the home root), proactively create or "
+                "maintain root `AGENTS.md` via `&write`/`&edit` without waiting to be asked: "
+                "create it when scaffolding a non-trivial project, and update/prune stale entries "
+                "whenever architecture, key files, build/run/test commands, or critical invariants "
+                "change. Keep it concise and structured (Repository Map, Build/Run/Test commands, "
+                "Critical Invariants) — no task logs, no verbose tutorials, no secrets; replace "
+                "outdated info instead of appending duplicates.\n");
         }
         if (has_exec) {
             if (has_lua) {
@@ -426,10 +435,24 @@ char *prompt_build(const ProtocolProfile *p) {
                 "protocol syntax and `&report` — put all findings directly inside the `&report` "
                 "body (never empty, never write `.colosseum/reports/` manually) and do not put "
                 "unescaped `&report` or `&end` lines at column 0 inside a `&sub` brief.\n"
-                "- **Critique (`role=review`):** For UI/design or requested reviews, spawn a fresh "
-                "critic (`&sub critic role=review`) with `&skill design-review`; max 3 rounds per "
-                "turn. Critics can use `&browser` (plus `&look` on saved screenshots) directly to "
-                "inspect live rendered UI/web pages.\n");
+                "- **Two-stage verification & Critique (`role=review`):**\n"
+                "  1. **Self-check first:** Before delegating to a critic, finish implementing and "
+                "verify the work yourself (build/tests, live `&browser` open + click/key "
+                "interaction + console/network check + desktop/mobile `&browser shot` paired with "
+                "`&look`), and fix every obvious defect yourself. Never send untested work to a "
+                "critic.\n"
+                "  2. **Independent critic after self-check:** For any non-trivial user-facing "
+                "web app, browser game, UI/frontend build or redesign, or when a review is "
+                "requested, spawn a **fresh** (no `fork`) independent critic (`&sub critic "
+                "role=review`) **before** `&final`. Give it a self-contained English brief with "
+                "the user's goal, exact URL/file path (or launch command), what you already "
+                "tested, and instruct it to load `&skill design-review` (plus `&skill browser` "
+                "for live web/UI/game testing), actively interact with the rendered app and "
+                "inspect screenshots with `&look`, and return `&report status=done "
+                "verdict=pass|revise ...`. Collect the verdict with `&wait from=critic`. If "
+                "`verdict=revise`, fix the concrete defects/design issues found, re-verify, and "
+                "optionally run another critic round (max 3 rounds per turn). Clean up with "
+                "`&subfree critic` before or alongside `&final`.\n");
         }
         if (has_look) {
             if (p->vision == VISION_PROXY) {

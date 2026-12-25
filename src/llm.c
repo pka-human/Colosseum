@@ -3173,9 +3173,15 @@ int llm_infer_context_window(const char *model_id) {
     const char *name = (slash && slash[1]) ? slash + 1 : low;
 
     // 1. Explicit size tags in model name (e.g. -10m, -4m, -1m, -256k, -128k, -64k, -32k, -16k, -8k)
-    g_autoptr(GRegex) re_sz =
-        g_regex_new("(?:^|[-_:@.])(10m|4m|2m|1m|512k|256k|200k|164k|128k|64k|32k|16k|8k)(?:$|[-_:@.])",
-                    G_REGEX_OPTIMIZE, 0, NULL);
+    static gsize re_sz_once = 0;
+    static GRegex *re_sz = NULL;
+    if (g_once_init_enter(&re_sz_once)) {
+        GRegex *compiled = g_regex_new(
+            "(?:^|[-_:@.])(10m|4m|2m|1m|512k|256k|200k|164k|128k|64k|32k|16k|8k)(?:$|[-_:@.])",
+            G_REGEX_OPTIMIZE, 0, NULL);
+        re_sz = compiled;
+        g_once_init_leave(&re_sz_once, 1);
+    }
     if (re_sz) {
         g_autoptr(GMatchInfo) mi = NULL;
         if (g_regex_match(re_sz, name, 0, &mi)) {

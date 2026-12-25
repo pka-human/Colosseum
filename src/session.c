@@ -201,8 +201,11 @@ bool session_open(Session *s, const char *root, const char *database) {
     }
     sqlite3_busy_timeout(s->db, 2500);
     if (s->db_path) {
-        sqlite3_exec(s->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", NULL, NULL,
-                     NULL);
+        sqlite3_exec(s->db,
+                     "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                     "PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;"
+                     "PRAGMA wal_autocheckpoint=200;",
+                     NULL, NULL, NULL);
     }
     if (!sql(
             s,
@@ -250,6 +253,7 @@ bool session_open(Session *s, const char *root, const char *database) {
             "NULL, backup_path TEXT NOT NULL, PRIMARY KEY(batch,seq));"
             "CREATE INDEX IF NOT EXISTS turns_session ON turns(sid,id);"
             "CREATE INDEX IF NOT EXISTS events_turn ON events(turn,id);"
+            "CREATE INDEX IF NOT EXISTS events_kind_turn ON events(kind,turn,id);"
             "INSERT INTO sessions SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM sessions);"
             "CREATE TABLE IF NOT EXISTS session_sequence(high INTEGER NOT NULL "
             "CHECK(high<=2147483647));"
@@ -1513,6 +1517,7 @@ GPtrArray *session_events(Session *s, int limit) {
         "SELECT * FROM (SELECT e.id,e.turn,e.kind,e.body FROM events e JOIN turns t ON "
         "t.id=e.turn WHERE sid=? ORDER BY e.id DESC LIMIT ?) ORDER BY id",
         s->id, limit);
+    sqlite3_db_release_memory(s->db);
     g_mutex_unlock(&s->lock);
     return out;
 }
@@ -1541,6 +1546,7 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id";
     g_mutex_lock(&s->lock);
     GPtrArray *out = collect(s, q, s->id, turn_limit);
+    sqlite3_db_release_memory(s->db);
     g_mutex_unlock(&s->lock);
     return out;
 }
