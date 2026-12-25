@@ -2,6 +2,19 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.4] - 2026-12-24
+
+### Changed
+- **Model-aware `max_tokens` ceiling & cached fallback:** Replaced the fixed `32768` output cap with `llm_effective_max_tokens()` (`src/llm.{h,c}`, `src/config.c`) so default `32768`/`0` configs automatically scale up to `min(db.max_output, 131072)` (or `65536` for uncatalogued reasoning models) while preserving explicit low/high user limits, with smooth HTTP 400/422 step-down (`131072 → 65536 → 32768 → 16384 → 8192`) cached per `(url, model)`.
+- **Flatter WebUI tool-call cards:** Removed nested collapsible `.act-fold` panels inside already-expandable tool calls (`web/src/07-chat.ts`, `web/styles.css`, `web/app.js`), eliminating double-click expansion and redundant filename/line-count headers while keeping scrollable code/diff/output viewers and subtle always-discoverable copy buttons.
+- **Always-visible `Expand all / Collapse all` control:** Made `.work-expand-btn` visible even on collapsed multi-step groups (`web/styles.css`) to eliminate the awkward trailing gap on the header row.
+
+### Fixed
+- **Stale `&browser` console/network logs across reloads:** Cleared `console_logs` and `network_errors` on `&browser reload` and full document navigations in `open`, `back`, and `forward` (`browser_urls_same_document()`, `br_clear_page_logs()` in `src/browser.{h,c}`), preserving logs on `#hash`-only navigation and keeping monotonic `console_seq`.
+- **Lenient `&write` paths containing spaces:** Accepted unquoted single paths with spaces in `&write` under `PARSE_LENIENT` (`src/protocol.c`) so large generated files are not discarded on a missing quote, while keeping strict quoting in `PARSE_STRICT` and `&read`.
+- **WebUI live thinking scroll hijacking:** Auto-scroll live thoughts (`web/src/08-live.ts`, `web/src/12-skills.ts`, `web/src/13-pack-editor.ts`) only when already pinned to the bottom (`<= 24px`), allowing free manual scrolling during streaming.
+- **`Expand all / Collapse all` state sync edge cases:** Synchronized button labels on every manual `work-summary` and `status-block` toggle (`web/src/09-chat-actions.ts`, `web/src/07-chat.ts`) and handled expanding directly from a collapsed group.
+
 ## [1.10.3] - 2026-12-24
 
 ### Added
@@ -436,6 +449,7 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
+[1.10.4]: https://github.com/pka-human/Colosseum/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/pka-human/Colosseum/compare/v1.10.2...v1.10.3
 [1.10.2]: https://github.com/pka-human/Colosseum/compare/v1.10.1...v1.10.2
 [1.10.1]: https://github.com/pka-human/Colosseum/compare/v1.10.0...v1.10.1
