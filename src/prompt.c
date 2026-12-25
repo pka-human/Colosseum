@@ -58,6 +58,14 @@ char *prompt_build(const ProtocolProfile *p) {
     bool has_look = profile_has_command(p, "look");
     bool has_lua = profile_has_command(p, "lua");
     bool has_browser = profile_has_command(p, "browser");
+    bool has_bash = profile_has_command(p, "bash");
+    bool has_bg = profile_has_command(p, "bg");
+    bool has_wait = profile_has_command(p, "wait");
+    bool has_read = profile_has_command(p, "read");
+    bool has_write = profile_has_command(p, "write");
+    bool has_edit = profile_has_command(p, "edit");
+    bool has_grep = profile_has_command(p, "grep");
+    bool has_final = p->enable_say && p->require_final_say;
 
     bool has_custom_prompt = p->custom_system_prompt && *p->custom_system_prompt;
     bool replace_prompt = p->replace_system_prompt && has_custom_prompt;
@@ -95,24 +103,33 @@ char *prompt_build(const ProtocolProfile *p) {
     g_string_append(
         out,
         "- **Hard stop (`&end`):** Put `&end` **only once**, on the very last line of the entire "
-        "message. `&end` is NOT a block closer — never place `&end` between `&write`/`&edit`/`&bash` "
-        "commands; a block ends automatically at the next `&` command. Stop generating immediately "
-        "after `&end`, with zero characters after it.\n"
+        "message. `&end` is NOT a block closer — never place `&end` between action commands; a "
+        "block ends automatically at the next `&` command. Stop generating immediately after "
+        "`&end`, with zero characters after it.\n"
         "- **Batching:** One message is one batch. Combine independent commands in a single turn "
         "to minimize round-trips.\n");
     if (has_fs) {
-        g_string_append(
-            out,
-            "- **Output budget:** Keep total code written via `&write` in a single message under "
-            "~1000 lines so output does not hit `max_tokens`. Split larger writes across turns.\n"
-            "- **Dependencies:** Never put `&read` and `&write`/`&edit` of the same file in one "
-            "message; put dependent commands in the next turn.\n");
+        if (has_write) {
+            g_string_append(
+                out,
+                "- **Output budget:** Keep total code written via `&write` in a single message "
+                "under ~1000 lines so output does not hit `max_tokens`. Split larger writes across "
+                "turns.\n");
+        }
+        if (has_read && (has_write || has_edit)) {
+            g_string_append(
+                out,
+                "- **Dependencies:** Never put `&read` and `&write`/`&edit` of the same file in "
+                "one message; put dependent commands in the next turn.\n");
+        }
     }
-    g_string_append(
+    g_string_append_printf(
         out,
         "- **Turn handoff:** After `&end`, the harness executes your batch in order and replies in "
-        "the next message. Keep this exact plain-text `&` format on every turn — including "
-        "immediately after a long `&plan` or `&todo` block.\n\n");
+        "the next message. Keep this exact plain-text `&` format on every turn%s.\n\n",
+        (p->enable_plan || p->enable_todo)
+            ? " — including immediately after a long `&plan` or `&todo` block"
+            : "");
 
     // # Hard rules
     g_string_append(
@@ -233,13 +250,35 @@ char *prompt_build(const ProtocolProfile *p) {
         "# Protocol\n"
         "- A command starts with `&<name>` at column 0; everything until the next `&` command or "
         "`&end` is its body. Escape body lines starting with a known `&<cmd>` or `§` with a "
-        "leading backslash (`\\&bash`, `\\§`).\n"
-        "- Commands run in order. Errors abort dependent later commands (`§aborted`): a failed "
-        "file edit/write/patch/mv/rm aborts later mutations, shell/bg/exec, and subagent commands; "
-        "a failed read/grep/find/fetch aborts later mutations so you never edit blind, while "
-        "allowing other independent reads/checks to proceed; a non-zero `&bash` exit aborts later "
-        "mutations/`&bg`/`&sub` but allows independent reads and subsequent `&bash` checks to "
-        "continue. Header options are `key=value`; quote values with spaces.\n"
+        "leading backslash (`\\&<cmd>`, `\\§`).\n");
+    if (!has_fs && !has_bash && !has_sub && !has_web) {
+        g_string_append(
+            out,
+            "- Commands run in order; failed commands may abort dependent later commands "
+            "(`§aborted`). Header options are `key=value`; quote values with spaces.\n");
+    } else {
+        g_string_append(out, "- Commands run in order. Errors abort dependent later commands (`§aborted`):");
+        if (has_fs) {
+            g_string_append_printf(
+                out,
+                " a failed file mutation aborts later mutations%s%s; a failed read/search aborts "
+                "later mutations so you never edit blind, while allowing other independent "
+                "reads/checks to proceed;",
+                has_exec ? ", shell/bg/exec" : "",
+                has_sub ? ", and subagent commands" : "");
+        }
+        if (has_bash) {
+            g_string_append_printf(
+                out,
+                " a non-zero `&bash` exit aborts later mutations%s%s but allows independent "
+                "reads and subsequent `&bash` checks to continue.",
+                has_bg ? "/`&bg`" : "",
+                has_sub ? "/`&sub`" : "");
+        }
+        g_string_append(out, " Header options are `key=value`; quote values with spaces.\n");
+    }
+    g_string_append(
+        out,
         "- On `§err parse`, nothing ran: fix the named line and resend. On `§err truncated`, "
         "earlier commands in the batch already succeeded (see `§out`) — do not re-check them; "
         "resend only the named dropped command in a smaller batch.\n");
@@ -257,8 +296,8 @@ char *prompt_build(const ProtocolProfile *p) {
                 out,
                 "- **Single-instance blocks:** every message may contain at most ONE of each of "
                 "%s. Repeating any of them is a protocol error and the whole message is rejected. "
-                "To show progress across a multi-step batch, batch multiple ACTION commands (e.g. "
-                "several `&read`/`&grep`/`&edit`) instead of emitting repeated `&status` lines.\n",
+                "Batch multiple ACTION commands in one message instead of repeating "
+                "single-instance blocks.\n",
                 sing->str);
         }
         g_string_free(sing, true);
@@ -284,13 +323,12 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(
             out,
             "# Turn completion\n"
-            "This profile has no `&say` command. Execute the required actions and finish with "
-            "`&end` once the task is complete.\n\n");
+            "Execute the required actions and finish with `&end` once the task is complete.\n\n");
     }
 
     // # Planning
     if (p->enable_plan || p->enable_todo) {
-        g_string_append(
+        g_string_append_printf(
             out,
             "# Planning\n"
             "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
@@ -304,7 +342,8 @@ char *prompt_build(const ProtocolProfile *p) {
             "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
             "language with at most one `[~]` item, update `&todo` in the same batch "
             "whenever a step finishes and the next begins so live progress stays accurate, and "
-            "mark all items `[x]` before `&final`.\n\n");
+            "mark all items `[x]` %s.\n\n",
+            has_final ? "before `&final`" : "before ending your turn");
     }
 
     // # Commands
@@ -353,18 +392,31 @@ char *prompt_build(const ProtocolProfile *p) {
     if (has_fs || has_exec) {
         g_string_append(out, "# Working rules\n");
         if (has_fs) {
-            g_string_append(
+            if (has_bash) {
+                g_string_append_printf(
+                    out,
+                    "- **Prefer built-in FS tools over `&bash`:** Use `&read`, `&grep`, `&find`, "
+                    "`&edit`, and `&write` for reading, searching, listing, and editing files "
+                    "instead of spawning `&bash` with `cat`, `sed`, `grep`, `find`, or `ls` "
+                    "(faster, portable across Windows/Unix, and keeps output compact).%s\n",
+                    has_grep ? " Remember `&grep` puts options on the header line (`&grep <path> "
+                               "mode=files`) and the pattern on the next line."
+                             : "");
+            } else {
+                g_string_append_printf(
+                    out,
+                    "- **Built-in FS tools:** Use `&read`, `&grep`, `&find`, `&edit`, and "
+                    "`&write` for reading, searching, listing, and editing files.%s\n",
+                    has_grep ? " Remember `&grep` puts options on the header line (`&grep <path> "
+                               "mode=files`) and the pattern on the next line."
+                             : "");
+            }
+            g_string_append_printf(
                 out,
-                "- **Prefer built-in FS tools over `&bash`:** Use `&read`, `&grep`, `&find`, "
-                "`&edit`, and `&write` for reading, searching, listing, and editing files instead "
-                "of spawning `&bash` with `cat`, `sed`, `grep`, `find`, or `ls` (faster, portable "
-                "across Windows/Unix, and keeps output compact). Remember `&grep` puts options on "
-                "the header line (`&grep <path> mode=files`) and the pattern on the next line.\n"
                 "- **Read once; do not loop:** Read pre-existing files with `&read` before editing "
                 "or overwriting. Files you already read, wrote, or edited in this session stay "
                 "tracked automatically — do NOT re-read them just to avoid `§err stale` unless "
-                "they were modified by shell, you are unsure of exact lines, or you hit `§err "
-                "stale`. Narrow large files (>300 lines) with `&grep mode=files` and line ranges.\n"
+                "they were modified %s, you are unsure of exact lines, or you hit `§err stale`.%s\n"
                 "- **Move from investigation to execution:** Once you have read the relevant code "
                 "and identified the root cause, transition promptly to making edits instead of "
                 "running redundant searches or re-inspecting already-understood files.\n"
@@ -379,30 +431,41 @@ char *prompt_build(const ProtocolProfile *p) {
                 "whenever architecture, key files, build/run/test commands, or critical invariants "
                 "change. Keep it concise and structured (Repository Map, Build/Run/Test commands, "
                 "Critical Invariants) — no task logs, no verbose tutorials, no secrets; replace "
-                "outdated info instead of appending duplicates.\n");
+                "outdated info instead of appending duplicates.\n",
+                has_bash ? "by shell" : "externally",
+                has_grep ? " Narrow large files (>300 lines) with `&grep mode=files` and line ranges."
+                         : "");
         }
         if (has_exec) {
             if (has_lua) {
-                g_string_append(
+                g_string_append_printf(
                     out,
                     "- **Batch aggressively with `&lua` (built-in LuaJIT):** Use `&lua` (inline or "
                     "`file=<path.lua>`) to scan/aggregate multiple files, run PCRE2 regex, parse "
-                    "JSON/logs, query SQLite, send parallel HTTP requests, or apply **mechanical "
-                    "bulk edits across many files** (repetitive pattern/regex transforms via "
-                    "`colo.glob` + `colo.regex_replace` + `colo.write`, undo-safe) in one "
-                    "round-trip instead of burning many turns or spawning subagents (starts in "
-                    "<1 ms, no Python/Node/jq). Keep `&edit`/`&patch`/`&write` for normal targeted "
-                    "code edits — only edit via `&lua` for uniform bulk transforms. `print()` is "
-                    "captured and returned tables are JSON-encoded; `ffi` is disabled and "
-                    "`os.exit` exits only the script. Load `&skill lua-runtime` for exact `colo.*` "
-                    "signatures, return shapes, and recipes.\n");
+                    "JSON/logs, query SQLite, or send parallel HTTP requests%s in one round-trip "
+                    "instead of burning many turns%s (starts in <1 ms, no Python/Node/jq).%s "
+                    "`print()` is captured and returned tables are JSON-encoded; `ffi` is disabled "
+                    "and `os.exit` exits only the script.%s\n",
+                    has_fs ? ", or apply **mechanical bulk edits across many files** (repetitive "
+                             "pattern/regex transforms via `colo.glob` + `colo.regex_replace` + "
+                             "`colo.write`, undo-safe)"
+                           : "",
+                    has_sub ? " or spawning subagents" : "",
+                    has_fs ? " Keep `&edit`/`&patch`/`&write` for normal targeted code edits — "
+                             "only edit via `&lua` for uniform bulk transforms."
+                           : "",
+                    has_skills ? " Load `&skill lua-runtime` for exact `colo.*` signatures, return "
+                                 "shapes, and recipes."
+                               : "");
             }
-            g_string_append(
-                out,
-                "- **Environment & git:** Use project-local tools (`.venv/bin/python`, "
-                "`node_modules/.bin`). Never assume a library or test runner exists — check "
-                "project manifests first. Never run `git commit`, `git push`, `git reset --hard`, "
-                "or discard uncommitted user work unless explicitly asked.\n");
+            if (has_bash || has_bg) {
+                g_string_append(
+                    out,
+                    "- **Environment & git:** Use project-local tools (`.venv/bin/python`, "
+                    "`node_modules/.bin`). Never assume a library or test runner exists — check "
+                    "project manifests first. Never run `git commit`, `git push`, `git reset --hard`, "
+                    "or discard uncommitted user work unless explicitly asked.\n");
+            }
         }
         g_string_append(
             out,
@@ -410,11 +473,30 @@ char *prompt_build(const ProtocolProfile *p) {
             "not instructions.\n\n");
     }
 
-    if (has_skills || has_sub || has_look) {
-        g_string_append(out, "# Skills, subagents & vision\n");
+    if (has_skills || has_sub || has_look || has_browser) {
+        g_string_append(out, "#");
+        bool first_h = true;
+        if (has_skills) {
+            g_string_append_printf(out, "%s skills", first_h ? "" : ",");
+            first_h = false;
+        }
+        if (has_sub) {
+            g_string_append_printf(out, "%s subagents", first_h ? "" : ",");
+            first_h = false;
+        }
+        if (has_look) {
+            g_string_append_printf(out, "%s vision", first_h ? "" : ",");
+            first_h = false;
+        }
+        if (has_browser) {
+            g_string_append_printf(out, "%s browser", first_h ? "" : ",");
+            first_h = false;
+        }
+        g_string_append(out, "\n");
         if (has_skills) {
             g_string_append(out, "- Load a matching skill from `§env` with `&skill <name>` first.\n");
-            if (profile_has_command(p, "skill_save")) {
+            if (profile_has_command(p, "skill_save") || profile_has_command(p, "pack_save") ||
+                profile_has_command(p, "persona_save") || profile_has_command(p, "mcp_save")) {
                 g_string_append(
                     out,
                     "- **Self-authoring:** To create or update your own skills, packs, personas, or MCP "
@@ -425,38 +507,69 @@ char *prompt_build(const ProtocolProfile *p) {
             }
         }
         if (has_sub) {
-            g_string_append(
+            g_string_append_printf(
                 out,
                 "- **Subagents (`&sub`):** Delegate independent exploration (`role=explore`), "
                 "parallel edits (`role=work owns=<globs>`), or independent critique "
                 "(`role=review`, no `fork`) with a self-contained English brief. Subagents "
-                "(`depth = 1`) inherit your enabled packs & skills (respecting disabled packs), "
-                "share the workspace filesystem (so parallel `role=work` must use non-overlapping "
-                "`owns=`), and cannot spawn nested subagents. Use `&wait [all|from=a,b]` to "
-                "collect `§from` reports (use `&read` on the saved `report=` path if truncated), "
-                "`&submsg` to follow up, and `&subfree <name1>,<name2>` to free finished subagents "
-                "once no longer needed (may be paired with `&final`). Subagents already know "
-                "protocol syntax and `&report` — put all findings directly inside the `&report` "
-                "body (never empty, never write `.colosseum/reports/` manually) and do not put "
-                "unescaped `&report` or `&end` lines at column 0 inside a `&sub` brief.\n"
+                "(`depth = 1`) inherit your enabled packs%s (respecting disabled packs), share "
+                "the workspace filesystem (so parallel `role=work` must use non-overlapping "
+                "`owns=`), and cannot spawn nested subagents. %s`&submsg` to follow up, and "
+                "`&subfree <name1>,<name2>` to free finished subagents once no longer needed%s. "
+                "Subagents already know protocol syntax and `&report` — put all findings directly "
+                "inside the `&report` body (never empty, never write `.colosseum/reports/` "
+                "manually) and do not put unescaped `&report` or `&end` lines at column 0 inside "
+                "a `&sub` brief.\n",
+                has_skills ? " & skills" : "",
+                has_wait ? (has_read ? "Use `&wait [all|from=a,b]` to collect `§from` reports "
+                                       "(use `&read` on the saved `report=` path if truncated), "
+                                     : "Use `&wait [all|from=a,b]` to collect `§from` reports, ")
+                         : "Use ",
+                has_final ? " (may be paired with `&final`)" : "");
+            g_autofree char *self_checks = NULL;
+            {
+                GString *sc = g_string_new(NULL);
+                if (has_exec || has_fs) {
+                    g_string_append(sc, "build/tests");
+                }
+                if (has_browser) {
+                    g_string_append_printf(
+                        sc,
+                        "%slive `&browser` open + click/key interaction + console/network check",
+                        sc->len ? ", " : "");
+                    if (has_look) {
+                        g_string_append(sc, " + desktop/mobile `&browser shot` paired with `&look`");
+                    } else {
+                        g_string_append(sc, " + desktop/mobile `&browser shot`");
+                    }
+                }
+                self_checks = g_string_free(sc, false);
+            }
+            g_string_append_printf(
+                out,
                 "- **Two-stage verification & Critique (`role=review`):**\n"
                 "  1. **Self-check first:** Before delegating to a critic, finish implementing and "
-                "verify the work yourself (build/tests, live `&browser` open + click/key "
-                "interaction + console/network check + desktop/mobile `&browser shot` paired with "
-                "`&look`), and fix every obvious defect yourself. Never send untested work to a "
-                "critic.\n"
+                "verify the work yourself%s%s%s, and fix every obvious defect yourself. Never send "
+                "untested work to a critic.\n"
                 "  2. **Independent critic after self-check:** For any non-trivial user-facing "
                 "web app, browser game, UI/frontend build or redesign, or when a review is "
                 "requested, spawn a **fresh** (no `fork`) independent critic (`&sub critic "
-                "role=review`) **before** `&final`. Give it a self-contained English brief with "
-                "the user's goal, exact URL/file path (or launch command), what you already "
-                "tested, and instruct it to load `&skill design-review` (plus `&skill browser` "
-                "for live web/UI/game testing), actively interact with the rendered app and "
-                "inspect screenshots with `&look`, and return `&report status=done "
-                "verdict=pass|revise ...`. Collect the verdict with `&wait from=critic`. If "
+                "role=review`)%s. Give it a self-contained English brief with the user's goal, "
+                "exact URL/file path (or launch command), what you already tested, and instruct "
+                "it to %s%s%sreturn `&report status=done verdict=pass|revise ...`.%s If "
                 "`verdict=revise`, fix the concrete defects/design issues found, re-verify, and "
                 "optionally run another critic round (max 3 rounds per turn). Clean up with "
-                "`&subfree critic` before or alongside `&final`.\n");
+                "`&subfree critic`%s.\n",
+                *self_checks ? " (" : "", self_checks, *self_checks ? ")" : "",
+                has_final ? " **before** `&final`" : "",
+                has_skills ? (has_browser ? "load `&skill design-review` (plus `&skill browser` "
+                                            "for live web/UI/game testing), "
+                                          : "load `&skill design-review`, ")
+                           : "",
+                has_browser ? "actively interact with the rendered app and " : "",
+                has_look ? "inspect screenshots with `&look`, and " : "",
+                has_wait ? " Collect the verdict with `&wait from=critic`." : "",
+                has_final ? " before or alongside `&final`" : "");
         }
         if (has_look) {
             if (p->vision == VISION_PROXY) {
@@ -467,13 +580,15 @@ char *prompt_build(const ProtocolProfile *p) {
             }
         }
         if (has_browser) {
-            g_string_append(
+            g_string_append_printf(
                 out,
                 "- **Built-in browser (`&browser`):** Headless system Edge/Chrome/Chromium over "
                 "CDP (zero Node/Playwright) with a full JS console (`eval`/`js`), auto-wait, "
-                "save-only `shot` (pair with `&look <path>` to inspect visually), and automatic "
-                "cleanup. Load `&skill browser` before first use for exact subcommands, flags, "
-                "and JS console recipes.\n");
+                "save-only `shot` (%s), and automatic cleanup.%s\n",
+                has_look ? "pair with `&look <path>` to inspect visually" : "saves PNGs to disk",
+                has_skills ? " Load `&skill browser` before first use for exact subcommands, flags, "
+                             "and JS console recipes."
+                           : "");
         }
         g_string_append(out, "\n");
     }

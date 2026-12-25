@@ -99,8 +99,7 @@ static const BuiltinCmd builtins[] = {
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"lua", "&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]",
      "Run built-in LuaJIT (inline body or file=). Zero-dependency colo.* API covers FS/glob/stat, "
-     "PCRE2 regex, JSON, parallel HTTP, SQLite, hashing/base64, time, exec, and vision. "
-     "Load &skill lua-runtime for exact signatures, return shapes, and recipes.",
+     "PCRE2 regex, JSON, parallel HTTP, SQLite, hashing/base64, time, exec, and vision.",
      CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "
@@ -171,8 +170,7 @@ static const BuiltinCmd builtins[] = {
      "&browser <open|shot|wait|snapshot|click|hover|select|type|key|scroll|back|forward|reload|"
      "resize|eval|js|console|status|close> [args]",
      "Built-in zero-dependency headless Edge/Chrome/Chromium CDP browser with JS console "
-     "(`eval`/`js`), auto-wait, screenshots (`shot` saves PNG; pair with `&look <path>`), and "
-     "auto-cleanup. Load `&skill browser` for full subcommands, flags, and JS console recipes.",
+     "(`eval`/`js`), auto-wait, screenshots (`shot` saves PNG to disk), and auto-cleanup.",
      CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
@@ -180,14 +178,14 @@ static const BuiltinCmd builtins[] = {
      "must come last, right before &end (up to 4 per message, shown one at a time).",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true},
     {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
-     "Body: self-contained English brief. Spawns async subagent and returns immediately (collect "
-     "§from report via &wait). fork inherits conversation context; model= accepts a model ID or "
-     "role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
+     "Body: self-contained English brief. Spawns async subagent and returns immediately (returns "
+     "§from report asynchronously). fork inherits conversation context; model= accepts a model ID "
+     "or role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
      CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
     {"submsg", "&submsg <name>",
      "Body: follow-up/steering message to a live subagent. If it is currently working, the message "
      "is queued and delivered on its very next harness reply (and holds premature &report); if "
-     "idle, resumes it asynchronously. Collect reply via &wait.",
+     "idle, resumes it asynchronously. Returns reply asynchronously.",
      CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
     {"substatus", "&substatus [<name>]",
      "Inspect live progress, changed files, turns, tokens, and recent trace steps of running or "
@@ -846,10 +844,20 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
     p->active_mode = g_strdup(target->name);
     p->plain_chat = false;
 
-    // Reset identity & system prompt to baseline before applying the selected persona so
-    // switching between personas never leaks fields from the previously active persona.
+    // Reset identity, system prompt, and core/pack flags to baseline before applying the
+    // selected persona so switching from chat or another persona never leaks prior state.
     profile_set_identity(p, "Colosseum", "a coding agent harness");
     profile_set_system_prompt(p, "", false);
+    p->enable_status = true;
+    p->enable_say = true;
+    p->require_final_say = true;
+    p->enable_plan = true;
+    p->enable_todo = true;
+    p->enable_ask = true;
+    p->vision = VISION_NATIVE;
+    profile_set_packs(p, PACK_ALL);
+    profile_set_command_enabled(p, "patch", true);
+    profile_set_command_enabled(p, "report", false);
 
     // Apply persona identity & system prompt.
     if (target->agent_name && *target->agent_name) {
@@ -999,6 +1007,9 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
     c->enabled = enabled;
     if (g_str_equal(name, "end")) {
         c->enabled = true;
+    }
+    if (g_str_equal(name, "say") || g_str_equal(name, "final")) {
+        sync_flags(p);
     }
     refresh_builtin_pack_states(p);
     return true;

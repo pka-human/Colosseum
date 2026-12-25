@@ -6740,6 +6740,111 @@ static void critic_and_agents_md_test(void) {
     rmdir(dir);
 }
 
+static void prompt_pack_isolation_and_persona_test(void) {
+    // 1. Disabling vision removes &look everywhere while keeping &browser.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_pack_enabled(p, "vision", false);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "&look"));
+        g_assert_nonnull(strstr(sys, "&browser"));
+        profile_free(p);
+    }
+
+    // 2. Disabling browser removes &browser and &skill browser even when subagents are enabled.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_pack_enabled(p, "browser", false);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "&browser"));
+        g_assert_null(strstr(sys, "&skill browser"));
+        profile_free(p);
+    }
+
+    // 3. Disabling skills removes all &skill references even when exec (&lua) and browser are on.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_pack_enabled(p, "skills", false);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "&skill"));
+        profile_free(p);
+    }
+
+    // 4. Disabling exec removes &bash and &lua while keeping fs tools.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_pack_enabled(p, "exec", false);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "&bash"));
+        g_assert_null(strstr(sys, "&lua"));
+        g_assert_nonnull(strstr(sys, "&read"));
+        profile_free(p);
+    }
+
+    // 5. Browser-only (skills, subagents, vision all off) still emits the browser guidance section.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_pack_enabled(p, "skills", false);
+        profile_set_pack_enabled(p, "subagents", false);
+        profile_set_pack_enabled(p, "vision", false);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_nonnull(strstr(sys, "Built-in browser (`&browser`)"));
+        g_assert_null(strstr(sys, "&look"));
+        g_assert_null(strstr(sys, "&skill"));
+        profile_free(p);
+    }
+
+    // 6. Custom Support Agent persona replacing &say with &reply_ticket.
+    const char *support_lua =
+        "return {\n"
+        "  name = 'support-agent', persona = true,\n"
+        "  agent_name = 'SupportDesk', role = 'a customer support agent',\n"
+        "  packs = { 'core' }, disable = { 'say' },\n"
+        "  commands = {\n"
+        "    reply_ticket = { handler = 'event', signature = '&reply_ticket <id>',\n"
+        "                     description = 'Send a reply to a support ticket',\n"
+        "                     header = true, body = true, reply = 'sent' }\n"
+        "  }\n"
+        "}\n";
+    ProtocolProfile *p = profile_new_default();
+    char err[256] = {0};
+    g_autofree char *installed = NULL;
+    g_assert_true(profile_install_pack_content(p, "support-agent.lua", support_lua, NULL,
+                                               &installed, err, sizeof err));
+    g_assert_cmpstr(installed, ==, "support-agent");
+    g_assert_true(profile_set_mode(p, "support-agent"));
+    g_assert_cmpstr(p->active_mode, ==, "support-agent");
+    g_assert_false(p->enable_say);
+    g_assert_false(p->require_final_say);
+    g_assert_false(profile_has_command(p, "say"));
+    g_assert_false(profile_has_command(p, "final"));
+    g_assert_true(profile_has_command(p, "reply_ticket"));
+
+    g_autofree char *sys = prompt_build(p);
+    g_assert_nonnull(strstr(sys, "# Turn completion"));
+    g_assert_nonnull(strstr(sys, "&reply_ticket"));
+    const char *forbidden[] = {"&say", "&final", "&bash", "&read", "&write", "&edit",
+                               "&browser", "&look", "&sub", "&lua"};
+    for (size_t i = 0; i < G_N_ELEMENTS(forbidden); i++) {
+        if (strstr(sys, forbidden[i]) != NULL) {
+            g_test_message("Unexpected mention of %s in support-agent prompt:\n%s",
+                           forbidden[i], sys);
+            g_assert_null(strstr(sys, forbidden[i]));
+        }
+    }
+
+    // Switching chat -> support-agent must reset baseline cleanly (no stale plain_chat/packs=0).
+    g_assert_true(profile_set_mode(p, "chat"));
+    g_assert_true(p->plain_chat);
+    g_assert_true(profile_set_mode(p, "support-agent"));
+    g_assert_false(p->plain_chat);
+    g_assert_true(profile_has_command(p, "reply_ticket"));
+    g_assert_true(profile_has_command(p, "end"));
+    g_assert_false(profile_has_command(p, "say"));
+    g_assert_false(profile_has_command(p, "final"));
+    profile_free(p);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6755,6 +6860,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/optimizations/dup-end-wal-etag", dup_end_and_wal_and_etag_test);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/protocol/composable-profiles", composable_profiles);
+    g_test_add_func("/profile/prompt-pack-isolation-and-persona",
+                    prompt_pack_isolation_and_persona_test);
     g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
