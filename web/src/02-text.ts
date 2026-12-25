@@ -375,7 +375,7 @@
       }
       return renderCodeViewer(codeLines.join("\n"), filePath, { numbered: true, lineNumbers: nums });
     }
-    return `<pre class="act-code">${esc(text)}</pre>`;
+    return renderCodeViewer(text, "plain", { numbered: true });
   }
 
   // ---------- Full GFM Markdown Renderer (Zero-Dependency, Safe) ----------

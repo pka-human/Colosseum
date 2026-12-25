@@ -1552,6 +1552,89 @@ static char *attachment_safe_basename(const char *filename, const char *mime) {
     return g_string_free(s, false);
 }
 
+static const char *look_sniff_raster_mime(const unsigned char *bytes, size_t len) {
+    if (!bytes || len < 2) {
+        return NULL;
+    }
+    if (len >= 8 && memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0) {
+        return "image/png";
+    }
+    if (len >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff) {
+        return "image/jpeg";
+    }
+    if (len >= 6 && (memcmp(bytes, "GIF87a", 6) == 0 || memcmp(bytes, "GIF89a", 6) == 0)) {
+        return "image/gif";
+    }
+    if (len >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+        return "image/webp";
+    }
+    if (len >= 2 && bytes[0] == 'B' && bytes[1] == 'M') {
+        return "image/bmp";
+    }
+    return NULL;
+}
+
+static char *look_norm_slashes(const char *path) {
+    char *s = g_strdup(path ? path : "");
+    for (char *p = s; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    size_t len = strlen(s);
+    while (len > 1 && s[len - 1] == '/') {
+        // Keep Windows drive roots like "C:/"
+#ifdef _WIN32
+        if (len == 3 && g_ascii_isalpha((guchar)s[0]) && s[1] == ':') {
+            break;
+        }
+#endif
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static bool look_path_is_within(const char *norm_path, const char *norm_base) {
+    if (!norm_path || !norm_base || !*norm_base) {
+        return false;
+    }
+    size_t blen = strlen(norm_base);
+    size_t plen = strlen(norm_path);
+    if (plen < blen) {
+        return false;
+    }
+#ifdef _WIN32
+    bool match = (g_ascii_strncasecmp(norm_path, norm_base, blen) == 0);
+#else
+    bool match = (strncmp(norm_path, norm_base, blen) == 0);
+#endif
+    if (!match) {
+        return false;
+    }
+    if (blen > 0 && norm_base[blen - 1] == '/') {
+        return true;
+    }
+    return plen == blen || norm_path[blen] == '/';
+}
+
+static bool look_path_has_secret_seg(const char *norm_path) {
+    if (!norm_path || !*norm_path) {
+        return true;
+    }
+    g_auto(GStrv) segs = g_strsplit(norm_path, "/", -1);
+    for (int i = 0; segs[i]; i++) {
+        const char *seg = segs[i];
+        if (!*seg) {
+            continue;
+        }
+        if (g_ascii_strcasecmp(seg, ".git") == 0 || g_ascii_strcasecmp(seg, ".env") == 0 ||
+            g_ascii_strncasecmp(seg, ".env.", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool attachment_is_supported_image(const char *mime, const char *filename) {
     if (mime && *mime) {
         if (g_ascii_strncasecmp(mime, "image/", 6) != 0) {
@@ -1632,7 +1715,7 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                              "/api/providers","/api/models",   "/api/themes",   "/api/packs",
                              "/api/personas", "/api/skills",   "/api/subagents","/api/prompt",
                              "/api/sessions", "/api/sessions/reset", "/api/btw",
-                             "/api/workspace/files", "/api/attachments",
+                             "/api/workspace/files", "/api/attachments", "/api/look-image",
                              "/api/events",   "/api/event",    "/api/run",
                              "/api/tool-calls/:id"};
         for (size_t i = 0; i < G_N_ELEMENTS(eps); i++) {
@@ -4194,6 +4277,69 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         send_json(srv, fd, 200, js);
+        return;
+    }
+
+    if (g_str_equal(m, "GET") && g_str_equal(p, "/api/look-image")) {
+        g_autofree char *raw_path = srv_query_param(req->query, "path");
+        if (!raw_path || !*raw_path) {
+            send_json_error(srv, fd, 400, "Missing 'path' query parameter");
+            return;
+        }
+        g_mutex_lock(&srv->lock);
+        g_autofree char *root = g_strdup(srv->session->path ? srv->session->path : ".");
+        g_mutex_unlock(&srv->lock);
+
+        g_autofree char *expanded = NULL;
+        if (raw_path[0] == '~' &&
+            (raw_path[1] == '\0' || raw_path[1] == '/' || raw_path[1] == '\\')) {
+            const char *home = g_get_home_dir();
+            expanded =
+                (home && *home) ? g_strconcat(home, raw_path + 1, NULL) : g_strdup(raw_path);
+        } else {
+            expanded = g_strdup(raw_path);
+        }
+        bool is_abs = g_path_is_absolute(expanded) || expanded[0] == '/';
+#ifdef _WIN32
+        if (!is_abs && g_ascii_isalpha((guchar)expanded[0]) && expanded[1] == ':') {
+            is_abs = true;
+        }
+#endif
+        g_autofree char *joined =
+            is_abs ? g_strdup(expanded) : g_build_filename(root, expanded, NULL);
+        g_autofree char *canon = g_canonicalize_filename(joined, NULL);
+        g_autofree char *canon_root = g_canonicalize_filename(root, NULL);
+        g_autofree char *canon_tmp = g_canonicalize_filename(g_get_tmp_dir(), NULL);
+        g_autofree char *norm_path = look_norm_slashes(canon);
+        g_autofree char *norm_root = look_norm_slashes(canon_root);
+        g_autofree char *norm_tmp = look_norm_slashes(canon_tmp);
+
+        if (look_path_has_secret_seg(norm_path) ||
+            (!look_path_is_within(norm_path, norm_root) &&
+             !look_path_is_within(norm_path, norm_tmp))) {
+            send_json_error(srv, fd, 403, "Path is outside allowed workspace or temp directories");
+            return;
+        }
+        if (!g_file_test(canon, G_FILE_TEST_IS_REGULAR)) {
+            send_json_error(srv, fd, 404, "Image file not found");
+            return;
+        }
+        g_autofree char *bytes = NULL;
+        gsize len = 0;
+        if (!g_file_get_contents(canon, &bytes, &len, NULL) || len == 0) {
+            send_json_error(srv, fd, 404, "Could not read image file");
+            return;
+        }
+        if (len > 8 * 1024 * 1024) {
+            send_json_error(srv, fd, 413, "Image exceeds 8 MiB limit");
+            return;
+        }
+        const char *mime = look_sniff_raster_mime((const unsigned char *)bytes, len);
+        if (!mime) {
+            send_json_error(srv, fd, 415, "Unsupported image format (expected PNG/JPEG/GIF/WebP/BMP)");
+            return;
+        }
+        send_response(srv, fd, 200, mime, bytes, len);
         return;
     }
 

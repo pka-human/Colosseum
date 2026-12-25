@@ -621,7 +621,7 @@ static void tools_suite(void) {
     // 3. &edit succeeds after &read and invalidates unchanged cache so explicit &read returns fresh lines.
     g_autofree char *e2 = tool_execute(tc, &edit_blk, &kind);
     g_assert_cmpstr(kind, ==, "out");
-    g_assert_nonnull(strstr(e2, "1 pair applied"));
+    g_assert_nonnull(strstr(e2, "1 pair applied (L2)"));
     g_autofree char *r3 = tool_execute(tc, &read_blk, &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(r3, "2\tBETA"));
@@ -5452,6 +5452,35 @@ static void lua_runtime_tool_test(void) {
         &kind);
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(r13, "alpha"));
+
+    // 9b. colo.sqlite(':memory:') persists across calls within a single &lua invocation.
+    g_autofree char *r_mem = lua_run_tool(
+        tc, "",
+        "local r, err = colo.sqlite(':memory:', 'CREATE TABLE mem(id INTEGER PRIMARY KEY, v TEXT)')\n"
+        "assert(r and r.ok, err)\n"
+        "local ins = colo.sqlite(':memory:', 'INSERT INTO mem(v) VALUES(?)', {'persisted'})\n"
+        "assert(ins and ins.changes == 1)\n"
+        "local rows = colo.sqlite(':memory:', 'SELECT v FROM mem')\n"
+        "assert(#rows == 1 and rows[1].v == 'persisted')\n"
+        "return rows[1].v",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r_mem, "persisted"));
+
+    // 9c. Regex 'u' flag is UTF-8 no-op (greedy), while 'U' is ungreedy.
+    g_autofree char *r_re = lua_run_tool(
+        tc, "",
+        "local s = '2026-12-24 INFO start\\n2026-12-24 ERROR disk full\\n'\n"
+        "local greedy = colo.regex_find_all(s, '(INFO|ERROR) ([^\\\\n]+)', 'u')\n"
+        "assert(#greedy == 2)\n"
+        "assert(type(greedy[1].groups[1]) == 'string' and greedy[1].groups[1] == 'INFO')\n"
+        "assert(greedy[1].groups[2] == 'start' and greedy[2].groups[2] == 'disk full')\n"
+        "local lazy = colo.regex_find_all(s, '(INFO|ERROR) ([^\\\\n]+)', 'U')\n"
+        "assert(#lazy == 2 and lazy[1].groups[2] == 's' and lazy[2].groups[2] == 'd')\n"
+        "return 'regex-flags-ok'",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r_re, "regex-flags-ok"));
 
     tc->read_only = true;
     g_autofree char *r14 = lua_run_tool(

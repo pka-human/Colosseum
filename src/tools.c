@@ -223,17 +223,20 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART1 =
     "- `colo.exists(path)` -> bool\n"
     "- `colo.list_dir(path)` -> array of entry names or `nil, err`\n"
     "- `colo.stat(path)` -> `{exists, is_file, is_dir, size, mtime}`\n"
-    "- `colo.glob(pattern [, dir, opts])` -> sorted array of relative paths (`opts = "
-    "{include_ignored=false, dirs=false, max_results=2000}`; skips `.git`, `node_modules`, "
-    "`.venv`, `build`, `build-*`, `dist`, `target`, `.colosseum`, symlinks; supports `**`)\n";
+    "- `colo.glob(pattern [, dir, opts])` -> sorted array of relative paths (patterns without `/` "
+    "match recursively by basename across subdirs; pass `dir` or a pattern with `/` or `**` to "
+    "scope; `opts = {include_ignored=false, dirs=false, max_results=2000}`; skips `.git`, "
+    "`node_modules`, `.venv`, `build`, `build-*`, `dist`, `target`, `.colosseum`, symlinks)\n";
 
 static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
     "\n"
     "### PCRE2 Regex (GLib `GRegex`)\n"
     "**WARNING — PCRE2 syntax, NOT Lua patterns:** use `\\w`, `\\d`, `\\.`, `*?` (double "
     "backslashes in Lua strings: `'\\\\w'`, `'\\\\.'`), NOT Lua `%w`, `%d`, `%.`, or non-greedy `-`.\n"
-    "Flags string: `i` (caseless), `m` (multiline), `s` (dotall), `u` (ungreedy), `x` (extended).\n"
-    "- `colo.regex_match(str, pat [, flags])` -> `{match, start, stop, groups}` (1-based bytes) "
+    "Flags string: `i` (caseless), `m` (multiline), `s` (dotall), `U` (ungreedy), `x` (extended); "
+    "UTF-8/Unicode is always enabled (`u` is a safe no-op).\n"
+    "- `colo.regex_match(str, pat [, flags])` -> `{match, start, stop, groups}` (1-based bytes; "
+    "`groups` is a 1-based array of captured strings, e.g. `m.groups[1]`, NOT `{match=...}`) "
     "or `nil` (or `nil, err`)\n"
     "- `colo.regex_find_all(str, pat [, flags])` -> array of match tables or `nil, err`\n"
     "- `colo.regex_replace(str, pat, repl [, flags])` -> replaced string or `nil, err`\n"
@@ -242,14 +245,16 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
     "- `colo.http(method, url [, body, headers, timeout])` -> `{ok, status, body, error?}` "
     "(default timeout 25s)\n"
     "- `colo.http_batch(reqs)` -> parallel requests (max 32) via `curl_multi`; each item is "
-    "`{method?, url, body?, headers?, timeout?}`; returns ordered array of `{ok, status, body, error?}`\n"
+    "`{method?, url, body?, headers?, timeout?}` (`timeout` in seconds, default 25); returns "
+    "ordered array of `{ok, status, body, error?}`\n"
     "- `colo.exec(cmd)` -> `{ok, exit_code, output, stdout, stderr}` (blocked in `read_only`)\n"
     "- `colo.env(name)` -> string or `nil`\n"
     "- `colo.wait{timeout=600, all=false, from=...}` -> `{ok, timed_out, interrupted, text, events}`\n"
     "\n"
     "### SQLite, Encoding, Hash & Time\n"
     "- `colo.sqlite(path, sql [, params])` -> `SELECT`: array of column-keyed row tables (max 10k); "
-    "writes: `{ok, changes, last_insert_rowid}`; supports `\":memory:\"` and bound `params` array\n"
+    "writes: `{ok, changes, last_insert_rowid}`; `\":memory:\"` persists across calls within the "
+    "same `&lua` script and is freed on script exit; supports bound `params` array\n"
     "- `colo.base64_encode(str)` / `colo.base64_decode(str)` -> string (or `nil, err`)\n"
     "- `colo.hash(algo, str)` -> lowercase hex (`sha256`, `sha512`, `sha384`, `sha1`, `md5`)\n"
     "- `colo.now_ms()` -> Unix epoch milliseconds\n"
@@ -1737,6 +1742,7 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
         return g_strdup_printf("edit io: %s", key);
     }
     g_autofree char *updated = g_strdup(content);
+    g_autoptr(GString) loc = g_string_new(NULL);
     for (guint i = 0; i < pairs->len; i++) {
         EditPair *p = pairs->pdata[i];
         if (!p->search->len) {
@@ -1752,6 +1758,19 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
             *kind = "err";
             return g_strdup_printf("edit ambiguous: pair %u matches %zu places in %s", i + 1, cnt,
                                    key);
+        }
+        const char *hit = strstr(updated, p->search->str);
+        if (hit) {
+            int start_ln = 1;
+            for (const char *c = updated; c < hit; c++) {
+                if (*c == '\n') {
+                    start_ln++;
+                }
+            }
+            if (loc->len > 0) {
+                g_string_append(loc, ", ");
+            }
+            g_string_append_printf(loc, "L%d", start_ln);
         }
         char *next = replace_occurrences(updated, p->search->str, p->replace->str, replace_all);
         g_free(updated);
@@ -1774,6 +1793,10 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
         invalidate_ranges_for(tc, key);
     }
     *kind = "out";
+    if (loc->len > 0) {
+        return g_strdup_printf("edit %s: %u pair%s applied (%s)", key, pairs->len,
+                               pairs->len == 1 ? "" : "s", loc->str);
+    }
     return g_strdup_printf("edit %s: %u pair%s applied", key, pairs->len,
                            pairs->len == 1 ? "" : "s");
 }

@@ -151,22 +151,20 @@
     const rnl = resBody.indexOf("\n");
     const resHead = rnl >= 0 ? resBody.slice(0, rnl) : resBody;
     const resRest = rnl >= 0 ? resBody.slice(rnl + 1) : "";
-    const lines = countLines(resRest);
     const st = !t.kind ? "run" : t.kind === "err" ? "err" : "ok";
     const isErr = st === "err";
     const preview = previewToolSummaryArg(cmdName, cmdArg, cmdBody);
-    const meta =
+    const meta = formatToolSummaryBadge(
+      cmdName,
+      cmdArg,
+      cmdBody,
+      resHead,
+      resRest,
+      isErr,
+      preview,
       st === "run"
-        ? `<span class="step-meta running">running</span>`
-        : isErr
-        ? `<span class="step-meta err">error</span>`
-        : lines
-        ? `<span class="step-meta">${lines} line${lines === 1 ? "" : "s"}</span>`
-        : preview.metaPill
-        ? `<span class="step-meta">${esc(preview.metaPill)}</span>`
-        : "";
+    );
     const head = `<span class="step-dot ${st}"></span><span class="act-cmd-verb">&amp;${esc(t.name)}</span>${preview.arg ? `<span class="act-cmd-arg" title="${esc(preview.title)}">${esc(preview.arg)}</span>` : ""}${meta}`;
-    const rawLiveCall = `${cmdName}${cmdArg ? " " + cmdArg : ""}${cmdBody ? "\n" + cmdBody : ""}`;
     const inner = renderToolCardBody({
       cmdName,
       cmdArg,
@@ -179,8 +177,8 @@
       isLive: st === "run",
     });
     return `
-      <details class="act-cmd live" data-key="${key}" data-raw-call="${esc(rawLiveCall)}"${open ? " open" : ""}>
-        <summary class="act-cmd-head" title="Click to inspect tool call &amp; output">${head}<button type="button" class="tiny-copy-btn act-cmd-copy" data-copy-call title="Copy tool call" aria-label="Copy tool call">${ICON_COPY}</button><span class="chev" aria-hidden="true"></span></summary>
+      <details class="act-cmd live" data-key="${key}"${open ? " open" : ""}>
+        <summary class="act-cmd-head" title="Click to inspect tool call &amp; output">${head}<span class="chev" aria-hidden="true"></span></summary>
         <div class="act-cmd-body">${inner}</div>
       </details>`;
   }

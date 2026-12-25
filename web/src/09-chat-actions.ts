@@ -147,13 +147,39 @@
         }
         return;
       }
-      const copyCall = tgt(ev).closest("[data-copy-call]");
-      if (copyCall) {
+      const diffExpand = tgt(ev).closest("[data-diff-expand]");
+      if (diffExpand) {
         ev.preventDefault();
         ev.stopPropagation();
-        const box = copyCall.closest("[data-raw-call]");
-        copyText((box && box.dataset.rawCall) || "");
-        flashCopied(copyCall);
+        const grp = diffExpand.closest(".diff-fold-group");
+        if (grp) {
+          const hidden = qsel(grp, ".diff-fold-hidden");
+          if (hidden) hidden.hidden = false;
+          diffExpand.remove();
+        }
+        return;
+      }
+      const lookZoom = tgt(ev).closest("[data-look-zoom]");
+      if (lookZoom) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const src = lookZoom.dataset.lookSrc || "";
+        const cap = lookZoom.dataset.lookCaption || "Image preview";
+        const modal = $("image-lightbox-modal");
+        const img = $("lightbox-img") as HTMLImageElement | null;
+        if (modal && img && src && !lookZoom.classList.contains("is-missing")) {
+          img.classList.remove("zoomed");
+          $("lightbox-title").textContent = cap;
+          $("lightbox-meta").textContent = "Loading…";
+          img.onload = () => {
+            $("lightbox-meta").textContent = `${img.naturalWidth} × ${img.naturalHeight} px · click image to zoom`;
+          };
+          img.onerror = () => {
+            $("lightbox-meta").textContent = "Could not load image";
+          };
+          img.src = src;
+          modal.hidden = false;
+        }
         return;
       }
       const copyMsg = tgt(ev).closest("[data-copy-msg]");

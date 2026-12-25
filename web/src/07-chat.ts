@@ -1,42 +1,213 @@
+  interface DiffRowItem {
+    op: " " | "+" | "-";
+    oldLn: number | null;
+    newLn: number | null;
+    text: string;
+  }
+
+  function renderSingleDiffRow(r: DiffRowItem, curPath: string) {
+    const isAdd = r.op === "+";
+    const isDel = r.op === "-";
+    const cls = isAdd ? " diff-add" : isDel ? " diff-del" : "";
+    const oldStr = r.oldLn != null ? String(r.oldLn) : "";
+    const newStr = r.newLn != null ? String(r.newLn) : "";
+    const hi = highlightCode(r.text, curPath) || " ";
+    return `<div class="diff-line diff-row${cls}"><span class="diff-ln diff-ln-old">${esc(oldStr)}</span><span class="diff-ln diff-ln-new">${esc(newStr)}</span><span class="diff-sign">${r.op}</span><span class="diff-tx">${hi}</span></div>`;
+  }
+
+  function renderDiffRowsWithFolding(rows: DiffRowItem[], curPath: string, isSearchReplace = false) {
+    if (!rows.length) return "";
+    const ctx = 3;
+    const out: string[] = [];
+    let i = 0;
+    while (i < rows.length) {
+      if (rows[i].op !== " ") {
+        out.push(renderSingleDiffRow(rows[i], curPath));
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < rows.length && rows[j].op === " ") j++;
+      const run = j - i;
+      const atStart = i === 0;
+      const atEnd = j === rows.length;
+      const hasChanges = !(atStart && atEnd);
+
+      const emitFold = (from: number, to: number) => {
+        const count = to - from;
+        if (count <= 0) return;
+        const hiddenHtml = rows
+          .slice(from, to)
+          .map((r) => renderSingleDiffRow(r, curPath))
+          .join("");
+        out.push(
+          `<div class="diff-fold-group"><button type="button" class="diff-fold-row" data-diff-expand>⋯ ${count} unchanged line${count === 1 ? "" : "s"} (click to expand)</button><div class="diff-fold-hidden" hidden>${hiddenHtml}</div></div>`
+        );
+      };
+
+      if (!hasChanges && run > 6) {
+        for (let k = i; k < i + ctx; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+        emitFold(i + ctx, j - ctx);
+        for (let k = j - ctx; k < j; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+      } else if (isSearchReplace && (atStart || atEnd) && run > 4) {
+        if (atStart) {
+          emitFold(i, j - ctx);
+          for (let k = j - ctx; k < j; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+        } else {
+          for (let k = i; k < i + ctx; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+          emitFold(i + ctx, j);
+        }
+      } else if (!atStart && !atEnd && run > 6) {
+        for (let k = i; k < i + ctx; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+        emitFold(i + ctx, j - ctx);
+        for (let k = j - ctx; k < j; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+      } else {
+        for (let k = i; k < j; k++) out.push(renderSingleDiffRow(rows[k], curPath));
+      }
+      i = j;
+    }
+    return out.join("");
+  }
+
+  function computeLineDiff(oldLines: string[], newLines: string[], startLn = 1): DiffRowItem[] {
+    const oldN = oldLines.length;
+    const newN = newLines.length;
+    let prefix = 0;
+    while (prefix < oldN && prefix < newN && oldLines[prefix] === newLines[prefix]) {
+      prefix++;
+    }
+    let suffix = 0;
+    while (
+      suffix < oldN - prefix &&
+      suffix < newN - prefix &&
+      oldLines[oldN - 1 - suffix] === newLines[newN - 1 - suffix]
+    ) {
+      suffix++;
+    }
+    const rows: DiffRowItem[] = [];
+    let oln = startLn;
+    let nln = startLn;
+    for (let i = 0; i < prefix; i++) {
+      rows.push({ op: " ", oldLn: oln++, newLn: nln++, text: oldLines[i] });
+    }
+    const m = oldN - prefix - suffix;
+    const k = newN - prefix - suffix;
+    if (m > 0 && k > 0 && m * k <= 200000) {
+      const cols = k + 1;
+      const dp = new Int32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i--) {
+        const ol = oldLines[prefix + i];
+        for (let j = k - 1; j >= 0; j--) {
+          if (ol === newLines[prefix + j]) {
+            dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+          } else {
+            const a = dp[(i + 1) * cols + j];
+            const b = dp[i * cols + (j + 1)];
+            dp[i * cols + j] = a >= b ? a : b;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < k) {
+        const ol = oldLines[prefix + i];
+        const nl = newLines[prefix + j];
+        if (ol === nl) {
+          rows.push({ op: " ", oldLn: oln++, newLn: nln++, text: ol });
+          i++;
+          j++;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+          rows.push({ op: "-", oldLn: oln++, newLn: null, text: ol });
+          i++;
+        } else {
+          rows.push({ op: "+", oldLn: null, newLn: nln++, text: nl });
+          j++;
+        }
+      }
+      while (i < m) rows.push({ op: "-", oldLn: oln++, newLn: null, text: oldLines[prefix + i++] });
+      while (j < k) rows.push({ op: "+", oldLn: null, newLn: nln++, text: newLines[prefix + j++] });
+    } else {
+      for (let i = 0; i < m; i++) {
+        rows.push({ op: "-", oldLn: oln++, newLn: null, text: oldLines[prefix + i] });
+      }
+      for (let j = 0; j < k; j++) {
+        rows.push({ op: "+", oldLn: null, newLn: nln++, text: newLines[prefix + j] });
+      }
+    }
+    for (let i = oldN - suffix; i < oldN; i++) {
+      rows.push({ op: " ", oldLn: oln++, newLn: nln++, text: oldLines[i] });
+    }
+    return rows;
+  }
+
+  function parseEditStartLines(resHead: string): number[] {
+    const out: number[] = [];
+    if (!resHead) return out;
+    const m = resHead.match(/\(([^)]+)\)\s*$/);
+    if (!m) return out;
+    const re = /\bL(\d+)\b/g;
+    let hit;
+    while ((hit = re.exec(m[1])) !== null) {
+      const n = Number(hit[1]);
+      if (n > 0) out.push(n);
+    }
+    return out;
+  }
+
   function renderDiffLines(text: any, defaultPath = "") {
     let curPath = defaultPath;
-    let oldLn = 0;
-    let newLn = 0;
-    let hasHunk = false;
-    return String(text || "")
-      .split("\n")
-      .map((ln) => {
-        const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
-        if (dm) curPath = dm[1];
-        const hm = ln.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
-        if (hm) {
-          oldLn = Number(hm[1]);
-          newLn = Number(hm[2]);
-          hasHunk = true;
-          return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
+    let oldLn = 1;
+    let newLn = 1;
+    const out: string[] = [];
+    let hunkRows: DiffRowItem[] = [];
+    const flushHunk = () => {
+      if (!hunkRows.length) return;
+      out.push(renderDiffRowsWithFolding(hunkRows, curPath, false));
+      hunkRows = [];
+    };
+    const rawLines = String(text || "").split("\n");
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const ln = rawLines[idx];
+      const dm = ln.match(/^diff --git a\/.+ b\/(.+)$/) || ln.match(/^\+\+\+ (?:b\/)?(.+)$/);
+      if (dm) {
+        flushHunk();
+        if (ln.startsWith("diff --git ")) {
+          oldLn = 1;
+          newLn = 1;
         }
-        const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
-        const isDel = ln.startsWith("-") && !ln.startsWith("---");
-        const isMeta = ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---");
-        if (isMeta) {
-          return `<div class="diff-line diff-hunk">${esc(ln)}</div>`;
-        }
-        if (isAdd) {
-          const num = hasHunk ? String(newLn++) : "";
-          const codeHtml = highlightCode(ln.slice(1), curPath);
-          return `<div class="diff-line diff-row diff-add"><span class="diff-ln">${esc(num)}</span><span class="diff-sign">+</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
-        }
-        if (isDel) {
-          const num = hasHunk ? String(oldLn++) : "";
-          const codeHtml = highlightCode(ln.slice(1), curPath);
-          return `<div class="diff-line diff-row diff-del"><span class="diff-ln">${esc(num)}</span><span class="diff-sign">-</span><span class="diff-tx">${codeHtml || " "}</span></div>`;
-        }
-        const num = hasHunk ? String(newLn++) : "";
-        if (hasHunk) oldLn++;
+        curPath = dm[1];
+        out.push(`<div class="diff-line diff-hunk">${esc(ln)}</div>`);
+        continue;
+      }
+      const hm = ln.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+      if (hm) {
+        flushHunk();
+        oldLn = Number(hm[1]);
+        newLn = Number(hm[2]);
+        out.push(`<div class="diff-line diff-hunk">${esc(ln)}</div>`);
+        continue;
+      }
+      if (ln.startsWith("diff ") || ln.startsWith("+++") || ln.startsWith("---")) {
+        flushHunk();
+        out.push(`<div class="diff-line diff-hunk">${esc(ln)}</div>`);
+        continue;
+      }
+      if (ln === "" && idx === rawLines.length - 1) {
+        continue;
+      }
+      const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
+      const isDel = ln.startsWith("-") && !ln.startsWith("---");
+      if (isAdd) {
+        hunkRows.push({ op: "+", oldLn: null, newLn: newLn++, text: ln.slice(1) });
+      } else if (isDel) {
+        hunkRows.push({ op: "-", oldLn: oldLn++, newLn: null, text: ln.slice(1) });
+      } else {
         const raw = ln.startsWith(" ") ? ln.slice(1) : ln;
-        return `<div class="diff-line diff-row"><span class="diff-ln">${esc(num)}</span><span class="diff-sign"> </span><span class="diff-tx">${highlightCode(raw, curPath) || " "}</span></div>`;
-      })
-      .join("");
+        hunkRows.push({ op: " ", oldLn: oldLn++, newLn: newLn++, text: raw });
+      }
+    }
+    flushHunk();
+    return out.join("");
   }
 
   // Parse a unified/git diff into one entry per file. The inspector shows a compact file list;
@@ -102,37 +273,135 @@
     $("diff-modal").hidden = false;
   }
 
-  function renderEditBody(body: any, filePath = "") {
-    // Parse &search / &replace pairs into a clean syntax-highlighted numbered diff preview.
+  function parseEditBodyDiff(body: any, filePath = "", resHead = "") {
+    const startLines = parseEditStartLines(resHead);
     const lines = String(body || "").split("\n");
-    let mode = "";
-    let pairCount = 0;
-    let delLn = 1;
-    let addLn = 1;
+    let mode = 0; // 0=none, 1=search, 2=replace
+    let pairIdx = 0;
+    let oldLines: string[] = [];
+    let newLines: string[] = [];
+    let added = 0;
+    let removed = 0;
     const out: string[] = [];
+    const flushPair = () => {
+      if (mode === 0) return;
+      if (pairIdx > 0) out.push(`<div class="diff-sep"></div>`);
+      const st = startLines[pairIdx] || 1;
+      const rows = computeLineDiff(oldLines, newLines, st);
+      for (const r of rows) {
+        if (r.op === "+") added++;
+        else if (r.op === "-") removed++;
+      }
+      out.push(renderDiffRowsWithFolding(rows, filePath, true));
+      oldLines = [];
+      newLines = [];
+      pairIdx++;
+    };
     for (const ln of lines) {
-      if (ln.trim() === "&search") {
-        if (pairCount > 0) out.push(`<div class="diff-sep"></div>`);
-        pairCount++;
-        mode = "del";
-        delLn = 1;
+      const tr = ln.trim();
+      if (tr === "&search") {
+        flushPair();
+        mode = 1;
         continue;
       }
-      if (ln.trim() === "&replace") {
-        mode = "add";
-        addLn = 1;
+      if (tr === "&replace") {
+        mode = 2;
         continue;
       }
-      const hi = highlightCode(ln, filePath) || " ";
-      if (mode === "del") {
-        out.push(`<div class="diff-line diff-row diff-del"><span class="diff-ln">${delLn++}</span><span class="diff-sign">-</span><span class="diff-tx">${hi}</span></div>`);
-      } else if (mode === "add") {
-        out.push(`<div class="diff-line diff-row diff-add"><span class="diff-ln">${addLn++}</span><span class="diff-sign">+</span><span class="diff-tx">${hi}</span></div>`);
+      if (mode === 1) {
+        oldLines.push(ln);
+      } else if (mode === 2) {
+        newLines.push(ln);
       } else {
-        out.push(`<div class="diff-line diff-row"><span class="diff-ln"></span><span class="diff-sign"> </span><span class="diff-tx">${hi}</span></div>`);
+        out.push(renderSingleDiffRow({ op: " ", oldLn: null, newLn: null, text: ln }, filePath));
       }
     }
-    return `<div class="act-diff">${out.join("")}</div>`;
+    flushPair();
+    return { html: `<div class="act-diff">${out.join("")}</div>`, added, removed };
+  }
+
+  function tokenizeToolArgs(arg: string): string[] {
+    const out: string[] = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec(arg || "")) !== null) {
+      out.push(m[1] ?? m[2] ?? m[3]);
+    }
+    return out;
+  }
+
+  function extractLookTargets(cmdArg: string, resHead: string): string[] {
+    const toks = tokenizeToolArgs(cmdArg).filter((t) => t && !t.startsWith("detail="));
+    if (toks.length) return toks;
+    if (resHead && resHead.startsWith("look attached:")) {
+      return resHead
+        .slice("look attached:".length)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return [];
+  }
+
+  function buildLookImageUrl(target: string): string {
+    if (/^https?:\/\//i.test(target) || /^data:image\//i.test(target)) return target;
+    const tok = (state as any).token;
+    return `/api/look-image?path=${encodeURIComponent(target)}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`;
+  }
+
+  function formatToolSummaryBadge(
+    cmdName: string,
+    cmdArg: string,
+    cmdBody: string,
+    resHead: string,
+    resRest: string,
+    isErr: boolean,
+    preview: { metaPill?: string },
+    isRunning = false
+  ) {
+    if (isRunning) return `<span class="step-meta running">running</span>`;
+    if (isErr) return `<span class="step-meta err">error</span>`;
+    if (cmdName === "&fetch") {
+      const hm = resHead.match(/HTTP\s+(\d+)/);
+      const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
+      return `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
+    }
+    if (cmdName === "&bash" || cmdName === "&bg") {
+      const em = resHead.match(/exit\s+(-?\d+)(?:,\s*([^)]+)|\s+\(([^)]+)\))?/);
+      if (em) {
+        const bad = em[1] !== "0";
+        const dur = em[2] || em[3] || "";
+        return `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${dur ? ` · ${esc(dur)}` : ""}</span>`;
+      }
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        return `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+      }
+      if (preview.metaPill) return `<span class="step-meta">${esc(preview.metaPill)}</span>`;
+      if (resRest) {
+        const lc = countLines(resRest);
+        return `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+      }
+      return "";
+    }
+    const preferCallBody =
+      cmdBody.trim().length > 0 &&
+      cmdName !== "&grep" &&
+      cmdName !== "&fetch" &&
+      cmdName !== "&digest";
+    if (preferCallBody) {
+      const lc = countLines(cmdBody);
+      return `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+    }
+    if (resRest) {
+      const lc = countLines(resRest);
+      return `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+    }
+    if (cmdBody.trim()) {
+      const lc = countLines(cmdBody);
+      return `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
+    }
+    return "";
   }
 
   function previewToolSummaryArg(cmdName: string, cmdArg: string, cmdBody: string) {
@@ -235,8 +504,8 @@
         mode === "md" && !isErr
           ? `<div class="act-md msg-body">${renderMarkdown(trimmed)}</div>`
           : mode === "json" && !isErr
-          ? renderCodeViewer(trimmed, "json", { numbered: false })
-          : `<pre class="act-code${outErrCls}">${esc(trimmed)}</pre>`;
+          ? renderCodeViewer(trimmed, "json", { numbered: true })
+          : renderCodeViewer(trimmed, "plain", { numbered: true, cls: isErr ? "is-err" : "" });
       parts.push(
         renderToolPanel({
           label,
@@ -267,9 +536,11 @@
       }
     } else if (cmdName === "&write" || cmdName === "&append") {
       if (cmdBody) {
+        const lc = countLines(cmdBody);
         parts.push(
           renderToolPanel({
             label: "Content",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: renderCodeViewer(trimStr(cmdBody, 20000), filePathArg, { numbered: true }),
             copyText: cmdBody,
           })
@@ -290,10 +561,13 @@
           })
         );
       } else if (cmdBody) {
+        const ed = parseEditBodyDiff(cmdBody, filePathArg, resHead);
+        const stats = ed.added || ed.removed ? `+${ed.added} -${ed.removed}` : "";
         parts.push(
           renderToolPanel({
             label: filePathArg ? `Edit · ${filePathArg}` : "Edit",
-            bodyHtml: renderEditBody(cmdBody, filePathArg),
+            meta: stats,
+            bodyHtml: ed.html,
             copyText: cmdBody,
           })
         );
@@ -305,9 +579,11 @@
       }
     } else if (cmdName === "&patch") {
       if (cmdBody) {
+        const lc = countLines(cmdBody);
         parts.push(
           renderToolPanel({
             label: filePathArg ? `Patch · ${filePathArg}` : "Patch",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: `<div class="act-diff">${renderDiffLines(trimStr(cmdBody, 20000), filePathArg)}</div>`,
             copyText: cmdBody,
           })
@@ -320,12 +596,16 @@
       }
     } else if (cmdName === "&bash" || cmdName === "&bg") {
       if (cmdBody.trim()) {
-        const shellMeta = cmdArg ? (/^\d+$/.test(cmdArg.trim()) ? `${cmdArg.trim()}s` : cmdArg.trim()) : "";
+        const lc = countLines(cmdBody);
+        const shellMetaBits: string[] = [];
+        const durMeta = cmdArg ? (/^\d+$/.test(cmdArg.trim()) ? `${cmdArg.trim()}s` : cmdArg.trim()) : "";
+        if (durMeta) shellMetaBits.push(durMeta);
+        if (lc > 0) shellMetaBits.push(`${lc} line${lc === 1 ? "" : "s"}`);
         parts.push(
           renderToolPanel({
             label: "Shell",
-            meta: shellMeta,
-            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "sh", { numbered: false }),
+            meta: shellMetaBits.join(" · "),
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "sh", { numbered: true }),
             copyText: cmdBody,
           })
         );
@@ -338,6 +618,7 @@
     } else if (cmdName === "&read") {
       if (resRest) {
         const trimmed = trimStr(resRest, 20000);
+        const lc = countLines(resRest);
         const isDiff = /\.diff lines=|\.patch lines=/.test(resHead);
         const rangeMatch = resHead.match(/\b(lines=\S+)/);
         const readLabel = rangeMatch ? `File · ${rangeMatch[1]}` : "File";
@@ -347,12 +628,49 @@
         parts.push(
           renderToolPanel({
             label: readLabel,
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml,
             copyText: resRest,
           })
         );
       } else if (resHead) {
         parts.push(`<div class="act-note${outErrCls}">${esc(resHead)}</div>`);
+      }
+    } else if (cmdName === "&look") {
+      if (isErr && resBody) {
+        pushOutPanel("Error", resBody);
+      } else {
+        const targets = extractLookTargets(cmdArg, resHead);
+        if (targets.length) {
+          const gallery = targets
+            .map((t) => {
+              const url = buildLookImageUrl(t);
+              const base = t.replace(/\\/g, "/").split("/").pop() || t;
+              return `<button type="button" class="look-thumb-card" data-look-zoom data-look-src="${esc(url)}" data-look-caption="${esc(t)}" title="Click to enlarge ${esc(base)}"><div class="look-thumb-frame"><img class="look-thumb-img" src="${esc(url)}" alt="${esc(base)}" loading="lazy" onerror="this.closest('.look-thumb-card').classList.add('is-missing')"><span class="look-thumb-missing">Preview unavailable</span></div><div class="look-thumb-cap"><span class="look-thumb-name">${esc(base)}</span><span class="look-thumb-hint">Click to zoom</span></div></button>`;
+            })
+            .join("");
+          parts.push(
+            renderToolPanel({
+              label: targets.length > 1 ? "Images" : "Image",
+              meta: targets.length > 1 ? `${targets.length} images` : "",
+              bodyHtml: `<div class="look-gallery">${gallery}</div>`,
+              copyText: targets.join("\n"),
+            })
+          );
+        } else if (resHead) {
+          parts.push(`<div class="act-note">${esc(resHead)}</div>`);
+        }
+      }
+      if (cmdBody.trim()) {
+        const lc = countLines(cmdBody);
+        parts.push(
+          renderToolPanel({
+            label: "Prompt",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 8000), "plain", { numbered: true }),
+            copyText: cmdBody.trim(),
+          })
+        );
       }
     } else if (cmdName === "&grep") {
       if (cmdBody.trim()) {
@@ -402,7 +720,7 @@
           renderToolPanel({
             label: "Arguments",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
-            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "json", { numbered: false }),
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "json", { numbered: true }),
             copyText: cmdBody,
           })
         );
@@ -420,9 +738,10 @@
           renderToolPanel({
             label: isJs ? "JavaScript" : "Input",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
-            bodyHtml: isJs
-              ? renderCodeViewer(trimStr(cmdBody, 16000), "js", { numbered: true })
-              : `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), isJs ? "js" : "plain", {
+              numbered: true,
+              cls: isJs ? "" : "cmd-in",
+            }),
             copyText: cmdBody,
           })
         );
@@ -437,7 +756,10 @@
           renderToolPanel({
             label: cmdName === "&sub" ? "Brief" : "Message",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
-            bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "plain", {
+              numbered: true,
+              cls: "cmd-in",
+            }),
             copyText: cmdBody,
           })
         );
@@ -452,12 +774,14 @@
     } else if (cmdName === "&skill") {
       if (resBody) {
         const outText = resRest || resBody;
+        const lc = countLines(outText);
         parts.push(
           renderToolPanel({
             label: "Skill",
+            meta: `${lc} line${lc === 1 ? "" : "s"}`,
             bodyHtml: isErr
-              ? `<pre class="act-code is-err">${esc(trimStr(outText, 16000))}</pre>`
-              : renderCodeViewer(trimStr(outText, 16000), "md", { numbered: false }),
+              ? renderCodeViewer(trimStr(outText, 16000), "plain", { numbered: true, cls: "is-err" })
+              : renderCodeViewer(trimStr(outText, 16000), "md", { numbered: true }),
             isErr,
             copyText: outText,
           })
@@ -470,7 +794,10 @@
           renderToolPanel({
             label: "Input",
             meta: `${lc} line${lc === 1 ? "" : "s"}`,
-            bodyHtml: `<pre class="act-code cmd-in">${esc(trimStr(cmdBody, 16000))}</pre>`,
+            bodyHtml: renderCodeViewer(trimStr(cmdBody, 16000), "plain", {
+              numbered: true,
+              cls: "cmd-in",
+            }),
             copyText: cmdBody,
           })
         );
@@ -565,29 +892,16 @@
               const preview = previewToolSummaryArg(cmdName, cmdArg, cmdBody);
 
               // Build subtle right-side result pill
-              let badge = "";
-              if (isErr) {
-                badge = `<span class="step-meta err">error</span>`;
-              } else if (cmdName === "&fetch") {
-                const hm = resHead.match(/HTTP\s+(\d+)/);
-                const rawTag = /\braw\b/.test(cmdArg) || !cmdBody.trim() ? " · raw" : " · aux reader";
-                badge = `<span class="step-meta">${hm ? `HTTP ${esc(hm[1])}` : "ok"}${rawTag}</span>`;
-              } else if (cmdName === "&bash" || cmdName === "&bg") {
-                const em = resHead.match(/exit\s+(-?\d+)(?:,\s*([^)]+)|\s+\(([^)]+)\))?/);
-                if (em) {
-                  const bad = em[1] !== "0";
-                  const dur = em[2] || em[3] || "";
-                  badge = `<span class="step-meta ${bad ? "err" : ""}">exit ${esc(em[1])}${dur ? ` · ${esc(dur)}` : ""}</span>`;
-                } else if (preview.metaPill) {
-                  badge = `<span class="step-meta">${esc(preview.metaPill)}</span>`;
-                }
-              } else if (resRest) {
-                const lc = countLines(resRest);
-                badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
-              } else if (cmdBody) {
-                const lc = countLines(cmdBody);
-                badge = `<span class="step-meta">${lc} line${lc === 1 ? "" : "s"}</span>`;
-              }
+              const badge = formatToolSummaryBadge(
+                cmdName,
+                cmdArg,
+                cmdBody,
+                resHead,
+                resRest,
+                isErr,
+                preview,
+                false
+              );
 
               const inner = renderToolCardBody({
                 cmdName,
@@ -601,13 +915,12 @@
               });
 
               stepParts.push(`
-                <details class="act-cmd" data-key="${cmdKey}" data-raw-call="${esc(rawCall)}"${cmdOpen ? " open" : ""}>
+                <details class="act-cmd" data-key="${cmdKey}"${cmdOpen ? " open" : ""}>
                   <summary class="act-cmd-head" title="Click to inspect tool call &amp; output">
                     <span class="step-dot ${isErr ? "err" : "ok"}"></span>
                     <span class="act-cmd-verb">${esc(cmdName)}</span>
                     ${preview.arg ? `<span class="act-cmd-arg" title="${esc(preview.title)}">${esc(preview.arg)}</span>` : ""}
                     ${badge}
-                    <button type="button" class="tiny-copy-btn act-cmd-copy" data-copy-call title="Copy tool call" aria-label="Copy tool call">${ICON_COPY}</button>
                     <span class="chev" aria-hidden="true"></span>
                   </summary>
                   <div class="act-cmd-body">${inner}</div>

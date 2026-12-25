@@ -522,21 +522,130 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
         }
     }
 }
+typedef struct {
+    char op; // ' ', '-', '+'
+    int ln;
+    char *text;
+} TuiDiffRow;
+
+static void tui_diff_row_clear(gpointer p) {
+    TuiDiffRow *r = p;
+    g_free(r->text);
+}
+
+static void render_tui_diff_row(GPtrArray *rows, const TuiDiffRow *dr, int width,
+                                const char *cur_lang) {
+    bool is_add = (dr->op == '+');
+    bool is_del = (dr->op == '-');
+    Style st = {
+        .color = is_add ? ADDED : (is_del ? REMOVED : TEXT),
+        .ink = is_add ? ADDED : (is_del ? REMOVED : MUTED),
+        .indent = 9,
+        .selectable = true,
+    };
+    g_snprintf(st.mark_buf, sizeof st.mark_buf, "%4d %c │", dr->ln,
+               is_add ? '+' : (is_del ? '-' : ' '));
+    const char *code = dr->text ? dr->text : "";
+    if (!*code) {
+        row(rows, st, "", 0, NULL);
+    } else {
+        g_autoptr(RichText) rich = rich_text_for(code, cur_lang);
+        wrap_spans(rows, rich->text->str, width, st, rich->styles->data);
+    }
+}
+
+static void flush_tui_diff_rows(GPtrArray *rows, GArray *buf, int width, const char *cur_lang,
+                                bool is_search_replace) {
+    if (!buf || buf->len == 0) {
+        return;
+    }
+    guint n = buf->len;
+    const guint ctx = 3;
+    guint i = 0;
+    while (i < n) {
+        TuiDiffRow *dr = &g_array_index(buf, TuiDiffRow, i);
+        if (dr->op != ' ') {
+            render_tui_diff_row(rows, dr, width, cur_lang);
+            i++;
+            continue;
+        }
+        guint j = i;
+        while (j < n && g_array_index(buf, TuiDiffRow, j).op == ' ') {
+            j++;
+        }
+        guint run = j - i;
+        bool at_start = (i == 0);
+        bool at_end = (j == n);
+        bool has_changes = !(at_start && at_end);
+        if (!has_changes) {
+            if (run > 6) {
+                for (guint k = 0; k < ctx; k++) {
+                    render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, i + k), width,
+                                        cur_lang);
+                }
+                g_autofree char *msg =
+                    g_strdup_printf("··· %u unchanged lines ···", run - ctx * 2);
+                wrap(rows, msg, width, (Style){.color = MUTED, .indent = 9, .selectable = false});
+                for (guint k = j - ctx; k < j; k++) {
+                    render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+                }
+            } else {
+                for (guint k = i; k < j; k++) {
+                    render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+                }
+            }
+        } else if (is_search_replace && (at_start || at_end) && run > 4) {
+            if (at_start) {
+                g_autofree char *msg = g_strdup_printf("··· %u unchanged lines ···", run - ctx);
+                wrap(rows, msg, width, (Style){.color = MUTED, .indent = 9, .selectable = false});
+                for (guint k = j - ctx; k < j; k++) {
+                    render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+                }
+            } else {
+                for (guint k = i; k < i + ctx; k++) {
+                    render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+                }
+                g_autofree char *msg = g_strdup_printf("··· %u unchanged lines ···", run - ctx);
+                wrap(rows, msg, width, (Style){.color = MUTED, .indent = 9, .selectable = false});
+            }
+        } else if (!at_start && !at_end && run > 6) {
+            for (guint k = i; k < i + ctx; k++) {
+                render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+            }
+            g_autofree char *msg = g_strdup_printf("··· %u unchanged lines ···", run - ctx * 2);
+            wrap(rows, msg, width, (Style){.color = MUTED, .indent = 9, .selectable = false});
+            for (guint k = j - ctx; k < j; k++) {
+                render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+            }
+        } else {
+            for (guint k = i; k < j; k++) {
+                render_tui_diff_row(rows, &g_array_index(buf, TuiDiffRow, k), width, cur_lang);
+            }
+        }
+        i = j;
+    }
+    g_array_set_size(buf, 0);
+}
+
 static void patch_rows_lang(GPtrArray *rows, const char *body, int width, bool numbered,
                             const char *lang_hint) {
-    g_auto(GStrv) lines = g_strsplit(body, "\n", -1);
-    int old_ln = 0, new_ln = 0;
-    bool has_hunk = false;
+    g_auto(GStrv) lines = g_strsplit(body ? body : "", "\n", -1);
+    int old_ln = 1, new_ln = 1;
     g_autofree char *cur_lang = g_strdup(lang_hint ? lang_hint : "");
+    g_autoptr(GArray) hunk = g_array_new(false, true, sizeof(TuiDiffRow));
+    g_array_set_clear_func(hunk, tui_diff_row_clear);
     for (char **p = lines; *p; p++) {
         const char *line = *p;
         if (numbered) {
             const char *tab = strchr(line, '\t');
-            if (tab && g_ascii_isdigit(*line)) {
+            if (tab && g_ascii_isdigit((guchar)*line)) {
                 line = tab + 1;
             }
         }
         if (g_str_has_prefix(line, "diff --git a/")) {
+            flush_tui_diff_rows(rows, hunk, width, cur_lang, false);
+            old_ln = 1;
+            new_ln = 1;
             const char *bp = strstr(line, " b/");
             if (bp && bp[3]) {
                 g_free(cur_lang);
@@ -546,6 +655,7 @@ static void patch_rows_lang(GPtrArray *rows, const char *body, int width, bool n
             continue;
         }
         if (g_str_has_prefix(line, "+++ ")) {
+            flush_tui_diff_rows(rows, hunk, width, cur_lang, false);
             const char *fp = line + 4;
             if (g_str_has_prefix(fp, "b/")) {
                 fp += 2;
@@ -558,60 +668,50 @@ static void patch_rows_lang(GPtrArray *rows, const char *body, int width, bool n
             continue;
         }
         if (g_str_has_prefix(line, "--- ")) {
+            flush_tui_diff_rows(rows, hunk, width, cur_lang, false);
             wrap(rows, line, width, (Style){.color = MUTED, .indent = 2, .selectable = true});
             continue;
         }
         if (g_str_has_prefix(line, "@@")) {
+            flush_tui_diff_rows(rows, hunk, width, cur_lang, false);
             int o = 0, n = 0;
             if (sscanf(line, "@@ -%d", &o) == 1) {
                 old_ln = o;
                 const char *plus = strchr(line, '+');
                 if (plus && sscanf(plus, "+%d", &n) == 1) {
                     new_ln = n;
-                    has_hunk = true;
                 }
             }
             wrap(rows, line, width, (Style){.color = ACCENT, .indent = 2, .selectable = true});
             continue;
         }
         if (!*line) {
-            gap(rows);
+            // Ignore trailing empty split element after final newline.
+            if (!p[1]) {
+                continue;
+            }
+            TuiDiffRow dr = {.op = ' ', .ln = new_ln++, .text = g_strdup("")};
+            old_ln++;
+            g_array_append_val(hunk, dr);
             continue;
         }
         bool is_add = (*line == '+');
         bool is_del = (*line == '-');
+        char op = is_add ? '+' : (is_del ? '-' : ' ');
         int ln_num = 0;
-        if (has_hunk) {
-            if (is_add) {
-                ln_num = new_ln++;
-            } else if (is_del) {
-                ln_num = old_ln++;
-            } else {
-                ln_num = new_ln++;
-                old_ln++;
-            }
+        if (is_add) {
+            ln_num = new_ln++;
+        } else if (is_del) {
+            ln_num = old_ln++;
+        } else {
+            ln_num = new_ln++;
+            old_ln++;
         }
         const char *code = (is_add || is_del || *line == ' ') ? line + 1 : line;
-        Style st = {
-            .color = is_add ? ADDED : (is_del ? REMOVED : TEXT),
-            .ink = is_add ? ADDED : (is_del ? REMOVED : MUTED),
-            .indent = has_hunk ? 9 : 4,
-            .selectable = true,
-        };
-        if (has_hunk) {
-            g_snprintf(st.mark_buf, sizeof st.mark_buf, "%4d %c │", ln_num,
-                       is_add ? '+' : (is_del ? '-' : ' '));
-        } else {
-            g_snprintf(st.mark_buf, sizeof st.mark_buf, "  %c ",
-                       is_add ? '+' : (is_del ? '-' : ' '));
-        }
-        if (!*code) {
-            row(rows, st, "", 0, NULL);
-        } else {
-            g_autoptr(RichText) rich = rich_text_for(code, cur_lang);
-            wrap_spans(rows, rich->text->str, width, st, rich->styles->data);
-        }
+        TuiDiffRow dr = {.op = op, .ln = ln_num, .text = g_strdup(code)};
+        g_array_append_val(hunk, dr);
     }
+    flush_tui_diff_rows(rows, hunk, width, cur_lang, false);
 }
 static void patch_rows(GPtrArray *rows, const char *body, int width, bool numbered) {
     patch_rows_lang(rows, body, width, numbered, NULL);
@@ -701,63 +801,186 @@ static void formatted_read_rows(GPtrArray *rows, const char *s, int width, const
         }
     }
 }
-static void formatted_edit_rows(GPtrArray *rows, const char *s, int width, const char *lang_hint) {
+static GArray *parse_edit_start_lines(const char *res_head) {
+    GArray *starts = g_array_new(false, false, sizeof(int));
+    if (!res_head || !*res_head) {
+        return starts;
+    }
+    const char *lp = strrchr(res_head, '(');
+    if (!lp) {
+        return starts;
+    }
+    const char *p = lp + 1;
+    while (*p && *p != ')') {
+        if (*p == 'L' && g_ascii_isdigit((guchar)p[1])) {
+            char *end = NULL;
+            long v = strtol(p + 1, &end, 10);
+            if (v > 0 && v < 10000000) {
+                int iv = (int)v;
+                g_array_append_val(starts, iv);
+            }
+            p = end ? end : p + 1;
+        } else {
+            p++;
+        }
+    }
+    return starts;
+}
+
+static void emit_edit_pair_diff(GPtrArray *rows, GPtrArray *old_lines, GPtrArray *new_lines,
+                                int start_ln, int width, const char *lang_hint) {
+    size_t old_n = old_lines->len;
+    size_t new_n = new_lines->len;
+    size_t prefix = 0;
+    while (prefix < old_n && prefix < new_n &&
+           g_str_equal((const char *)old_lines->pdata[prefix],
+                       (const char *)new_lines->pdata[prefix])) {
+        prefix++;
+    }
+    size_t suffix = 0;
+    while (suffix < (old_n - prefix) && suffix < (new_n - prefix) &&
+           g_str_equal((const char *)old_lines->pdata[old_n - 1 - suffix],
+                       (const char *)new_lines->pdata[new_n - 1 - suffix])) {
+        suffix++;
+    }
+    g_autoptr(GArray) out = g_array_new(false, true, sizeof(TuiDiffRow));
+    g_array_set_clear_func(out, tui_diff_row_clear);
+
+    int oln = start_ln;
+    int nln = start_ln;
+    for (size_t i = 0; i < prefix; i++) {
+        TuiDiffRow dr = {.op = ' ', .ln = nln++, .text = g_strdup(old_lines->pdata[i])};
+        oln++;
+        g_array_append_val(out, dr);
+    }
+
+    size_t m = old_n - prefix - suffix;
+    size_t k = new_n - prefix - suffix;
+    if (m > 0 && k > 0 && m * k <= 65536) {
+        size_t cols = k + 1;
+        int *dp = g_new0(int, (m + 1) * cols);
+        for (size_t i = m; i-- > 0;) {
+            const char *ol = old_lines->pdata[prefix + i];
+            for (size_t j = k; j-- > 0;) {
+                const char *nl = new_lines->pdata[prefix + j];
+                if (g_str_equal(ol, nl)) {
+                    dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+                } else {
+                    int a = dp[(i + 1) * cols + j];
+                    int b = dp[i * cols + (j + 1)];
+                    dp[i * cols + j] = a >= b ? a : b;
+                }
+            }
+        }
+        size_t i = 0, j = 0;
+        while (i < m && j < k) {
+            const char *ol = old_lines->pdata[prefix + i];
+            const char *nl = new_lines->pdata[prefix + j];
+            if (g_str_equal(ol, nl)) {
+                TuiDiffRow dr = {.op = ' ', .ln = nln++, .text = g_strdup(ol)};
+                oln++;
+                g_array_append_val(out, dr);
+                i++;
+                j++;
+            } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                TuiDiffRow dr = {.op = '-', .ln = oln++, .text = g_strdup(ol)};
+                g_array_append_val(out, dr);
+                i++;
+            } else {
+                TuiDiffRow dr = {.op = '+', .ln = nln++, .text = g_strdup(nl)};
+                g_array_append_val(out, dr);
+                j++;
+            }
+        }
+        while (i < m) {
+            TuiDiffRow dr = {.op = '-', .ln = oln++, .text = g_strdup(old_lines->pdata[prefix + i])};
+            g_array_append_val(out, dr);
+            i++;
+        }
+        while (j < k) {
+            TuiDiffRow dr = {.op = '+', .ln = nln++, .text = g_strdup(new_lines->pdata[prefix + j])};
+            g_array_append_val(out, dr);
+            j++;
+        }
+        g_free(dp);
+    } else {
+        for (size_t i = 0; i < m; i++) {
+            TuiDiffRow dr = {.op = '-', .ln = oln++, .text = g_strdup(old_lines->pdata[prefix + i])};
+            g_array_append_val(out, dr);
+        }
+        for (size_t j = 0; j < k; j++) {
+            TuiDiffRow dr = {.op = '+', .ln = nln++, .text = g_strdup(new_lines->pdata[prefix + j])};
+            g_array_append_val(out, dr);
+        }
+    }
+
+    for (size_t i = old_n - suffix; i < old_n; i++) {
+        TuiDiffRow dr = {.op = ' ', .ln = nln++, .text = g_strdup(old_lines->pdata[i])};
+        oln++;
+        g_array_append_val(out, dr);
+    }
+
+    flush_tui_diff_rows(rows, out, width, lang_hint, true);
+}
+
+static void formatted_edit_rows(GPtrArray *rows, const char *s, int width, const char *lang_hint,
+                                const char *res_head) {
+    g_autoptr(GArray) starts = parse_edit_start_lines(res_head);
     g_auto(GStrv) lines = g_strsplit(s ? s : "", "\n", -1);
     int mode = 0; // 0=none, 1=del (&search), 2=add (&replace)
-    int pairs = 0, del_ln = 1, add_ln = 1;
+    guint pair_idx = 0;
+    g_autoptr(GPtrArray) old_lines = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) new_lines = g_ptr_array_new_with_free_func(g_free);
     for (char **p = lines; *p; p++) {
         g_autofree char *trim = g_strstrip(g_strdup(*p));
         if (g_str_equal(trim, "&search")) {
-            if (pairs > 0) {
+            if (mode != 0) {
+                int st = (pair_idx < starts->len) ? g_array_index(starts, int, pair_idx) : 1;
+                emit_edit_pair_diff(rows, old_lines, new_lines, st, width, lang_hint);
+                g_ptr_array_set_size(old_lines, 0);
+                g_ptr_array_set_size(new_lines, 0);
+                pair_idx++;
                 wrap(rows, "────────────────────────────────", width,
                      (Style){.color = BORDER, .indent = 2, .selectable = false});
             }
-            pairs++;
             mode = 1;
-            del_ln = 1;
             continue;
         }
         if (g_str_equal(trim, "&replace")) {
             mode = 2;
-            add_ln = 1;
             continue;
         }
         if (mode == 1) {
-            Style st = {.ink = REMOVED, .indent = 8, .selectable = true};
-            g_snprintf(st.mark_buf, sizeof st.mark_buf, "%3d - │", del_ln++);
-            if (!**p) {
-                row(rows, st, "", 0, NULL);
-            } else {
-                g_autoptr(RichText) rich = rich_text_for(*p, lang_hint);
-                wrap_spans(rows, rich->text->str, width, st, rich->styles->data);
-            }
+            g_ptr_array_add(old_lines, g_strdup(*p));
         } else if (mode == 2) {
-            Style st = {.ink = ADDED, .indent = 8, .selectable = true};
-            g_snprintf(st.mark_buf, sizeof st.mark_buf, "%3d + │", add_ln++);
-            if (!**p) {
-                row(rows, st, "", 0, NULL);
-            } else {
-                g_autoptr(RichText) rich = rich_text_for(*p, lang_hint);
-                wrap_spans(rows, rich->text->str, width, st, rich->styles->data);
-            }
+            g_ptr_array_add(new_lines, g_strdup(*p));
         } else {
             g_autoptr(RichText) rich = rich_text_for(*p, lang_hint);
             wrap_spans(rows, rich->text->str, width, (Style){.indent = 2, .selectable = true},
                        rich->styles->data);
         }
     }
+    if (mode != 0 && (old_lines->len > 0 || new_lines->len > 0)) {
+        int st = (pair_idx < starts->len) ? g_array_index(starts, int, pair_idx) : 1;
+        emit_edit_pair_diff(rows, old_lines, new_lines, st, width, lang_hint);
+    }
 }
 static char *resolve_look_path(const UI *u, const char *raw) {
     if (!raw || !*raw) {
         return NULL;
     }
-    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\' || raw[1] == '\0')) {
         const char *home = g_get_home_dir();
         return (home && *home) ? g_strconcat(home, raw + 1, NULL) : g_strdup(raw);
     }
-    if (raw[0] == '/') {
+    if (raw[0] == '/' || g_path_is_absolute(raw)) {
         return g_strdup(raw);
     }
+#ifdef _WIN32
+    if (g_ascii_isalpha((guchar)raw[0]) && raw[1] == ':') {
+        return g_strdup(raw);
+    }
+#endif
     return g_build_filename(u->session->path, raw, NULL);
 }
 static GPtrArray *extract_look_targets(const char *args) {
@@ -1094,7 +1317,12 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                         formatted_numbered_lang(rows, body + 1, width, "lua");
                     } else if (is_edit) {
                         const char *p = strchr(head, ' ');
-                        formatted_edit_rows(rows, body + 1, width, p ? p + 1 : NULL);
+                        const Event *next = (i + 1 < details->len) ? details->pdata[i + 1] : NULL;
+                        const char *res_head = (next && !strcmp(next->kind, "out") &&
+                                                g_str_has_prefix(next->body, "edit "))
+                                                   ? next->body
+                                                   : NULL;
+                        formatted_edit_rows(rows, body + 1, width, p ? p + 1 : NULL, res_head);
                     } else if (is_patch) {
                         const char *p = strchr(head, ' ');
                         patch_rows_lang(rows, body + 1, width, false, p ? p + 1 : NULL);

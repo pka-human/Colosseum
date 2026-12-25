@@ -292,6 +292,43 @@
         if (tgt(e) === $("diff-modal")) $("diff-modal").hidden = true;
       });
     }
+    if ($("diff-modal-content")) {
+      $("diff-modal-content").addEventListener("click", (e: any) => {
+        const btn = tgt(e).closest("[data-diff-expand]");
+        if (!btn) return;
+        const grp = btn.closest(".diff-fold-group");
+        if (grp) {
+          const hidden = qsel(grp, ".diff-fold-hidden");
+          if (hidden) hidden.hidden = false;
+          btn.remove();
+        }
+      });
+    }
+    if ($("image-lightbox-modal")) {
+      const closeLightbox = () => {
+        $("image-lightbox-modal").hidden = true;
+        const img = $("lightbox-img") as HTMLImageElement | null;
+        if (img) {
+          img.classList.remove("zoomed");
+          img.src = "";
+        }
+      };
+      if ($("lightbox-close")) $("lightbox-close").addEventListener("click", closeLightbox);
+      $("image-lightbox-modal").addEventListener("click", (e: any) => {
+        if (tgt(e) === $("image-lightbox-modal")) closeLightbox();
+      });
+      if ($("lightbox-img")) {
+        $("lightbox-img").addEventListener("click", () => {
+          $("lightbox-img").classList.toggle("zoomed");
+        });
+      }
+      document.addEventListener("keydown", (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !$("image-lightbox-modal").hidden) {
+          e.preventDefault();
+          closeLightbox();
+        }
+      });
+    }
 
     // Starter prompts
     qsa(".starter-card").forEach((c) => {

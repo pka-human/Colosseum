@@ -41,7 +41,18 @@ typedef struct {
     bool exited;
     int exit_code;
     GString *stdout_buf;
+    sqlite3 *mem_db;
 } LuaExecCtx;
+
+static void lua_exec_ctx_cleanup(LuaExecCtx *ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->mem_db) {
+        sqlite3_close(ctx->mem_db);
+        ctx->mem_db = NULL;
+    }
+}
 
 static const char REG_CTX_KEY = 'C';
 static const char REG_JSON_ARRAY_MT[] = "colo.json_array";
@@ -980,8 +991,11 @@ static GRegexCompileFlags parse_regex_flags(const char *flags) {
         case 's':
             f |= G_REGEX_DOTALL;
             break;
-        case 'u':
+        case 'U':
             f |= G_REGEX_UNGREEDY;
+            break;
+        case 'u':
+            // GLib GRegex is UTF-8/Unicode by default; treat 'u' as a safe no-op.
             break;
         case 'x':
             f |= G_REGEX_EXTENDED;
@@ -1616,27 +1630,52 @@ static int l_colo_sqlite(lua_State *L) {
     }
 
     sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(full, &db, open_flags, NULL);
-    if (rc != SQLITE_OK) {
-        g_autofree char *msg =
-            g_strdup(db ? sqlite3_errmsg(db) : "failed to open sqlite database");
-        if (db) {
-            sqlite3_close(db);
+    bool owns_db = true;
+    if (is_mem && ctx) {
+        if (!ctx->mem_db) {
+            int mrc = sqlite3_open_v2(":memory:", &ctx->mem_db,
+                                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+            if (mrc != SQLITE_OK) {
+                g_autofree char *msg =
+                    g_strdup(ctx->mem_db ? sqlite3_errmsg(ctx->mem_db)
+                                         : "failed to open sqlite memory database");
+                if (ctx->mem_db) {
+                    sqlite3_close(ctx->mem_db);
+                    ctx->mem_db = NULL;
+                }
+                lua_pushnil(L);
+                lua_pushstring(L, msg);
+                return 2;
+            }
+            sqlite3_busy_timeout(ctx->mem_db, 3000);
         }
-        lua_pushnil(L);
-        lua_pushstring(L, msg);
-        return 2;
+        db = ctx->mem_db;
+        owns_db = false;
+    } else {
+        int rc = sqlite3_open_v2(full, &db, open_flags, NULL);
+        if (rc != SQLITE_OK) {
+            g_autofree char *msg =
+                g_strdup(db ? sqlite3_errmsg(db) : "failed to open sqlite database");
+            if (db) {
+                sqlite3_close(db);
+            }
+            lua_pushnil(L);
+            lua_pushstring(L, msg);
+            return 2;
+        }
+        sqlite3_busy_timeout(db, 3000);
     }
-    sqlite3_busy_timeout(db, 3000);
 
     sqlite3_stmt *stmt = NULL;
-    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK || !stmt) {
         g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
         if (stmt) {
             sqlite3_finalize(stmt);
         }
-        sqlite3_close(db);
+        if (owns_db) {
+            sqlite3_close(db);
+        }
         lua_pushnil(L);
         lua_pushstring(L, msg ? msg : "sqlite prepare failed");
         return 2;
@@ -1666,7 +1705,9 @@ static int l_colo_sqlite(lua_State *L) {
             } else {
                 lua_pop(L, 1);
                 sqlite3_finalize(stmt);
-                sqlite3_close(db);
+                if (owns_db) {
+                    sqlite3_close(db);
+                }
                 lua_pushnil(L);
                 lua_pushstring(L, "unsupported sqlite parameter type");
                 return 2;
@@ -1693,7 +1734,9 @@ static int l_colo_sqlite(lua_State *L) {
                 }
                 if (stop != 0) {
                     sqlite3_finalize(stmt);
-                    sqlite3_close(db);
+                    if (owns_db) {
+                        sqlite3_close(db);
+                    }
                     if (stop == 1) {
                         ctx->cancelled = true;
                         luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
@@ -1713,7 +1756,9 @@ static int l_colo_sqlite(lua_State *L) {
             if (rc != SQLITE_ROW) {
                 g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
                 sqlite3_finalize(stmt);
-                sqlite3_close(db);
+                if (owns_db) {
+                    sqlite3_close(db);
+                }
                 lua_pushnil(L);
                 lua_pushstring(L, msg ? msg : "sqlite step failed");
                 return 2;
@@ -1742,7 +1787,9 @@ static int l_colo_sqlite(lua_State *L) {
             lua_rawseti(L, -2, row_idx++);
         }
         sqlite3_finalize(stmt);
-        sqlite3_close(db);
+        if (owns_db) {
+            sqlite3_close(db);
+        }
         return 1;
     }
 
@@ -1750,7 +1797,9 @@ static int l_colo_sqlite(lua_State *L) {
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
         g_autofree char *msg = g_strdup(sqlite3_errmsg(db));
         sqlite3_finalize(stmt);
-        sqlite3_close(db);
+        if (owns_db) {
+            sqlite3_close(db);
+        }
         lua_pushnil(L);
         lua_pushstring(L, msg ? msg : "sqlite execution failed");
         return 2;
@@ -1758,7 +1807,9 @@ static int l_colo_sqlite(lua_State *L) {
     int changes = sqlite3_changes(db);
     sqlite3_int64 last_id = sqlite3_last_insert_rowid(db);
     sqlite3_finalize(stmt);
-    sqlite3_close(db);
+    if (owns_db) {
+        sqlite3_close(db);
+    }
     lua_createtable(L, 0, 3);
     lua_pushboolean(L, 1);
     lua_setfield(L, -2, "ok");
@@ -2132,6 +2183,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
             snprintf(err, err_size, "Lua pack error: %s", lerr ? lerr : "unknown");
         }
         lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
         return false;
     }
     if (!lua_istable(L, -1)) {
@@ -2139,6 +2191,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
             snprintf(err, err_size, "Lua pack '%s' must return a manifest table", path);
         }
         lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
         return false;
     }
     int root_idx = lua_gettop(L);
@@ -2166,6 +2219,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
             snprintf(err, err_size, "invalid Lua pack name '%s'", name);
         }
         lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
         return false;
     }
     PackInfo *existing = profile_find_pack(p, name);
@@ -2174,6 +2228,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
             snprintf(err, err_size, "Lua pack cannot reuse built-in name '%s'", name);
         }
         lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
         return false;
     }
 
@@ -2296,6 +2351,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
     lua_pop(L, 1);
 
     lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
     return true;
 }
 
@@ -2631,6 +2687,7 @@ char *lua_pack_execute(ToolContext *tc, const CommandSpec *spec, const char *roo
 
 finish:
     lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
     *kind = res_kind;
     g_autofree char *escaped = tools_escape_sigils(raw_out ? raw_out : "");
     if (*escaped) {
@@ -2704,6 +2761,7 @@ char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const c
 
 done:
     lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
     return trigger;
 }
 
@@ -3012,6 +3070,7 @@ char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, cons
         }
     }
     lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
 
     double dt = (g_get_monotonic_time() - t0) / 1000000.0;
     g_autoptr(GString) combined = g_string_new(NULL);

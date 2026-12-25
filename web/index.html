@@ -898,6 +898,22 @@
     </div>
   </div>
 
+  <!-- Image Lightbox Modal -->
+  <div class="modal-backdrop" id="image-lightbox-modal" hidden>
+    <div class="modal modal-lightbox">
+      <div class="modal-hdr">
+        <div class="diff-modal-title-wrap">
+          <h3 id="lightbox-title">Image preview</h3>
+          <span class="muted-text" id="lightbox-meta"></span>
+        </div>
+        <button type="button" class="icon-btn" id="lightbox-close" aria-label="Close preview">&times;</button>
+      </div>
+      <div class="modal-body lightbox-stage" id="lightbox-stage">
+        <img id="lightbox-img" class="lightbox-img" alt="Preview" title="Click to toggle zoom">
+      </div>
+    </div>
+  </div>
+
   <!-- /btw side-channel chat modal -->
   <div class="modal-backdrop" id="btw-modal" hidden>
     <div class="modal btw-modal">
