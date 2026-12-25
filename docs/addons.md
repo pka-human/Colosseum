@@ -249,7 +249,7 @@ return {
 | `colo.write(path, data)` | Write file (creates parent folders), `true` or `nil, err`. |
 | `colo.exists(path)`, `colo.list_dir(path)` | Check / list directory entries. |
 | `colo.stat(path)` | File metadata: `{ exists, is_file, is_dir, size, mtime }`. |
-| `colo.glob(pattern [, dir, opts])` | Sorted recursive glob match (`**` supported). Patterns without `/` match recursively by basename across subdirectories; pass `dir` or a pattern with `/` to scope. `opts = { include_ignored=false, dirs=false, max_results=2000 }`. |
+| `colo.glob(pattern [, dir, opts])` | Sorted recursive glob match (`**` supported). Patterns without `/` match recursively by basename across subdirectories; pass `dir` or a pattern with `/` to scope. `opts = { include_ignored=false, dirs=false, max_results=2000, max_depth=32 }`. Traversal stops immediately once `max_results` is reached, then sorts collected matches. |
 | `colo.sqlite(path, sql [, params])` | Execute SQLite query (`":memory:"` persists across calls within the same script execution and is freed on exit; file paths respect `read_only`/policy/`/undo`). `SELECT` returns array of row tables; writes return `{ ok, changes, last_insert_rowid }`. |
 | `colo.base64_encode(s)` / `colo.base64_decode(s)` | Base64 encode/decode (`decode` returns `nil, err` on invalid input). |
 | `colo.hash(algo, s)` | Lowercase hex digest (`sha256`, `sha512`, `sha384`, `sha1`, `md5`). |

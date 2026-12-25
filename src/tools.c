@@ -234,7 +234,8 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART1 =
     "- `colo.stat(path)` -> `{exists, is_file, is_dir, size, mtime}`\n"
     "- `colo.glob(pattern [, dir, opts])` -> sorted array of relative paths (patterns without `/` "
     "match recursively by basename across subdirs; pass `dir` or a pattern with `/` or `**` to "
-    "scope; `opts = {include_ignored=false, dirs=false, max_results=2000}`; skips `.git`, "
+    "scope; `opts = {include_ignored=false, dirs=false, max_results=2000, max_depth=32}`; stops "
+    "walking immediately once `max_results` is reached, then sorts matches; skips `.git`, "
     "`node_modules`, `.venv`, `build`, `build-*`, `dist`, `target`, `.colosseum`, symlinks)\n";
 
 static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =

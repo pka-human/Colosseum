@@ -648,10 +648,10 @@ static char *build_env_section(const Agent *a) {
                                 "main", 0, NULL);
 }
 
-static char *build_ctx_section(const Agent *a) {
+char *agent_build_ctx_section(const Agent *a) {
     static const char *const files[] = {"AGENTS.md", ".colosseum/AGENTS.md", "CLAUDE.md",
                                         "CONTEXT.md", ".colosseum/ctx"};
-    static const gsize max_bytes = 16000;
+    static const gsize max_bytes = 40000;
     for (size_t i = 0; i < G_N_ELEMENTS(files); i++) {
         g_autofree char *full = g_build_filename(a->session->path, files[i], NULL);
         g_autofree char *data = NULL;
@@ -1133,7 +1133,7 @@ void agent_rebuild_from_session(Agent *a) {
                 if (!a->epoch_started) {
                     a->epoch_started = true;
                     g_autofree char *env = build_env_section(a);
-                    g_autofree char *ctx = build_ctx_section(a);
+                    g_autofree char *ctx = agent_build_ctx_section(a);
                     g_autofree char *msg =
                         ctx ? g_strdup_printf("%s\n%s\n§user\n%s", env, ctx, esc)
                             : g_strdup_printf("%s\n§user\n%s", env, esc);
@@ -1411,7 +1411,10 @@ void agent_sync_profile(Agent *a) {
         return;
     }
     tool_context_set_llm(a->tools, a->config);
-    if (a->profile && a->profile->plain_chat) {
+    if (!a->profile) {
+        return;
+    }
+    if (a->profile->plain_chat) {
         a->gladius_active = config_is_gladius(a->config);
         return;
     }
@@ -2555,7 +2558,7 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     g_autofree char *env =
         build_env_section_ex(a->session->path, sub->cfg, sub->profile, a->stats.epoch, name, role,
                              1, owns);
-    g_autofree char *ctx = do_fork ? NULL : build_ctx_section(a);
+    g_autofree char *ctx = do_fork ? NULL : agent_build_ctx_section(a);
     g_autofree char *esc_brief = tools_escape_sigils(brief);
     g_autofree char *first_msg =
         ctx ? g_strdup_printf("%s\n%s\n§parent\n%s", env, ctx, esc_brief)
@@ -3102,7 +3105,7 @@ static char *extract_timer_label(const GPtrArray *toks, guint start_idx, const c
         if (i == start_idx && g_str_has_prefix(tok, "label=")) {
             tok += 6;
         }
-        if (!*tok) {
+        if (!tok || !*tok) {
             continue;
         }
         if (s->len > 0) {
@@ -5411,7 +5414,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     GString *ho = g_string_new(NULL);
     g_autofree char *env = build_env_section(a);
     g_string_append(ho, env);
-    g_autofree char *ctx = build_ctx_section(a);
+    g_autofree char *ctx = agent_build_ctx_section(a);
     if (ctx) {
         g_string_append_printf(ho, "\n%s", ctx);
     }
@@ -6337,7 +6340,7 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
     if (!a->epoch_started) {
         a->epoch_started = true;
         g_autofree char *env = build_env_section(a);
-        g_autofree char *ctx = build_ctx_section(a);
+        g_autofree char *ctx = agent_build_ctx_section(a);
         g_autofree char *msg =
             ctx ? g_strdup_printf("%s\n%s\n%s§user\n%s", env, ctx,
                                   pending_undo ? pending_undo : "", esc_user)

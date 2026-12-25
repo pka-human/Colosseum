@@ -18,8 +18,10 @@
 #include <windows.h>
 #define lua_host_pid() ((int)_getpid())
 #else
+#include <dirent.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define lua_host_pid() ((int)getpid())
@@ -694,17 +696,22 @@ static int l_colo_exec(lua_State *L) {
             if (fd_out >= 0) close(fd_out);
             if (fd_err >= 0) close(fd_err);
             g_spawn_close_pid(pid);
-            out = g_string_free(obuf, false);
-            err = g_string_free(ebuf, false);
-            if (ctx->cancelled) {
-                luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
-            }
-            if (ctx->yielded) {
-                luaL_error(L, "%s", LUA_YIELD_SENTINEL);
-            }
-            if (ctx->timed_out) {
+            if (ctx->cancelled || ctx->yielded || ctx->timed_out) {
+                g_string_free(obuf, true);
+                g_string_free(ebuf, true);
+                g_clear_pointer(&out, g_free);
+                g_clear_pointer(&err, g_free);
+                g_clear_error(&gerr);
+                if (ctx->cancelled) {
+                    luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+                }
+                if (ctx->yielded) {
+                    luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+                }
                 luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
             }
+            out = g_string_free(obuf, false);
+            err = g_string_free(ebuf, false);
         }
     } else {
         gint status = 0;
@@ -1083,15 +1090,26 @@ static int l_colo_regex_find_all(lua_State *L) {
     g_regex_match_full(re, str, (gssize)slen, 0, 0, &mi, &gerr);
     while (mi && g_match_info_matches(mi) && idx <= 50000) {
         if ((idx & 255) == 0) {
+            int stop = 0;
             if (lua_ctx_cancelled(ctx)) {
-                ctx->cancelled = true;
-                luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+                stop = 1;
+            } else if (lua_ctx_yielded(ctx)) {
+                stop = 2;
+            } else if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+                stop = 3;
             }
-            if (lua_ctx_yielded(ctx)) {
-                ctx->yielded = true;
-                luaL_error(L, "%s", LUA_YIELD_SENTINEL);
-            }
-            if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
+            if (stop != 0) {
+                g_clear_pointer(&mi, g_match_info_unref);
+                g_clear_pointer(&re, g_regex_unref);
+                g_clear_error(&gerr);
+                if (stop == 1) {
+                    ctx->cancelled = true;
+                    luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+                }
+                if (stop == 2) {
+                    ctx->yielded = true;
+                    luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+                }
                 ctx->timed_out = true;
                 luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
             }
@@ -1177,61 +1195,209 @@ static bool lua_glob_skip_dir(const char *name) {
            g_str_equal(name, "dist") || g_str_equal(name, "target");
 }
 
-static void lua_glob_walk(LuaExecCtx *ctx, const char *abs_dir, const char *rel_prefix,
-                          const char *pattern, bool match_full, bool include_ignored,
-                          bool include_dirs, int max_results, int depth, GPtrArray *results,
-                          int *stop_reason) {
-    if (*stop_reason != 0 || depth > 32 || (int)results->len >= max_results) {
-        return;
-    }
+static int lua_glob_check_stop(LuaExecCtx *ctx) {
     if (lua_ctx_cancelled(ctx)) {
-        *stop_reason = 1;
-        return;
+        return 1;
     }
     if (lua_ctx_yielded(ctx)) {
-        *stop_reason = 2;
-        return;
+        return 2;
     }
     if (ctx && ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
-        *stop_reason = 3;
+        return 3;
+    }
+    return 0;
+}
+
+static void lua_glob_walk(LuaExecCtx *ctx, const char *abs_dir, const char *rel_prefix,
+                          const char *pattern, bool match_full, bool include_ignored,
+                          bool include_dirs, int max_results, int max_depth, int depth,
+                          GPtrArray *results, int *stop_reason) {
+    if (*stop_reason != 0 || depth > max_depth || (int)results->len >= max_results) {
         return;
     }
-    GDir *d = g_dir_open(abs_dir, 0, NULL);
-    if (!d) {
+    int stop = lua_glob_check_stop(ctx);
+    if (stop != 0) {
+        *stop_reason = stop;
         return;
     }
-    const char *ent;
-    while ((ent = g_dir_read_name(d)) != NULL) {
+#ifdef _WIN32
+    g_autofree char *search_pat = g_build_filename(abs_dir, "*", NULL);
+    g_autofree gunichar2 *wpat = g_utf8_to_utf16(search_pat, -1, NULL, NULL, NULL);
+    if (!wpat) {
+        return;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW((const wchar_t *)wpat, FindExInfoBasic, &fd,
+                                 FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    guint seen = 0;
+    do {
         if (*stop_reason != 0 || (int)results->len >= max_results) {
             break;
         }
-        g_autofree char *child_abs = g_build_filename(abs_dir, ent, NULL);
-        if (g_file_test(child_abs, G_FILE_TEST_IS_SYMLINK)) {
+        if ((++seen & 255u) == 0) {
+            stop = lua_glob_check_stop(ctx);
+            if (stop != 0) {
+                *stop_reason = stop;
+                break;
+            }
+        }
+        const wchar_t *wname = fd.cFileName;
+        if (wname[0] == L'.' &&
+            (wname[1] == L'\0' || (wname[1] == L'.' && wname[2] == L'\0'))) {
             continue;
         }
-        g_autofree char *child_rel =
-            (rel_prefix && *rel_prefix) ? g_strdup_printf("%s/%s", rel_prefix, ent) : g_strdup(ent);
-        bool is_dir = g_file_test(child_abs, G_FILE_TEST_IS_DIR);
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            continue;
+        }
+        char ent_buf[1024];
+        g_autofree char *ent_heap = NULL;
+        const char *ent = ent_buf;
+        int n = WideCharToMultiByte(CP_UTF8, 0, wname, -1, ent_buf, (int)sizeof ent_buf, NULL,
+                                    NULL);
+        if (n <= 0) {
+            ent_heap = g_utf16_to_utf8((const gunichar2 *)wname, -1, NULL, NULL, NULL);
+            if (!ent_heap) {
+                continue;
+            }
+            ent = ent_heap;
+        }
+        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (is_dir) {
             if (!include_ignored && lua_glob_skip_dir(ent)) {
                 continue;
             }
+            if (!include_dirs && depth >= max_depth) {
+                continue;
+            }
+            g_autofree char *child_rel = (rel_prefix && *rel_prefix)
+                                             ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                             : g_strdup(ent);
             if (include_dirs) {
                 const char *target = match_full ? child_rel : ent;
                 if (tools_glob_match(pattern, target)) {
                     g_ptr_array_add(results, g_strconcat(child_rel, "/", NULL));
                 }
             }
-            lua_glob_walk(ctx, child_abs, child_rel, pattern, match_full, include_ignored,
-                          include_dirs, max_results, depth + 1, results, stop_reason);
-        } else if (g_file_test(child_abs, G_FILE_TEST_IS_REGULAR)) {
-            const char *target = match_full ? child_rel : ent;
-            if (tools_glob_match(pattern, target)) {
-                g_ptr_array_add(results, g_steal_pointer(&child_rel));
+            if (depth < max_depth && (int)results->len < max_results && *stop_reason == 0) {
+                g_autofree char *child_abs = g_build_filename(abs_dir, ent, NULL);
+                lua_glob_walk(ctx, child_abs, child_rel, pattern, match_full, include_ignored,
+                              include_dirs, max_results, max_depth, depth + 1, results,
+                              stop_reason);
+            }
+        } else {
+            if (match_full) {
+                g_autofree char *child_rel = (rel_prefix && *rel_prefix)
+                                                 ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                                 : g_strdup(ent);
+                if (tools_glob_match(pattern, child_rel)) {
+                    g_ptr_array_add(results, g_steal_pointer(&child_rel));
+                }
+            } else if (tools_glob_match(pattern, ent)) {
+                char *child_rel = (rel_prefix && *rel_prefix)
+                                      ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                      : g_strdup(ent);
+                g_ptr_array_add(results, child_rel);
+            }
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+#else
+    DIR *d = opendir(abs_dir);
+    if (!d) {
+        return;
+    }
+    guint seen = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (*stop_reason != 0 || (int)results->len >= max_results) {
+            break;
+        }
+        if ((++seen & 255u) == 0) {
+            stop = lua_glob_check_stop(ctx);
+            if (stop != 0) {
+                *stop_reason = stop;
+                break;
+            }
+        }
+        const char *ent = de->d_name;
+        if (ent[0] == '.' && (ent[1] == '\0' || (ent[1] == '.' && ent[2] == '\0'))) {
+            continue;
+        }
+        bool is_symlink = false;
+        bool is_dir = false;
+        bool is_reg = false;
+        g_autofree char *child_abs = NULL;
+#ifdef DT_UNKNOWN
+        if (de->d_type == DT_LNK) {
+            is_symlink = true;
+        } else if (de->d_type == DT_DIR) {
+            is_dir = true;
+        } else if (de->d_type == DT_REG) {
+            is_reg = true;
+        } else if (de->d_type == DT_UNKNOWN)
+#endif
+        {
+            child_abs = g_build_filename(abs_dir, ent, NULL);
+            struct stat st;
+            if (lstat(child_abs, &st) != 0) {
+                continue;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                is_symlink = true;
+            } else if (S_ISDIR(st.st_mode)) {
+                is_dir = true;
+            } else if (S_ISREG(st.st_mode)) {
+                is_reg = true;
+            }
+        }
+        if (is_symlink) {
+            continue;
+        }
+        if (is_dir) {
+            if (!include_ignored && lua_glob_skip_dir(ent)) {
+                continue;
+            }
+            if (!include_dirs && depth >= max_depth) {
+                continue;
+            }
+            g_autofree char *child_rel = (rel_prefix && *rel_prefix)
+                                             ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                             : g_strdup(ent);
+            if (include_dirs) {
+                const char *target = match_full ? child_rel : ent;
+                if (tools_glob_match(pattern, target)) {
+                    g_ptr_array_add(results, g_strconcat(child_rel, "/", NULL));
+                }
+            }
+            if (depth < max_depth && (int)results->len < max_results && *stop_reason == 0) {
+                if (!child_abs) {
+                    child_abs = g_build_filename(abs_dir, ent, NULL);
+                }
+                lua_glob_walk(ctx, child_abs, child_rel, pattern, match_full, include_ignored,
+                              include_dirs, max_results, max_depth, depth + 1, results,
+                              stop_reason);
+            }
+        } else if (is_reg) {
+            if (match_full) {
+                g_autofree char *child_rel = (rel_prefix && *rel_prefix)
+                                                 ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                                 : g_strdup(ent);
+                if (tools_glob_match(pattern, child_rel)) {
+                    g_ptr_array_add(results, g_steal_pointer(&child_rel));
+                }
+            } else if (tools_glob_match(pattern, ent)) {
+                char *child_rel = (rel_prefix && *rel_prefix)
+                                      ? g_strdup_printf("%s/%s", rel_prefix, ent)
+                                      : g_strdup(ent);
+                g_ptr_array_add(results, child_rel);
             }
         }
     }
-    g_dir_close(d);
+    closedir(d);
+#endif
 }
 
 static gint lua_cmp_str_ptr(gconstpointer a, gconstpointer b) {
@@ -1245,6 +1411,7 @@ static int l_colo_glob(lua_State *L) {
     bool include_ignored = false;
     bool include_dirs = false;
     int max_results = 2000;
+    int max_depth = 32;
     if (lua_istable(L, 3)) {
         lua_getfield(L, 3, "include_ignored");
         include_ignored = lua_toboolean(L, -1) != 0;
@@ -1255,6 +1422,11 @@ static int l_colo_glob(lua_State *L) {
         lua_getfield(L, 3, "max_results");
         if (lua_isnumber(L, -1)) {
             max_results = CLAMP((int)lua_tointeger(L, -1), 1, 20000);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "max_depth");
+        if (lua_isnumber(L, -1)) {
+            max_depth = CLAMP((int)lua_tointeger(L, -1), 0, 64);
         }
         lua_pop(L, 1);
     }
@@ -1270,16 +1442,19 @@ static int l_colo_glob(lua_State *L) {
     g_autoptr(GPtrArray) results = g_ptr_array_new_with_free_func(g_free);
     int stop_reason = 0;
     lua_glob_walk(ctx, full_dir, "", pattern, match_full, include_ignored, include_dirs,
-                  max_results, 0, results, &stop_reason);
-    if (stop_reason == 1) {
-        ctx->cancelled = true;
-        luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
-    }
-    if (stop_reason == 2) {
-        ctx->yielded = true;
-        luaL_error(L, "%s", LUA_YIELD_SENTINEL);
-    }
-    if (stop_reason == 3) {
+                  max_results, max_depth, 0, results, &stop_reason);
+    if (stop_reason != 0) {
+        g_clear_pointer(&results, g_ptr_array_unref);
+        g_clear_pointer(&full_dir, g_free);
+        g_clear_pointer(&pattern, g_free);
+        if (stop_reason == 1) {
+            ctx->cancelled = true;
+            luaL_error(L, "%s", LUA_CANCEL_SENTINEL);
+        }
+        if (stop_reason == 2) {
+            ctx->yielded = true;
+            luaL_error(L, "%s", LUA_YIELD_SENTINEL);
+        }
         ctx->timed_out = true;
         luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
     }
@@ -1489,6 +1664,7 @@ static int l_colo_http_batch(lua_State *L) {
         }
         ctx->timed_out = true;
         luaL_error(L, "%s", LUA_TIMEOUT_SENTINEL);
+        return 0;
     }
 
     lua_createtable(L, n, 0);
@@ -1737,6 +1913,7 @@ static int l_colo_sqlite(lua_State *L) {
                     if (owns_db) {
                         sqlite3_close(db);
                     }
+                    g_clear_pointer(&full, g_free);
                     if (stop == 1) {
                         ctx->cancelled = true;
                         luaL_error(L, "%s", LUA_CANCEL_SENTINEL);

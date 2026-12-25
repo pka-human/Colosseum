@@ -68,10 +68,29 @@
     el.textContent = msg;
   }
 
-  function renderAiBuilderLog() {
+  function wireAiBuilderLogStick(log: HTMLElement) {
+    if (log.dataset.stickWired) return;
+    log.dataset.stickWired = "1";
+    log.dataset.stick = "1";
+    log.addEventListener("scroll", () => {
+      const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+      log.dataset.stick = gap <= 24 ? "1" : "0";
+    });
+  }
+
+  function isAiBuilderLogSticky(log: HTMLElement) {
+    wireAiBuilderLogStick(log);
+    const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+    return log.dataset.stick !== "0" && gap <= 24;
+  }
+
+  function renderAiBuilderLog(forceScroll = false) {
     const log = $("pi-ai-log");
     const empty = $("pi-ai-empty");
     if (!log) return;
+    wireAiBuilderLogStick(log);
+    if (forceScroll) log.dataset.stick = "1";
+    const shouldStick = forceScroll || isAiBuilderLogSticky(log);
     const items = state.aiBuilderHistory || [];
     const hasLive = !!state.aiBuilderLive;
     if (!items.length && !hasLive) {
@@ -172,13 +191,14 @@
         log.appendChild(div);
       }
     }
-    renderAiBuilderLiveCard();
-    log.scrollTop = log.scrollHeight;
+    renderAiBuilderLiveCard(shouldStick);
+    if (shouldStick) log.scrollTop = log.scrollHeight;
   }
 
-  function renderAiBuilderLiveCard() {
+  function renderAiBuilderLiveCard(forceStick: boolean | null = null) {
     const log = $("pi-ai-log");
     if (!log) return;
+    const shouldStick = forceStick !== null ? forceStick : isAiBuilderLogSticky(log);
     const live = state.aiBuilderLive;
     let card = qsel(log, ".editor-ai-live");
     if (!live) {
@@ -295,7 +315,7 @@
       }
     }
 
-    log.scrollTop = log.scrollHeight;
+    if (shouldStick) log.scrollTop = log.scrollHeight;
   }
 
   function stopAiBuilderRun() {
@@ -395,7 +415,7 @@
       say: "",
       tools: [],
     };
-    renderAiBuilderLog();
+    renderAiBuilderLog(true);
     if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
 
     if (state.aiBuilderTimer) clearInterval(state.aiBuilderTimer);

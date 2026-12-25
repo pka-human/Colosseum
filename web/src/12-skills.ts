@@ -215,10 +215,29 @@
     }
   }
 
-  function renderSkillAiLog() {
+  function wireSkillAiLogStick(log: HTMLElement) {
+    if (log.dataset.stickWired) return;
+    log.dataset.stickWired = "1";
+    log.dataset.stick = "1";
+    log.addEventListener("scroll", () => {
+      const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+      log.dataset.stick = gap <= 24 ? "1" : "0";
+    });
+  }
+
+  function isSkillAiLogSticky(log: HTMLElement) {
+    wireSkillAiLogStick(log);
+    const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+    return log.dataset.stick !== "0" && gap <= 24;
+  }
+
+  function renderSkillAiLog(forceScroll = false) {
     const log = $("sk-ai-log");
     const empty = $("sk-ai-empty");
     if (!log) return;
+    wireSkillAiLogStick(log);
+    if (forceScroll) log.dataset.stick = "1";
+    const shouldStick = forceScroll || isSkillAiLogSticky(log);
     const items = state.skillAiHistory || [];
     const hasLive = !!state.skillAiLive;
     if (!items.length && !hasLive) {
@@ -319,13 +338,14 @@
         log.appendChild(div);
       }
     }
-    renderSkillAiLiveCard();
-    log.scrollTop = log.scrollHeight;
+    renderSkillAiLiveCard(shouldStick);
+    if (shouldStick) log.scrollTop = log.scrollHeight;
   }
 
-  function renderSkillAiLiveCard() {
+  function renderSkillAiLiveCard(forceStick: boolean | null = null) {
     const log = $("sk-ai-log");
     if (!log) return;
+    const shouldStick = forceStick !== null ? forceStick : isSkillAiLogSticky(log);
     const live = state.skillAiLive;
     let card = qsel(log, ".editor-ai-live");
     if (!live) {
@@ -442,7 +462,7 @@
       }
     }
 
-    log.scrollTop = log.scrollHeight;
+    if (shouldStick) log.scrollTop = log.scrollHeight;
   }
 
   function stopSkillAiRun() {
@@ -510,7 +530,7 @@
       say: "",
       tools: [],
     };
-    renderSkillAiLog();
+    renderSkillAiLog(true);
     if (promptEl && typeof overridePrompt !== "string") promptEl.value = "";
 
     if (state.skillAiTimer) clearInterval(state.skillAiTimer);

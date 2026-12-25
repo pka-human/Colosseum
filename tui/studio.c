@@ -128,6 +128,8 @@ struct StudioState {
     size_t ai_cursor;
     GPtrArray *ai_log; // char* ("You: ...", "AI: ...", "Err: ...")
     int ai_log_scroll;
+    int ai_log_prev_len;
+    int ai_log_max_scroll;
     StudioAiJob *ai_job;
     char *ed_banner;
     bool ed_banner_err;
@@ -554,6 +556,8 @@ static void editor_open_content(UI *u, StudioKind kind, bool prefer_ini, bool ws
     st->ai_cursor = 0;
     g_ptr_array_set_size(st->ai_log, 0);
     st->ai_log_scroll = 0;
+    st->ai_log_prev_len = 0;
+    st->ai_log_max_scroll = 0;
     editor_set_banner(st, NULL, false);
     editor_revalidate(st);
     ui_open_page(u, EDITOR);
@@ -977,6 +981,7 @@ static void editor_start_ai_build(UI *u) {
         return;
     }
     g_ptr_array_add(st->ai_log, g_strdup_printf("You: %s", prompt));
+    st->ai_log_scroll = 0;
     g_string_truncate(st->ai_input, 0);
     st->ai_cursor = 0;
 
@@ -1982,7 +1987,6 @@ void editor_render(UI *u, gint64 now) {
             label(c, 0, body_y + code_h, w, st->ai_focus ? ACCENT : BORDER, false, sep->str);
         }
         rect(c, ax, ay, ai_w, ai_h, PANEL);
-        label(c, ax + 1, ay, ai_w - 2, ACCENT, true, "AI Builder  (Ctrl+B focus/toggle)");
         int log_y = ay + 1;
         int log_h = MAX(1, ai_h - 3);
         g_autoptr(GPtrArray) wrapped = g_ptr_array_new_with_free_func(g_free);
@@ -2017,8 +2021,19 @@ void editor_render(UI *u, gint64 now) {
                 }
             }
         }
-        int start = MAX(0, (int)wrapped->len - log_h);
-        for (int i = 0; i < log_h && start + i < (int)wrapped->len; i++) {
+        int total = (int)wrapped->len;
+        int max_sc = MAX(0, total - log_h);
+        if (st->ai_log_scroll > 0 && st->ai_log_prev_len > 0 && total != st->ai_log_prev_len) {
+            st->ai_log_scroll = MAX(0, st->ai_log_scroll + (total - st->ai_log_prev_len));
+        }
+        st->ai_log_scroll = CLAMP(st->ai_log_scroll, 0, max_sc);
+        st->ai_log_prev_len = total;
+        st->ai_log_max_scroll = max_sc;
+        label(c, ax + 1, ay, ai_w - 2, ACCENT, true,
+              st->ai_log_scroll > 0 ? "AI Builder  ↑ scrolled · End bottom"
+                                    : "AI Builder  (Ctrl+B focus/toggle)");
+        int start = MAX(0, max_sc - st->ai_log_scroll);
+        for (int i = 0; i < log_h && start + i < total; i++) {
             const char *ln = wrapped->pdata[start + i];
             int col = g_str_has_prefix(ln, "You:") ? ACCENT
                       : (g_str_has_prefix(ln, "Err:") ? REMOVED : TEXT);
@@ -2071,7 +2086,11 @@ void editor_render(UI *u, gint64 now) {
 void editor_scroll(UI *u, int delta) {
     StudioState *st = u->studio;
     if (!st) return;
-    st->ed_scroll_y = MAX(0, st->ed_scroll_y + delta);
+    if (st->ai_open && !st->ed_readonly_view && st->ai_focus) {
+        st->ai_log_scroll = CLAMP(st->ai_log_scroll - delta, 0, st->ai_log_max_scroll);
+    } else {
+        st->ed_scroll_y = MAX(0, st->ed_scroll_y + delta);
+    }
     u->dirty = true;
 }
 
@@ -2193,6 +2212,18 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         }
         if (code == OT_INPUT_KEY_ENTER) {
             editor_start_ai_build(u);
+            return;
+        }
+        if (code == OT_INPUT_KEY_PAGE_UP) {
+            st->ai_log_scroll = CLAMP(st->ai_log_scroll + 5, 0, st->ai_log_max_scroll);
+            return;
+        }
+        if (code == OT_INPUT_KEY_PAGE_DOWN) {
+            st->ai_log_scroll = CLAMP(st->ai_log_scroll - 5, 0, st->ai_log_max_scroll);
+            return;
+        }
+        if (code == OT_INPUT_KEY_END && st->ai_input->len == 0 && st->ai_log_scroll > 0) {
+            st->ai_log_scroll = 0;
             return;
         }
         ui_edit_key(u, st->ai_input, &st->ai_cursor, e, payload);

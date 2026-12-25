@@ -118,7 +118,8 @@ static char *derive_single_label(const Event *e) {
         }
         g_autofree char *img = extract_first_token_after(b, "look attached:");
         if (img) {
-            return g_strdup_printf("Inspected %s", g_path_get_basename(img));
+            g_autofree char *base = g_path_get_basename(img);
+            return g_strdup_printf("Inspected %s", base);
         }
         return g_strdup("Inspected image");
     }

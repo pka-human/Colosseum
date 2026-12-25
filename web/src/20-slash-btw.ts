@@ -419,9 +419,29 @@
   // /btw modal
   // ---------------------------------------------------------------------------
 
-  function btwScrollBottom() {
+  function wireBtwStick(box: HTMLElement) {
+    if (box.dataset.stickWired) return;
+    box.dataset.stickWired = "1";
+    box.dataset.stick = "1";
+    box.addEventListener("scroll", () => {
+      const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
+      box.dataset.stick = gap <= 24 ? "1" : "0";
+    });
+  }
+
+  function btwIsSticky(box: HTMLElement | null) {
+    if (!box) return false;
+    wireBtwStick(box);
+    const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
+    return box.dataset.stick !== "0" && gap <= 24;
+  }
+
+  function btwScrollBottom(force = false) {
     const box = $("btw-messages");
-    if (box) box.scrollTop = box.scrollHeight;
+    if (!box) return;
+    wireBtwStick(box);
+    if (force) box.dataset.stick = "1";
+    if (box.dataset.stick !== "0") box.scrollTop = box.scrollHeight;
   }
 
   function btwEmptyMarkup() {
@@ -460,12 +480,13 @@
         </div>`
       )
       .join("");
-    btwScrollBottom();
+    btwScrollBottom(true);
   }
 
   function appendBtwBubble(role: string, text: string) {
     const box = $("btw-messages");
     if (!box) return null;
+    const wasSticky = role === "user" || btwIsSticky(box);
     const empty = $("btw-empty");
     if (empty) empty.remove();
     const el = document.createElement("div");
@@ -473,7 +494,7 @@
     el.innerHTML = `<div class="btw-role">${role === "assistant" ? "BTW" : "You"}</div><div class="btw-text"></div>`;
     qsel(el, ".btw-text").textContent = text;
     box.appendChild(el);
-    btwScrollBottom();
+    if (wasSticky) btwScrollBottom(role === "user");
     return qsel(el, ".btw-text");
   }
 
@@ -566,13 +587,15 @@
           return;
         }
         if (event === "btw_delta") {
+          const wasSticky = btwIsSticky($("btw-messages"));
           answer += data.text || "";
           if (target) target.textContent = answer;
-          btwScrollBottom();
+          if (wasSticky) btwScrollBottom(false);
         } else if (event === "btw_done") {
+          const wasSticky = btwIsSticky($("btw-messages"));
           answer = data.text || answer;
           if (target) target.textContent = answer;
-          btwScrollBottom();
+          if (wasSticky) btwScrollBottom(false);
         } else if (event === "btw_start" && data.context_omitted) {
           const box = $("btw-messages");
           if (box) {

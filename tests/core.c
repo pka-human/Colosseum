@@ -5396,6 +5396,12 @@ static void lua_runtime_tool_test(void) {
         "assert(st.exists and st.is_file and not st.is_dir and st.size == 6)\n"
         "local files = colo.glob('src/**/*.c')\n"
         "assert(#files == 2 and files[1] == 'src/a.c' and files[2] == 'src/sub/b.c')\n"
+        "local one = colo.glob('src/**/*.c', '.', {max_results=1})\n"
+        "assert(#one == 1)\n"
+        "local d0 = colo.glob('*.c', 'src', {max_depth=0})\n"
+        "assert(#d0 == 1 and d0[1] == 'a.c')\n"
+        "local d1 = colo.glob('*.c', 'src', {max_depth=1})\n"
+        "assert(#d1 == 2 and d1[1] == 'a.c' and d1[2] == 'sub/b.c')\n"
         "return 'ext-ok'",
         &kind);
     g_assert_cmpstr(kind, ==, "out");
@@ -6656,15 +6662,16 @@ static void critic_and_agents_md_test(void) {
     g_assert_nonnull(strstr(sys, "Independent critic after self-check"));
     profile_free(prof);
 
-    // 2. Fresh review subagent spawns cleanly with AGENTS.md in workspace, and design-review
-    //    skill covers interactive browser games + desktop & mobile viewports.
+    // 2. Fresh review subagent spawns cleanly with AGENTS.md in workspace (36 KB fits without
+    //    truncation; >40 KB truncates cleanly), and design-review skill covers interactive browser
+    //    games + desktop & mobile viewports.
     g_autofree char *dir = g_dir_make_tmp("colo-agents-XXXXXX", NULL);
     g_assert_nonnull(dir);
     g_autofree char *old_xdg = g_strdup(g_getenv("XDG_CONFIG_HOME"));
     g_setenv("XDG_CONFIG_HOME", dir, TRUE);
     GString *agents_doc = g_string_new("# Test Repo Rules\n");
     g_string_append(agents_doc, "Rule: всегда проверяй сборку.\n");
-    while (agents_doc->len < 17500) {
+    while (agents_doc->len < 36000) {
         g_string_append(agents_doc, "Строка правил проекта для проверки UTF-8.\n");
     }
     g_autofree char *agents_path = g_build_filename(dir, "AGENTS.md", NULL);
@@ -6676,6 +6683,23 @@ static void critic_and_agents_md_test(void) {
     ColoConfig *cfg = config_load();
     ProtocolProfile *ap = profile_new_default();
     Agent *agent = agent_new(&sess, cfg, ap);
+
+    // 36 KB AGENTS.md fits under the 40 KB cap without truncation.
+    g_autofree char *ctx_36k = agent_build_ctx_section(agent);
+    g_assert_nonnull(ctx_36k);
+    g_assert_nonnull(strstr(ctx_36k, "§ctx (AGENTS.md)"));
+    g_assert_null(strstr(ctx_36k, "[… truncated"));
+
+    // >40 KB AGENTS.md truncates cleanly with the notice.
+    GString *agents_big = g_string_new("# Test Repo Rules\n");
+    while (agents_big->len < 42000) {
+        g_string_append(agents_big, "Строка правил проекта для проверки UTF-8.\n");
+    }
+    g_assert_true(g_file_set_contents(agents_path, agents_big->str, (gssize)agents_big->len, NULL));
+    g_string_free(agents_big, true);
+    g_autofree char *ctx_42k = agent_build_ctx_section(agent);
+    g_assert_nonnull(ctx_42k);
+    g_assert_nonnull(strstr(ctx_42k, "[… truncated; use &read AGENTS.md for full contents]"));
 
     const char *kind = NULL;
     Block sb = {.name = "sub",

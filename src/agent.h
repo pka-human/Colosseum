@@ -203,6 +203,8 @@ bool agent_stop_subagent(Agent *a, const char *name, char **msg_out);
 char *agent_extract_compact_summary(const char *raw);
 bool agent_validate_compact_summary(const char *text, int min_words, char **missing_out,
                                     int *words_out);
+// Build the workspace §ctx section (AGENTS.md, CLAUDE.md, CONTEXT.md, .colosseum/ctx).
+char *agent_build_ctx_section(const Agent *a);
 
 // Ask the configured model for a concise 2-6 word session title (returns NULL on failure/cancel).
 char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,

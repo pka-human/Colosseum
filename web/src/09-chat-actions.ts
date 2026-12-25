@@ -35,7 +35,7 @@
     const jump = $("btn-jump-bottom");
     sc.addEventListener("scroll", () => {
       const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-      state.stick = gap < 80;
+      state.stick = gap <= 24;
       jump.hidden = state.stick;
       updateColosseumArt();
     });
