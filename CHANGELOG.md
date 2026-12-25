@@ -2,6 +2,13 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [1.10.7] - 2026-12-25
+
+### Fixed
+- **Strict pack & command isolation in system prompt generation (`src/prompt.c`, `src/profile.c`):** Eliminated all cross-pack mentions of disabled packs/commands (`&look`, `&browser`, `&skill`, `&bash`, `&lua`, `&wait`, `&read`, `&write`, `&edit`, `&say`, `&final`, `&sub`) across `# Message format`, `# Protocol`, `# Turn completion`, `# Planning`, `# Working rules`, and the adaptive skills/subagents/vision/browser section; fixed the missing `|| has_browser` guard on the browser guidance section; and removed hardcoded cross-pack references from `builtins[]` command descriptions.
+- **Persona mode-switching & `disable = say` hygiene (`src/profile.c`):** Reset baseline core/pack flags in `profile_set_mode()` before applying a target persona so switching from `chat` or another persona never leaks prior state; called `sync_flags()` in `profile_set_command_enabled()` so disabling `say` automatically disables `final`.
+- **Unit tests (`tests/core.c`):** Added `/profile/prompt-pack-isolation-and-persona` covering disabled `vision`, `browser`, `skills`, `exec`, browser-only mode, and a custom `support-agent` persona replacing `&say` with `&reply_ticket` (including `chat` → `support-agent` round-trip).
+
 ## [1.10.6] - 2026-12-25
 
 ### Changed

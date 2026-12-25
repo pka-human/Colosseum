@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Colosseum VERSION 1.10.6 LANGUAGES C)
+project(Colosseum VERSION 1.10.7 LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)

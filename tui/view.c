@@ -4,7 +4,7 @@
 #include <string.h>
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.10.6"
+#define COLOSSEUM_VERSION "1.10.7"
 #endif
 
 typedef struct {
