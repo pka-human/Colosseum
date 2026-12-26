@@ -9,7 +9,7 @@
 
 <p align="center">
   Colosseum Harness: an open, scriptable platform for LLM agents with a TUI, local Web UI, and headless daemon. Ships with Agent Coding and plain Chat; extend with addons, personas and themes.<br>
-  Native C23 (~2 MiB binary · 7–10 MiB idle private RAM) · plain-text <code>&amp;</code> protocol · warm KV-cache epochs · LuaJIT addons · MCP · custom themes · zero JS/Python runtime.
+  Native C23 (~0.8–1.7 MiB binary · 7–10 MiB idle private RAM) · plain-text <code>&amp;</code> protocol · warm KV-cache epochs · LuaJIT addons · MCP · custom themes · zero JS/Python runtime.
 </p>
 
 <p align="center">
@@ -72,7 +72,7 @@ On **Windows**, download the portable `colosseum-server-v*-windows-x64.zip` dire
 
 ## Why Colosseum
 
-- **Tiny native C23 binary & minimal RAM:** `colo` is a **1.97 MiB** native executable (**1.14 MiB** for headless `colo-server`) with zero Node.js, Bun, or Python runtime. At idle it uses **6.8–10.1 MiB private RAM** (**27.9–33.3 MiB** working set) — **11–52× less private RAM** and **3.2–6.7× lower working set** than Pi and OpenCode ([measurements & table](#footprint-binary-size--ram)).
+- **Tiny native C23 binary & minimal RAM:** `colo` is a **1.74 MiB** native executable (**0.82 MiB / 835 KiB** for headless `colo-server`, with themes, WebUI, and GUI resources stripped) with zero Node.js, Bun, or Python runtime and no compiled model table. At idle it uses **7.0–10.0 MiB private RAM** (**27.9–33.5 MiB** working set) — **11–50× less private RAM** and **3.2–6.7× lower working set** than Pi and OpenCode ([measurements & table](#footprint-binary-size--ram)).
 - **Plain-text `&` protocol (v4.1 rev. v8.0):** Full file, shell, background-job, web, native vision (`&look`), reducer (`&digest`), timer, and subagent/critique (`&sub`, `role=review`) toolset without JSON schema bloat.
 - **Self-authoring agent:** Built-in `colosseum-authoring` skill plus `&skill_save`, `&pack_save`, live `&pack_enable`, save-only `&persona_save` (personas stay user-activated), and MCP install/enable via `&mcp_save` / `&mcp_enable`. Custom per-provider HTTP User-Agent and automatic context-window detection (provider `/models` metadata first, then embedded models.dev catalog, then model-name fallback) with 85% auto-compaction and a programmatic fast path for Gladius overflow recovery.
 - **31–38% lower cost per task vs OpenCode:** In our reproducible 5-task C benchmark on identical `deepseek-v4.1-flash`, Colosseum passed **5/5 hidden suites** vs **4/5** while using **2.54× fewer total prompt tokens**, **25.2% fewer output tokens**, and finishing **19% faster** ([full report & per-run code/trajectory review](docs/benchmark.md)).
@@ -110,16 +110,22 @@ Measured on Windows 11 x64 (`10.0.26100`, Intel Core i7-12650H) after 4 s steady
 
 | Harness | Runtime | Executable / Package Size | Full Windows Footprint | Idle Working Set | Idle Private RAM |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Colosseum `colo-server` `v1.10.7`** | Native C23 | **1.14 MiB** (`colo-server.exe`) | **22.8 MiB** (+26 DLLs) | **28.0 MiB** | **6.8 MiB** |
-| **Colosseum `colo` `v1.10.7` (`stdio`)** | Native C23 | **1.97 MiB** (`colo.exe`) | **32.7 MiB** (+`opentui.dll` & 27 DLLs) | **27.9 MiB** | **8.9 MiB** |
-| **Colosseum `colo` `v1.10.7` (`serve` + Web UI)** | Native C23 | **1.97 MiB** (`colo.exe`) | **32.7 MiB** (+`opentui.dll` & 27 DLLs) | **33.3 MiB** | **10.1 MiB** |
+| **Colosseum `colo-server` `v1.10.7`** | Native C23 | **0.82 MiB** (`colo-server.exe`, 835 KiB) | **22.5 MiB** (+26 DLLs) | **28.1 MiB** | **7.0 MiB** |
+| **Colosseum `colo` `v1.10.7` (`stdio`)** | Native C23 | **1.74 MiB** (`colo.exe`) | **32.4 MiB** (+`opentui.dll` & 27 DLLs) | **27.9 MiB** | **8.9 MiB** |
+| **Colosseum `colo` `v1.10.7` (`serve` + Web UI)** | Native C23 | **1.74 MiB** (`colo.exe`) | **32.4 MiB** (+`opentui.dll` & 27 DLLs) | **33.5 MiB** | **10.0 MiB** |
 | Pi `v1.12.0` (`@earendil-works/pi-coding-agent`, `--mode rpc`) | Node.js `v26.15.0` (V8) | 119.4 MiB (`node_modules`, 121 pkgs) | 214.7 MiB (+`node.exe`, 95.3 MiB) | 89.6 MiB | 96.5 MiB |
 | OpenCode `v2.6.7` (`opencode serve`) | Bun-compiled binary | 260.7 MiB (`opencode.exe`) | 260.7 MiB (single binary) | 187.7 MiB | 353.1 MiB |
 
-- `colo serve --api-only` measures **28.4 MiB** working set / **9.1 MiB** private RAM.
-- **vs OpenCode (`opencode serve`):** `colo-server` uses **52× less private RAM** (**6.7× lower working set**) and `colo serve` (with embedded Web UI) uses **35× less private RAM** (**5.6× lower working set**), with a **132–229× smaller executable** (**8–11× smaller** even with all bundled Windows DLLs).
-- **vs Pi (`pi --mode rpc`):** `colo stdio` uses **10.9× less private RAM** (**3.2× lower working set**) and **3.7–6.6× less disk space** (`32.7 MiB` full Windows bundle vs `119.4 MiB` `node_modules` / `214.7 MiB` with `node.exe`). Pi also ships a Bun-compiled standalone Windows release archive (`pi-windows-x64.zip`, `59.2 MiB` compressed).
-- On Linux/macOS, `colo` links dynamically against system libraries (`glib`, `curl`, `sqlite3`, `luajit`, etc.), keeping disk usage close to the ~1–2 MiB native binary (plus `libopentui` for the TUI).
+- `colo serve --api-only` measures **28.2 MiB** working set / **8.8 MiB** private RAM.
+- **vs OpenCode (`opencode serve`):** `colo-server` uses **50× less private RAM** (**6.7× lower working set**) and `colo serve` (with embedded Web UI) uses **35× less private RAM** (**5.6× lower working set**), with a **150–320× smaller executable** (**8–12× smaller** even with all bundled Windows DLLs).
+- **vs Pi (`pi --mode rpc`):** `colo stdio` uses **10.9× less private RAM** (**3.2× lower working set**) and **3.7–6.6× less disk space** (`32.4 MiB` full Windows bundle vs `119.4 MiB` `node_modules` / `214.7 MiB` with `node.exe`). Pi also ships a Bun-compiled standalone Windows release archive (`pi-windows-x64.zip`, `59.2 MiB` compressed).
+- On Linux/macOS, `colo` links dynamically against system libraries (`glib`, `curl`, `sqlite3`, `luajit`, etc.), keeping disk usage close to the ~0.8–1.7 MiB native binary (plus `libopentui` for the TUI).
+- **Dynamic model catalog (zero compiled table):** Model context windows and reasoning flags are fetched from `models.dev/api.json` into a 24h ETag cache (prefetched at startup; the first request waits briefly if the cache is cold). For offline or air-gapped environments, pass a local catalog file (`--models-file path.{json,tsv}` / `COLOSSEUM_MODELS_FILE`), or disable fetching (`--no-models-db` / `COLOSSEUM_NO_MODELS_DEV=1`) and configure models explicitly:
+  ```sh
+  colo --no-models-db --model my-model --context-window 262144 --max-tokens 32768 \
+       --model-reasoning effort --model-efforts low,high,max --model-vision
+  ```
+  Persistent per-model overrides are also supported under `[model.<id>]` in `config.ini` (`context_window`, `max_output`, `reasoning`, `efforts`, `vision`).
 
 ## Quickstart
 
