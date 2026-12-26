@@ -1,28 +1,53 @@
 # Architecture & Development
 
-Colosseum is a single native C23 binary (`colo`) with no JavaScript or Python runtime in production.
+Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-server`, and standalone `colo-core` library) with zero JavaScript or Python runtime in production.
 
 ---
 
 ## Project Layout
 
 ```text
+include/
+  colo-core.h      GLib-free public C ABI header for standalone colo-core (shared or static)
+
+cmake/
+  colo-core.pc.in  pkg-config descriptor for colo-core
+  OpenTUI.cmake    Pinned OpenTUI v0.9.9 download & SHA-256 verification
+  EmbedWebAssets.cmake  Embeds web/ and docs/{addons,skills}.md into web_assets.h
+
 src/
-  main.c           CLI entrypoint (interactive TUI, serve/web/stdio backend, --prompt [--json], --replay, --print-prompt)
-  config.{h,c}     XDG config persistence (multi-provider registry, 0600 key storage, effort, disabled packs, UI flags)
-  profile.{h,c}    Composable protocol profiles, built-in & custom packs (.ini loader/saver), exec/webhook/external handlers
-  prompt.c         Dynamic system prompt composer built from the active profile & custom pack instructions
-  protocol.c       Colosseum v4.1 parser, completion gate, lenient/strict validator
-  workspace.c      Pinned directory-fd reader/writer with secret & .colosseum/ policy enforcement
-  snapshot.{h,c}   Instant copy-on-write per-file backups under <state>/colosseum/undo/ for /undo & /redo
-  tools.{h,c}      Tool executor (&read cache, &write, &edit, &patch, &find, &grep, &mv, &rm, &bash,
-                   &bg*, &timer, &wait, &web, &fetch, &look, &digest, &skill, plus custom exec/webhook/external packs)
+  -- colo-core (bare protocol + prompt + loop + optional HTTP LLM client; zero SQLite/LuaJIT/packs) --
+  protocol.{h,c}   Colosseum &/§ parser, completion gate, tools_escape_sigils(), tools_tokenize()
+  profile.{h,c}    Composable profiles, dynamic builtin pack/prompt-hook/Lua-loader registries, custom packs & Agents
+  prompt.c         Minimal pack-agnostic system prompt composer driven by active profile & prompt hooks
+  llm_types.c      Pure GLib LLM types, token estimator, provider backend registry
+  core_loop.{h,c}  ColoCoreEngine, ColoLlmTransport, ColoHistoryStore, declarative turn control, steering queue
+  colo_core_api.c  Public include/colo-core.h C ABI implementation
+  config.{h,c}     XDG config persistence (multi-provider registry, 0600 key storage, effort, active agent)
   llm.{h,c}        OpenAI, Anthropic, and Google Gemini SSE streaming client (libcurl + native Windows CA + json-glib)
-  agent.{h,c}      Multi-step agent loop, KV-cache epochs, &ask pause/resume, compaction, subagents & critique
-  session.c        SQLite journal (WAL), turn timing, activity pairing, undo metadata, Markdown export
+  models_db*.{h,c} Runtime 24h ETag-cached models.dev/api.json fetcher + air-gapped overrides
+
+  -- colo-packs (9 independent C packs + tools + LuaJIT + MCP + browser + workspace + snapshot) --
+  packs/           pack_dialog, pack_fs, pack_exec, pack_web, pack_vision, pack_swarm, pack_skills, pack_mcp, pack_browser, pack_install, packs_registry
+  tools.{h,c}      Built-in tool executors, ToolContext (generic pack_states), cooperative cancel/yield hooks
+  lua_pack.{h,c}   LuaJIT addon loader/executor, watch() hooks, sandboxed &lua runtime tool
+  mcp.{h,c}        MCP JSON-RPC 2.0 client (stdio & Streamable HTTP)
+  browser.{h,c}    Headless Edge/Chrome/Chromium CDP controller over loopback WebSocket
+  workspace.{h,c}  Pinned directory-fd reader/writer with secret & .colosseum/ policy enforcement
+  snapshot.{h,c}   Instant copy-on-write per-file backups under <state>/colosseum/undo/ for /undo & /redo
+
+  -- colo-runtime (SQLite + Gladius + full Agent orchestrator) --
+  session.{h,c}    SQLite journal (WAL), turn timing, activity pairing, undo metadata, Markdown export
+  gladius.{h,c}    Arena.ai stateful session client registered via llm_register_provider_backend()
+  agent.{h,c}      Full Agent orchestrator, colo_runtime_init(), KV-cache epochs, no_workspace-aware §env, subagents, compaction
+
+  -- colo-runtime-ui & executables --
+  builder.{h,c}    Sandboxed AI Studio builder for packs, agents & skills
   themes.{h,c}     30 shared color palettes (dark & light) used by both TUI and Web UI
-  server.{h,c}     Zero-dependency C23 HTTP/1.1 + SSE server, REST backend API, external tool call bridge & embedded web UI
-  arena.h          Shared core types and interfaces
+  updater.{h,c}    GitHub Releases self-updater (atomic Unix rename + execv, Windows NTFS rename + child-wait proxy)
+  server.{h,c}     Zero-dependency C23 HTTP/1.1 + SSE server, --no-workspace mode, concurrent multi-session agent pool
+  main.c           CLI entrypoint (interactive TUI, serve/web/daemon/stdio, --prompt [--json], --replay, pack, agent, update)
+  arena.h          Umbrella header re-exporting protocol.h, workspace.h, session.h
 
 web/
   index.html       Embedded single-page Web UI (Chat, Packs Studio, 30-Theme Gallery, Providers, Backend API)
@@ -58,8 +83,10 @@ bench/
   graders/         Independent hidden acceptance test suites
 
 tests/
-  core.c           GLib unit tests (protocol, profiles, custom packs, themes, HTTP/SSE server, workspace, config, tools, undo, swarm, SQLite)
-  terminal.py      Real PTY end-to-end tests (TUI modals, keyboard-only, paste, scroll, images, resize)
+  colo_core_c_api.c  GLib-free public C ABI smoke test (links only colo-core)
+  core_isolated.c    Isolated bare protocol + engine test (links only colo-core)
+  core.c             Full GLib unit & integration tests (protocol, agents, packs, themes, HTTP/SSE server, multi-session pool, workspace, config, tools, undo, swarm, SQLite)
+  terminal.py        Real PTY end-to-end tests (TUI modals, keyboard-only, paste, scroll, images, resize)
 ```
 
 ---

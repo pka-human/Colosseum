@@ -39,14 +39,14 @@ curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/in
 # Windows: extract colosseum-server-v*-windows-x64.zip (no separate .exe setup installer)
 ```
 
-`colo-server` starts directly in headless HTTP/SSE API server mode and supports all modes, personas, IPv4/IPv6 bind addresses, ports, and optional access keys:
+`colo-server` starts directly in headless HTTP/SSE API server mode and supports all built-in and custom agents, `--no-workspace`, concurrent multi-session pools, IPv4/IPv6 bind addresses, ports, and optional access keys:
 
 ```sh
 # Bind on all IPv4 interfaces with one or multiple comma-separated access keys:
-colo-server --host 0.0.0.0 --port 4096 --persona reviewer --access-key key1,key2
+colo-server --host 0.0.0.0 --port 4096 --agent support-bot --no-workspace --max-sessions 64 --access-key key1,key2
 
 # Bind on IPv6 dual-stack (or loopback ::1 / 127.0.0.1) without auth:
-colo-server --bind :: --port 8080 --mode chat --no-auth
+colo-server --bind :: --port 8080 --agent chat --no-auth
 
 # Or with the full binary:
 colo serve --api-only --host 127.0.0.1 --port 4096 --token my-secret
@@ -85,7 +85,12 @@ cmake --build build-server --parallel
 | `GET /api/events` · `/api/sessions/:id/events` | Server-Sent Events stream (`status`, `say`, `reasoning`, `plan`, `todo`, `subagents`, `tool_start`, `tool_result`, `step_done`, `external_tool_call`, `done`). |
 | `GET /api/subagents` · `POST /api/subagents/:name/stop` | Snapshot live + historical session subagents (state, role, model, turns, tokens, trace, report) or stop a running subagent. |
 | `POST /api/tool-calls/:call_id` | Resolve an `external` custom-pack tool call (`{"ok": true, "output": "..."}`). |
-| `POST /api/run` | Stateless one-shot execution with per-request `mode`/`persona`, `system_prompt`, `packs`, `model`, `effort`, `root`. |
+| `POST /api/event` | Inject an external event. Pass `session_id` (or `session_key`) to route to the **concurrent multi-session agent pool** (isolated in-memory SQLite session per key with LRU eviction at `--max-sessions`). Supports `wait: true`. |
+| `GET /api/pool/sessions` | List pooled concurrent sessions (`session_id`, `busy`, `steps`, `queue_len`, `last_outcome`, `last_active_us`). |
+| `POST /api/pool/sessions/:id/cancel` · `ask` · `DELETE` | Cancel an active pooled turn, answer a pending pause/&ask prompt, or evict an idle pooled session. |
+| `POST /api/run` | Stateless one-shot execution with per-request `agent`, `system_prompt`, `packs`, `model`, `effort`, `root`. |
+
+When `--no-workspace` is passed (or the active agent defines `no_workspace = true`), `§env` omits `cwd:`/`project-root:`/`temp:`/`git:`/`paths:`, `§ctx` is skipped, workspace `.colosseum/` packs/agents/MCP configs are not loaded, and `/api/fs/list`, `/api/look-image`, `/api/workspace/files`, `/api/attachments`, and `/api/workspace` return HTTP `403`.
 
 Example one-shot call:
 

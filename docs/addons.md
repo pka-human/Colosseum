@@ -1,6 +1,6 @@
-# Addons (Packs & Personas) — Complete Reference
+# Addons (Packs & Agents) — Complete Reference
 
-An **addon** is one file (or folder) that adds commands (`&name ...`) the model can call, and optionally turns Colosseum into a different agent (a *persona*). Addons come in three formats:
+An **addon** is one file (or folder) that adds commands (`&name ...`) the model can call, and optionally defines a standalone **Agent** (identity, prompt, pack preset, turn-completion policy, watchers). Addons come in three formats:
 
 | Format | File | Needs a script? | Best for |
 | --- | --- | --- | --- |
@@ -22,10 +22,10 @@ An **addon** is one file (or folder) that adds commands (`&name ...`) the model 
 | What | Global (all projects) | Per project (only this workspace) |
 | --- | --- | --- |
 | Packs (`.ini` / `.lua` / folder) | `<config>/packs/` | `<workspace>/.colosseum/packs/` |
-| Personas (`.ini` / `.lua` / folder) | `<config>/personas/` | `<workspace>/.colosseum/personas/` |
+| Agents (`.ini` / `.lua` / folder) | `<config>/agents/` | `<workspace>/.colosseum/agents/` |
 | Themes (`.json` / `.ini`) | `<config>/themes/` | `<workspace>/.colosseum/themes/` |
 | Skills (`.md`) | `<config>/skills/` | `<workspace>/.colosseum/skills/` |
-| Settings (providers, mode, prompt) | `<config>/config.ini` | — |
+| Settings (providers, agent, prompt) | `<config>/config.ini` | — |
 | Addon state (`colo.state_get/set`) | `<state>/pack-state/<addon>.json` | — |
 | Session history (SQLite) | `<state>/<hash>.sqlite3` | — |
 | Undo snapshots | `<state>/undo/` | — |
@@ -48,7 +48,7 @@ colo pack list                               # built-in + custom packs and wheth
 colo pack remove weather
 ```
 
-You can also **drop `.lua`/`.ini` files directly into the Packs or Personas drop zones in Web UI → Packs & Personas Studio** (or drop them into the folders above and click *Reload Disk*). The built-in fullscreen **Lua / INI Editor** also includes a sandboxed **AI Pack Builder** that writes and validates packs and personas with your active provider/model.
+You can also **drop `.lua`/`.ini` files directly into the Packs or Agents drop zones in Web UI → Studio** (or drop them into the folders above and click *Reload Disk*). The built-in fullscreen **Lua / INI Editor** also includes a sandboxed **AI Pack Builder** that writes and validates packs and agents with your active provider/model.
 
 To try an addon without installing it: `colo --pack-file ./weather.lua --print-prompt` (prints the prompt the model would get) or `colo --pack-dir ./my-packs`.
 
@@ -57,9 +57,9 @@ To try an addon without installing it: `colo --pack-file ./weather.lua --print-p
 The agent itself can write and activate addons through built-in commands in the `skills` pack (documented in the built-in **`colosseum-authoring`** skill, loadable anytime with `&skill colosseum-authoring`):
 
 - `&skill_save <name> [scope=global|workspace]` — save/update a `SKILL.md` skill for immediate `&skill <name>` loading.
-- `&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]` — validate via a scratch profile, install a **non-persona** pack manifest, and refresh the system prompt.
-- `&pack_enable <name> [off]` — toggle an installed custom pack **live** (built-in packs are user-controlled and rejected).
-- `&persona_save <name> [scope=global|workspace] [format=ini|lua]` — validate and save a persona manifest **only**. Personas are never activated live by the agent; the user must explicitly select them via `/mode <name>` or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
+- `&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]` — validate via a scratch profile and install a **non-agent** pack manifest (returns a runtime delta note without mutating the active epoch prefix).
+- `&pack_enable <name> [off]` — toggle an installed custom pack **live** (built-in packs and agents are rejected).
+- `&agent_save <name> [scope=global|workspace] [format=ini|lua]` — validate and save an agent manifest **only**. Agents are never activated live by the agent itself; the user must explicitly select them via `/agent <name>` or WebUI → Studio → Agents. `&pack_enable` refuses agent manifests.
 - `&mcp_save <name> [scope=global|workspace] [enable=true|false]` — validate a single MCP server JSON object (or standard `mcpServers` JSON), write `mcp.json`, reload, and optionally enable it live.
 - `&mcp_enable <name> [off]` — toggle an installed MCP server live. The agent can research a package/endpoint with `&web`/`&fetch` and install it without manual file editing.
 
@@ -126,13 +126,16 @@ reply = Note recorded.
 | Key | Meaning |
 | --- | --- |
 | `name`, `description`, `instructions`, `enabled` | As above. |
-| `persona` | `true` makes this a persona (see §7). |
-| `agent_name`, `role` | Identity written into the prompt (persona). |
-| `system_prompt`, `replace_prompt` | Custom prompt text; `replace_prompt = true` replaces the coding intro instead of appending (persona). |
-| `packs` | Comma list of built-in packs to keep on, e.g. `web,skills` (persona). |
-| `enable`, `disable` | Comma lists of individual commands to force on/off, e.g. `disable = status,ask,plan,todo` (persona). |
-| `scratch` | `true/false`: scratch/sketchpad feature (persona). |
-| `wake_interval`, `wake_prompt` | Seconds between automatic wake-ups, and the message sent (persona; used by `colo daemon` and `colo serve`). |
+| `agent` | `true` makes this a custom Agent (see §7). |
+| `agent_name`, `role` | Identity written into the prompt (agent). |
+| `system_prompt`, `replace_prompt` | Custom prompt text; `replace_prompt = true` replaces the default harness intro instead of appending (agent). |
+| `packs` | Comma list of built-in packs to keep on, e.g. `web,skills` or `none` (agent). |
+| `enable`, `disable` | Comma lists of individual commands to force on/off, e.g. `disable = status,ask,plan,todo` (agent). |
+| `scratch` | `true/false`: scratch/sketchpad feature (agent). |
+| `turn_end` | Declarative turn-end policy: `auto`, `terminal`, `no_actions`, or `single_step`. |
+| `allow_empty_end` | `true/false`: allow bare `&end` to finish a turn when `turn_end = no_actions`. |
+| `no_workspace` | `true/false`: omit `cwd:`/`temp:`/`git:` from `§env`, disable workspace `§ctx`, and reject workspace FS REST endpoints with HTTP `403`. |
+| `wake_interval`, `wake_prompt` | Seconds between automatic wake-ups, and the message sent (agent; used by `colo daemon` and `colo serve`). |
 
 ### `[command.<name>]` keys
 
@@ -146,6 +149,13 @@ reply = Note recorded.
 | `lua` | Inline Lua code. Globals: `ctx`, `colo`. Return `colo.ok(...)`/`colo.err(...)` or a string. |
 | `lua_file` | **Absolute** path to a `.lua` script that returns `function(ctx) ... end` (or runs with the global `ctx`). |
 | `handler` | Optional explicit kind: `exec`, `webhook`, `lua`, `event`. Inferred from the keys above when omitted. |
+| `ends_turn` | `true`: command automatically ends the turn when it succeeds (if it returns `§err`, the loop continues so the model can recover). |
+| `terminal` | `true`: standalone terminal command (ends turn when not paired with unfinished actions). |
+| `pauses_turn` | `true`: pauses the turn waiting for host input (like `&ask`). |
+| `passive` | `true`: host-observed block that does not execute a tool. |
+| `singleton` | `true`: allow at most one occurrence of this command per message. |
+| `raw_body` | `true`: skip typo/markup checks inside the command body. |
+| `effects` | Comma list of effect flags (`read`, `mutate`, `bash`, `bg`, `async_spawn`, `cleanup`, `exec`, `no_subagent`, `self_author`) used for smart batch abort and subagent gating. |
 | `reply` | Fixed answer text for `handler = event`. |
 | `enabled` | `false` hides just this command. |
 
@@ -286,27 +296,66 @@ The model sees the `name` and `description` in `§env` and loads the full guide 
 
 ---
 
-## 7. Personas (Separated from Packs)
+## 7. Custom Agents (Separated from Packs)
 
-**Packs** and **Personas** are distinct:
+**Packs** and **Agents** are distinct:
 - A **Pack** lives in `<config>/packs/` (or `.colosseum/packs/`) and provides reusable `&commands`, instructions, and optional skills.
-- A **Persona** lives in `<config>/personas/` (or `.colosseum/personas/`, with legacy support for `persona = true` inside `packs/`). Selecting a persona (`colo --mode <name>`, `/mode <name>`, or Web UI → **Packs & Personas Studio → Personas**) sets the agent's **identity** (`agent_name`, `role`), **system prompt**, **persona-scoped `skills`** (active only when that persona is selected), and **forces specific packs ON or OFF** — for both built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`) and custom pack names!
+- An **Agent** lives in `<config>/agents/` (or `.colosseum/agents/`), using `agent.lua` / `agent.ini` (or `agent = true`). Built-in agents are `coding`, `chat`, and `custom`. Selecting an agent (`colo --agent <name>`, `/agent <name>`, or Web UI → **Studio → Agents**) sets the agent's **identity** (`agent_name`, `role`), **system prompt**, **declarative turn control** (`turn_end`, `allow_empty_end`, `no_workspace`), **agent-scoped `skills`**, and **forces specific packs ON or OFF** — for both built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`, `browser`) and custom pack names!
 
-Any pack not listed in `enable_packs` / `disable_packs` remains freely toggleable by the user while the persona is active. (The legacy `packs = { ... }` field is also supported and disables unlisted built-in packs while enabling all listed built-in and custom packs.)
+Any pack not listed in `enable_packs` / `disable_packs` remains freely toggleable by the user while the agent is active. (`packs = { ... }` or `packs = "none"` disables unlisted built-in packs while enabling all listed built-in and custom packs.)
+
+### Example: No-Workspace Support Bot (`agents/support-bot.lua`)
+
+```lua
+return {
+  name = "support-bot",
+  agent = true,                           -- auto-true for files inside agents/
+  description = "No-workspace customer support bot with one-shot &reply_user",
+  agent_name = "SupportBot",
+  role = "a customer support agent",
+  system_prompt = "Look up orders before answering and send your reply with &reply_user.",
+  replace_prompt = true,
+  packs = "none",
+  no_workspace = true,                    -- omits cwd/temp/git from §env, disables FS REST routes
+  disable = { "say" },
+  commands = {
+    lookup_order = {
+      signature = "&lookup_order <id>",
+      description = "Look up order status.",
+      header = true, body = false,
+      effects = { "read" },
+      run = function(ctx) return colo.ok("order " .. ctx.arg .. ": shipped") end,
+    },
+    reply_user = {
+      signature = "&reply_user <id>",
+      description = "Send the final reply to the customer and end the turn.",
+      header = true, body = true,
+      ends_turn = true,                   -- stops turn on success without extra &final call
+      effects = { "exec" },
+      run = function(ctx) return colo.ok("sent: " .. ctx.body) end,
+    },
+  },
+}
+```
+
+```sh
+# Run concurrently for multiple users over HTTP (multi-session pool):
+colo-server --agent support-bot --no-workspace --max-sessions 64 --host 127.0.0.1 --port 4096
+```
+
+### Example: Security Auditor Agent
 
 ```lua
 return {
   name = "security-auditor",
-  persona = true,                         -- auto-true for files inside personas/
+  agent = true,
   description = "Read-only security reviewer with OWASP checklist skill",
   agent_name = "Sentinel",
   role = "an application security auditor",
   system_prompt = "You are Sentinel. Inspect code carefully and report findings with file:line citations.",
-  replace_prompt = false,                 -- true = replace coding intro instead of appending
+  replace_prompt = false,                 -- true = replace default intro instead of appending
   enable_packs = { "fs", "skills" },      -- built-in or custom packs forced ON
   disable_packs = { "exec", "web" },      -- built-in or custom packs forced OFF
-  -- Optional legacy preset (turns unlisted built-in packs off):
-  -- packs = { "web", "skills", "my-custom-pack" },
   enable = { "say", "final" },            -- optional command-level force ON
   disable = { "rm", "mv" },               -- optional command-level force OFF
   scratch = false,
@@ -328,15 +377,14 @@ description: OWASP Top 10 & injection/auth review checklist
 3. Secret handling, cryptography, and error leakage.
 ]],
   },
-  -- Personas can also optionally define persona-specific commands = { ... }
 }
 ```
 
-In INI format, use `[persona]` (or `[pack]` with `persona = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`. For multi-line skills or prompts in INI, use `body = |` followed by indented lines (or `file = ./guide.md`).
+In INI format, use `[agent]` (or `[pack]` with `agent = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`. For multi-line skills or prompts in INI, use `body = |` followed by indented lines (or `file = ./guide.md`).
 
 **`watch(ctx)`** runs on a timer **without calling the model** (zero tokens). Return a string to wake the agent with that text ("BTC moved 2%"); return `nil` to stay silent. `ctx` has `pack`, `root`, `now`. Use `colo.state_get/set` to remember values between runs. Only runs under `colo daemon` / `colo serve`.
 
-Complete runnable personas: [`examples/crypto-trader.lua`](../examples/crypto-trader.lua), [`examples/news-reporter.lua`](../examples/news-reporter.lua).
+Complete runnable examples: [`examples/crypto-trader.lua`](../examples/crypto-trader.lua), [`examples/news-reporter.lua`](../examples/news-reporter.lua).
 
 ---
 

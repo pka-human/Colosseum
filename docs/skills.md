@@ -7,13 +7,13 @@ A **skill** is a markdown note the model can load on demand with `&skill <name>`
 | Source | Location | Notes |
 | --- | --- | --- |
 | **Workspace skill** | `<workspace>/.colosseum/skills/<name>.md` or `<name>/SKILL.md` | Project-local skill. Available when workspace file access (`fs`) is enabled. |
-| **Global skill** | `<config>/colosseum/skills/<name>.md` or `<name>/SKILL.md` | Available across **every** workspace and in any mode where `&skill` is enabled (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` on Linux/macOS). |
-| **Addon-bundled skill** | Inside a pack or persona: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` (INI) | Shipped with a persona/pack (persona skills only load while that persona is active). |
+| **Global skill** | `<config>/colosseum/skills/<name>.md` or `<name>/SKILL.md` | Available across **every** workspace and in any agent where `&skill` is enabled (`%LOCALAPPDATA%\colosseum\skills` on Windows, `~/.config/colosseum/skills` on Linux/macOS). |
+| **Addon-bundled skill** | Inside a pack or agent: `skills = { ["name"] = "text" }` (Lua) or `[skill.name]` (INI) | Shipped with a custom agent/pack (agent skills only load while that agent is active). |
 | **Built-in** | `design-review`, `colosseum-authoring`, `lua-runtime` | Ship with Colosseum. `colosseum-authoring` is always listed/loadable; `lua-runtime` appears whenever `&lua` is enabled. |
 
 **Precedence:** Workspace > Global > Addon > Built-in. A workspace skill overrides a global skill with the same name, and a global skill can override an addon or built-in skill.
 
-The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, and `&digest`.
+The `skills` pack must be enabled (it is by default) — it provides `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&agent_save`, `&mcp_save`, `&mcp_enable`, and `&digest`.
 
 ## One unified format everywhere (Claude `SKILL.md` protocol)
 
@@ -32,7 +32,7 @@ description: Create distinctive, production-grade frontend interfaces with high 
 - `name:` sets the slug used with `&skill <name>` (falls back to the filename or folder name).
 - `description:` (single-line, quoted, or multi-line YAML `>` / `|`) becomes the summary shown to the model in `§env` (plain `.md` files without frontmatter are still supported as fallback using their first heading/line).
 - When the model calls `&skill frontend-design`, Colosseum strips the YAML header and delivers the full Markdown instructions (plus a note listing bundled companion files when loaded from a `<name>/SKILL.md` folder).
-- You can drop `.md` / `SKILL.md` files directly into the **Skills** section of **Packs & Personas Studio** in Web UI, create/edit them in-place, or copy the global skills folder path with one click.
+- You can drop `.md` / `SKILL.md` files directly into the **Skills** section of **Studio** in Web UI, create/edit them in-place, or copy the global skills folder path with one click.
 
 ## Creating a global or workspace skill (step by step)
 
@@ -61,7 +61,7 @@ description: Create distinctive, production-grade frontend interfaces with high 
 
 Ask it directly: *"Use the frontend-design skill to redesign the landing page."*
 
-## Agent self-authoring (skills, packs & personas)
+## Agent self-authoring (skills, packs & agents)
 
 The agent can author and update its own capabilities through `&` commands (in the `skills` pack) without restarting:
 
@@ -69,28 +69,28 @@ The agent can author and update its own capabilities through `&` commands (in th
 | --- | --- |
 | `&skill_save <name> [scope=global\|workspace]` | Body: full `SKILL.md` with YAML frontmatter. Saves/updates the skill; it is loadable immediately with `&skill <name>`. |
 | `&skill_delete <name> [scope=global\|workspace]` | Deletes an installed global/workspace skill. |
-| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: complete non-persona pack manifest. Validates in a scratch profile, installs it, and refreshes the live prompt. |
-| `&pack_enable <name> [off]` | Enables or disables an installed custom pack **live** in the current agent profile. Built-in packs and personas are rejected. |
-| `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: complete persona manifest (`persona = true`). Validates and saves **only** — never activates it. |
+| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: complete non-agent pack manifest. Validates in a scratch profile and installs it (returns runtime delta note without mutating the active epoch prefix). |
+| `&pack_enable <name> [off]` | Enables or disables an installed custom pack **live** in the current agent profile. Built-in packs and agents are rejected. |
+| `&agent_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: complete agent manifest (`agent = true`). Validates and saves **only** — never activates it. |
 | `&mcp_save <name> [scope=global\|workspace] [enable=true\|false]` | Body: JSON for one MCP server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON. Validates, writes `mcp.json`, reloads, and optionally enables it live. |
 | `&mcp_enable <name> [off]` | Enable or disable an installed MCP server live. |
 
 **Rules:**
-- Skills saved by the agent default to `scope=global` (available in every workspace and any mode where `&skill` is enabled). `scope=workspace` writes to `<workspace>/.colosseum/skills/`.
-- Packs saved by the agent can be activated live with `enable=true` or `&pack_enable <name>`; their custom commands appear in the prompt and protocol immediately.
-- Personas are **never** activated live by the agent. Activation is always a separate, explicit user action via `/mode <name>`, `colo --mode <name>`, or WebUI → Packs & Personas Studio → Personas. `&pack_enable` refuses persona packs.
+- Skills saved by the agent default to `scope=global` (available in every workspace and any agent where `&skill` is enabled). `scope=workspace` writes to `<workspace>/.colosseum/skills/`.
+- Packs saved by the agent can be activated live with `enable=true` or `&pack_enable <name>`; their custom commands take effect cleanly on the next epoch.
+- Custom agents are **never** activated live by the agent itself. Activation is always a separate, explicit user action via `/agent <name>`, `colo --agent <name>`, or WebUI → Studio → Agents. `&pack_enable` refuses agent manifests.
 - MCP servers can be installed from the agent with `&mcp_save` (research the exact package/command/URL first with `&web`/`&fetch`) and enabled/disabled live with `&mcp_enable`. Global `mcp.json` lives in the Colosseum config directory (`~/.config/colosseum/` on Linux/macOS, `%LOCALAPPDATA%\colosseum\` on Windows); workspace MCP config lives in `<workspace>/.colosseum/mcp.json`.
-- The built-in **`colosseum-authoring`** skill is the detailed authoring guide (SKILL.md format, INI/Lua pack schemas, persona manifests, MCP server JSON, validation, scope, OS config paths, and safety rules). It is always listed and loadable with `&skill colosseum-authoring`, and the system prompt directs the agent to load it before writing skills, packs, personas, or MCP servers.
+- The built-in **`colosseum-authoring`** skill is the detailed authoring guide (SKILL.md format, INI/Lua pack schemas, agent manifests, turn-control keys, MCP server JSON, validation, scope, OS config paths, and safety rules). It is always listed and loadable with `&skill colosseum-authoring`, and the system prompt directs the agent to load it before writing skills, packs, agents, or MCP servers.
 
 ## Addon-bundled skills (same Claude format)
 
-Packs and Personas bundle skills using the **exact same** multi-line Claude `SKILL.md` format — no duplicate `summary` fields needed!
+Packs and Agents bundle skills using the **exact same** multi-line Claude `SKILL.md` format — no duplicate `summary` fields needed!
 
 Lua (list of multi-line `[[ ... ]]` skills, or `{ file = "skills/frontend-design/SKILL.md" }`):
 ```lua
 return {
   name = "trader",
-  persona = true,
+  agent = true,
   skills = {
     [[
 ---
@@ -131,5 +131,5 @@ body = |
 ## Tips
 
 - Put large, thorough, multi-line guides, rubrics, and design systems (like `frontend-design/SKILL.md`) into skills — that is the entire reason skills live in separate files and load on demand via `&skill <name>`: they cost zero tokens until the model actually needs them, keeping the base system prompt lean.
-- In your persona's `system_prompt`, tell the model *when* to load a skill ("Before opening any position, load `risk-management`").
+- In your agent's `system_prompt`, tell the model *when* to load a skill ("Before opening any position, load `risk-management`").
 - Loaded skills are remembered by the harness so the model is not re-sent unchanged skills needlessly.

@@ -70,9 +70,9 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&skill <name>` | Load a matching skill listed in the `env` section (workspace/global/addon/built-in, including `colosseum-authoring`, `design-review`, and `lua-runtime`). |
 | `&skill_save <name> [scope=global\|workspace]` | Body: full `SKILL.md`; save or update a skill for immediate `&skill <name>` loading. |
 | `&skill_delete <name> [scope=global\|workspace]` | Delete an installed global or workspace skill. |
-| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: full non-persona pack manifest; validate, install, and refresh the live prompt. |
-| `&pack_enable <name> [off]` | Enable/disable an installed custom pack live in the current profile (personas and built-ins rejected). |
-| `&persona_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: full persona manifest (`persona = true`); validate and save only — never activates live. |
+| `&pack_save <name> [scope=global\|workspace] [format=ini\|lua] [enable=true\|false]` | Body: full non-agent pack manifest; validate and install (returns runtime delta note without mutating active epoch prefix). |
+| `&pack_enable <name> [off]` | Enable/disable an installed custom pack live in the current profile (agents and built-ins rejected). |
+| `&agent_save <name> [scope=global\|workspace] [format=ini\|lua]` | Body: full agent manifest (`agent = true`); validate and save only — never activates live. |
 | `&mcp_save <name> [scope=global\|workspace] [enable=true\|false]` | Body: JSON for one MCP server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON; validate, install, reload, optionally enable live. |
 | `&mcp_enable <name> [off]` | Enable or disable an installed MCP server live. |
 

@@ -53,6 +53,9 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 
 | Flag | Description |
 | --- | --- |
+| `--agent <name>` | Select agent (`coding`, `chat`, `custom`, or installed custom agent name). |
+| `--no-workspace` | Omit `cwd:`/`temp:`/`git:` from `§env`, skip workspace `§ctx`/packs/agents/MCP, and disable FS REST routes in `colo-server` (HTTP `403`). |
+| `--max-sessions <N>` | Cap concurrent pooled sessions in `colo-server` (default `64`, range `1..1024`). |
 | `--profile <path.ini>` | Load a composable profile definition from an INI file. |
 | `--name <name>` | Override the agent's display name (default: `Colosseum`). |
 | `--role <desc>` | Override the agent's role description (default: `a coding agent harness`). |

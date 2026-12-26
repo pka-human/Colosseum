@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  Colosseum Harness: an open, scriptable platform for LLM agents with a TUI, local Web UI, and headless daemon. Ships with Agent Coding and plain Chat; extend with addons, personas and themes.<br>
+  Colosseum Harness: an open, scriptable platform for LLM agents with a TUI, local Web UI, headless server, and standalone <code>colo-core</code> C library. Ships with <code>coding</code> and plain <code>chat</code> agents; extend with addons, custom agents, and themes.<br>
   Native C23 (~0.8–1.7 MiB binary · 7–10 MiB idle private RAM) · plain-text <code>&amp;</code> protocol · warm KV-cache epochs · LuaJIT addons · MCP · custom themes · zero JS/Python runtime.
 </p>
 
@@ -25,6 +25,7 @@
   <a href="docs/tui.md">TUI &amp; Keys</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/protocol.md">Protocol</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/profiles.md">Profiles &amp; CLI</a>&nbsp;&nbsp;·&nbsp;
+  <a href="docs/colo-core.md">colo-core</a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/architecture.md">Architecture</a>&nbsp;&nbsp;·&nbsp;
   <a href="LICENSE">MIT</a>
 </p>
@@ -51,15 +52,15 @@ Download and run [**`colosseum-windows-x64-setup.exe`**](https://github.com/pka-
 
 ### Lightweight Server-Only (`colo-server`, no WebUI / no TUI)
 
-Pure headless Colosseum HTTP/SSE/stdio/daemon server without OpenTUI, `libcmark`, or embedded Web UI assets — run any mode or persona on any IP/port with or without access keys:
+Pure headless Colosseum HTTP/SSE/stdio/daemon server without OpenTUI, `libcmark`, or embedded Web UI assets — run any built-in or custom Agent (`--no-workspace`, concurrent multi-session pool via `POST /api/event` with `session_id`) on any IP/port with or without access keys:
 
 ```sh
 # Linux & macOS (per-user, no sudo)
 curl -fsSL https://raw.githubusercontent.com/pka-human/Colosseum/main/scripts/install-server.sh | sh
 
-# Start on any IP/port, with any persona/mode, with or without access keys:
-colo-server --host 0.0.0.0 --port 4096 --persona my-persona --access-key secret1,secret2
-colo-server --mode chat --bind 127.0.0.1 --port 8080 --no-auth
+# Start on any IP/port, with any agent, with or without access keys:
+colo-server --host 0.0.0.0 --port 4096 --agent support-bot --no-workspace --max-sessions 64 --access-key secret1,secret2
+colo-server --agent chat --bind 127.0.0.1 --port 8080 --no-auth
 ```
 
 On **Windows**, download the portable `colosseum-server-v*-windows-x64.zip` directly from [GitHub Releases](https://github.com/pka-human/Colosseum/releases) (no separate `.exe` installer required — just extract and run `colo-server.exe`).
@@ -74,7 +75,7 @@ On **Windows**, download the portable `colosseum-server-v*-windows-x64.zip` dire
 
 - **Tiny native C23 binary & minimal RAM:** `colo` is a **1.74 MiB** native executable (**0.82 MiB / 835 KiB** for headless `colo-server`, with themes, WebUI, and GUI resources stripped) with zero Node.js, Bun, or Python runtime and no compiled model table. At idle it uses **7.0–10.0 MiB private RAM** (**27.9–33.5 MiB** working set) — **11–50× less private RAM** and **3.2–6.7× lower working set** than Pi and OpenCode ([measurements & table](#footprint-binary-size--ram)).
 - **Plain-text `&` protocol (v4.1 rev. v8.0):** Full file, shell, background-job, web, native vision (`&look`), reducer (`&digest`), timer, and subagent/critique (`&sub`, `role=review`) toolset without JSON schema bloat.
-- **Self-authoring agent:** Built-in `colosseum-authoring` skill plus `&skill_save`, `&pack_save`, live `&pack_enable`, save-only `&persona_save` (personas stay user-activated), and MCP install/enable via `&mcp_save` / `&mcp_enable`. Custom per-provider HTTP User-Agent and automatic context-window detection (provider `/models` metadata first, then embedded models.dev catalog, then model-name fallback) with 85% auto-compaction and a programmatic fast path for Gladius overflow recovery.
+- **Self-authoring & embeddable core:** Built-in `colosseum-authoring` skill plus `&skill_save`, `&pack_save`, live `&pack_enable`, save-only `&agent_save` (custom agents stay user-activated), and MCP install/enable via `&mcp_save` / `&mcp_enable`. Standalone **`colo-core`** library (shared by default, optional static, optional `-DCOLO_CORE_WITH_LLM=OFF`) exposes a GLib-free C ABI (`include/colo-core.h`) for embedding Colosseum's bare protocol and agent loop in custom harnesses.
 - **31–38% lower cost per task vs OpenCode:** In our reproducible 5-task C benchmark on identical `deepseek-v4.1-flash`, Colosseum passed **5/5 hidden suites** vs **4/5** while using **2.54× fewer total prompt tokens**, **25.2% fewer output tokens**, and finishing **19% faster** ([full report & per-run code/trajectory review](docs/benchmark.md)).
 - **Local Web UI + Custom Themes (`colo web` / `colo serve`):** Calm, flat single-binary web interface with streaming chat, slash commands, `@file` workspace mentions, image attachments with previews (paths are passed to the agent for `&look`), `/btw` side-channel Q&A that does not interrupt or pollute the main context, per-file diff browser, collapsible step summaries, workspace directory switcher, live `Todo`/`Plan`/`Diff`/`Agents`/`Stats` inspector, Packs Studio, MCP Servers, Providers & Per-Role Routing, and 30 built-in + custom dark & light themes synced 1:1 with the TUI. `colo web` is single-instance: launching it again just opens the already-running Web UI.
 - **Embeddable Headless Backend, LuaJIT Addons & MCP:** Run as a pure REST/SSE server (`colo serve --api-only`), zero-port NDJSON engine (`colo stdio`), or JSON CLI (`colo --prompt ... --json`). Toggle built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`), install drop-in **LuaJIT** `.lua` / `.ini` pack addons (`colo pack install ...`), or connect `stdio` / `Streamable HTTP` **MCP** servers (`&mcp` / `/mcp`).
@@ -147,7 +148,7 @@ colo web
 
 # 3. Headless HTTP/SSE Backend API (full binary or lightweight colo-server)
 colo serve --api-only --host 127.0.0.1 --port 4096 --token my-secret
-colo-server --host 0.0.0.0 --port 4096 --persona my-persona --access-key key1,key2
+colo-server --host 0.0.0.0 --port 4096 --agent support-bot --no-workspace --access-key key1,key2
 
 # 4. Zero-Port NDJSON Stdio Backend
 colo stdio --root . --packs core,fs

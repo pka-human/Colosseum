@@ -1,46 +1,46 @@
 # Customizing Colosseum Harness
 
-**Colosseum Harness** is an open, modular platform for running LLMs in the terminal, in a local Web UI, or as headless long-lived daemons and API backends. Out of the box it ships with **Agent Coding** (coding tools + `&` command protocol) and **Chat** (pure LLM chat with zero protocol overhead), and you can reshape it into virtually anything — a trading bot, a news desk reporter, a customer-support backend, or a custom multimodal assistant.
+**Colosseum Harness** is a universal, modular platform for running LLMs in the terminal, in a local Web UI, as headless long-lived daemons and multi-session API backends, or embedded directly via **`colo-core`**. Out of the box it ships with **`coding`** (coding tools + `&` command protocol) and **`chat`** (pure LLM chat with zero protocol overhead), and you can reshape it into virtually anything — a trading bot, a news desk reporter, a customer-support backend, or a custom multimodal assistant.
 
 ---
 
-## 1. Built-in Modes & Personas
+## 1. Built-in & Custom Agents
 
-Colosseum supports four top-level operating modes, switchable from CLI (`colo mode` / `--mode`), TUI (`/mode`), Web UI (**Packs Studio → Agent Mode & Personas**), or HTTP API (`PATCH /api/profile`):
+Colosseum uses one unified **`Agent`** model, switchable from CLI (`colo agent` / `--agent`), TUI (`/agent`), Web UI (**Studio → Agents**), or HTTP API (`PATCH /api/profile`):
 
-| Mode | Purpose | `&` Protocol | Built-in Packs & Prompt Editing |
+| Agent | Purpose | `&` Protocol | Built-in Packs & Prompt Editing |
 | --- | --- | --- | --- |
-| **`agent-coding`** *(default)* | Software engineering agent | Enabled | **Preset (locked):** `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp` |
+| **`coding`** *(default)* | Software engineering agent | Enabled | **Preset (locked):** `core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`, `mcp`, `browser` |
 | **`chat`** | Pure LLM chat with any system prompt | **Disabled (0 overhead)** | None; edit verbatim `system_prompt` only |
 | **`custom`** | Full manual control over packs, commands, identity & prompt | Enabled | **Unlocked:** toggle any pack, any individual `&command`, identity, and prompt |
-| **`<persona>`** | Installed Persona in `personas/` (e.g. `crypto-trader`, `news-reporter`) | Enabled | **Persona-driven:** sets identity, prompt, own skills, and forces listed packs ON (`enable_packs`) / OFF (`disable_packs`); unlisted packs remain toggleable |
+| **`<agent>`** | Installed custom Agent in `agents/` (e.g. `support-bot`, `crypto-trader`, `news-reporter`) | Enabled | **Agent-driven:** sets identity, prompt, own skills, turn-end policy (`turn_end`, `allow_empty_end`, `no_workspace`), and forces listed packs ON (`enable_packs`) / OFF (`disable_packs`); unlisted packs remain toggleable |
 
-> **Separated Packs & Personas (`v1.6.2+`):** **Packs** (`packs/`) provide reusable `&commands`, instructions, and skills. **Personas** (`personas/`) define agent identity, `system_prompt`, persona-scoped `skills`, and forced pack rules (`enable_packs` / `disable_packs`) covering both built-in and custom packs. Packs forced ON or OFF by the active mode/persona are locked (`403` on toggle), while non-forced packs can be toggled freely. Switch to **`custom`** to unlock full manual control over everything.
+> **Separated Packs & Agents:** **Packs** (`packs/`) provide reusable `&commands`, instructions, and skills. **Agents** (`agents/`) define agent identity, `system_prompt`, agent-scoped `skills`, declarative turn-completion rules, and forced pack rules (`enable_packs` / `disable_packs`) covering both built-in and custom packs. Packs forced ON or OFF by the active agent are locked (`403` on toggle), while non-forced packs can be toggled freely. Switch to **`custom`** to unlock full manual control over everything.
 
-### Switching Modes
+### Switching Agents
 
 **CLI (one-shot or persistent):**
 ```bash
-# Persist default mode
-colo mode list
-colo mode chat
-colo mode agent-coding
-colo mode custom
-colo mode crypto-trader
+# Persist default agent
+colo agent list
+colo agent chat
+colo agent coding
+colo agent custom
+colo agent crypto-trader
 
 # One-shot override without changing saved default
 colo chat --system-prompt "You are a concise technical editor."
-colo --mode chat --system-prompt @./my-prompt.txt
-colo --mode crypto-trader --print-prompt
+colo --agent chat --system-prompt @./my-prompt.txt
+colo --agent crypto-trader --print-prompt
 ```
 
 **Inside the TUI:**
 ```text
-/mode                     # Show current mode and installed personas
-/mode chat                # Switch to plain LLM chat (no packs, no &-protocol)
-/mode agent-coding        # Restore standard coding agent
-/mode custom              # Unlock manual command & pack controls
-/mode crypto-trader       # Activate installed persona addon
+/agent                    # Show current agent and installed custom agents
+/agent chat               # Switch to plain LLM chat (no packs, no &-protocol)
+/agent coding             # Restore standard coding agent
+/agent custom             # Unlock manual command & pack controls
+/agent crypto-trader      # Activate installed custom agent
 /prompt Be concise.       # Set custom system prompt
 /prompt clear             # Clear custom system prompt
 ```
@@ -50,7 +50,7 @@ colo --mode crypto-trader --print-prompt
 curl -X PATCH http://127.0.0.1:4096/api/profile \
   -H "Content-Type: application/json" \
   -d '{
-    "mode": "chat",
+    "agent": "chat",
     "system_prompt": "Answer in Russian, concise bullet points only."
   }'
 ```
@@ -75,7 +75,7 @@ colo chat --system-prompt "Translate to English." --prompt "Привет, мир
 In `chat` mode:
 - No `§env`, `§ctx`, `§user`, `&say`, `&final`, or `&end` tokens are added.
 - If `system_prompt` is non-empty, it is sent verbatim as the `system` message; if empty, no `system` message is sent at all.
-- Switching back to `agent-coding`, `custom`, or a persona is instant via `/mode` or Web UI.
+- Switching back to `coding`, `custom`, or a custom agent is instant via `/agent` or Web UI.
 
 ---
 
@@ -90,7 +90,7 @@ In **`custom`** mode (or via CLI flags / `.ini` profile files), you control ever
 - `web` — `&web`, `&fetch`
 - `vision` — `&look`
 - `subagents` — `&sub`, `&submsg`, `&subfree`, `&report`
-- `skills` — `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&persona_save`, `&digest`
+- `skills` — `&skill`, `&skill_save`, `&skill_delete`, `&pack_save`, `&pack_enable`, `&agent_save`, `&mcp_save`, `&mcp_enable`, `&digest`
 - `mcp` — `&mcp`
 
 ### Mixing Individual Commands (Example: Timers Without Shell Access)
@@ -147,7 +147,7 @@ Key endpoints:
 For multi-week autonomous bots (crypto traders, market monitors, news desks, DevOps watchdogs) that run in the background without a TUI while still accepting live user messages and external webhook events:
 
 ```bash
-# 1. Install a persona addon
+# 1. Install a custom agent addon
 colo pack install examples/crypto-trader.lua
 
 # 2. Run headlessly in the terminal (or under systemd / tmux / screen)
@@ -175,7 +175,8 @@ How multi-week autonomy works under the hood:
 
 ## Next Guides
 
-- **[Addons, Packs & Personas Reference](addons.md)** — Exact file paths, installation commands, INI/Lua schemas, `exec`/`webhook`/`lua`/`event` handlers, stateful `watch(ctx)`, and custom vision commands (like `&look`).
+- **[Standalone `colo-core` Library](colo-core.md)** — Embedding Colosseum's bare protocol & agent-loop C library (shared/static, GLib-free C ABI, optional `-DCOLO_CORE_WITH_LLM=OFF`).
+- **[Addons, Packs & Agents Reference](addons.md)** — Exact file paths, installation commands, INI/Lua schemas, declarative turn control, `exec`/`webhook`/`lua`/`event` handlers, stateful `watch(ctx)`, and custom vision commands.
 - **[Skills Guide](skills.md)** — Where `.md` and addon-bundled skills live and how the model loads them on demand via `&skill`.
 - **[Custom Themes Guide](themes.md)** — Exact directories, 19 color tokens, JSON/INI formats, and Vesper default setup across TUI and Web UI.
-- **[Examples Directory](../examples/)** — Ready-to-install Personas (`crypto-trader.lua`, `news-reporter.lua`), custom vision command (`chart-vision.lua`), and custom theme (`midnight-amber.json`).
+- **[Examples Directory](../examples/)** — Ready-to-install custom Agents (`crypto-trader.lua`, `news-reporter.lua`), custom vision command (`chart-vision.lua`), and custom theme (`midnight-amber.json`).
