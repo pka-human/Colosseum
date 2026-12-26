@@ -1,4 +1,5 @@
 #include "config.h"
+#include "models_db.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -383,8 +384,12 @@ ColoConfig *config_load(void) {
     cfg->user_agent = g_strdup("");
     cfg->effort = g_strdup("medium");
     cfg->max_tokens = 32768;
+    cfg->max_tokens_manual = false;
     cfg->context_window = 0;
     cfg->context_window_manual = false;
+    cfg->models_file = g_strdup("");
+    cfg->no_models_db = false;
+    cfg->model_overrides = g_ptr_array_new_with_free_func(NULL);
     cfg->show_thoughts = false;
     cfg->thoughts_protocol = false;
     cfg->use_primer = true;
@@ -485,6 +490,39 @@ ColoConfig *config_load(void) {
             }
         }
 
+        // 1b. Load per-model overrides from [model.<id>] sections.
+        for (char **g = groups; groups && *g; g++) {
+            if (!g_str_has_prefix(*g, "model.")) {
+                continue;
+            }
+            const char *mid = *g + strlen("model.");
+            if (!*mid) {
+                continue;
+            }
+            g_autoptr(GError) merr = NULL;
+            int m_ctx = g_key_file_get_integer(kf, *g, "context_window", &merr);
+            if (merr || m_ctx < 4096 || m_ctx > 20000000) {
+                m_ctx = 0;
+            }
+            g_clear_error(&merr);
+            int m_out = g_key_file_get_integer(kf, *g, "max_output", &merr);
+            if (merr || m_out < 256 || m_out > 20000000) {
+                m_out = 0;
+            }
+            g_clear_error(&merr);
+            g_autofree char *m_reas = g_key_file_get_string(kf, *g, "reasoning", NULL);
+            g_autofree char *m_eff = g_key_file_get_string(kf, *g, "efforts", NULL);
+            int m_vis = -1;
+            if (g_key_file_has_key(kf, *g, "vision", NULL)) {
+                bool vb = g_key_file_get_boolean(kf, *g, "vision", &merr);
+                if (!merr) {
+                    m_vis = vb ? 1 : 0;
+                }
+                g_clear_error(&merr);
+            }
+            config_upsert_model_override(cfg, mid, m_ctx, m_out, m_reas, m_eff, m_vis);
+        }
+
         // 2. Active provider from [general] or legacy [provider].
         g_autofree char *act = g_key_file_get_string(kf, "general", "active_provider", NULL);
         if (act && *act && config_find_provider(cfg, act)) {
@@ -528,6 +566,24 @@ ColoConfig *config_load(void) {
             cfg->max_tokens = mt;
         }
         g_clear_error(&err);
+        if (g_key_file_has_key(kf, sec, "max_tokens_manual", NULL)) {
+            bool mtm = g_key_file_get_boolean(kf, sec, "max_tokens_manual", &err);
+            if (!err) {
+                cfg->max_tokens_manual = mtm;
+            }
+            g_clear_error(&err);
+        }
+        g_autofree char *mf = g_key_file_get_string(kf, sec, "models_file", NULL);
+        if (mf && *mf) {
+            config_set_models_file(cfg, mf);
+        }
+        if (g_key_file_has_key(kf, sec, "no_models_db", NULL)) {
+            bool nmd = g_key_file_get_boolean(kf, sec, "no_models_db", &err);
+            if (!err) {
+                cfg->no_models_db = nmd;
+            }
+            g_clear_error(&err);
+        }
         g_autofree char *gua = g_key_file_get_string(kf, sec, "user_agent", NULL);
         if (!gua) {
             gua = g_key_file_get_string(kf, "provider", "user_agent", NULL);
@@ -697,6 +753,18 @@ ColoConfig *config_load(void) {
     if (env_effort && *env_effort) {
         config_set_effort(cfg, env_effort);
     }
+    if (!cfg->models_file || !*cfg->models_file) {
+        const char *env_mf = g_getenv("COLOSSEUM_MODELS_FILE");
+        if (env_mf && *env_mf) {
+            config_set_models_file(cfg, env_mf);
+        }
+    }
+    if (!cfg->no_models_db) {
+        const char *env_nmd = g_getenv("COLOSSEUM_NO_MODELS_DEV");
+        if (env_nmd && (g_str_equal(env_nmd, "1") || g_ascii_strcasecmp(env_nmd, "true") == 0)) {
+            cfg->no_models_db = true;
+        }
+    }
     if (!cfg->gladius_bin || !*cfg->gladius_bin) {
         const char *env_gbin = g_getenv("COLOSSEUM_GLADIUS_BIN");
         if (!env_gbin || !*env_gbin) {
@@ -732,9 +800,18 @@ bool config_save(const ColoConfig *cfg, GError **err) {
                           cfg->active_provider ? cfg->active_provider : "");
     g_key_file_set_string(kf, "general", "effort", cfg->effort ? cfg->effort : "medium");
     g_key_file_set_integer(kf, "general", "max_tokens", cfg->max_tokens);
+    if (cfg->max_tokens_manual) {
+        g_key_file_set_boolean(kf, "general", "max_tokens_manual", TRUE);
+    }
     g_key_file_set_integer(kf, "general", "context_window",
                            cfg->context_window_manual ? cfg->context_window : 0);
     g_key_file_set_boolean(kf, "general", "context_window_manual", cfg->context_window_manual);
+    if (cfg->models_file && *cfg->models_file) {
+        g_key_file_set_string(kf, "general", "models_file", cfg->models_file);
+    }
+    if (cfg->no_models_db) {
+        g_key_file_set_boolean(kf, "general", "no_models_db", TRUE);
+    }
     if (cfg->user_agent && *cfg->user_agent) {
         g_key_file_set_string(kf, "general", "user_agent", cfg->user_agent);
     }
@@ -811,6 +888,29 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         }
     }
 
+    for (guint i = 0; cfg->model_overrides && i < cfg->model_overrides->len; i++) {
+        const ModelOverrideConfig *ov = cfg->model_overrides->pdata[i];
+        if (!ov || !ov->id || !*ov->id) {
+            continue;
+        }
+        g_autofree char *grp = g_strdup_printf("model.%s", ov->id);
+        if (ov->context_window >= 4096) {
+            g_key_file_set_integer(kf, grp, "context_window", ov->context_window);
+        }
+        if (ov->max_output >= 256) {
+            g_key_file_set_integer(kf, grp, "max_output", ov->max_output);
+        }
+        if (ov->reasoning && *ov->reasoning) {
+            g_key_file_set_string(kf, grp, "reasoning", ov->reasoning);
+        }
+        if (ov->efforts && *ov->efforts) {
+            g_key_file_set_string(kf, grp, "efforts", ov->efforts);
+        }
+        if (ov->vision == 0 || ov->vision == 1) {
+            g_key_file_set_boolean(kf, grp, "vision", ov->vision == 1);
+        }
+    }
+
     gsize len = 0;
     g_autofree char *data = g_key_file_to_data(kf, &len, err);
     if (!data) {
@@ -868,7 +968,21 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->system_prompt);
     g_free(cfg->disabled_commands);
     g_free(cfg->enabled_commands);
+    g_free(cfg->models_file);
     g_free(cfg->active_provider);
+    if (cfg->model_overrides) {
+        for (guint i = 0; i < cfg->model_overrides->len; i++) {
+            ModelOverrideConfig *ov = cfg->model_overrides->pdata[i];
+            if (!ov) {
+                continue;
+            }
+            g_free(ov->id);
+            g_free(ov->reasoning);
+            g_free(ov->efforts);
+            g_free(ov);
+        }
+        g_ptr_array_unref(cfg->model_overrides);
+    }
     if (cfg->recent_models) {
         g_ptr_array_unref(cfg->recent_models);
     }
@@ -1210,6 +1324,117 @@ void config_set_context_window(ColoConfig *cfg, int context_window) {
         cfg->context_window = CLAMP(context_window, 4096, 20000000);
         cfg->context_window_manual = true;
     }
+}
+
+void config_set_max_tokens(ColoConfig *cfg, int max_tokens, bool manual) {
+    if (!cfg) {
+        return;
+    }
+    if (max_tokens <= 0) {
+        cfg->max_tokens = 32768;
+        cfg->max_tokens_manual = false;
+    } else {
+        cfg->max_tokens = CLAMP(max_tokens, 256, 262144);
+        cfg->max_tokens_manual = manual;
+    }
+}
+
+void config_set_models_file(ColoConfig *cfg, const char *path) {
+    if (!cfg) {
+        return;
+    }
+    g_free(cfg->models_file);
+    cfg->models_file = g_strdup(path ? path : "");
+    g_strstrip(cfg->models_file);
+}
+
+void config_set_no_models_db(ColoConfig *cfg, bool disabled) {
+    if (!cfg) {
+        return;
+    }
+    cfg->no_models_db = disabled;
+}
+
+ModelOverrideConfig *config_upsert_model_override(ColoConfig *cfg, const char *id, int ctx,
+                                                  int max_out, const char *reasoning,
+                                                  const char *efforts, int vision) {
+    if (!cfg) {
+        return NULL;
+    }
+    if (!cfg->model_overrides) {
+        cfg->model_overrides = g_ptr_array_new_with_free_func(NULL);
+    }
+    g_autofree char *norm =
+        (id && *id) ? g_ascii_strdown(id, -1) : g_strdup("*");
+    g_strstrip(norm);
+    if (!*norm) {
+        g_free(norm);
+        norm = g_strdup("*");
+    }
+    ModelOverrideConfig *ov = NULL;
+    for (guint i = 0; i < cfg->model_overrides->len; i++) {
+        ModelOverrideConfig *cur = cfg->model_overrides->pdata[i];
+        if (cur && cur->id && g_str_equal(cur->id, norm)) {
+            ov = cur;
+            break;
+        }
+    }
+    if (!ov) {
+        ov = g_new0(ModelOverrideConfig, 1);
+        ov->id = g_steal_pointer(&norm);
+        ov->reasoning = g_strdup("");
+        ov->efforts = g_strdup("");
+        ov->vision = -1;
+        g_ptr_array_add(cfg->model_overrides, ov);
+    }
+    if (ctx >= 4096) {
+        ov->context_window = CLAMP(ctx, 4096, 20000000);
+    }
+    if (max_out >= 256) {
+        ov->max_output = CLAMP(max_out, 256, 20000000);
+    }
+    if (reasoning && *reasoning) {
+        g_free(ov->reasoning);
+        ov->reasoning = g_strstrip(g_strdup(reasoning));
+    }
+    if (efforts && *efforts) {
+        g_free(ov->efforts);
+        ov->efforts = g_strstrip(g_strdup(efforts));
+    }
+    if (vision == 0 || vision == 1) {
+        ov->vision = vision;
+    }
+    return ov;
+}
+
+bool config_apply_models_db(const ColoConfig *cfg, char **err_out) {
+    if (!cfg) {
+        return true;
+    }
+    models_db_set_disabled(cfg->no_models_db);
+    if (cfg->models_file && *cfg->models_file) {
+        if (!models_db_set_file(cfg->models_file, err_out)) {
+            return false;
+        }
+    } else {
+        models_db_set_file(NULL, NULL);
+    }
+    models_db_clear_overrides();
+    for (guint i = 0; cfg->model_overrides && i < cfg->model_overrides->len; i++) {
+        const ModelOverrideConfig *ov = cfg->model_overrides->pdata[i];
+        if (!ov || !ov->id || !*ov->id) {
+            continue;
+        }
+        uint16_t flags = 0, mask = 0;
+        if (!models_db_parse_override_flags(ov->reasoning, ov->efforts, ov->vision, &flags, &mask,
+                                            err_out)) {
+            return false;
+        }
+        uint32_t ctx = ov->context_window >= 4096 ? (uint32_t)ov->context_window : 0u;
+        uint32_t out = ov->max_output >= 256 ? (uint32_t)ov->max_output : 0u;
+        models_db_set_override(ov->id, ctx, out, flags, mask);
+    }
+    return true;
 }
 
 bool config_set_effort(ColoConfig *cfg, const char *effort) {

@@ -29,6 +29,15 @@ typedef struct {
     GPtrArray *recent_models; // char*
 } ProviderConfig;
 
+typedef struct {
+    char *id;        // model id (lowercase normalized) or "*"
+    int context_window; // 0 = leave unchanged
+    int max_output;     // 0 = leave unchanged
+    char *reasoning;    // "", "auto", "off", "effort", "adaptive", "budget", "toggle"
+    char *efforts;      // CSV of off/none/minimal/low/medium/high/xhigh/max
+    int vision;         // -1 = unchanged, 0 = false, 1 = true
+} ModelOverrideConfig;
+
 typedef struct ColoConfig {
     char *provider_kind; // "openai", "anthropic", "google", or "gladius" (synced with active provider)
     char *base_url;
@@ -44,8 +53,12 @@ typedef struct ColoConfig {
     char *user_agent;         // optional global HTTP User-Agent (overridden by provider user_agent)
     char *effort; // "off", "minimal", "low", "medium", "high", "xhigh", "max"
     int max_tokens;
+    bool max_tokens_manual;
     int context_window;       // 0 = auto-detect per model; >0 = manual override when context_window_manual
     bool context_window_manual;
+    char *models_file;        // optional offline models catalog path (JSON or TSV)
+    bool no_models_db;        // true = disable automatic models.dev fetching/lookup
+    GPtrArray *model_overrides; // ModelOverrideConfig*
     bool show_thoughts;
     bool thoughts_protocol;
     bool use_primer;
@@ -96,6 +109,13 @@ void config_set_user_agent(ColoConfig *cfg, const char *ua);
 void config_set_provider_user_agent(ColoConfig *cfg, const char *provider_id, const char *ua);
 const char *config_effective_user_agent(const ColoConfig *cfg);
 void config_set_context_window(ColoConfig *cfg, int context_window);
+void config_set_max_tokens(ColoConfig *cfg, int max_tokens, bool manual);
+void config_set_models_file(ColoConfig *cfg, const char *path);
+void config_set_no_models_db(ColoConfig *cfg, bool disabled);
+ModelOverrideConfig *config_upsert_model_override(ColoConfig *cfg, const char *id, int ctx,
+                                                  int max_out, const char *reasoning,
+                                                  const char *efforts, int vision);
+bool config_apply_models_db(const ColoConfig *cfg, char **err_out);
 bool config_set_effort(ColoConfig *cfg, const char *effort);
 void config_set_disabled_packs(ColoConfig *cfg, const char *csv);
 bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name);

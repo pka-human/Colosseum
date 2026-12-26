@@ -16,6 +16,7 @@
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <string.h>
@@ -1102,41 +1103,68 @@ static void context_window_inference_test(void) {
     g_assert_cmpint(llm_infer_context_window("deepseek-flash"), >=, 1000000);
     g_assert_cmpint(llm_infer_context_window("deepseek-v3.2"), >=, 128000);
     g_assert_cmpint(llm_infer_context_window("deepseek-v3.1"), ==, 163840);
-    // Embedded models.dev catalog wins over the old family heuristic for well-known models.
-    g_assert_cmpint(models_db_context_window("gpt-4.1"), ==, 1047576);
-    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1047576);
+    // Family heuristics apply even when no models catalog is loaded.
+    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1000000);
     g_assert_cmpint(llm_infer_context_window("anthropic/claude-opus-4-5"), ==, 200000);
-    g_assert_cmpint(models_db_context_window("DEEPSEEK/deepseek-v4.1-flash-1214:thinking"), ==,
-                    1048576);
     g_assert_cmpint(models_db_context_window("no-such-model-xyz"), ==, 0);
     llm_remember_model_context("https://api.example.com/v1", "deepseek-v4.1-flash-1214", 1048576);
     g_assert_cmpint(llm_lookup_model_context("https://api.example.com/v1", "deepseek-v4.1-flash-1214"),
                     ==, 1048576);
-    // Extended models_db capabilities from models.dev.
-    const ModelDbEntry *gpt63 = models_db_lookup("gpt-6.3-astra");
-    g_assert_nonnull(gpt63);
-    g_assert_cmpuint(gpt63->context_window, ==, 1050000u);
-    g_assert_true((gpt63->flags & MODEL_FLAG_EFFORT_MAX) != 0);
-    g_assert_true((gpt63->flags & MODEL_FLAG_EFFORT_NONE) == 0);
-    const ModelDbEntry *op56 = models_db_lookup("claude-opus-5-6");
-    g_assert_nonnull(op56);
-    g_assert_cmpuint(op56->context_window, ==, 1000000u);
-    g_assert_true((op56->flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
-    g_assert_true((op56->flags & MODEL_FLAG_BUDGET_TOKENS) == 0);
-    const ModelDbEntry *hk45 = models_db_lookup("claude-haiku-4-5");
-    g_assert_nonnull(hk45);
-    g_assert_true((hk45->flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
-    g_assert_true((hk45->flags & MODEL_FLAG_ANY_EFFORT) == 0);
-    const ModelDbEntry *g4n = models_db_lookup("gemini-4-neon");
-    g_assert_nonnull(g4n);
-    g_assert_true((g4n->flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
-    const ModelDbEntry *ghel = models_db_lookup("gemini-helium");
-    g_assert_nonnull(ghel);
-    g_assert_true((ghel->flags & MODEL_FLAG_EFFORT_MINIMAL) != 0);
-    const ModelDbEntry *g25p = models_db_lookup("gemini-2.5-pro");
-    g_assert_nonnull(g25p);
-    g_assert_true((g25p->flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
-    g_assert_true((g25p->flags & MODEL_FLAG_ANY_EFFORT) == 0);
+    // Offline catalog file drives exact context windows, normalization, and capability flags.
+    g_autofree char *tmp_cat = g_dir_make_tmp("colosseum-models-file-XXXXXX", NULL);
+    g_autofree char *cat_json = g_build_filename(tmp_cat, "catalog.json", NULL);
+    const char *json_body =
+        "{"
+        "\"openai\":{\"models\":{\"gpt-4.1\":{\"limit\":{\"context\":1047576,\"output\":32768}},"
+        "\"gpt-6.3-astra\":{\"reasoning\":true,\"limit\":{\"context\":1050000,\"output\":128000},"
+        "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"max\"]}]}}},"
+        "\"anthropic\":{\"models\":{\"claude-opus-5-6\":{\"reasoning\":true,\"limit\":{\"context\":1000000,\"output\":64000},"
+        "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\",\"xhigh\",\"max\"]}]},"
+        "\"claude-haiku-4-5\":{\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":64000},"
+        "\"reasoning_options\":[{\"type\":\"budget_tokens\"}]}}},"
+        "\"google\":{\"models\":{\"gemini-4-neon\":{\"reasoning\":true,\"limit\":{\"context\":1048576,\"output\":65536},"
+        "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\"]}]},"
+        "\"gemini-helium\":{\"reasoning\":true,\"limit\":{\"context\":1048576,\"output\":65536},"
+        "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"minimal\",\"low\",\"high\"]}]},"
+        "\"gemini-2.5-pro\":{\"reasoning\":true,\"limit\":{\"context\":1048576,\"output\":65536},"
+        "\"reasoning_options\":[{\"type\":\"budget_tokens\"}]}}},"
+        "\"deepseek\":{\"models\":{\"deepseek-v4.1-flash-1214\":{\"reasoning\":true,\"limit\":{\"context\":1048576,\"output\":65536},"
+        "\"reasoning_options\":[{\"type\":\"toggle\"},{\"type\":\"effort\",\"values\":[\"low\",\"high\",\"max\"]}]}}},"
+        "\"subq\":{\"models\":{\"subq-savant-1.4\":{\"limit\":{\"context\":4194304,\"output\":65536}}}}"
+        "}";
+    g_assert_true(g_file_set_contents(cat_json, json_body, -1, NULL));
+    g_autofree char *ferr = NULL;
+    g_assert_true(models_db_set_file(cat_json, &ferr));
+    g_assert_null(ferr);
+    g_assert_cmpint(models_db_context_window("gpt-4.1"), ==, 1047576);
+    g_assert_cmpint(llm_infer_context_window("gpt-4.1"), ==, 1047576);
+    g_assert_cmpint(models_db_context_window("DEEPSEEK/deepseek-v4.1-flash-1214:thinking"), ==,
+                    1048576);
+    g_assert_cmpint(models_db_context_window("no-such-model-xyz"), ==, 0);
+    ModelDbEntry e = {0};
+    g_assert_true(models_db_find("gpt-6.3-astra", &e));
+    g_assert_cmpuint(e.context_window, ==, 1050000u);
+    g_assert_true((e.flags & MODEL_FLAG_EFFORT_MAX) != 0);
+    g_assert_true((e.flags & MODEL_FLAG_EFFORT_NONE) == 0);
+    g_assert_true(models_db_find("claude-opus-5-6", &e));
+    g_assert_cmpuint(e.context_window, ==, 1000000u);
+    g_assert_true((e.flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
+    g_assert_true((e.flags & MODEL_FLAG_BUDGET_TOKENS) == 0);
+    g_assert_true(models_db_find("claude-haiku-4-5", &e));
+    g_assert_true((e.flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
+    g_assert_true((e.flags & MODEL_FLAG_ANY_EFFORT) == 0);
+    g_assert_true(models_db_find("gemini-4-neon", &e));
+    g_assert_true((e.flags & MODEL_FLAG_EFFORT_XHIGH) != 0);
+    g_assert_true(models_db_find("gemini-helium", &e));
+    g_assert_true((e.flags & MODEL_FLAG_EFFORT_MINIMAL) != 0);
+    g_assert_true(models_db_find("gemini-2.5-pro", &e));
+    g_assert_true((e.flags & MODEL_FLAG_BUDGET_TOKENS) != 0);
+    g_assert_true((e.flags & MODEL_FLAG_ANY_EFFORT) == 0);
+    g_assert_true(models_db_find("subquadratic/subq-savant-1.4", &e));
+    g_assert_cmpuint(e.context_window, ==, 4194304u);
+    models_db_live_reset_for_test();
+    unlink(cat_json);
+    g_rmdir(tmp_cat);
 }
 
 static void llm_error_classification(void) {
@@ -4891,6 +4919,12 @@ static void effort_levels_and_downgrade_test(void) {
     g_free(cfg->provider_kind);
     g_free(cfg->base_url);
     g_free(cfg->model);
+    models_db_set_override("gpt-5.2-codex", 400000u, 128000u,
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_EFFORT_LOW |
+                                      MODEL_FLAG_EFFORT_MEDIUM | MODEL_FLAG_EFFORT_HIGH |
+                                      MODEL_FLAG_EFFORT_XHIGH),
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_ANY_EFFORT |
+                                      MODEL_FLAG_EFFORT_NONE | MODEL_FLAG_BUDGET_TOKENS));
     cfg->provider_kind = g_strdup("openai");
     cfg->base_url = g_strdup("https://api.openai.com/v1");
     cfg->model = g_strdup("gpt-5.2-codex");
@@ -4948,7 +4982,13 @@ static void effort_levels_and_downgrade_test(void) {
     g_thread_join(th);
     test_sock_close(lfd);
 
-    // Check models_db-driven effort lists for current-gen models.
+    // Check override-driven effort lists for current-gen models.
+    models_db_set_override("claude-opus-5-6", 1000000u, 64000u,
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_EFFORT_LOW |
+                                      MODEL_FLAG_EFFORT_HIGH | MODEL_FLAG_EFFORT_XHIGH |
+                                      MODEL_FLAG_EFFORT_MAX),
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_ANY_EFFORT |
+                                      MODEL_FLAG_EFFORT_NONE | MODEL_FLAG_BUDGET_TOKENS));
     g_free(cfg->provider_kind);
     g_free(cfg->base_url);
     g_free(cfg->model);
@@ -4960,6 +5000,12 @@ static void effort_levels_and_downgrade_test(void) {
     g_assert_true(str_arr_has(op56_eff, "max"));
     g_assert_false(str_arr_has(op56_eff, "minimal"));
 
+    models_db_set_override("gemini-4-neon", 1048576u, 65536u,
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_EFFORT_LOW |
+                                      MODEL_FLAG_EFFORT_MEDIUM | MODEL_FLAG_EFFORT_HIGH |
+                                      MODEL_FLAG_EFFORT_XHIGH),
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_ANY_EFFORT |
+                                      MODEL_FLAG_EFFORT_NONE | MODEL_FLAG_BUDGET_TOKENS));
     g_free(cfg->provider_kind);
     g_free(cfg->base_url);
     g_free(cfg->model);
@@ -4970,6 +5016,7 @@ static void effort_levels_and_downgrade_test(void) {
     g_assert_true(str_arr_has(g4n_eff, "xhigh"));
     g_assert_false(str_arr_has(g4n_eff, "max"));
     g_assert_false(str_arr_has(g4n_eff, "minimal"));
+    models_db_clear_overrides();
 
     config_free(cfg);
 }
@@ -5181,6 +5228,12 @@ static void reasoning_protocol_fallbacks_test(void) {
     config_free(goo);
 
     // 3. OpenAI max_tokens -> max_completion_tokens + effort_none fallback.
+    models_db_set_override("gpt-6-luna", 1050000u, 128000u,
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_EFFORT_NONE |
+                                      MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_MEDIUM |
+                                      MODEL_FLAG_EFFORT_HIGH),
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_ANY_EFFORT |
+                                      MODEL_FLAG_EFFORT_NONE | MODEL_FLAG_BUDGET_TOKENS));
     ColoConfig *oai = g_new0(ColoConfig, 1);
     oai->provider_kind = g_strdup("openai");
     oai->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", port);
@@ -5200,14 +5253,21 @@ static void reasoning_protocol_fallbacks_test(void) {
     // 4. deepseek-v4.1-flash:free (low/high/max + TOGGLE, no medium):
     //    - medium snaps to high automatically
     //    - off sends reasoning:{enabled:false} on non-api.openai.com and falls back on HTTP 400.
-    const ModelDbEntry *ds = models_db_lookup("deepseek-v4.1-flash:free");
-    g_assert_nonnull(ds);
-    g_assert_cmpuint(ds->context_window, ==, 1048576u);
-    g_assert_true((ds->flags & MODEL_FLAG_TOGGLE) != 0);
-    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_LOW) != 0);
-    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_HIGH) != 0);
-    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_MAX) != 0);
-    g_assert_true((ds->flags & MODEL_FLAG_EFFORT_MEDIUM) == 0);
+    models_db_set_override("deepseek-v4.1-flash", 1048576u, 65536u,
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_TOGGLE |
+                                      MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_HIGH |
+                                      MODEL_FLAG_EFFORT_MAX),
+                           (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_TOGGLE |
+                                      MODEL_FLAG_ANY_EFFORT | MODEL_FLAG_EFFORT_NONE |
+                                      MODEL_FLAG_BUDGET_TOKENS));
+    ModelDbEntry ds = {0};
+    g_assert_true(models_db_find("deepseek-v4.1-flash:free", &ds));
+    g_assert_cmpuint(ds.context_window, ==, 1048576u);
+    g_assert_true((ds.flags & MODEL_FLAG_TOGGLE) != 0);
+    g_assert_true((ds.flags & MODEL_FLAG_EFFORT_LOW) != 0);
+    g_assert_true((ds.flags & MODEL_FLAG_EFFORT_HIGH) != 0);
+    g_assert_true((ds.flags & MODEL_FLAG_EFFORT_MAX) != 0);
+    g_assert_true((ds.flags & MODEL_FLAG_EFFORT_MEDIUM) == 0);
 
     ColoConfig *dsc = g_new0(ColoConfig, 1);
     dsc->provider_kind = g_strdup("openai");
@@ -5232,6 +5292,7 @@ static void reasoning_protocol_fallbacks_test(void) {
     g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_dropped_seen), ==, 2);
     llm_response_free(dsr2);
     config_free(dsc);
+    models_db_clear_overrides();
 
     g_atomic_int_set(&ms.stop, 1);
     g_thread_join(th);
@@ -6092,6 +6153,7 @@ typedef struct {
     volatile gint stop;
     volatile gint req_count;
     volatile gint saw_inm;
+    volatile gint delay_ms;
 } MockModelsDevSrv;
 
 static gpointer mock_models_dev_thread(gpointer data) {
@@ -6104,6 +6166,10 @@ static gpointer mock_models_dev_thread(gpointer data) {
         char buf[8192] = {0};
         int n = (int)test_sock_read(cfd, buf, sizeof buf - 1);
         if (n > 0) {
+            gint dms = g_atomic_int_get(&ms->delay_ms);
+            if (dms > 0) {
+                g_usleep((gulong)dms * 1000UL);
+            }
             g_atomic_int_inc(&ms->req_count);
             g_autofree char *low = g_ascii_strdown(buf, n);
             if (strstr(low, "if-none-match:") && strstr(low, "\"test-etag-1\"")) {
@@ -6139,9 +6205,17 @@ static gpointer mock_models_dev_thread(gpointer data) {
 
 static void models_db_live_cache_test(void) {
     const char *orig_cache = g_getenv("XDG_CACHE_HOME");
+    const char *orig_no_dev = g_getenv("COLOSSEUM_NO_MODELS_DEV");
+    const char *orig_url = g_getenv("COLOSSEUM_MODELS_DEV_URL");
+    const char *orig_cfg = g_getenv("XDG_CONFIG_HOME");
     g_autofree char *saved_cache = orig_cache ? g_strdup(orig_cache) : NULL;
+    g_autofree char *saved_no_dev = orig_no_dev ? g_strdup(orig_no_dev) : NULL;
+    g_autofree char *saved_url = orig_url ? g_strdup(orig_url) : NULL;
+    g_autofree char *saved_cfg = orig_cfg ? g_strdup(orig_cfg) : NULL;
     g_autofree char *tmp_cache = g_dir_make_tmp("colosseum-models-cache-XXXXXX", NULL);
+    g_autofree char *tmp_cfg = g_dir_make_tmp("colosseum-models-cfg-XXXXXX", NULL);
     g_setenv("XDG_CACHE_HOME", tmp_cache, TRUE);
+    g_setenv("XDG_CONFIG_HOME", tmp_cfg, TRUE);
     models_db_live_reset_for_test();
 
     test_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -6154,10 +6228,34 @@ static void models_db_live_cache_test(void) {
     getsockname(lfd, (struct sockaddr *)&addr, &alen);
     int port = ntohs(addr.sin_port);
 
-    MockModelsDevSrv ms = {.lfd = lfd};
+    MockModelsDevSrv ms = {.lfd = lfd, .delay_ms = 200};
     GThread *th = g_thread_new("mock-models-dev", mock_models_dev_thread, &ms);
 
     g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/api.json", port);
+
+    // 1. Cold cache wait_ready() blocks until delayed fetch completes, then returns immediately.
+    g_unsetenv("COLOSSEUM_NO_MODELS_DEV");
+    g_setenv("COLOSSEUM_MODELS_DEV_URL", url, TRUE);
+    gint64 t0 = g_get_monotonic_time();
+    g_assert_true(models_db_wait_ready("future-model-9", NULL, 5000));
+    gint64 waited_ms = (g_get_monotonic_time() - t0) / 1000;
+    g_assert_cmpint((int)waited_ms, >=, 120);
+
+    gint64 t1 = g_get_monotonic_time();
+    g_assert_true(models_db_wait_ready("future-model-9", NULL, 5000));
+    gint64 cached_ms = (g_get_monotonic_time() - t1) / 1000;
+    g_assert_cmpint((int)cached_ms, <, 80);
+
+    // Early abort when cancel_flag is set (must start from cold disk cache).
+    g_atomic_int_set(&ms.delay_ms, 0);
+    g_autofree char *tsv_tmp = g_build_filename(tmp_cache, "colosseum", "models-catalog.tsv", NULL);
+    unlink(tsv_tmp);
+    models_db_live_reset_for_test();
+    volatile gint cancelled = 1;
+    g_assert_false(models_db_wait_ready("future-model-9", &cancelled, 5000));
+    models_db_live_reset_for_test();
+
+    // 2. Sync fetch + ETag 304 + disk TSV reload.
     g_autofree char *err = NULL;
     g_assert_true(models_db_refresh_sync_url(url, &err));
     g_assert_null(err);
@@ -6185,16 +6283,13 @@ static void models_db_live_cache_test(void) {
     g_assert_true(models_db_refresh_sync_url(url, &err));
     g_assert_cmpint(g_atomic_int_get(&ms.saw_inm), ==, 1);
 
-    // Reset in-memory table and verify offline reload from disk TSV + compiled fallback.
+    // Reset in-memory table and verify offline reload from disk TSV.
     models_db_live_reset_for_test();
     memset(&entry, 0, sizeof entry);
     g_assert_true(models_db_find("future-model-9", &entry));
     g_assert_cmpuint(entry.context_window, ==, 512000u);
-    memset(&entry, 0, sizeof entry);
-    g_assert_true(models_db_find("gpt-6.3-astra", &entry));
-    g_assert_cmpuint(entry.context_window, >=, 4096u);
 
-    // Schema mismatch on disk TSV is rejected (do not serve stale flags or send old ETag).
+    // Schema mismatch on disk TSV is rejected.
     g_assert_true(g_file_set_contents(
         tsv, "# schema=1 fetched=4000000000 etag=\"old\"\nfuture-model-9\t512000\t65536\t0\n", -1,
         NULL));
@@ -6202,22 +6297,64 @@ static void models_db_live_cache_test(void) {
     memset(&entry, 0, sizeof entry);
     g_assert_false(models_db_find("future-model-9", &entry));
 
-    // Disk TSV older than compiled models_db.c snapshot must not shadow compiled entries.
+    // 3. Offline --models-file: flat JSON and headerless TSV with readable flags.
+    g_autofree char *flat_json = g_build_filename(tmp_cache, "flat.json", NULL);
     g_assert_true(g_file_set_contents(
-        tsv, "# schema=2 fetched=1000000 etag=\"old\"\ngpt-6.3-astra\t8192\t1024\t0\n", -1, NULL));
-    models_db_live_reset_for_test();
+        flat_json,
+        "{\"airgap/custom-coder\":{\"context_window\":262144,\"max_output\":16384,"
+        "\"reasoning\":\"effort\",\"efforts\":[\"low\",\"high\"],\"vision\":true}}",
+        -1, NULL));
+    g_assert_true(models_db_set_file(flat_json, &err));
+    g_assert_null(err);
     memset(&entry, 0, sizeof entry);
-    g_assert_true(models_db_find("gpt-6.3-astra", &entry));
-    g_assert_cmpuint(entry.context_window, >, 8192u);
+    g_assert_true(models_db_find("custom-coder", &entry));
+    g_assert_cmpuint(entry.context_window, ==, 262144u);
+    g_assert_cmpuint(entry.max_output, ==, 16384u);
+    g_assert_true((entry.flags & MODEL_FLAG_VISION) != 0);
+    g_assert_true((entry.flags & MODEL_FLAG_EFFORT_HIGH) != 0);
+    g_assert_true((entry.flags & MODEL_FLAG_EFFORT_MEDIUM) == 0);
 
-    // SubQ 1.4 (>4M context) and prefix/free normalization checks.
-    const ModelDbEntry *subq = models_db_lookup("subq-savant-1.4");
-    g_assert_nonnull(subq);
-    g_assert_cmpuint(subq->context_window, ==, 4194304u);
-    g_assert_nonnull(models_db_lookup("subquadratic/subq-savant-1.4"));
-    g_assert_nonnull(models_db_lookup("subq-savant-1.4-free"));
-    g_assert_cmpint(llm_infer_context_window("subq-savant-1.4"), ==, 4194304);
-    g_assert_nonnull(models_db_lookup("~z-ai/glm-5.3:free"));
+    g_autofree char *custom_tsv = g_build_filename(tmp_cache, "custom.tsv", NULL);
+    g_assert_true(g_file_set_contents(
+        custom_tsv, "local/plain-model\t65536\t8192\tno_reasoning,vision\n", -1, NULL));
+    g_assert_true(models_db_set_file(custom_tsv, &err));
+    g_assert_null(err);
+    memset(&entry, 0, sizeof entry);
+    g_assert_true(models_db_find("local/plain-model", &entry));
+    g_assert_cmpuint(entry.context_window, ==, 65536u);
+    g_assert_cmpuint(entry.max_output, ==, 8192u);
+    g_assert_true((entry.flags & MODEL_FLAG_NO_REASONING) != 0);
+    g_assert_true((entry.flags & MODEL_FLAG_VISION) != 0);
+    ColoConfig plain_cfg = {.provider_kind = "openai", .model = "local/plain-model"};
+    g_autoptr(GPtrArray) plain_eff = llm_supported_effort_levels(&plain_cfg);
+    g_assert_cmpuint(plain_eff->len, ==, 1u);
+    g_assert_cmpstr(plain_eff->pdata[0], ==, "off");
+
+    // 4. --no-models-db ignores disk cache while explicit per-model overrides still win.
+    models_db_live_reset_for_test();
+    g_assert_true(g_file_set_contents(
+        tsv,
+        "# schema=2 fetched=4000000000 etag=\"x\"\ncached-only\t131072\t8192\t0\n", -1, NULL));
+    ColoConfig *ov_cfg = config_load();
+    config_set_no_models_db(ov_cfg, true);
+    config_set_max_tokens(ov_cfg, 12345, true);
+    config_upsert_model_override(ov_cfg, "airgap/my-llm", 98304, 12000, "off", NULL, 1);
+    g_assert_true(config_save(ov_cfg, NULL));
+    config_free(ov_cfg);
+
+    ColoConfig *reloaded = config_load();
+    g_assert_true(reloaded->no_models_db);
+    g_assert_true(reloaded->max_tokens_manual);
+    g_assert_cmpint(reloaded->max_tokens, ==, 12345);
+    g_assert_true(config_apply_models_db(reloaded, &err));
+    g_assert_null(err);
+    g_assert_false(models_db_find("cached-only", &entry));
+    g_assert_true(models_db_find("airgap/my-llm", &entry));
+    g_assert_cmpuint(entry.context_window, ==, 98304u);
+    g_assert_cmpuint(entry.max_output, ==, 12000u);
+    g_assert_true((entry.flags & MODEL_FLAG_NO_REASONING) != 0);
+    g_assert_true((entry.flags & MODEL_FLAG_VISION) != 0);
+    config_free(reloaded);
 
     // Friendly nested metadata.raw error extraction.
     g_autofree char *nested_err = llm_extract_error_message(
@@ -6231,11 +6368,14 @@ static void models_db_live_cache_test(void) {
     g_thread_join(th);
     test_sock_close(lfd);
     models_db_live_reset_for_test();
-    if (saved_cache) {
-        g_setenv("XDG_CACHE_HOME", saved_cache, TRUE);
-    } else {
-        g_unsetenv("XDG_CACHE_HOME");
-    }
+    if (saved_cache) g_setenv("XDG_CACHE_HOME", saved_cache, TRUE);
+    else g_unsetenv("XDG_CACHE_HOME");
+    if (saved_cfg) g_setenv("XDG_CONFIG_HOME", saved_cfg, TRUE);
+    else g_unsetenv("XDG_CONFIG_HOME");
+    if (saved_no_dev) g_setenv("COLOSSEUM_NO_MODELS_DEV", saved_no_dev, TRUE);
+    else g_unsetenv("COLOSSEUM_NO_MODELS_DEV");
+    if (saved_url) g_setenv("COLOSSEUM_MODELS_DEV_URL", saved_url, TRUE);
+    else g_unsetenv("COLOSSEUM_MODELS_DEV_URL");
 }
 
 static void dsml_markup_and_recovery_test(void) {
@@ -6620,9 +6760,16 @@ static void session1_fixes_test(void) {
     g_free(cfg->effort);
     cfg->effort = g_strdup("high");
 
+    models_db_set_override("deepseek-v4.1-flash", 1048576u, 131072u, MODEL_FLAG_REASONING,
+                           MODEL_FLAG_REASONING);
     cfg->max_tokens = 32768;
     g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
                     ==, 131072);
+    cfg->max_tokens_manual = true;
+    cfg->max_tokens = 32768;
+    g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
+                    ==, 32768);
+    cfg->max_tokens_manual = false;
     cfg->max_tokens = 0;
     g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
                     ==, 131072);
@@ -6633,6 +6780,7 @@ static void session1_fixes_test(void) {
     g_assert_cmpint(llm_effective_max_tokens(cfg, "https://example.invalid/v1/chat/completions"),
                     ==, 96000);
     config_free(cfg);
+    models_db_clear_overrides();
 
     // 2. browser_urls_same_document distinguishes fragment-only navigation from full navigation.
     g_assert_true(browser_urls_same_document("file:///a.html", "file:///a.html#s1"));

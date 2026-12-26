@@ -4,6 +4,7 @@
 #include "gladius.h"
 #include "lua_pack.h"
 #include "mcp.h"
+#include "models_db.h"
 #include "server.h"
 #ifndef COLOSSEUM_SERVER_ONLY
 #include "themes.h"
@@ -1128,6 +1129,10 @@ int main(int argc, char **argv) {
     const char *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
     const char *cli_api = NULL, *cli_user_agent = NULL, *cli_context_window = NULL;
+    const char *cli_models_file = NULL, *cli_max_tokens = NULL;
+    const char *cli_model_reasoning = NULL, *cli_model_efforts = NULL;
+    bool cli_no_models_db = false;
+    int cli_model_vision = -1;
     const char *cli_model_explore = NULL, *cli_model_work = NULL;
     const char *cli_model_review = NULL, *cli_model_title = NULL;
     const char *cli_gladius_bin = NULL, *cli_gladius_account = NULL;
@@ -1339,6 +1344,13 @@ int main(int argc, char **argv) {
         OPT_API,
         OPT_USER_AGENT,
         OPT_CONTEXT_WINDOW,
+        OPT_MODELS_FILE,
+        OPT_NO_MODELS_DB,
+        OPT_MAX_TOKENS,
+        OPT_MODEL_REASONING,
+        OPT_MODEL_EFFORTS,
+        OPT_MODEL_VISION,
+        OPT_NO_MODEL_VISION,
         OPT_EFFORT,
         OPT_PROMPT,
         OPT_COMPACT_BETWEEN,
@@ -1392,6 +1404,14 @@ int main(int argc, char **argv) {
         {"api", 1, NULL, OPT_API},
         {"user-agent", 1, NULL, OPT_USER_AGENT},
         {"context-window", 1, NULL, OPT_CONTEXT_WINDOW},
+        {"models-file", 1, NULL, OPT_MODELS_FILE},
+        {"no-models-db", 0, NULL, OPT_NO_MODELS_DB},
+        {"max-tokens", 1, NULL, OPT_MAX_TOKENS},
+        {"max-output", 1, NULL, OPT_MAX_TOKENS},
+        {"model-reasoning", 1, NULL, OPT_MODEL_REASONING},
+        {"model-efforts", 1, NULL, OPT_MODEL_EFFORTS},
+        {"model-vision", 0, NULL, OPT_MODEL_VISION},
+        {"no-model-vision", 0, NULL, OPT_NO_MODEL_VISION},
         {"effort", 1, NULL, OPT_EFFORT},
         {"prompt", 1, NULL, OPT_PROMPT},
         {"compact-between", 0, NULL, OPT_COMPACT_BETWEEN},
@@ -1463,6 +1483,27 @@ int main(int argc, char **argv) {
             break;
         case OPT_CONTEXT_WINDOW:
             cli_context_window = optarg;
+            break;
+        case OPT_MODELS_FILE:
+            cli_models_file = optarg;
+            break;
+        case OPT_NO_MODELS_DB:
+            cli_no_models_db = true;
+            break;
+        case OPT_MAX_TOKENS:
+            cli_max_tokens = optarg;
+            break;
+        case OPT_MODEL_REASONING:
+            cli_model_reasoning = optarg;
+            break;
+        case OPT_MODEL_EFFORTS:
+            cli_model_efforts = optarg;
+            break;
+        case OPT_MODEL_VISION:
+            cli_model_vision = 1;
+            break;
+        case OPT_NO_MODEL_VISION:
+            cli_model_vision = 0;
             break;
         case OPT_EFFORT:
             cli_effort = optarg;
@@ -1676,7 +1717,10 @@ int main(int argc, char **argv) {
                  "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "              [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
-                 "              [--context-window auto|TOKENS]\n"
+                 "              [--context-window auto|TOKENS] [--max-tokens TOKENS]\n"
+                 "              [--models-file PATH] [--no-models-db]\n"
+                 "              [--model-reasoning auto|off|effort|adaptive|budget|toggle]\n"
+                 "              [--model-efforts LIST] [--model-vision|--no-model-vision]\n"
                  "              [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "              [--wake-every 5m] [--wake-prompt TEXT]\n\n"
                  "Autonomous Daemon, Stdio & Headless CLI:\n"
@@ -1698,7 +1742,10 @@ int main(int argc, char **argv) {
                  "              [--no-status] [--no-say] [--no-ask] [--no-plan] [--no-todo] [--no-scratch]\n\n"
                  "Environment:\n"
                  "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)\n"
-                 "  COLOSSEUM_USER_AGENT                           Default HTTP User-Agent for LLM requests");
+                 "  COLOSSEUM_USER_AGENT                           Default HTTP User-Agent for LLM requests\n"
+                 "  COLOSSEUM_MODELS_FILE                          Offline models catalog file (JSON or TSV)\n"
+                 "  COLOSSEUM_NO_MODELS_DEV=1                      Disable automatic models.dev fetching\n"
+                 "  COLOSSEUM_MODELS_DEV_URL                       Override models.dev catalog URL");
 #else
             puts("Colosseum Harness (colo) " COLOSSEUM_VERSION "\n\n"
                  "TUI & Chat:\n"
@@ -1706,7 +1753,10 @@ int main(int argc, char **argv) {
                  "       [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "       [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
-                 "       [--context-window auto|TOKENS]\n"
+                 "       [--context-window auto|TOKENS] [--max-tokens TOKENS]\n"
+                 "       [--models-file PATH] [--no-models-db]\n"
+                 "       [--model-reasoning auto|off|effort|adaptive|budget|toggle]\n"
+                 "       [--model-efforts LIST] [--model-vision|--no-model-vision]\n"
                  "       [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "  colo chat  [--system-prompt TEXT|@FILE]   (plain LLM chat, zero &-protocol)\n\n"
                  "Server, API & Autonomous Daemon:\n"
@@ -1860,6 +1910,50 @@ int main(int argc, char **argv) {
             }
             config_set_context_window(cfg, cw);
         }
+    }
+    if (cli_max_tokens) {
+        if (g_ascii_strcasecmp(cli_max_tokens, "auto") == 0 || g_str_equal(cli_max_tokens, "0")) {
+            config_set_max_tokens(cfg, 0, false);
+        } else {
+            int mt = atoi(cli_max_tokens);
+            if (mt < 256 || mt > 262144) {
+                fputs("Invalid --max-tokens. Expected 'auto' or 256..262144.\n", stderr);
+                config_free(cfg);
+                return 2;
+            }
+            config_set_max_tokens(cfg, mt, true);
+        }
+    }
+    if (cli_models_file) {
+        config_set_models_file(cfg, cli_models_file);
+    }
+    if (cli_no_models_db) {
+        config_set_no_models_db(cfg, true);
+    }
+    if (cli_model_reasoning || cli_model_efforts || cli_model_vision >= 0 ||
+        (cli_context_window && cfg->context_window_manual) ||
+        (cli_max_tokens && cfg->max_tokens_manual)) {
+        uint16_t tf = 0, tm = 0;
+        g_autofree char *ferr = NULL;
+        if (!models_db_parse_override_flags(cli_model_reasoning, cli_model_efforts,
+                                            cli_model_vision, &tf, &tm, &ferr)) {
+            fprintf(stderr, "colo: %s\n", ferr ? ferr : "invalid model override flag");
+            config_free(cfg);
+            return 2;
+        }
+        const char *ov_id = (cfg->model && *cfg->model) ? cfg->model : "*";
+        config_upsert_model_override(cfg, ov_id, cfg->context_window_manual ? cfg->context_window : 0,
+                                     cfg->max_tokens_manual ? cfg->max_tokens : 0,
+                                     cli_model_reasoning, cli_model_efforts, cli_model_vision);
+    }
+    if (!print_prompt && !file) {
+        g_autofree char *merr = NULL;
+        if (!config_apply_models_db(cfg, &merr)) {
+            fprintf(stderr, "colo: %s\n", merr ? merr : "failed to load models catalog");
+            config_free(cfg);
+            return 2;
+        }
+        models_db_refresh_async(cfg->model);
     }
     if (thoughts_opt == THOUGHTS_REQUIRED) {
         cfg->thoughts_protocol = true;

@@ -2282,6 +2282,14 @@ int llm_effective_max_tokens(const ColoConfig *cfg, const char *url) {
     if (!cfg) {
         return 32768;
     }
+    if (cfg->max_tokens_manual && cfg->max_tokens > 0) {
+        int target = cfg->max_tokens;
+        int cap = model_max_tokens_cap_get(url, cfg->model);
+        if (cap > 0 && cap < target) {
+            target = cap;
+        }
+        return target;
+    }
     // Preserve explicit small budgets (title gen, aux reader, server limits, custom low caps).
     if (cfg->max_tokens > 0 && cfg->max_tokens < 32768) {
         return cfg->max_tokens;
@@ -2405,8 +2413,13 @@ static bool initial_openai_max_completion(const char *url, const char *model) {
         return false;
     }
     ModelDbEntry db = {0};
-    if (models_db_find(model, &db) && (db.flags & MODEL_FLAG_REASONING)) {
-        return true;
+    if (models_db_find(model, &db)) {
+        if (db.flags & MODEL_FLAG_NO_REASONING) {
+            return false;
+        }
+        if (db.flags & MODEL_FLAG_REASONING) {
+            return true;
+        }
     }
     g_autofree char *low = g_ascii_strdown(model ? model : "", -1);
     const char *slash = strrchr(low, '/');
@@ -2578,21 +2591,26 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     }
 
     LlmProto proto = proto_from_cfg(cfg);
+    // Wait briefly for initial/missing models.dev metadata before resolving model capabilities.
+    models_db_wait_ready_cb(cfg->model, cb ? cb->should_cancel : NULL,
+                            cb ? cb->userdata : NULL, 10000);
     bool send_stream_opts = (proto == LLM_PROTO_OPENAI);
     bool send_cache_key = (proto == LLM_PROTO_ANTHROPIC) ||
                           (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
-    bool send_effort = cfg->effort && *cfg->effort && !g_str_equal(cfg->effort, "off") &&
-                       !is_no_effort_model(url, cfg->model);
-    g_autofree char *cur_effort = send_effort ? resolve_initial_effort(cfg) : NULL;
     ModelDbEntry db = {0};
     bool has_db = models_db_find(cfg->model, &db);
-    bool send_effort_none = (proto == LLM_PROTO_OPENAI) && cfg->effort &&
+    bool force_no_reasoning = has_db && (db.flags & MODEL_FLAG_NO_REASONING);
+    bool send_effort = !force_no_reasoning && cfg->effort && *cfg->effort &&
+                       !g_str_equal(cfg->effort, "off") && !is_no_effort_model(url, cfg->model);
+    g_autofree char *cur_effort = send_effort ? resolve_initial_effort(cfg) : NULL;
+    bool send_effort_none = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) && cfg->effort &&
                             g_str_equal(cfg->effort, "off") && has_db &&
                             (db.flags & MODEL_FLAG_EFFORT_NONE) &&
                             !proto_cache_has(g_no_effort_none_models, url, cfg->model);
-    bool send_disable_reasoning = (proto == LLM_PROTO_OPENAI) && !is_official_openai_url(url) &&
-                                  cfg->effort && g_str_equal(cfg->effort, "off") &&
-                                  !send_effort_none && has_db && (db.flags & MODEL_FLAG_TOGGLE) &&
+    bool send_disable_reasoning = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) &&
+                                  !is_official_openai_url(url) && cfg->effort &&
+                                  g_str_equal(cfg->effort, "off") && !send_effort_none && has_db &&
+                                  (db.flags & MODEL_FLAG_TOGGLE) &&
                                   !proto_cache_has(g_no_disable_reasoning_models, url, cfg->model);
     bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
     bool use_thinking_level =
@@ -3016,9 +3034,12 @@ GPtrArray *llm_supported_effort_levels(const ColoConfig *cfg) {
     GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
     add_unique_effort(out, "off");
 
-    // 2. Live/embedded models.dev capabilities catalog.
+    // 2. Live/offline models.dev capabilities catalog or explicit per-model overrides.
     ModelDbEntry db = {0};
     if (cfg && cfg->model && models_db_find(cfg->model, &db)) {
+        if (db.flags & MODEL_FLAG_NO_REASONING) {
+            return out;
+        }
         if (db.flags & MODEL_FLAG_ANY_EFFORT) {
             if (db.flags & MODEL_FLAG_EFFORT_MINIMAL) add_unique_effort(out, "minimal");
             if (db.flags & MODEL_FLAG_EFFORT_LOW) add_unique_effort(out, "low");

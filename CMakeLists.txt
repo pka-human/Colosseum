@@ -51,7 +51,6 @@ add_library(arena_core_base
   src/tools.c
   src/gladius.c
   src/llm.c
-  src/models_db.c
   src/models_db_live.c
   src/session.c
   src/agent.c)

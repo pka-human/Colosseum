@@ -11,6 +11,7 @@
 #define MODELS_DEV_TTL_SEC (24 * 60 * 60)
 #define MODELS_DEV_COOLDOWN_SEC (10 * 60)
 #define MODELS_DEV_MAX_BYTES (32u * 1024u * 1024u)
+#define MODELS_WAIT_DEFAULT_MS 10000
 
 typedef struct {
     char *id;
@@ -20,6 +21,14 @@ typedef struct {
 } LiveEntry;
 
 typedef struct {
+    char *id;
+    uint32_t context_window;
+    uint32_t max_output;
+    uint16_t flags;
+    uint16_t flag_mask;
+} ModelOverrideEntry;
+
+typedef struct {
     GHashTable *ctx;   // guint value -> guint weight
     GHashTable *out;   // guint value -> guint weight
     GHashTable *flags; // guint value -> guint weight
@@ -27,11 +36,15 @@ typedef struct {
 
 static GRWLock g_live_lock;
 static GMutex g_refresh_lock;
+static GCond g_refresh_cond;
 static LiveEntry *g_live_entries = NULL;
 static size_t g_live_len = 0;
 static bool g_live_disk_loaded = false;
 static gint64 g_live_fetched_sec = 0;
 static char *g_live_etag = NULL;
+static bool g_disabled = false;
+static char *g_custom_file = NULL;
+static GPtrArray *g_overrides = NULL; // ModelOverrideEntry*
 static bool g_refresh_in_flight = false;
 static gint64 g_last_attempt_sec = 0;
 
@@ -43,6 +56,61 @@ static void free_entries(LiveEntry *entries, size_t len) {
         g_free(entries[i].id);
     }
     g_free(entries);
+}
+
+static void override_free(gpointer data) {
+    ModelOverrideEntry *ov = data;
+    if (!ov) {
+        return;
+    }
+    g_free(ov->id);
+    g_free(ov);
+}
+
+static char *normalize_model_key(const char *model_id) {
+    if (!model_id) {
+        return g_strdup("");
+    }
+    char *low = g_ascii_strdown(model_id, -1);
+    g_strstrip(low);
+    const char *norm = low;
+    while (*norm == '~') {
+        norm++;
+    }
+    if (norm != low) {
+        char *clean = g_strdup(norm);
+        g_free(low);
+        return clean;
+    }
+    return low;
+}
+
+static bool env_models_dev_disabled(void) {
+    const char *disable = g_getenv("COLOSSEUM_NO_MODELS_DEV");
+    return disable && (g_str_equal(disable, "1") || g_ascii_strcasecmp(disable, "true") == 0);
+}
+
+void models_db_set_disabled(bool disabled) {
+    g_rw_lock_writer_lock(&g_live_lock);
+    g_disabled = disabled;
+    g_rw_lock_writer_unlock(&g_live_lock);
+}
+
+bool models_db_is_disabled(void) {
+    if (env_models_dev_disabled()) {
+        return true;
+    }
+    g_rw_lock_reader_lock(&g_live_lock);
+    bool d = g_disabled;
+    g_rw_lock_reader_unlock(&g_live_lock);
+    return d;
+}
+
+static bool is_custom_file_active(void) {
+    g_rw_lock_reader_lock(&g_live_lock);
+    bool active = (g_custom_file != NULL && *g_custom_file != '\0');
+    g_rw_lock_reader_unlock(&g_live_lock);
+    return active;
 }
 
 static char *cache_file_path(void) {
@@ -109,12 +177,7 @@ static const LiveEntry *lookup_live_variants(const LiveEntry *entries, size_t le
     if (!entries || len == 0 || !model_id || !*model_id) {
         return NULL;
     }
-    g_autofree char *low = g_ascii_strdown(model_id, -1);
-    g_strstrip(low);
-    const char *norm = low;
-    while (*norm == '~') {
-        norm++;
-    }
+    g_autofree char *norm = normalize_model_key(model_id);
     if (!*norm) {
         return NULL;
     }
@@ -132,6 +195,277 @@ static const LiveEntry *lookup_live_variants(const LiveEntry *entries, size_t le
         }
     }
     return NULL;
+}
+
+static const ModelOverrideEntry *find_override_exact_locked(const char *low) {
+    if (!g_overrides || !low || !*low) {
+        return NULL;
+    }
+    for (guint i = 0; i < g_overrides->len; i++) {
+        const ModelOverrideEntry *ov = g_overrides->pdata[i];
+        if (ov && ov->id && g_str_equal(ov->id, low)) {
+            return ov;
+        }
+    }
+    return NULL;
+}
+
+static const ModelOverrideEntry *find_override_with_free_locked(const char *low) {
+    const ModelOverrideEntry *ov = find_override_exact_locked(low);
+    if (ov) {
+        return ov;
+    }
+    const char *base_orig = strrchr(low, '/');
+    if (base_orig && base_orig[1]) {
+        ov = find_override_exact_locked(base_orig + 1);
+        if (ov) {
+            return ov;
+        }
+    }
+    if (g_str_has_suffix(low, "-free")) {
+        g_autofree char *nf = g_strndup(low, strlen(low) - 5);
+        ov = find_override_exact_locked(nf);
+        if (ov) {
+            return ov;
+        }
+        const char *nf_base = strrchr(nf, '/');
+        if (nf_base && nf_base[1]) {
+            ov = find_override_exact_locked(nf_base + 1);
+            if (ov) {
+                return ov;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const ModelOverrideEntry *lookup_override_locked(const char *model_id) {
+    if (!g_overrides || g_overrides->len == 0 || !model_id || !*model_id) {
+        return NULL;
+    }
+    g_autofree char *norm = normalize_model_key(model_id);
+    if (*norm) {
+        const ModelOverrideEntry *ov = find_override_with_free_locked(norm);
+        if (ov) {
+            return ov;
+        }
+        g_autofree char *copy = g_strdup(norm);
+        char *colon = strrchr(copy, ':');
+        if (colon && colon[1]) {
+            *colon = '\0';
+            ov = find_override_with_free_locked(copy);
+            if (ov) {
+                return ov;
+            }
+        }
+    }
+    return find_override_exact_locked("*");
+}
+
+bool models_db_parse_override_flags(const char *reasoning, const char *efforts, int vision,
+                                    uint16_t *flags_out, uint16_t *mask_out, char **err_out) {
+    uint16_t flags = 0;
+    uint16_t mask = 0;
+    const uint16_t r_clear = (uint16_t)(MODEL_FLAG_NO_REASONING | MODEL_FLAG_REASONING |
+                                        MODEL_FLAG_TOGGLE | MODEL_FLAG_BUDGET_TOKENS |
+                                        MODEL_FLAG_ANY_EFFORT | MODEL_FLAG_EFFORT_NONE);
+
+    if (reasoning && *reasoning) {
+        g_autofree char *rl = g_ascii_strdown(reasoning, -1);
+        g_strstrip(rl);
+        if (*rl && !g_str_equal(rl, "auto")) {
+            if (g_str_equal(rl, "off") || g_str_equal(rl, "none") || g_str_equal(rl, "false")) {
+                mask |= r_clear;
+                flags = (uint16_t)((flags & ~r_clear) | MODEL_FLAG_NO_REASONING);
+            } else if (g_str_equal(rl, "effort") || g_str_equal(rl, "adaptive") ||
+                       g_str_equal(rl, "true") || g_str_equal(rl, "on")) {
+                mask |= (uint16_t)(MODEL_FLAG_NO_REASONING | MODEL_FLAG_REASONING |
+                                   MODEL_FLAG_BUDGET_TOKENS);
+                flags = (uint16_t)((flags & ~(MODEL_FLAG_NO_REASONING | MODEL_FLAG_BUDGET_TOKENS)) |
+                                   MODEL_FLAG_REASONING);
+                if (!efforts || !*efforts) {
+                    mask |= MODEL_FLAG_ANY_EFFORT;
+                    flags |= (uint16_t)(MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_MEDIUM |
+                                        MODEL_FLAG_EFFORT_HIGH);
+                }
+            } else if (g_str_equal(rl, "budget") || g_str_equal(rl, "budget_tokens")) {
+                mask |= (uint16_t)(MODEL_FLAG_NO_REASONING | MODEL_FLAG_REASONING |
+                                   MODEL_FLAG_BUDGET_TOKENS | MODEL_FLAG_ANY_EFFORT |
+                                   MODEL_FLAG_EFFORT_NONE);
+                flags = (uint16_t)((flags & ~(MODEL_FLAG_NO_REASONING | MODEL_FLAG_ANY_EFFORT |
+                                              MODEL_FLAG_EFFORT_NONE)) |
+                                   MODEL_FLAG_REASONING | MODEL_FLAG_BUDGET_TOKENS);
+            } else if (g_str_equal(rl, "toggle")) {
+                mask |= (uint16_t)(MODEL_FLAG_NO_REASONING | MODEL_FLAG_REASONING |
+                                   MODEL_FLAG_TOGGLE);
+                flags = (uint16_t)((flags & ~MODEL_FLAG_NO_REASONING) | MODEL_FLAG_REASONING |
+                                   MODEL_FLAG_TOGGLE);
+            } else {
+                if (err_out) {
+                    *err_out = g_strdup_printf(
+                        "Invalid reasoning mode '%s'. Expected: auto, off, effort, adaptive, budget, or toggle.",
+                        reasoning);
+                }
+                return false;
+            }
+        }
+    }
+
+    if (efforts && *efforts) {
+        g_auto(GStrv) parts = g_strsplit(efforts, ",", -1);
+        uint16_t ebits = 0;
+        bool saw_off = false;
+        bool saw_any = false;
+        for (char **it = parts; it && *it; it++) {
+            g_autofree char *tok = g_ascii_strdown(*it, -1);
+            g_strstrip(tok);
+            if (!*tok) {
+                continue;
+            }
+            saw_any = true;
+            if (g_str_equal(tok, "off")) {
+                saw_off = true;
+            } else if (g_str_equal(tok, "none")) {
+                ebits |= MODEL_FLAG_EFFORT_NONE;
+            } else if (g_str_equal(tok, "minimal")) {
+                ebits |= MODEL_FLAG_EFFORT_MINIMAL;
+            } else if (g_str_equal(tok, "low")) {
+                ebits |= MODEL_FLAG_EFFORT_LOW;
+            } else if (g_str_equal(tok, "medium")) {
+                ebits |= MODEL_FLAG_EFFORT_MEDIUM;
+            } else if (g_str_equal(tok, "high")) {
+                ebits |= MODEL_FLAG_EFFORT_HIGH;
+            } else if (g_str_equal(tok, "xhigh")) {
+                ebits |= MODEL_FLAG_EFFORT_XHIGH;
+            } else if (g_str_equal(tok, "max")) {
+                ebits |= MODEL_FLAG_EFFORT_MAX;
+            } else {
+                if (err_out) {
+                    *err_out = g_strdup_printf(
+                        "Invalid effort token '%s'. Expected: off, none, minimal, low, medium, high, xhigh, or max.",
+                        tok);
+                }
+                return false;
+            }
+        }
+        if (saw_any) {
+            mask |= (uint16_t)(MODEL_FLAG_ANY_EFFORT | MODEL_FLAG_EFFORT_NONE |
+                               MODEL_FLAG_NO_REASONING | MODEL_FLAG_REASONING);
+            flags = (uint16_t)(flags & ~(MODEL_FLAG_ANY_EFFORT | MODEL_FLAG_EFFORT_NONE));
+            if (ebits == 0 && saw_off) {
+                flags = (uint16_t)((flags & ~MODEL_FLAG_REASONING) | MODEL_FLAG_NO_REASONING);
+            } else {
+                flags = (uint16_t)((flags & ~MODEL_FLAG_NO_REASONING) | MODEL_FLAG_REASONING | ebits);
+            }
+        }
+    }
+
+    if (vision > 0) {
+        mask |= MODEL_FLAG_VISION;
+        flags |= MODEL_FLAG_VISION;
+    } else if (vision == 0) {
+        mask |= MODEL_FLAG_VISION;
+        flags = (uint16_t)(flags & ~MODEL_FLAG_VISION);
+    }
+
+    if (flags_out) {
+        *flags_out = flags;
+    }
+    if (mask_out) {
+        *mask_out = mask;
+    }
+    return true;
+}
+
+bool models_db_set_override(const char *model_id, uint32_t context_window, uint32_t max_output,
+                            uint16_t flags, uint16_t flag_mask) {
+    g_autofree char *norm =
+        (model_id && *model_id) ? normalize_model_key(model_id) : g_strdup("*");
+    if (!*norm) {
+        g_free(norm);
+        norm = g_strdup("*");
+    }
+    g_rw_lock_writer_lock(&g_live_lock);
+    if (!g_overrides) {
+        g_overrides = g_ptr_array_new_with_free_func(override_free);
+    }
+    for (guint i = 0; i < g_overrides->len; i++) {
+        ModelOverrideEntry *ov = g_overrides->pdata[i];
+        if (ov && ov->id && g_str_equal(ov->id, norm)) {
+            ov->context_window = context_window;
+            ov->max_output = max_output;
+            ov->flags = flags;
+            ov->flag_mask = flag_mask;
+            g_rw_lock_writer_unlock(&g_live_lock);
+            return true;
+        }
+    }
+    ModelOverrideEntry *ov = g_new0(ModelOverrideEntry, 1);
+    ov->id = g_steal_pointer(&norm);
+    ov->context_window = context_window;
+    ov->max_output = max_output;
+    ov->flags = flags;
+    ov->flag_mask = flag_mask;
+    g_ptr_array_add(g_overrides, ov);
+    g_rw_lock_writer_unlock(&g_live_lock);
+    return true;
+}
+
+void models_db_clear_overrides(void) {
+    g_rw_lock_writer_lock(&g_live_lock);
+    if (g_overrides) {
+        g_ptr_array_set_size(g_overrides, 0);
+    }
+    g_rw_lock_writer_unlock(&g_live_lock);
+}
+
+static uint16_t parse_tsv_flags(const char *raw) {
+    if (!raw || !*raw) {
+        return 0;
+    }
+    g_autofree char *s = g_ascii_strdown(raw, -1);
+    g_strstrip(s);
+    if (!*s) {
+        return 0;
+    }
+    // Check hex literal first (e.g. "1a3" or "0x1a3").
+    const char *hp = s;
+    if (g_str_has_prefix(hp, "0x")) {
+        hp += 2;
+    }
+    bool all_hex = (*hp != '\0');
+    for (const char *c = hp; *c; c++) {
+        if (!g_ascii_isxdigit((guchar)*c)) {
+            all_hex = false;
+            break;
+        }
+    }
+    if (all_hex && strchr(s, ',') == NULL) {
+        return (uint16_t)g_ascii_strtoull(hp, NULL, 16);
+    }
+    uint16_t flags = 0;
+    g_auto(GStrv) parts = g_strsplit(s, ",", -1);
+    for (char **it = parts; it && *it; it++) {
+        g_strstrip(*it);
+        if (!**it) continue;
+        if (g_str_equal(*it, "reasoning")) flags |= MODEL_FLAG_REASONING;
+        else if (g_str_equal(*it, "no_reasoning") || g_str_equal(*it, "off"))
+            flags |= MODEL_FLAG_NO_REASONING;
+        else if (g_str_equal(*it, "vision") || g_str_equal(*it, "image"))
+            flags |= MODEL_FLAG_VISION;
+        else if (g_str_equal(*it, "toggle")) flags |= MODEL_FLAG_TOGGLE;
+        else if (g_str_equal(*it, "budget_tokens") || g_str_equal(*it, "budget"))
+            flags |= MODEL_FLAG_BUDGET_TOKENS;
+        else if (g_str_equal(*it, "effort_none") || g_str_equal(*it, "none"))
+            flags |= MODEL_FLAG_EFFORT_NONE;
+        else if (g_str_equal(*it, "minimal")) flags |= MODEL_FLAG_EFFORT_MINIMAL;
+        else if (g_str_equal(*it, "low")) flags |= MODEL_FLAG_EFFORT_LOW;
+        else if (g_str_equal(*it, "medium")) flags |= MODEL_FLAG_EFFORT_MEDIUM;
+        else if (g_str_equal(*it, "high")) flags |= MODEL_FLAG_EFFORT_HIGH;
+        else if (g_str_equal(*it, "xhigh")) flags |= MODEL_FLAG_EFFORT_XHIGH;
+        else if (g_str_equal(*it, "max")) flags |= MODEL_FLAG_EFFORT_MAX;
+    }
+    return flags;
 }
 
 static bool write_catalog_tsv(const char *path, gint64 fetched_sec, const char *etag,
@@ -163,8 +497,101 @@ static bool write_catalog_tsv(const char *path, gint64 fetched_sec, const char *
     return true;
 }
 
+static bool parse_tsv_entries(const char *data, gsize dlen, bool strict_header,
+                              LiveEntry **entries_out, size_t *len_out, gint64 *fetched_out,
+                              char **etag_out) {
+    g_autoptr(GArray) arr = g_array_new(FALSE, FALSE, sizeof(LiveEntry));
+    bool need_sort = false;
+    const char *prev_id = NULL;
+    const char *p = data;
+    const char *end = data + dlen;
+    bool first_line = true;
+    gint64 fetched = 0;
+    g_autofree char *etag = NULL;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (llen > 0 && p[llen - 1] == '\r') {
+            llen--;
+        }
+        if (llen > 0) {
+            g_autofree char *line = g_strndup(p, llen);
+            if (first_line && strict_header) {
+                if (line[0] != '#') {
+                    // Headerless legacy TSV file: reject and trigger clean refresh.
+                    return false;
+                }
+                int schema = 0;
+                const char *sp = strstr(line, "schema=");
+                if (sp) {
+                    schema = (int)g_ascii_strtoll(sp + 7, NULL, 10);
+                }
+                const char *fp = strstr(line, "fetched=");
+                if (fp) {
+                    fetched = g_ascii_strtoll(fp + 8, NULL, 10);
+                }
+                if (schema != MODELS_DB_CACHE_SCHEMA) {
+                    return false;
+                }
+                const char *ep = strstr(line, "etag=");
+                if (ep) {
+                    g_free(etag);
+                    etag = g_strstrip(g_strdup(ep + 5));
+                    if (!*etag) {
+                        g_clear_pointer(&etag, g_free);
+                    }
+                }
+            } else if (line[0] != '#') {
+                g_auto(GStrv) parts = g_strsplit(line, "\t", 4);
+                if (parts && parts[0] && *parts[0] && parts[1]) {
+                    guint64 ctx = g_ascii_strtoull(parts[1], NULL, 10);
+                    guint64 out_tok = (parts[2] && *parts[2]) ? g_ascii_strtoull(parts[2], NULL, 10) : 0;
+                    uint16_t flags = (parts[2] && parts[3]) ? parse_tsv_flags(parts[3]) : 0;
+                    if (ctx >= 4096 && ctx <= 20000000) {
+                        g_autofree char *norm_id = normalize_model_key(parts[0]);
+                        if (*norm_id) {
+                            LiveEntry e = {
+                                .id = g_steal_pointer(&norm_id),
+                                .context_window = (uint32_t)ctx,
+                                .max_output = (uint32_t)MIN(out_tok, 20000000u),
+                                .flags = flags,
+                            };
+                            if (prev_id && strcmp(prev_id, e.id) > 0) {
+                                need_sort = true;
+                            }
+                            g_array_append_val(arr, e);
+                            prev_id = g_array_index(arr, LiveEntry, arr->len - 1).id;
+                        }
+                    }
+                }
+            }
+            first_line = false;
+        }
+        p = nl ? nl + 1 : end;
+    }
+    if (fetched_out) {
+        *fetched_out = fetched;
+    }
+    if (etag_out) {
+        *etag_out = g_steal_pointer(&etag);
+    }
+    if (arr->len == 0) {
+        *entries_out = NULL;
+        *len_out = 0;
+        return strict_header;
+    }
+    size_t n = arr->len;
+    LiveEntry *entries = (LiveEntry *)(void *)g_array_free(g_steal_pointer(&arr), FALSE);
+    if (need_sort) {
+        qsort(entries, n, sizeof(LiveEntry), cmp_live_entry);
+    }
+    *entries_out = entries;
+    *len_out = n;
+    return true;
+}
+
 static void load_disk_locked(void) {
-    if (g_live_disk_loaded) {
+    if (g_live_disk_loaded || g_custom_file != NULL || g_disabled || env_models_dev_disabled()) {
         return;
     }
     g_live_disk_loaded = true;
@@ -174,90 +601,31 @@ static void load_disk_locked(void) {
     if (!g_file_get_contents(path, &data, &dlen, NULL) || !data || dlen == 0) {
         return;
     }
-    g_autoptr(GArray) arr = g_array_new(FALSE, FALSE, sizeof(LiveEntry));
-    bool need_sort = false;
-    const char *prev_id = NULL;
-    const char *p = data;
-    const char *end = data + dlen;
-    bool first_line = true;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        while (llen > 0 && p[llen - 1] == '\r') {
-            llen--;
-        }
-        if (llen > 0) {
-            g_autofree char *line = g_strndup(p, llen);
-            if (first_line && line[0] == '#') {
-                int schema = 0;
-                const char *sp = strstr(line, "schema=");
-                if (sp) {
-                    schema = (int)g_ascii_strtoll(sp + 7, NULL, 10);
-                }
-                gint64 fetched = 0;
-                const char *fp = strstr(line, "fetched=");
-                if (fp) {
-                    fetched = g_ascii_strtoll(fp + 8, NULL, 10);
-                }
-                if (schema != MODELS_DB_CACHE_SCHEMA || fetched < models_db_snapshot_sec()) {
-                    // Reject incompatible schema or disk cache older than compiled models_db.c;
-                    // clear ETag so next refresh downloads fresh JSON instead of getting 304.
-                    g_live_fetched_sec = 0;
-                    g_clear_pointer(&g_live_etag, g_free);
-                    return;
-                }
-                g_live_fetched_sec = fetched;
-                const char *ep = strstr(line, "etag=");
-                if (ep) {
-                    g_free(g_live_etag);
-                    g_live_etag = g_strstrip(g_strdup(ep + 5));
-                    if (!*g_live_etag) {
-                        g_clear_pointer(&g_live_etag, g_free);
-                    }
-                }
-            } else if (first_line) {
-                // Headerless legacy TSV file: ignore and trigger clean refresh.
-                g_live_fetched_sec = 0;
-                g_clear_pointer(&g_live_etag, g_free);
-                return;
-            } else if (line[0] != '#') {
-                g_auto(GStrv) parts = g_strsplit(line, "\t", 4);
-                if (parts && parts[0] && *parts[0] && parts[1] && parts[2] && parts[3]) {
-                    guint64 ctx = g_ascii_strtoull(parts[1], NULL, 10);
-                    guint64 out_tok = g_ascii_strtoull(parts[2], NULL, 10);
-                    guint64 flags = g_ascii_strtoull(parts[3], NULL, 16);
-                    if (ctx >= 4096 && ctx <= 20000000) {
-                        LiveEntry e = {
-                            .id = g_strdup(parts[0]),
-                            .context_window = (uint32_t)ctx,
-                            .max_output = (uint32_t)MIN(out_tok, 20000000u),
-                            .flags = (uint16_t)flags,
-                        };
-                        if (prev_id && strcmp(prev_id, e.id) > 0) {
-                            need_sort = true;
-                        }
-                        g_array_append_val(arr, e);
-                        prev_id = g_array_index(arr, LiveEntry, arr->len - 1).id;
-                    }
-                }
-            }
-            first_line = false;
-        }
-        p = nl ? nl + 1 : end;
+    LiveEntry *entries = NULL;
+    size_t n = 0;
+    gint64 fetched = 0;
+    g_autofree char *etag = NULL;
+    if (!parse_tsv_entries(data, dlen, true, &entries, &n, &fetched, &etag)) {
+        g_live_fetched_sec = 0;
+        g_clear_pointer(&g_live_etag, g_free);
+        return;
     }
-    if (arr->len > 0) {
-        size_t n = arr->len;
-        LiveEntry *entries = (LiveEntry *)(void *)g_array_free(g_steal_pointer(&arr), FALSE);
-        if (need_sort) {
-            qsort(entries, n, sizeof(LiveEntry), cmp_live_entry);
-        }
+    g_live_fetched_sec = fetched;
+    g_free(g_live_etag);
+    g_live_etag = g_steal_pointer(&etag);
+    if (entries && n > 0) {
         free_entries(g_live_entries, g_live_len);
         g_live_entries = entries;
         g_live_len = n;
+    } else {
+        free_entries(entries, n);
     }
 }
 
 static void ensure_disk_loaded(void) {
+    if (models_db_is_disabled() || is_custom_file_active()) {
+        return;
+    }
     g_rw_lock_reader_lock(&g_live_lock);
     bool loaded = g_live_disk_loaded;
     g_rw_lock_reader_unlock(&g_live_lock);
@@ -272,31 +640,49 @@ bool models_db_find(const char *model_id, ModelDbEntry *out) {
     if (!model_id || !*model_id) {
         return false;
     }
-    ensure_disk_loaded();
+    if (!models_db_is_disabled() && !is_custom_file_active()) {
+        ensure_disk_loaded();
+    }
+    bool use_env_disabled = env_models_dev_disabled();
     g_rw_lock_reader_lock(&g_live_lock);
-    const LiveEntry *live = (g_live_fetched_sec >= models_db_snapshot_sec())
+    const ModelOverrideEntry *ov = lookup_override_locked(model_id);
+    bool can_use_catalog = (g_custom_file != NULL && *g_custom_file != '\0') ||
+                           (!g_disabled && !use_env_disabled);
+    const LiveEntry *live = can_use_catalog
                                 ? lookup_live_variants(g_live_entries, g_live_len, model_id)
                                 : NULL;
-    if (live) {
-        if (out) {
-            out->id = NULL;
-            out->context_window = live->context_window;
-            out->max_output = live->max_output;
-            out->flags = live->flags;
-        }
+    if (!live && !ov) {
         g_rw_lock_reader_unlock(&g_live_lock);
-        return true;
+        return false;
+    }
+    uint32_t ctx = live ? live->context_window : 0;
+    uint32_t max_out = live ? live->max_output : 0;
+    uint16_t flags = live ? live->flags : 0;
+    if (ov) {
+        if (ov->context_window >= 4096) {
+            ctx = ov->context_window;
+        }
+        if (ov->max_output > 0) {
+            max_out = ov->max_output;
+        }
+        flags = (uint16_t)((flags & ~ov->flag_mask) | (ov->flags & ov->flag_mask));
     }
     g_rw_lock_reader_unlock(&g_live_lock);
-
-    const ModelDbEntry *stat = models_db_lookup(model_id);
-    if (stat) {
-        if (out) {
-            *out = *stat;
-        }
-        return true;
+    if (out) {
+        out->id = NULL;
+        out->context_window = ctx;
+        out->max_output = max_out;
+        out->flags = flags;
     }
-    return false;
+    return true;
+}
+
+int models_db_context_window(const char *model_id) {
+    ModelDbEntry db = {0};
+    if (models_db_find(model_id, &db) && db.context_window >= 4096) {
+        return (int)db.context_window;
+    }
+    return 0;
 }
 
 static bool is_first_party_provider(const char *id) {
@@ -356,9 +742,64 @@ static uint16_t extract_model_flags(JsonObject *model) {
     if (json_object_has_member(model, "reasoning") &&
         !json_object_get_null_member(model, "reasoning")) {
         JsonNode *rn = json_object_get_member(model, "reasoning");
-        if (JSON_NODE_HOLDS_VALUE(rn) && json_node_get_value_type(rn) == G_TYPE_BOOLEAN &&
-            json_node_get_boolean(rn)) {
-            flags |= MODEL_FLAG_REASONING;
+        if (JSON_NODE_HOLDS_VALUE(rn) && json_node_get_value_type(rn) == G_TYPE_BOOLEAN) {
+            if (json_node_get_boolean(rn)) {
+                flags |= MODEL_FLAG_REASONING;
+            }
+        } else if (JSON_NODE_HOLDS_VALUE(rn) && json_node_get_value_type(rn) == G_TYPE_STRING) {
+            uint16_t f = 0, m = 0;
+            if (models_db_parse_override_flags(json_node_get_string(rn), NULL, -1, &f, &m, NULL)) {
+                flags = (uint16_t)((flags & ~m) | (f & m));
+            }
+        }
+    }
+    if (json_object_has_member(model, "vision") && !json_object_get_null_member(model, "vision")) {
+        JsonNode *vn = json_object_get_member(model, "vision");
+        if (JSON_NODE_HOLDS_VALUE(vn) && json_node_get_value_type(vn) == G_TYPE_BOOLEAN &&
+            json_node_get_boolean(vn)) {
+            flags |= MODEL_FLAG_VISION;
+        }
+    }
+    if (json_object_has_member(model, "toggle") && !json_object_get_null_member(model, "toggle")) {
+        JsonNode *tn = json_object_get_member(model, "toggle");
+        if (JSON_NODE_HOLDS_VALUE(tn) && json_node_get_value_type(tn) == G_TYPE_BOOLEAN &&
+            json_node_get_boolean(tn)) {
+            flags |= (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_TOGGLE);
+        }
+    }
+    if (json_object_has_member(model, "budget_tokens") &&
+        !json_object_get_null_member(model, "budget_tokens")) {
+        JsonNode *bn = json_object_get_member(model, "budget_tokens");
+        if (JSON_NODE_HOLDS_VALUE(bn) && json_node_get_value_type(bn) == G_TYPE_BOOLEAN &&
+            json_node_get_boolean(bn)) {
+            flags |= (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_BUDGET_TOKENS);
+        }
+    }
+    if (json_object_has_member(model, "efforts") &&
+        !json_object_get_null_member(model, "efforts")) {
+        JsonNode *en = json_object_get_member(model, "efforts");
+        if (JSON_NODE_HOLDS_VALUE(en) && json_node_get_value_type(en) == G_TYPE_STRING) {
+            uint16_t f = 0, m = 0;
+            if (models_db_parse_override_flags(NULL, json_node_get_string(en), -1, &f, &m, NULL)) {
+                flags = (uint16_t)((flags & ~m) | (f & m));
+            }
+        } else if (JSON_NODE_HOLDS_ARRAY(en)) {
+            JsonArray *ea = json_node_get_array(en);
+            g_autoptr(GString) csv = g_string_new(NULL);
+            for (guint i = 0; ea && i < json_array_get_length(ea); i++) {
+                JsonNode *el = json_array_get_element(ea, i);
+                if (el && JSON_NODE_HOLDS_VALUE(el) &&
+                    json_node_get_value_type(el) == G_TYPE_STRING) {
+                    if (csv->len > 0) g_string_append_c(csv, ',');
+                    g_string_append(csv, json_node_get_string(el));
+                }
+            }
+            if (csv->len > 0) {
+                uint16_t f = 0, m = 0;
+                if (models_db_parse_override_flags(NULL, csv->str, -1, &f, &m, NULL)) {
+                    flags = (uint16_t)((flags & ~m) | (f & m));
+                }
+            }
         }
     }
     if (json_object_has_member(model, "modalities") &&
@@ -430,8 +871,7 @@ static void record_key(GHashTable *stats, const char *raw_key, guint ctx, guint 
     if (!raw_key || !*raw_key) {
         return;
     }
-    g_autofree char *key = g_ascii_strdown(raw_key, -1);
-    g_strstrip(key);
+    g_autofree char *key = normalize_model_key(raw_key);
     if (!*key || strchr(key, '\t') || strchr(key, '\n') || strchr(key, '\r')) {
         return;
     }
@@ -466,13 +906,64 @@ static void record_key_and_base(GHashTable *stats, GHashTable *seen_keys, const 
     }
 }
 
-static bool parse_models_dev_json(const char *json, gsize len, LiveEntry **entries_out,
-                                  size_t *len_out, char **err_out) {
+static void record_model_object(GHashTable *stats, const char *mid, JsonObject *mobj, guint weight,
+                                bool allow_flat_limits) {
+    if (!mid || !mobj) {
+        return;
+    }
+    gint64 ctx_raw = 0;
+    gint64 out_raw = 0;
+    if (json_object_has_member(mobj, "limit") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(mobj, "limit"))) {
+        JsonObject *lim = json_object_get_object_member(mobj, "limit");
+        if (json_object_has_member(lim, "context") && !json_object_get_null_member(lim, "context")) {
+            ctx_raw = json_object_get_int_member(lim, "context");
+        }
+        if (json_object_has_member(lim, "output") && !json_object_get_null_member(lim, "output")) {
+            out_raw = json_object_get_int_member(lim, "output");
+        }
+    }
+    if (allow_flat_limits) {
+        if (ctx_raw <= 0 && json_object_has_member(mobj, "context_window") &&
+            !json_object_get_null_member(mobj, "context_window")) {
+            ctx_raw = json_object_get_int_member(mobj, "context_window");
+        }
+        if (out_raw <= 0 && json_object_has_member(mobj, "max_output") &&
+            !json_object_get_null_member(mobj, "max_output")) {
+            out_raw = json_object_get_int_member(mobj, "max_output");
+        }
+    }
+    if (ctx_raw < 4096 || ctx_raw > 20000000) {
+        return;
+    }
+    guint out_tok = (out_raw > 0 && out_raw <= 20000000) ? (guint)out_raw : 0;
+    uint16_t flags = extract_model_flags(mobj);
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    record_key_and_base(stats, seen, mid, (guint)ctx_raw, out_tok, flags, weight);
+    if (json_object_has_member(mobj, "id") && !json_object_get_null_member(mobj, "id")) {
+        JsonNode *idn = json_object_get_member(mobj, "id");
+        if (JSON_NODE_HOLDS_VALUE(idn) && json_node_get_value_type(idn) == G_TYPE_STRING) {
+            record_key_and_base(stats, seen, json_node_get_string(idn), (guint)ctx_raw, out_tok,
+                                flags, weight);
+        }
+    }
+    if (json_object_has_member(mobj, "canonical_model_id") &&
+        !json_object_get_null_member(mobj, "canonical_model_id")) {
+        JsonNode *cn = json_object_get_member(mobj, "canonical_model_id");
+        if (JSON_NODE_HOLDS_VALUE(cn) && json_node_get_value_type(cn) == G_TYPE_STRING) {
+            record_key_and_base(stats, seen, json_node_get_string(cn), (guint)ctx_raw, out_tok,
+                                flags, weight);
+        }
+    }
+}
+
+static bool parse_models_json(const char *json, gsize len, bool allow_flat, LiveEntry **entries_out,
+                              size_t *len_out, char **err_out) {
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(GError) jerr = NULL;
     if (!json_parser_load_from_data(parser, json, (gssize)len, &jerr)) {
         if (err_out) {
-            *err_out = g_strdup_printf("models.dev JSON parse error: %s",
+            *err_out = g_strdup_printf("models JSON parse error: %s",
                                        jerr ? jerr->message : "invalid JSON");
         }
         return false;
@@ -480,7 +971,7 @@ static bool parse_models_dev_json(const char *json, gsize len, LiveEntry **entri
     JsonNode *root = json_parser_get_root(parser);
     if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
         if (err_out) {
-            *err_out = g_strdup("models.dev JSON root is not an object");
+            *err_out = g_strdup("models JSON root is not an object");
         }
         return false;
     }
@@ -508,56 +999,26 @@ static bool parse_models_dev_json(const char *json, gsize len, LiveEntry **entri
             if (!mn || !JSON_NODE_HOLDS_OBJECT(mn)) {
                 continue;
             }
-            JsonObject *mobj = json_node_get_object(mn);
-            if (!json_object_has_member(mobj, "limit") ||
-                !JSON_NODE_HOLDS_OBJECT(json_object_get_member(mobj, "limit"))) {
-                continue;
-            }
-            JsonObject *lim = json_object_get_object_member(mobj, "limit");
-            if (!json_object_has_member(lim, "context") ||
-                json_object_get_null_member(lim, "context")) {
-                continue;
-            }
-            gint64 ctx_raw = json_object_get_int_member(lim, "context");
-            if (ctx_raw < 4096 || ctx_raw > 20000000) {
-                continue;
-            }
-            guint out_tok = 0;
-            if (json_object_has_member(lim, "output") &&
-                !json_object_get_null_member(lim, "output")) {
-                gint64 o = json_object_get_int_member(lim, "output");
-                if (o > 0 && o <= 20000000) {
-                    out_tok = (guint)o;
-                }
-            }
-            uint16_t flags = extract_model_flags(mobj);
-            g_autoptr(GHashTable) seen =
-                g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-            record_key_and_base(stats, seen, mid, (guint)ctx_raw, out_tok, flags, weight);
-            if (json_object_has_member(mobj, "id") && !json_object_get_null_member(mobj, "id")) {
-                JsonNode *idn = json_object_get_member(mobj, "id");
-                if (JSON_NODE_HOLDS_VALUE(idn) && json_node_get_value_type(idn) == G_TYPE_STRING) {
-                    record_key_and_base(stats, seen, json_node_get_string(idn), (guint)ctx_raw,
-                                        out_tok, flags, weight);
-                }
-            }
-            if (json_object_has_member(mobj, "canonical_model_id") &&
-                !json_object_get_null_member(mobj, "canonical_model_id")) {
-                JsonNode *cn = json_object_get_member(mobj, "canonical_model_id");
-                if (JSON_NODE_HOLDS_VALUE(cn) && json_node_get_value_type(cn) == G_TYPE_STRING) {
-                    record_key_and_base(stats, seen, json_node_get_string(cn), (guint)ctx_raw,
-                                        out_tok, flags, weight);
-                }
-            }
+            record_model_object(stats, mid, json_node_get_object(mn), weight, false);
         }
         g_list_free(mkeys);
+    }
+    if (allow_flat && g_hash_table_size(stats) == 0) {
+        for (GList *pl = providers; pl; pl = pl->next) {
+            const char *mid = pl->data;
+            JsonNode *mn = json_object_get_member(root_obj, mid);
+            if (!mn || !JSON_NODE_HOLDS_OBJECT(mn)) {
+                continue;
+            }
+            record_model_object(stats, mid, json_node_get_object(mn), 10u, true);
+        }
     }
     g_list_free(providers);
 
     size_t n = g_hash_table_size(stats);
     if (n == 0) {
         if (err_out) {
-            *err_out = g_strdup("models.dev response contained no valid model entries");
+            *err_out = g_strdup("models catalog contained no valid model entries");
         }
         return false;
     }
@@ -577,6 +1038,61 @@ static bool parse_models_dev_json(const char *json, gsize len, LiveEntry **entri
     qsort(entries, n, sizeof(LiveEntry), cmp_live_entry);
     *entries_out = entries;
     *len_out = n;
+    return true;
+}
+
+bool models_db_set_file(const char *path, char **err_out) {
+    if (!path || !*path) {
+        g_rw_lock_writer_lock(&g_live_lock);
+        g_clear_pointer(&g_custom_file, g_free);
+        free_entries(g_live_entries, g_live_len);
+        g_live_entries = NULL;
+        g_live_len = 0;
+        g_live_disk_loaded = false;
+        g_live_fetched_sec = 0;
+        g_clear_pointer(&g_live_etag, g_free);
+        g_rw_lock_writer_unlock(&g_live_lock);
+        return true;
+    }
+    g_autofree char *data = NULL;
+    gsize dlen = 0;
+    g_autoptr(GError) gerr = NULL;
+    if (!g_file_get_contents(path, &data, &dlen, &gerr)) {
+        if (err_out) {
+            *err_out = g_strdup_printf("Failed to read models file '%s': %s", path,
+                                       gerr ? gerr->message : "unknown error");
+        }
+        return false;
+    }
+    const char *p = data;
+    while ((size_t)(p - data) < dlen && g_ascii_isspace((guchar)*p)) {
+        p++;
+    }
+    LiveEntry *entries = NULL;
+    size_t n = 0;
+    if ((size_t)(p - data) < dlen && *p == '{') {
+        if (!parse_models_json(data, dlen, true, &entries, &n, err_out)) {
+            return false;
+        }
+    } else {
+        if (!parse_tsv_entries(data, dlen, false, &entries, &n, NULL, NULL) || n == 0) {
+            free_entries(entries, n);
+            if (err_out) {
+                *err_out = g_strdup_printf("Models file '%s' contained no valid TSV entries", path);
+            }
+            return false;
+        }
+    }
+    g_rw_lock_writer_lock(&g_live_lock);
+    free_entries(g_live_entries, g_live_len);
+    g_live_entries = entries;
+    g_live_len = n;
+    g_free(g_custom_file);
+    g_custom_file = g_strdup(path);
+    g_live_disk_loaded = true;
+    g_live_fetched_sec = g_get_real_time() / G_USEC_PER_SEC;
+    g_clear_pointer(&g_live_etag, g_free);
+    g_rw_lock_writer_unlock(&g_live_lock);
     return true;
 }
 
@@ -610,6 +1126,9 @@ static size_t fetch_header_cb(char *buffer, size_t size, size_t nmemb, void *ud)
 }
 
 bool models_db_refresh_sync_url(const char *url, char **err_out) {
+    if (!url && is_custom_file_active()) {
+        return true;
+    }
     ensure_disk_loaded();
     g_autofree char *cur_etag = NULL;
     g_rw_lock_reader_lock(&g_live_lock);
@@ -617,7 +1136,8 @@ bool models_db_refresh_sync_url(const char *url, char **err_out) {
     g_rw_lock_reader_unlock(&g_live_lock);
 
     const char *env_url = g_getenv("COLOSSEUM_MODELS_DEV_URL");
-    const char *target = (url && *url) ? url : ((env_url && *env_url) ? env_url : MODELS_DEV_DEFAULT_URL);
+    const char *target =
+        (url && *url) ? url : ((env_url && *env_url) ? env_url : MODELS_DEV_DEFAULT_URL);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -670,7 +1190,10 @@ bool models_db_refresh_sync_url(const char *url, char **err_out) {
             g_free(g_live_etag);
             g_live_etag = g_steal_pointer(&fb.etag);
         }
-        write_catalog_tsv(path, g_live_fetched_sec, g_live_etag, g_live_entries, g_live_len, NULL);
+        if (!g_custom_file) {
+            write_catalog_tsv(path, g_live_fetched_sec, g_live_etag, g_live_entries, g_live_len,
+                              NULL);
+        }
         g_rw_lock_writer_unlock(&g_live_lock);
         g_string_free(fb.body, true);
         g_free(fb.etag);
@@ -687,25 +1210,30 @@ bool models_db_refresh_sync_url(const char *url, char **err_out) {
 
     LiveEntry *entries = NULL;
     size_t n = 0;
-    bool ok = parse_models_dev_json(fb.body->str, fb.body->len, &entries, &n, err_out);
+    bool ok = parse_models_json(fb.body->str, fb.body->len, false, &entries, &n, err_out);
     g_string_free(fb.body, true);
     if (!ok) {
         g_free(fb.etag);
         return false;
     }
-    if (!write_catalog_tsv(path, now_sec, fb.etag, entries, n, err_out)) {
+    if (!is_custom_file_active() && !write_catalog_tsv(path, now_sec, fb.etag, entries, n, err_out)) {
         free_entries(entries, n);
         g_free(fb.etag);
         return false;
     }
     g_rw_lock_writer_lock(&g_live_lock);
-    free_entries(g_live_entries, g_live_len);
-    g_live_entries = entries;
-    g_live_len = n;
-    g_live_fetched_sec = now_sec;
-    g_free(g_live_etag);
-    g_live_etag = g_steal_pointer(&fb.etag);
-    g_live_disk_loaded = true;
+    if (!g_custom_file) {
+        free_entries(g_live_entries, g_live_len);
+        g_live_entries = entries;
+        g_live_len = n;
+        g_live_fetched_sec = now_sec;
+        g_free(g_live_etag);
+        g_live_etag = g_steal_pointer(&fb.etag);
+        g_live_disk_loaded = true;
+    } else {
+        free_entries(entries, n);
+        g_free(fb.etag);
+    }
     g_rw_lock_writer_unlock(&g_live_lock);
     return true;
 }
@@ -715,23 +1243,23 @@ static gpointer refresh_thread_fn(gpointer data) {
     models_db_refresh_sync_url(NULL, NULL);
     g_mutex_lock(&g_refresh_lock);
     g_refresh_in_flight = false;
+    g_cond_broadcast(&g_refresh_cond);
     g_mutex_unlock(&g_refresh_lock);
     return NULL;
 }
 
 void models_db_refresh_async(const char *missing_model_id) {
-    const char *disable = g_getenv("COLOSSEUM_NO_MODELS_DEV");
-    if (disable && (g_str_equal(disable, "1") || g_ascii_strcasecmp(disable, "true") == 0)) {
+    if (models_db_is_disabled() || is_custom_file_active()) {
         return;
     }
     ensure_disk_loaded();
     gint64 now_sec = g_get_real_time() / G_USEC_PER_SEC;
     g_rw_lock_reader_lock(&g_live_lock);
     bool stale = (g_live_fetched_sec == 0 || (now_sec - g_live_fetched_sec) >= MODELS_DEV_TTL_SEC);
+    bool missing = (missing_model_id && *missing_model_id &&
+                    lookup_live_variants(g_live_entries, g_live_len, missing_model_id) == NULL);
     g_rw_lock_reader_unlock(&g_live_lock);
 
-    ModelDbEntry tmp;
-    bool missing = (missing_model_id && *missing_model_id && !models_db_find(missing_model_id, &tmp));
     if (!stale && !missing) {
         return;
     }
@@ -751,22 +1279,102 @@ void models_db_refresh_async(const char *missing_model_id) {
     } else {
         g_mutex_lock(&g_refresh_lock);
         g_refresh_in_flight = false;
+        g_cond_broadcast(&g_refresh_cond);
         g_mutex_unlock(&g_refresh_lock);
     }
 }
 
+static bool wait_ready_internal(const char *model_id, volatile gint *cancel_flag,
+                                bool (*should_cancel)(void *), void *userdata, int timeout_ms) {
+    if (models_db_is_disabled() || is_custom_file_active()) {
+        return true;
+    }
+    ensure_disk_loaded();
+    gint64 now_sec = g_get_real_time() / G_USEC_PER_SEC;
+    g_rw_lock_reader_lock(&g_live_lock);
+    bool have_catalog = (g_live_len > 0);
+    bool have_model =
+        have_catalog && (!model_id || !*model_id ||
+                         lookup_live_variants(g_live_entries, g_live_len, model_id) != NULL);
+    bool stale = (g_live_fetched_sec == 0 || (now_sec - g_live_fetched_sec) >= MODELS_DEV_TTL_SEC);
+    g_rw_lock_reader_unlock(&g_live_lock);
+
+    if (have_model) {
+        if (stale) {
+            models_db_refresh_async(model_id);
+        }
+        return true;
+    }
+
+    if ((cancel_flag && g_atomic_int_get(cancel_flag)) ||
+        (should_cancel && should_cancel(userdata))) {
+        return false;
+    }
+
+    models_db_refresh_async(model_id);
+
+    gint64 wait_ms = timeout_ms > 0 ? timeout_ms : MODELS_WAIT_DEFAULT_MS;
+    gint64 deadline = g_get_monotonic_time() + wait_ms * 1000;
+    bool cancelled = false;
+
+    g_mutex_lock(&g_refresh_lock);
+    while (g_refresh_in_flight) {
+        if ((cancel_flag && g_atomic_int_get(cancel_flag)) ||
+            (should_cancel && should_cancel(userdata))) {
+            cancelled = true;
+            break;
+        }
+        gint64 now = g_get_monotonic_time();
+        if (now >= deadline) {
+            break;
+        }
+        gint64 slice_end = MIN(deadline, now + 50 * 1000);
+        g_cond_wait_until(&g_refresh_cond, &g_refresh_lock, slice_end);
+    }
+    g_mutex_unlock(&g_refresh_lock);
+
+    if (cancelled) {
+        return false;
+    }
+    g_rw_lock_reader_lock(&g_live_lock);
+    bool ready = (g_live_len > 0) &&
+                 (!model_id || !*model_id ||
+                  lookup_live_variants(g_live_entries, g_live_len, model_id) != NULL);
+    g_rw_lock_reader_unlock(&g_live_lock);
+    return ready;
+}
+
+bool models_db_wait_ready(const char *model_id, volatile gint *cancel_flag, int timeout_ms) {
+    return wait_ready_internal(model_id, cancel_flag, NULL, NULL, timeout_ms);
+}
+
+bool models_db_wait_ready_cb(const char *model_id, bool (*should_cancel)(void *), void *userdata,
+                             int timeout_ms) {
+    return wait_ready_internal(model_id, NULL, should_cancel, userdata, timeout_ms);
+}
+
 void models_db_live_reset_for_test(void) {
+    g_mutex_lock(&g_refresh_lock);
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (g_refresh_in_flight && g_get_monotonic_time() < deadline) {
+        g_cond_wait_until(&g_refresh_cond, &g_refresh_lock,
+                          MIN(deadline, g_get_monotonic_time() + 50 * 1000));
+    }
+    g_last_attempt_sec = 0;
+    g_refresh_in_flight = false;
+    g_mutex_unlock(&g_refresh_lock);
+
     g_rw_lock_writer_lock(&g_live_lock);
     free_entries(g_live_entries, g_live_len);
     g_live_entries = NULL;
     g_live_len = 0;
     g_live_disk_loaded = false;
     g_live_fetched_sec = 0;
+    g_disabled = false;
+    g_clear_pointer(&g_custom_file, g_free);
     g_clear_pointer(&g_live_etag, g_free);
+    if (g_overrides) {
+        g_ptr_array_set_size(g_overrides, 0);
+    }
     g_rw_lock_writer_unlock(&g_live_lock);
-
-    g_mutex_lock(&g_refresh_lock);
-    g_last_attempt_sec = 0;
-    g_refresh_in_flight = false;
-    g_mutex_unlock(&g_refresh_lock);
 }
