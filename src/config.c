@@ -395,7 +395,7 @@ ColoConfig *config_load(void) {
     cfg->use_primer = true;
     cfg->auto_title = true;
     cfg->disabled_packs = g_strdup("");
-    cfg->agent_mode = g_strdup("agent-coding");
+    cfg->active_agent = g_strdup("coding");
     cfg->agent_name = g_strdup("");
     cfg->agent_role = g_strdup("");
     cfg->system_prompt = g_strdup("");
@@ -643,9 +643,9 @@ ColoConfig *config_load(void) {
         if (dp) {
             config_set_disabled_packs(cfg, dp);
         }
-        g_autofree char *am = g_key_file_get_string(kf, "protocol", "mode", NULL);
+        g_autofree char *am = g_key_file_get_string(kf, "protocol", "agent", NULL);
         if (am && *am) {
-            config_set_agent_mode(cfg, am);
+            config_set_active_agent(cfg, am);
         }
         g_autofree char *an = g_key_file_get_string(kf, "protocol", "agent_name", NULL);
         g_autofree char *ar = g_key_file_get_string(kf, "protocol", "agent_role", NULL);
@@ -822,8 +822,8 @@ bool config_save(const ColoConfig *cfg, GError **err) {
     if (cfg->disabled_packs && *cfg->disabled_packs) {
         g_key_file_set_string(kf, "protocol", "disabled_packs", cfg->disabled_packs);
     }
-    if (cfg->agent_mode && *cfg->agent_mode && !g_str_equal(cfg->agent_mode, "agent-coding")) {
-        g_key_file_set_string(kf, "protocol", "mode", cfg->agent_mode);
+    if (cfg->active_agent && *cfg->active_agent && !g_str_equal(cfg->active_agent, "coding")) {
+        g_key_file_set_string(kf, "protocol", "agent", cfg->active_agent);
     }
     if (cfg->agent_name && *cfg->agent_name) {
         g_key_file_set_string(kf, "protocol", "agent_name", cfg->agent_name);
@@ -962,7 +962,7 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->user_agent);
     g_free(cfg->effort);
     g_free(cfg->disabled_packs);
-    g_free(cfg->agent_mode);
+    g_free(cfg->active_agent);
     g_free(cfg->agent_name);
     g_free(cfg->agent_role);
     g_free(cfg->system_prompt);
@@ -1524,13 +1524,13 @@ void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disab
     cfg->disabled_packs = g_string_free(g_steal_pointer(&next), false);
 }
 
-void config_set_agent_mode(ColoConfig *cfg, const char *mode) {
+void config_set_active_agent(ColoConfig *cfg, const char *agent) {
     if (!cfg) {
         return;
     }
-    g_free(cfg->agent_mode);
-    g_autofree char *s = g_strstrip(g_strdup(mode ? mode : ""));
-    cfg->agent_mode = g_strdup(*s ? s : "agent-coding");
+    g_free(cfg->active_agent);
+    g_autofree char *s = g_strstrip(g_strdup(agent ? agent : ""));
+    cfg->active_agent = g_strdup(*s ? s : "coding");
 }
 
 void config_set_agent_identity(ColoConfig *cfg, const char *name, const char *role) {

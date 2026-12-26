@@ -377,11 +377,11 @@ char *prompt_build(const ProtocolProfile *p) {
     }
     g_string_append(out, "\n");
 
-    // # Custom pack & persona instructions
+    // # Custom pack & agent instructions
     for (guint i = 0; p->packs && i < p->packs->len; i++) {
         const PackInfo *pk = p->packs->pdata[i];
         if (!pk->builtin && pk->enabled && pk->instructions && *pk->instructions) {
-            g_string_append_printf(out, "# %s: %s\n%s\n\n", pk->is_persona ? "Persona" : "Pack",
+            g_string_append_printf(out, "# %s: %s\n%s\n\n", pk->is_agent ? "Agent" : "Pack",
                                    pk->name, pk->instructions);
         }
     }
@@ -516,14 +516,14 @@ char *prompt_build(const ProtocolProfile *p) {
         if (has_skills) {
             g_string_append(out, "- Load a matching skill from `§env` with `&skill <name>` first.\n");
             if (profile_has_command(p, "skill_save") || profile_has_command(p, "pack_save") ||
-                profile_has_command(p, "persona_save") || profile_has_command(p, "mcp_save")) {
+                profile_has_command(p, "agent_save") || profile_has_command(p, "mcp_save")) {
                 g_string_append(
                     out,
-                    "- **Self-authoring:** To create or update your own skills, packs, personas, or MCP "
+                    "- **Self-authoring:** To create or update your own skills, packs, agents, or MCP "
                     "servers, load `&skill colosseum-authoring` first (documents `&skill_save`, "
-                    "`&pack_save`, `&pack_enable`, `&persona_save`, `&mcp_save`, `&mcp_enable`, "
+                    "`&pack_save`, `&pack_enable`, `&agent_save`, `&mcp_save`, `&mcp_enable`, "
                     "formats, and OS config paths). Packs and MCP servers can be enabled live; "
-                    "personas are saved only and must be activated by the user (`/mode`).\n");
+                    "agents are saved only and must be activated by the user (`/agent`).\n");
             }
         }
         if (has_sub) {

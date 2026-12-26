@@ -14,8 +14,8 @@
     themeQuery: "",
     packs: [] as Pack[],
     packsMeta: { packs_dir: "", workspace_packs_dir: "" },
-    personas: [] as Persona[],
-    personasMeta: { personas_dir: "", workspace_personas_dir: "" },
+    customAgents: [] as CustomAgent[],
+    customAgentsMeta: { agents_dir: "", workspace_agents_dir: "" },
     skills: [] as Skill[],
     skillsMeta: { skills_dir: "", workspace_skills_dir: "" },
     editorKind: "pack",
@@ -241,7 +241,7 @@
     [key: string]: any;
   }
 
-  interface Persona {
+  interface CustomAgent {
     name: string;
     description?: string;
     [key: string]: any;
@@ -254,13 +254,13 @@
   }
 
   interface Profile {
-    mode?: string;
+    agent?: string;
     plain_chat?: boolean;
     agent_name?: string;
     role_description?: string;
     system_prompt?: string;
     replace_system_prompt?: boolean;
-    personas?: Persona[];
+    agents?: CustomAgent[];
     [key: string]: any;
   }
 

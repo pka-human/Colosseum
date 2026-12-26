@@ -400,15 +400,15 @@ static char *builtin_browser_skill_text(void) {
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "---\n"
     "name: colosseum-authoring\n"
-    "description: Load before creating or updating Colosseum skills, packs, personas, or MCP "
-    "servers (&skill_save, &pack_save, &persona_save, &mcp_save). Documents SKILL.md, INI/Lua "
+    "description: Load before creating or updating Colosseum skills, packs, agents, or MCP "
+    "servers (&skill_save, &pack_save, &agent_save, &mcp_save). Documents SKILL.md, INI/Lua "
     "manifests, mcp.json, scopes, and activation rules.\n"
     "---\n"
     "\n"
     "# Colosseum Authoring Skill\n"
     "\n"
     "Use this guide whenever you need to create, update, or teach yourself a new capability: a "
-    "**skill**, a **pack** (custom `&commands`, instructions, bundled skills), a **persona** "
+    "**skill**, a **pack** (custom `&commands`, instructions, bundled skills), an **agent** "
     "(identity, system prompt, pack overrides), or an **MCP server** (stdio or Streamable HTTP "
     "tools for the model).\n"
     "\n"
@@ -419,26 +419,26 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "- **Packs** (`&pack_save`, `&pack_enable`) are validated in a scratch profile, installed to "
     "`packs/`, and can be activated or deactivated **live** in the current agent profile. Custom "
     "commands appear in the system prompt and protocol immediately after activation.\n"
-    "- **Personas** (`&persona_save`) are validated and saved to `personas/` **only**. NEVER "
-    "activate a persona on the fly from an agent command. Personas remain inactive until the "
-    "user explicitly selects them (`/mode <name>`, `--mode <name>`, or WebUI -> Packs & "
-    "Personas Studio -> Personas). `&pack_enable` rejects persona packs.\n"
+    "- **Agents** (`&agent_save`) are validated and saved to `agents/` **only**. NEVER "
+    "activate an agent on the fly from an agent command. Agents remain inactive until the "
+    "user explicitly selects them (`/agent <name>`, `--agent <name>`, or WebUI -> Studio -> "
+    "Agents). `&pack_enable` rejects agent manifests.\n"
     "- **MCP servers** (`&mcp_save`, `&mcp_enable`) are stored as JSON (`mcp.json`) and can be "
     "enabled/disabled **live** for the current workspace. Research an MCP package with `&web` / "
     "`&fetch` when needed (exact command, args, env vars, URL, headers), then install it with "
     "`&mcp_save`. Never invent package names or flags.\n"
-    "- **Scope:** `scope=global` (default) writes to `<config>/colosseum/{skills,packs,personas}/` "
+    "- **Scope:** `scope=global` (default) writes to `<config>/colosseum/{skills,packs,agents}/` "
     "and `mcp.json` in the global config dir; it works in every workspace. `scope=workspace` "
-    "writes to `<workspace>/.colosseum/{skills,packs,personas}/` and "
+    "writes to `<workspace>/.colosseum/{skills,packs,agents}/` and "
     "`<workspace>/.colosseum/mcp.json` (project-local only).\n"
     "- **OS config directories:** Linux/macOS: `~/.config/colosseum/` (respects "
     "`$XDG_CONFIG_HOME`); Windows: `%LOCALAPPDATA%\\colosseum\\` (GLib's user config dir, e.g. "
     "`C:\\Users\\<you>\\AppData\\Local\\colosseum\\`). Workspace files use forward slashes or "
     "native separators.\n"
     "- **Names:** use lowercase slugs starting with an alphanumeric character, only "
-    "`[a-zA-Z0-9_-]` (skill names also allow `.`), max 48 chars for packs/personas (64 for "
+    "`[a-zA-Z0-9_-]` (skill names also allow `.`), max 48 chars for packs/agents (64 for "
     "skills). Put the same name in the manifest `name` field and in the command header. Do not "
-    "reuse built-in mode names (`agent-coding`, `chat`, `custom`, `coding`, `default`).\n"
+    "reuse built-in agent names (`coding`, `chat`, `custom`).\n"
     "- **Language:** write manifests, instructions, prompts, comments, and SKILL.md guides in "
     "English. Reply to the user in the user's language.\n"
     "\n"
@@ -454,12 +454,12 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1 =
     "| `skill_delete` | `&skill_delete <name> [scope=global|workspace]` | none | Deletes an "
     "installed global/workspace skill |\n"
     "| `pack_save` | `&pack_save <name> [scope=global|workspace] [format=ini|lua] "
-    "[enable=true|false]` | Complete non-persona pack manifest (`.ini` or `.lua`) | Validates "
+    "[enable=true|false]` | Complete non-agent pack manifest (`.ini` or `.lua`) | Validates "
     "and installs the pack; refreshes the live prompt |\n"
     "| `pack_enable` | `&pack_enable <name> [off]` | none | Enables (or disables with `off`) an "
     "installed custom pack live in the current profile |\n"
-    "| `persona_save` | `&persona_save <name> [scope=global|workspace] [format=ini|lua]` | "
-    "Complete persona manifest (`persona = true`) | Validates and saves ONLY; never activates |\n"
+    "| `agent_save` | `&agent_save <name> [scope=global|workspace] [format=ini|lua]` | "
+    "Complete agent manifest (`agent = true`) | Validates and saves ONLY; never activates |\n"
     "| `mcp_save` | `&mcp_save <name> [scope=global|workspace] [enable=true|false]` | JSON for "
     "one server (`command`/`args`/`env` or `url`/`headers`) or standard `mcpServers` JSON | "
     "Validates, writes `mcp.json`, reloads; optionally enables live |\n"
@@ -503,10 +503,10 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART1B =
     "  {\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\".\"]}\n"
     "  &end\n"
     "\n"
-    "  &persona_save docs-writer format=lua\n"
+    "  &agent_save docs-writer format=lua\n"
     "  return {\n"
     "    name = 'docs-writer',\n"
-    "    persona = true,\n"
+    "    agent = true,\n"
     "    description = 'Technical documentation writer',\n"
     "    agent_name = 'Scribe',\n"
     "    role = 'a careful technical writer',\n"
@@ -551,8 +551,8 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART2 =
     "## 2. Packs (INI or Lua)\n"
     "\n"
     "A pack is one file that adds `&commands`, optional `instructions` injected into the system "
-    "prompt while enabled, and optional bundled skills. Packs must NOT set `persona = true`; "
-    "`&pack_save` rejects persona manifests.\n"
+    "prompt while enabled, and optional bundled skills. Packs must NOT set `agent = true`; "
+    "`&pack_save` rejects agent manifests.\n"
     "\n"
     "### INI pack reference\n"
     "\n"
@@ -652,15 +652,15 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART3 =
     "\n";
 
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART4 =
-    "## 3. Personas (saved only, never live-activated)\n"
+    "## 3. Agents (saved only, never live-activated)\n"
     "\n"
-    "A persona sets identity, system prompt, pack overrides, optional bundled skills, and optional "
-    "autonomous wake/watch behavior. Personas live in `personas/` and must set `persona = true` "
-    "(Lua) or use `[persona]` / `persona = true` (INI).\n"
+    "An agent sets identity, system prompt, pack overrides, turn-completion policy, optional bundled skills, and optional "
+    "autonomous wake/watch behavior. Agents live in `agents/` and must set `agent = true` "
+    "(Lua) or use `[agent]` / `agent = true` (INI).\n"
     "\n"
     "  return {\n"
     "    name = 'security-auditor',\n"
-    "    persona = true,\n"
+    "    agent = true,\n"
     "    description = 'Read-only security reviewer',\n"
     "    agent_name = 'Sentinel',\n"
     "    role = 'an application security auditor',\n"
@@ -687,16 +687,20 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART4 =
     "    },\n"
     "  }\n"
     "\n"
-    "- Persona keys: `agent_name`, `role`, `system_prompt`, `replace_prompt`, `enable_packs`, "
+    "- Agent keys: `agent_name`, `role`, `system_prompt`, `replace_prompt`, `enable_packs`, "
     "`disable_packs` (force built-in or custom packs ON/OFF; unlisted packs remain toggleable), "
-    "`enable`/`disable` (command-level force), `scratch`, `wake_interval`, `wake_prompt`, "
-    "`watch_interval` + Lua `watch(ctx)` (zero-token watcher; return a string to wake the agent "
-    "or `nil` to stay silent), and `skills`.\n"
-    "- `&persona_save` validates and stores the manifest, leaves the persona disabled, keeps your "
-    "current `active_mode` unchanged, and reports the exact user-only activation instructions. "
-    "Never claim a persona is active after saving it.\n"
-    "- When the user asks you to create a persona, save it and tell them how to activate it "
-    "explicitly (`/mode <name>` or WebUI -> Packs & Personas Studio -> Personas).\n"
+    "`enable`/`disable` (command-level force), `scratch`, `turn_end` "
+    "(`auto|terminal|no_actions|single_step`), `allow_empty_end`, `no_workspace`, "
+    "`wake_interval`, `wake_prompt`, `watch_interval` + Lua `watch(ctx)` (zero-token watcher; "
+    "return a string to wake the agent or `nil` to stay silent), and `skills`.\n"
+    "- Command control keys: `ends_turn = true`, `terminal = true`, `pauses_turn = true`, "
+    "`passive = true`, `singleton = true`, `raw_body = true`, "
+    "`effects = read|mutate|bash|bg|async|cleanup|exec`.\n"
+    "- `&agent_save` validates and stores the manifest, leaves the agent disabled, keeps your "
+    "current `active_agent` unchanged, and reports the exact user-only activation instructions. "
+    "Never claim an agent is active after saving it.\n"
+    "- When the user asks you to create an agent, save it and tell them how to activate it "
+    "explicitly (`/agent <name>` or WebUI -> Studio -> Agents).\n"
     "\n";
 
 static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
@@ -738,16 +742,16 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
     "\n"
     "## 5. Validation, updates, and troubleshooting\n"
     "\n"
-    "- `pack_save` and `persona_save` validate in a temporary scratch profile before writing "
+    "- `pack_save` and `agent_save` validate in a temporary scratch profile before writing "
     "anything permanently. If validation fails, read the error, fix the manifest, and retry.\n"
     "- Saving an existing name overwrites/updates that addon or skill in the chosen scope. If you "
-    "change an addon from pack to persona or vice versa, save it with the matching command so it "
+    "change an addon from pack to agent or vice versa, save it with the matching command so it "
     "lands in the correct directory.\n"
     "- Format is auto-detected from the body when `format=` is omitted: a leading `[` means INI; "
     "`return { ... }` means Lua. Passing `format=ini` or `format=lua` explicitly is recommended.\n"
     "- `&pack_enable list` shows all packs (including disabled custom packs). `&pack_enable "
-    "<name> [off]` toggles only custom non-persona packs live AND persists the state to the pack "
-    "manifest on disk (preserving the KV cache). Built-in packs and personas are user-controlled.\n"
+    "<name> [off]` toggles only custom non-agent packs live AND persists the state to the pack "
+    "manifest on disk (preserving the KV cache). Built-in packs and agents are user-controlled.\n"
     "- After saving a pack or MCP server, the system prompt prefix is kept unchanged (KV cache "
     "stays warm) and the delta is returned in the tool reply. Use `&pack_enable <name>` (or "
     "`enable=true`) to activate a pack immediately and persistently.\n"
@@ -756,17 +760,17 @@ static const char *const BUILTIN_COLOSSEUM_AUTHORING_PART5 =
     "\n"
     "## 6. Checklist before saving\n"
     "\n"
-    "1. Correct artifact type: skill for instructions, pack for commands/instructions, persona "
+    "1. Correct artifact type: skill for instructions, pack for commands/instructions, agent "
     "for identity/prompt/pack overrides, MCP server for external tools.\n"
     "2. Name is a valid lowercase slug and matches the manifest `name` and header name.\n"
     "3. Skill has YAML frontmatter with `name:` and a clear, specific `description:`.\n"
-    "4. Pack manifests do not set `persona = true`; persona manifests do.\n"
+    "4. Pack manifests do not set `agent = true`; agent manifests do.\n"
     "5. Commands have valid slugs, clear signatures/descriptions, correct `header`/`body` flags, "
     "and safe handlers (quote \"$COLO_ARG\"; use `colo.env` for secrets).\n"
     "6. MCP JSON has a valid `command`/`args` or `url` and no hardcoded secrets; verify the "
     "server with `&mcp tools <name>` after saving.\n"
     "7. Manifest is in English and free of hardcoded secrets.\n"
-    "8. For personas, do not activate; report the user-only activation step.\n";
+    "8. For agents, do not activate; report the user-only activation step.\n";
 
 static char *builtin_authoring_skill_text(void) {
     return g_strconcat(BUILTIN_COLOSSEUM_AUTHORING_PART1, BUILTIN_COLOSSEUM_AUTHORING_PART1B,
@@ -4050,7 +4054,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
     GPtrArray *out = g_ptr_array_new_with_free_func(skill_info_free);
     g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     bool include_ws = !prof || profile_has_pack_enabled(prof, PACK_FS) ||
-                      (prof->active_mode && g_str_equal(prof->active_mode, "agent-coding"));
+                      (prof->active_agent && g_str_equal(prof->active_agent, "coding"));
 
     // 1. Workspace skills (<workspace>/.colosseum/skills/*.md or <slug>/SKILL.md)
     if (include_ws && root_path && *root_path) {
@@ -4058,11 +4062,11 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         scan_skills_directory(ws_dir, "workspace", "workspace skill", out, seen);
     }
 
-    // 2. Global skills (<config>/colosseum/skills/*.md or <slug>/SKILL.md) — available in any mode with &skill!
+    // 2. Global skills (<config>/colosseum/skills/*.md or <slug>/SKILL.md) — available in any agent with &skill!
     g_autofree char *global_dir = profile_skills_dir();
     scan_skills_directory(global_dir, "global", "global skill", out, seen);
 
-    // 3. Addon-bundled skills (from enabled packs / active persona)
+    // 3. Addon-bundled skills (from enabled packs / active agent)
     if (prof && prof->addon_skills) {
         for (guint i = 0; i < prof->addon_skills->len; i++) {
             const AddonSkill *ask = prof->addon_skills->pdata[i];
@@ -4070,8 +4074,8 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
             if (pk && !pk->enabled) {
                 continue;
             }
-            if (pk && pk->is_persona) {
-                if (!prof->active_mode || g_ascii_strcasecmp(prof->active_mode, pk->name) != 0) {
+            if (pk && pk->is_agent) {
+                if (!prof->active_agent || g_ascii_strcasecmp(prof->active_agent, pk->name) != 0) {
                     continue;
                 }
             }
@@ -4119,7 +4123,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         !prof ||
         (profile_has_pack_enabled(prof, PACK_SKILLS) &&
          (profile_has_command(prof, "skill_save") || profile_has_command(prof, "pack_save") ||
-          profile_has_command(prof, "persona_save") || profile_has_command(prof, "mcp_save")));
+          profile_has_command(prof, "agent_save") || profile_has_command(prof, "mcp_save")));
     if (has_authoring && !g_hash_table_contains(seen, "colosseum-authoring")) {
         g_autofree char *authoring = builtin_authoring_skill_text();
         g_autofree char *bi_name = NULL;
@@ -4130,8 +4134,8 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->description = g_strdup(
             (bi_desc && *bi_desc)
                 ? bi_desc
-                : "Load before creating or updating Colosseum skills, packs, personas, or MCP "
-                  "servers (&skill_save, &pack_save, &persona_save, &mcp_save).");
+                : "Load before creating or updating Colosseum skills, packs, agents, or MCP "
+                  "servers (&skill_save, &pack_save, &agent_save, &mcp_save).");
         sk->source = g_strdup("builtin");
         sk->path = g_strdup("");
         sk->pack_name = g_strdup("skills");

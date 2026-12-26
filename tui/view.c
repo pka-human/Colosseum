@@ -2493,8 +2493,8 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/cd <dir>", "Change active workspace directory", width);
     help_item(rows, "/plan  ·  /todo", "View agent execution blueprint or task list", width);
     help_item(rows, "/diff  ·  /activity", "Inspect Git diff or latest tool outputs", width);
-    help_item(rows, "/studio  ·  /packs", "Tile hub for Packs, Personas, Skills & MCP + Lua/INI editor", width);
-    help_item(rows, "/personas  ·  /skills", "Open Studio directly on Personas or Skills tab", width);
+    help_item(rows, "/studio  ·  /packs", "Tile hub for Packs, Agents, Skills & MCP + Lua/INI editor", width);
+    help_item(rows, "/agents  ·  /skills", "Open Studio directly on Agents or Skills tab", width);
     help_item(rows, "/mcp", "Manage & test MCP servers in Studio (or CLI args)", width);
     help_item(rows, "/subagents", "Inspect live or completed subagents & reports", width);
     help_item(rows, "/read <path>", "Quick-read a workspace file or directory", width);
@@ -2608,10 +2608,10 @@ static void stats_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "Provider", prov_line, width);
     help_item(rows, "Model", (u->config->model && *u->config->model) ? u->config->model : "(not set)",
               width);
-    g_autofree char *mode_line = g_strdup_printf(
-        "%s · effort %s", u->config->agent_mode ? u->config->agent_mode : "agent-coding",
+    g_autofree char *agent_line = g_strdup_printf(
+        "%s · effort %s", u->config->active_agent ? u->config->active_agent : "coding",
         u->config->effort ? u->config->effort : "off");
-    help_item(rows, "Mode", mode_line, width);
+    help_item(rows, "Agent", agent_line, width);
     g_autofree char *epoch_line =
         g_strdup_printf("%d · %d steps · %d compactions", st->epoch, st->steps, st->compactions);
     help_item(rows, "Epoch", epoch_line, width);

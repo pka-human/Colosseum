@@ -3223,9 +3223,9 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 }
 .lua-test-out.err { color: var(--removed); }
 
-.persona-card { position: relative; }
-.persona-card.active { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
-.persona-rules-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+.agent-card { position: relative; }
+.agent-card.active { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+.agent-rules-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
 .rule-chip {
   font-family: var(--font-mono);
   font-size: 10.8px;

@@ -487,7 +487,7 @@
       toast("Cancellation requested");
     });
 
-    // Packs & Personas Studio controls
+    // Studio controls
     $("btn-packs-prompt").addEventListener("click", togglePromptPreview);
     $("btn-close-prompt").addEventListener("click", () => {
       $("prompt-preview-card").hidden = true;
@@ -501,10 +501,10 @@
       await api("/api/packs/reload", { method: "POST" });
       await Promise.all([loadProfile(), loadPacks()]);
       if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-      toast("Reloaded packs, personas & skills from disk");
+      toast("Reloaded packs, agents & skills from disk");
     });
 
-    // Direct upload + drag-and-drop for Personas & Packs separately
+    // Direct upload + drag-and-drop for Agents & Packs separately
     const wireInlineDropzone = (zoneId: string, inputId: string, btnId: string, kind: string) => {
       const zone = $(zoneId);
       const inp = $(inputId);
@@ -530,7 +530,7 @@
         });
       }
     };
-    wireInlineDropzone("persona-drop-zone", "persona-file-input", "btn-upload-persona", "persona");
+    wireInlineDropzone("agent-drop-zone", "agent-file-input", "btn-upload-agent", "agent");
     wireInlineDropzone("pack-page-drop-zone", "pack-page-file-input", "btn-upload-pack", "pack");
 
     // Global Skills dropzone, file upload & Markdown modal
@@ -749,12 +749,12 @@
         openPackInstallModal({ kind: "pack", openAI: true })
       );
     }
-    if ($("btn-persona-new")) {
-      $("btn-persona-new").addEventListener("click", () => openPackInstallModal({ kind: "persona" }));
+    if ($("btn-agent-new")) {
+      $("btn-agent-new").addEventListener("click", () => openPackInstallModal({ kind: "agent" }));
     }
-    if ($("btn-persona-ai")) {
-      $("btn-persona-ai").addEventListener("click", () =>
-        openPackInstallModal({ kind: "persona", openAI: true, fullscreen: true })
+    if ($("btn-agent-ai")) {
+      $("btn-agent-ai").addEventListener("click", () =>
+        openPackInstallModal({ kind: "agent", openAI: true, fullscreen: true })
       );
     }
 
@@ -827,7 +827,7 @@
     qsa("[data-ai-idea]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idea = btn.dataset.aiIdea || "";
-        if (/persona/i.test(idea)) setEditorKind("persona");
+        if (/\bagent\b/i.test(idea)) setEditorKind("agent");
         if ($("pi-ai-prompt")) {
           $("pi-ai-prompt").value = idea;
           $("pi-ai-prompt").focus();
@@ -857,7 +857,7 @@
         if (($("pi-content").value || "").trim().length > 0) return;
         const tpl = ADDON_TEMPLATES[btn.dataset.piTpl];
         if (!tpl) return;
-        setEditorKind(tpl.kind === "persona" ? "persona" : "pack");
+        setEditorKind(tpl.kind === "agent" ? "agent" : "pack");
         $("pi-filename").value = tpl.filename;
         $("pi-content").value = tpl.content;
         $("pi-content").scrollTop = 0;
@@ -971,9 +971,9 @@
       e.preventDefault();
       const source = $("pi-source").value.trim();
       const content = $("pi-content").value;
-      const filename = $("pi-filename").value.trim() || (state.editorKind === "persona" ? "persona.lua" : "addon.lua");
+      const filename = $("pi-filename").value.trim() || (state.editorKind === "agent" ? "agent.lua" : "addon.lua");
       const scope = $("pi-scope").value;
-      const endpoint = state.editorKind === "persona" ? "/api/personas/install" : "/api/packs/install";
+      const endpoint = state.editorKind === "agent" ? "/api/agents/install" : "/api/packs/install";
       try {
         const res = await api(endpoint, {
           method: "POST",
@@ -982,7 +982,7 @@
         closePackEditor();
         await Promise.all([loadProfile(), loadPacks()]);
         if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-        const label = res.is_persona ? "persona" : "pack";
+        const label = res.is_agent ? "agent" : "pack";
         toast(`Saved ${label} '${res.name || filename}'`);
       } catch (err: any) {
         setEditorValStatus("err", `✗ ${err.message}`);

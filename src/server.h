@@ -13,7 +13,7 @@ typedef struct {
     const char *auth_token;  // optional Bearer / X-API-Key token (NULL = unauthenticated localhost)
     const char *cors_origin; // optional CORS origin (default "*" if set or localhost)
     const char *web_dir;     // optional disk dir override for hot-reloading web UI
-    int wake_interval_sec;   // optional periodic autonomous wakeup interval (0 = persona default/off)
+    int wake_interval_sec;   // optional periodic autonomous wakeup interval (0 = agent default/off)
     const char *wake_prompt; // optional periodic wakeup prompt
     bool enable_scheduler;   // true = run autonomous timers + Lua watchers + periodic wakeups
 } ColoServerConfig;

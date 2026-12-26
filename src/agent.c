@@ -293,24 +293,23 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     return p;
 }
 
-void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
+void agent_apply_config_agent(ProtocolProfile *p, const ColoConfig *cfg) {
     if (!p || !cfg) {
         return;
     }
-    const char *mode = (cfg->agent_mode && *cfg->agent_mode) ? cfg->agent_mode : "agent-coding";
-    if (!g_ascii_strcasecmp(mode, "agent-coding")) {
-        // Keep standard Agent Coding mode, honoring configured disabled_packs and Gladius defaults.
-        g_free(p->active_mode);
-        p->active_mode = g_strdup("agent-coding");
-    } else if (!g_ascii_strcasecmp(mode, "chat") || !g_ascii_strcasecmp(mode, "plain-chat") ||
-               !g_ascii_strcasecmp(mode, "plain")) {
-        profile_set_mode(p, "chat");
+    const char *agent = (cfg->active_agent && *cfg->active_agent) ? cfg->active_agent : "coding";
+    if (!g_ascii_strcasecmp(agent, "coding")) {
+        // Keep built-in Coding agent, honoring configured disabled_packs and Gladius defaults.
+        g_free(p->active_agent);
+        p->active_agent = g_strdup("coding");
+    } else if (!g_ascii_strcasecmp(agent, "chat")) {
+        profile_set_agent(p, "chat");
         if (cfg->system_prompt && *cfg->system_prompt) {
             profile_set_system_prompt(p, cfg->system_prompt, true);
         }
         return;
-    } else if (!g_ascii_strcasecmp(mode, "custom")) {
-        profile_set_mode(p, "custom");
+    } else if (!g_ascii_strcasecmp(agent, "custom")) {
+        profile_set_agent(p, "custom");
         if (cfg->agent_name && *cfg->agent_name) {
             profile_set_identity(p, cfg->agent_name, NULL);
         }
@@ -322,11 +321,11 @@ void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
                                       cfg->replace_system_prompt);
         }
     } else {
-        // Persona addon mode (fallback to custom if addon was uninstalled).
-        if (!profile_set_mode(p, mode)) {
-            profile_set_mode(p, "custom");
+        // Custom agent addon (fallback to custom if addon was uninstalled).
+        if (!profile_set_agent(p, agent)) {
+            profile_set_agent(p, "custom");
         }
-        // Allow optional explicit prompt/identity override on top of persona if configured.
+        // Allow optional explicit prompt/identity override on top of custom agent if configured.
         if (cfg->agent_name && *cfg->agent_name) {
             profile_set_identity(p, cfg->agent_name, NULL);
         }
@@ -338,8 +337,8 @@ void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
         }
     }
     if (cfg->disabled_packs && *cfg->disabled_packs &&
-        (g_ascii_strcasecmp(mode, "agent-coding") == 0 ||
-         g_ascii_strcasecmp(mode, "custom") == 0)) {
+        (g_ascii_strcasecmp(agent, "coding") == 0 ||
+         g_ascii_strcasecmp(agent, "custom") == 0)) {
         g_auto(GStrv) parts = g_strsplit(cfg->disabled_packs, ",", -1);
         for (char **it = parts; *it; it++) {
             char *s = g_strstrip(*it);
@@ -371,9 +370,9 @@ void agent_apply_config_mode(ProtocolProfile *p, const ColoConfig *cfg) {
 static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *role) {
     ProtocolProfile *p =
         (parent && parent->profile) ? profile_clone(parent->profile) : profile_new_default();
-    // Subagents always run the plain-text & protocol (never plain chat mode or parent persona prose),
+    // Subagents always run the plain-text & protocol (never plain chat mode or parent agent prose),
     // while inheriting all enabled/disabled packs (including custom Lua/INI packs & addon skills)
-    // and respecting parent persona pack restrictions!
+    // and respecting parent agent pack restrictions!
     p->plain_chat = false;
     profile_set_system_prompt(p, "", false);
     profile_set_identity(p, "Colosseum", "a subagent worker");
@@ -563,9 +562,9 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
     g_string_append_printf(s, "model: %s\n",
                            (cfg && cfg->model && *cfg->model) ? cfg->model : "unknown");
     g_string_append_printf(s, "protocol: 4.1-v8.0\n");
-    if (prof && prof->active_mode && *prof->active_mode &&
-        !g_str_equal(prof->active_mode, "agent-coding")) {
-        g_string_append_printf(s, "mode: %s\n", prof->active_mode);
+    if (prof && prof->active_agent && *prof->active_agent &&
+        !g_str_equal(prof->active_agent, "coding")) {
+        g_string_append_printf(s, "agent: %s\n", prof->active_agent);
     }
     g_string_append_printf(s, "epoch: %d\n", epoch);
     g_string_append_printf(s, "depth: %d\n", depth);
@@ -606,7 +605,7 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
         bool any_custom = false;
         for (guint i = 0; i < prof->packs->len; i++) {
             const PackInfo *pk = prof->packs->pdata[i];
-            if (!pk || pk->builtin || pk->is_persona) {
+            if (!pk || pk->builtin || pk->is_agent) {
                 continue;
             }
             if (!any_custom) {
@@ -1617,8 +1616,8 @@ void agent_sync_profile(Agent *a) {
         if (now_gladius) {
             profile_set_pack_enabled(a->profile, "vision", false);
         } else if (!config_is_pack_disabled(a->config, "vision") &&
-                   (!a->profile->active_mode ||
-                    g_str_equal(a->profile->active_mode, "agent-coding"))) {
+                   (!a->profile->active_agent ||
+                    g_str_equal(a->profile->active_agent, "coding"))) {
             profile_set_pack_enabled(a->profile, "vision", true);
         }
         changed = true;
@@ -2208,7 +2207,7 @@ static CmdEffectClass classify_command_effect_for(const ProtocolProfile *prof, c
     if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
         g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
         g_str_equal(cmd, "skill_delete") || g_str_equal(cmd, "pack_save") ||
-        g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "persona_save") ||
+        g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "agent_save") ||
         g_str_equal(cmd, "mcp_save") || g_str_equal(cmd, "mcp_enable")) {
         return CMD_EFF_MUTATE;
     }
@@ -4331,9 +4330,8 @@ static bool selfmod_parse_bool(const char *v, bool *out) {
     return false;
 }
 
-static bool selfmod_reserved_mode_name(const char *name) {
-    static const char *const reserved[] = {"agent-coding", "coding", "default", "chat",
-                                           "plain-chat",  "plain",  "custom"};
+static bool selfmod_reserved_agent_name(const char *name) {
+    static const char *const reserved[] = {"coding", "chat", "custom"};
     for (size_t i = 0; i < G_N_ELEMENTS(reserved); i++) {
         if (g_ascii_strcasecmp(name, reserved[i]) == 0) {
             return true;
@@ -4362,8 +4360,8 @@ static bool selfmod_body_is_lua(const char *body) {
         return true;
     }
     const char *pack_sec = strstr(p, "[pack]");
-    const char *persona_sec = strstr(p, "[persona]");
-    if ((pack_sec && pack_sec - p < 200) || (persona_sec && persona_sec - p < 200)) {
+    const char *agent_sec = strstr(p, "[agent]");
+    if ((pack_sec && pack_sec - p < 200) || (agent_sec && agent_sec - p < 200)) {
         return false;
     }
     return true;
@@ -4524,7 +4522,7 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
                            "[a-zA-Z0-9_-], max 48 chars)");
     }
     const char *name = toks->pdata[0];
-    if (selfmod_reserved_mode_name(name)) {
+    if (selfmod_reserved_agent_name(name)) {
         return selfmod_err(kind,
                            "pack_save: name is reserved for a built-in mode; choose a different "
                            "pack slug");
@@ -4639,14 +4637,14 @@ static char *do_selfmod_pack_list(Agent *a, const char **kind) {
         for (guint i = 0; a->profile->packs && i < a->profile->packs->len; i++) {
             const PackInfo *pk = a->profile->packs->pdata[i];
             if (!pk) continue;
-            bool match = (group == 0 && !pk->builtin && !pk->is_persona) ||
+            bool match = (group == 0 && !pk->builtin && !pk->is_agent) ||
                          (group == 1 && pk->builtin) ||
-                         (group == 2 && pk->is_persona);
+                         (group == 2 && pk->is_agent);
             if (!match) continue;
             if (!any) {
                 g_string_append(out, group == 0 ? "\ncustom:"
                                      : group == 1 ? "\nbuiltin (user-controlled):"
-                                                  : "\npersonas (user-only via /mode):");
+                                                  : "\nagents (user-only via /agent):");
                 any = true;
             }
             if (group == 0) {
@@ -4671,9 +4669,9 @@ static char *do_selfmod_pack_list(Agent *a, const char **kind) {
                                        pk->name, pk->enabled ? "enabled" : "disabled",
                                        (pk->description && *pk->description) ? pk->description : "");
             } else {
-                bool active = a->profile->active_mode &&
-                              g_ascii_strcasecmp(a->profile->active_mode, pk->name) == 0;
-                g_string_append_printf(out, "\n  - %s [%s, persona, user-only via /mode] - %s",
+                bool active = a->profile->active_agent &&
+                              g_ascii_strcasecmp(a->profile->active_agent, pk->name) == 0;
+                g_string_append_printf(out, "\n  - %s [%s, agent, user-only via /agent] - %s",
                                        pk->name, active ? "active" : "inactive",
                                        (pk->description && *pk->description) ? pk->description : "");
             }
@@ -4719,12 +4717,11 @@ static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind
         *kind = "err";
         return g_strdup_printf("pack_enable: pack not found: %s", name);
     }
-    if (pk->is_persona) {
+    if (pk->is_agent) {
         *kind = "err";
         return g_strdup_printf(
-            "pack_enable: '%s' is a persona; personas are never activated live by the agent. "
-            "Ask the user to select it explicitly with /mode %s (or WebUI -> Packs & Personas "
-            "Studio -> Personas).",
+            "pack_enable: '%s' is an agent; agents are never activated live by the agent. "
+            "Ask the user to select it explicitly with /agent %s (or WebUI -> Studio -> Agents).",
             pk->name, pk->name);
     }
     if (pk->builtin) {
@@ -4759,22 +4756,22 @@ static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind
         enable ? "enabled" : "disabled", pnote, note ? note : "");
 }
 
-static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body,
-                                     const char **kind) {
+static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
+                                   const char **kind) {
     if (!a || !a->profile) {
-        return selfmod_err(kind, "persona_save: no active profile");
+        return selfmod_err(kind, "agent_save: no active profile");
     }
     g_autoptr(GPtrArray) toks = tools_tokenize(arg);
     if (!toks->len || !profile_valid_slug(toks->pdata[0])) {
         return selfmod_err(kind,
-                           "persona_save: missing or invalid persona name (start alphanumeric; use "
+                           "agent_save: missing or invalid agent name (start alphanumeric; use "
                            "[a-zA-Z0-9_-], max 48 chars)");
     }
     const char *name = toks->pdata[0];
-    if (selfmod_reserved_mode_name(name)) {
+    if (selfmod_reserved_agent_name(name)) {
         return selfmod_err(kind,
-                           "persona_save: name is reserved for a built-in mode; choose a different "
-                           "persona slug");
+                           "agent_save: name is reserved for a built-in agent; choose a different "
+                           "agent slug");
     }
     bool ws = false;
     const char *format = NULL;
@@ -4787,7 +4784,7 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
             } else if (g_ascii_strcasecmp(v, "workspace") == 0) {
                 ws = true;
             } else {
-                return selfmod_err(kind, "persona_save: scope must be global or workspace");
+                return selfmod_err(kind, "agent_save: scope must be global or workspace");
             }
         } else if (g_str_has_prefix(t, "format=")) {
             const char *v = t + strlen("format=");
@@ -4796,42 +4793,42 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
             } else if (g_ascii_strcasecmp(v, "lua") == 0) {
                 format = "lua";
             } else {
-                return selfmod_err(kind, "persona_save: format must be ini or lua");
+                return selfmod_err(kind, "agent_save: format must be ini or lua");
             }
         } else {
             return selfmod_err(kind,
-                               "persona_save: unknown option (use scope=..., format=...)");
+                               "agent_save: unknown option (use scope=..., format=...)");
         }
     }
     g_autofree char *trimmed = g_strstrip(g_strdup(body ? body : ""));
     if (!*trimmed) {
-        return selfmod_err(kind, "persona_save: body is empty; provide the full persona manifest");
+        return selfmod_err(kind, "agent_save: body is empty; provide the full agent manifest");
     }
     bool is_lua = format ? g_str_equal(format, "lua") : selfmod_body_is_lua(body);
     const char *ws_root = ws ? selfmod_workspace_root(a) : NULL;
     if (ws && !ws_root) {
-        return selfmod_err(kind, "persona_save: workspace root is unavailable");
+        return selfmod_err(kind, "agent_save: workspace root is unavailable");
     }
-    g_autofree char *before_mode =
-        a->profile->active_mode ? g_strdup(a->profile->active_mode) : NULL;
+    g_autofree char *before_agent =
+        a->profile->active_agent ? g_strdup(a->profile->active_agent) : NULL;
     g_autofree char *fname = g_strdup_printf("%s.%s", name, is_lua ? "lua" : "ini");
     g_autofree char *installed_name = NULL;
     char errbuf[512] = {0};
-    if (!profile_install_persona_content(a->profile, fname, body, ws_root, &installed_name, errbuf,
-                                         sizeof errbuf)) {
+    if (!profile_install_agent_content(a->profile, fname, body, ws_root, &installed_name, errbuf,
+                                       sizeof errbuf)) {
         *kind = "err";
-        return g_strdup_printf("persona_save: %s",
-                               errbuf[0] ? errbuf : "failed to install persona");
+        return g_strdup_printf("agent_save: %s",
+                               errbuf[0] ? errbuf : "failed to install agent");
     }
-    bool is_active = a->profile->active_mode && installed_name &&
-                     !selfmod_reserved_mode_name(a->profile->active_mode) &&
-                     g_ascii_strcasecmp(a->profile->active_mode, installed_name) == 0;
+    bool is_active = a->profile->active_agent && installed_name &&
+                     !selfmod_reserved_agent_name(a->profile->active_agent) &&
+                     g_ascii_strcasecmp(a->profile->active_agent, installed_name) == 0;
     if (!is_active) {
-        // A saved persona must never leak into the live profile or get activated implicitly.
+        // A saved agent must never leak into the live profile or get activated implicitly.
         profile_set_pack_enabled(a->profile, installed_name, false);
     }
-    if (before_mode && g_strcmp0(before_mode, a->profile->active_mode) != 0) {
-        profile_set_mode(a->profile, before_mode);
+    if (before_agent && g_strcmp0(before_agent, a->profile->active_agent) != 0) {
+        profile_set_agent(a->profile, before_agent);
     }
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
@@ -4840,11 +4837,11 @@ static char *do_selfmod_persona_save(Agent *a, const char *arg, const char *body
     }
     *kind = "out";
     return g_strdup_printf(
-        "persona %s saved (%s scope): %s\nNOT activated: personas are never activated live by "
-        "the agent; active_mode remains %s. The user must explicitly activate it with "
-        "/mode %s (or WebUI -> Packs & Personas Studio -> Personas).",
+        "agent %s saved (%s scope): %s\nNOT activated: agents are never activated live by "
+        "the agent; active_agent remains %s. The user must explicitly activate it with "
+        "/agent %s (or WebUI -> Studio -> Agents).",
         installed_name, ws ? "workspace" : "global", path,
-        a->profile->active_mode ? a->profile->active_mode : "", installed_name);
+        a->profile->active_agent ? a->profile->active_agent : "", installed_name);
 }
 
 static char *selfmod_mcp_runtime_note(const char *name, bool enabled) {
@@ -5049,8 +5046,8 @@ char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallback
     if (g_str_equal(n, "pack_enable")) {
         return do_selfmod_pack_enable(a, arg, kind);
     }
-    if (g_str_equal(n, "persona_save")) {
-        return do_selfmod_persona_save(a, arg, body, kind);
+    if (g_str_equal(n, "agent_save")) {
+        return do_selfmod_agent_save(a, arg, body, kind);
     }
     if (g_str_equal(n, "mcp_save")) {
         return do_selfmod_mcp_save(a, arg, body, kind);
@@ -5909,7 +5906,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     bool cancelled = false;
 
     // Phase 1: Warm-cache compact summary. The model is asked for plain Markdown, not a
-    // protocol & command, so compaction does not depend on packs or personas.
+    // protocol & command, so compaction does not depend on packs or agents.
     if (!skip_phase1 && config_is_connected(a->config)) {
         if (cb && cb->on_status) {
             cb->on_status("Compacting context (summary)", cb->userdata);

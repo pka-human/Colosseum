@@ -30,11 +30,11 @@
     { name: "/effort", hint: "Set reasoning effort (model-aware: off..max)", arg: true },
     { name: "/context", hint: "Show or set context window: auto | <tokens>", arg: true },
     { name: "/mcp", hint: "Open MCP Servers" },
-    { name: "/packs", hint: "Open Packs & Personas Studio" },
+    { name: "/packs", hint: "Open Studio" },
     { name: "/theme", hint: "Open Themes" },
     { name: "/cd", hint: "Change workspace directory", arg: true },
     { name: "/dir", hint: "Change workspace directory", arg: true },
-    { name: "/mode", hint: "Switch mode / persona", arg: true },
+    { name: "/agent", hint: "Switch active agent (or open Agents tab)", arg: true },
     { name: "/thoughts", hint: "Toggle thoughts visibility", arg: true },
     { name: "/thinking", hint: "Toggle thoughts visibility", arg: true },
     { name: "/stop", hint: "Stop the active turn" },
@@ -257,15 +257,15 @@
           }
         }
         return;
-      case "/mode":
+      case "/agent":
         if (!arg) {
           switchViewNow("packs");
-          setStudioTab("modes");
+          setStudioTab("agents");
         } else {
           try {
-            await api("/api/profile", { method: "PATCH", body: { mode: arg } });
+            await api("/api/profile", { method: "PATCH", body: { agent: arg } });
             await refreshStatus();
-            toast(`Mode: ${arg}`);
+            toast(`Agent: ${arg}`);
           } catch (e: any) {
             toast(e.message, "err");
           }

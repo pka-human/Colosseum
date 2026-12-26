@@ -7,7 +7,7 @@
 
 typedef enum {
     ST_TAB_PACKS = 0,
-    ST_TAB_PERSONAS = 1,
+    ST_TAB_AGENTS = 1,
     ST_TAB_SKILLS = 2,
     ST_TAB_MCP = 3,
     ST_TAB_COUNT = 4
@@ -30,7 +30,7 @@ typedef struct {
     int cmd_count;
     int cmd_enabled;
     int skill_count;
-    bool is_persona;
+    bool is_agent;
     bool is_folder;
     bool mcp_http;
     bool mcp_connected;
@@ -291,7 +291,7 @@ bool studio_is_busy(const UI *u) {
 static StudioKind tab_to_kind(StudioTab tab) {
     switch (tab) {
     case ST_TAB_PACKS: return STUDIO_KIND_PACK;
-    case ST_TAB_PERSONAS: return STUDIO_KIND_PERSONA;
+    case ST_TAB_AGENTS: return STUDIO_KIND_AGENT;
     case ST_TAB_SKILLS: return STUDIO_KIND_SKILL;
     case ST_TAB_MCP: return STUDIO_KIND_MCP;
     default: return STUDIO_KIND_PACK;
@@ -301,7 +301,7 @@ static StudioKind tab_to_kind(StudioTab tab) {
 static const char *kind_label(StudioKind k) {
     switch (k) {
     case STUDIO_KIND_PACK: return "Pack";
-    case STUDIO_KIND_PERSONA: return "Persona";
+    case STUDIO_KIND_AGENT: return "Agent";
     case STUDIO_KIND_SKILL: return "Skill";
     case STUDIO_KIND_MCP: return "MCP";
     default: return "File";
@@ -328,7 +328,7 @@ static void studio_rebuild_cards(UI *u) {
     if (st->tab == ST_TAB_PACKS && prof && prof->packs) {
         for (guint i = 0; i < prof->packs->len; i++) {
             const PackInfo *pk = prof->packs->pdata[i];
-            if (!pk->builtin && pk->is_persona) {
+            if (!pk->builtin && pk->is_agent) {
                 continue;
             }
             StudioCard *c = g_new0(StudioCard, 1);
@@ -377,48 +377,48 @@ static void studio_rebuild_cards(UI *u) {
             }
             g_ptr_array_add(st->cards, c);
         }
-    } else if (st->tab == ST_TAB_PERSONAS && prof) {
-        const char *cur_mode =
-            (prof->active_mode && *prof->active_mode) ? prof->active_mode : "agent-coding";
+    } else if (st->tab == ST_TAB_AGENTS && prof) {
+        const char *cur_agent =
+            (prof->active_agent && *prof->active_agent) ? prof->active_agent : "coding";
         static const struct {
             const char *name;
             const char *desc;
             const char *meta;
         } builtins[] = {
-            {"agent-coding", "Default Colosseum coding harness with full protocol & packs.",
+            {"coding", "Default Colosseum coding harness with full protocol & packs.",
              "built-in · full tools"},
-            {"chat", "Pure LLM conversation mode: zero &-protocol, zero tools.",
+            {"chat", "Pure LLM conversation: zero &-protocol, zero tools.",
              "built-in · plain chat"},
             {"custom", "Custom identity, prompt, and pack toggles.",
              "built-in · user-configured"},
         };
         for (size_t i = 0; i < G_N_ELEMENTS(builtins); i++) {
             StudioCard *c = g_new0(StudioCard, 1);
-            c->kind = ST_TAB_PERSONAS;
+            c->kind = ST_TAB_AGENTS;
             c->name = g_strdup(builtins[i].name);
             c->desc = g_strdup(builtins[i].desc);
             c->meta = g_strdup(builtins[i].meta);
             c->badge = g_strdup("built-in");
             c->builtin = true;
-            c->active = g_ascii_strcasecmp(cur_mode, builtins[i].name) == 0;
+            c->active = g_ascii_strcasecmp(cur_agent, builtins[i].name) == 0;
             c->enabled = c->active;
             g_ptr_array_add(st->cards, c);
         }
         for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
             const PackInfo *pk = prof->packs->pdata[i];
-            if (pk->builtin || !pk->is_persona) {
+            if (pk->builtin || !pk->is_agent) {
                 continue;
             }
             StudioCard *c = g_new0(StudioCard, 1);
-            c->kind = ST_TAB_PERSONAS;
+            c->kind = ST_TAB_AGENTS;
             c->name = g_strdup(pk->name);
             c->desc = g_strdup(pk->description && *pk->description
                                    ? pk->description
-                                   : (pk->role_description ? pk->role_description : "Persona addon"));
+                                   : (pk->role_description ? pk->role_description : "Custom agent"));
             c->path = g_strdup(pk->source_path);
-            c->badge = g_strdup("persona");
-            c->is_persona = true;
-            c->active = g_ascii_strcasecmp(cur_mode, pk->name) == 0;
+            c->badge = g_strdup("agent");
+            c->is_agent = true;
+            c->active = g_ascii_strcasecmp(cur_agent, pk->name) == 0;
             c->enabled = c->active;
             c->editable = pk->source_path && *pk->source_path;
             c->deletable = true;
@@ -646,7 +646,7 @@ static void studio_edit_card(UI *u, int idx) {
     const StudioCard *c = st->cards->pdata[idx];
     const char *root = u->session ? u->session->path : NULL;
 
-    if (c->kind == ST_TAB_PACKS || c->kind == ST_TAB_PERSONAS) {
+    if (c->kind == ST_TAB_PACKS || c->kind == ST_TAB_AGENTS) {
         if (!c->editable || !c->path || !*c->path) {
             studio_set_status(st, "Built-in items are read-only — press N to create a custom one.", false);
             return;
@@ -659,7 +659,7 @@ static void studio_edit_card(UI *u, int idx) {
         g_autofree char *base = g_path_get_basename(c->path);
         bool is_ini = g_str_has_suffix(base, ".ini");
         bool ws = strstr(c->path, ".colosseum") != NULL;
-        editor_open_content(u, c->kind == ST_TAB_PERSONAS ? STUDIO_KIND_PERSONA : STUDIO_KIND_PACK,
+        editor_open_content(u, c->kind == ST_TAB_AGENTS ? STUDIO_KIND_AGENT : STUDIO_KIND_PACK,
                             is_ini, ws, c->name, base, data, false);
         return;
     }
@@ -796,8 +796,8 @@ static void studio_primary_action(UI *u, int idx) {
         if (forced_state != 0) {
             studio_set_status(st,
                               forced_state > 0
-                                  ? "Pack is forced ON by active persona."
-                                  : "Pack is forced OFF by active persona.",
+                                  ? "Pack is forced ON by active agent."
+                                  : "Pack is forced OFF by active agent.",
                               false);
             return;
         }
@@ -823,15 +823,15 @@ static void studio_primary_action(UI *u, int idx) {
         return;
     }
 
-    if (kind == ST_TAB_PERSONAS && prof) {
+    if (kind == ST_TAB_AGENTS && prof) {
         bool prev_plain = prof->plain_chat;
-        if (!profile_set_mode(prof, card_name)) {
-            studio_set_status(st, "Failed to activate persona/mode.", true);
+        if (!profile_set_agent(prof, card_name)) {
+            studio_set_status(st, "Failed to activate agent.", true);
             return;
         }
         if (u->config) {
-            config_set_agent_mode(u->config, prof->active_mode);
-            if (g_str_equal(prof->active_mode, "agent-coding")) {
+            config_set_active_agent(u->config, prof->active_agent);
+            if (g_str_equal(prof->active_agent, "coding")) {
                 config_set_agent_identity(u->config, "", "");
                 config_set_system_prompt(u->config, "", false);
                 config_set_disabled_packs(u->config, "");
@@ -849,7 +849,7 @@ static void studio_primary_action(UI *u, int idx) {
             agent_refresh_system_prompt(u->agent);
         }
         studio_rebuild_cards(u);
-        g_autofree char *msg = g_strdup_printf("Activated mode/persona '%s'.", prof->active_mode);
+        g_autofree char *msg = g_strdup_printf("Activated agent '%s'.", prof->active_agent);
         studio_set_status(st, msg, false);
         u->dirty = true;
         return;
@@ -889,7 +889,7 @@ static void studio_reload(UI *u) {
     } else if (u->agent && u->agent->profile) {
         profile_load_default_packs(u->agent->profile, root);
         agent_refresh_system_prompt(u->agent);
-        studio_set_status(st, "Reloaded custom packs & personas from disk.", false);
+        studio_set_status(st, "Reloaded custom packs & agents from disk.", false);
     }
     g_clear_pointer(&st->drill_pack, g_free);
     studio_rebuild_cards(u);
@@ -906,7 +906,7 @@ static void studio_confirm_delete(UI *u) {
     StudioTab tab = st->pending_del_tab;
     char err[256] = {0};
     bool ok = false;
-    if (tab == ST_TAB_PACKS || tab == ST_TAB_PERSONAS) {
+    if (tab == ST_TAB_PACKS || tab == ST_TAB_AGENTS) {
         ok = u->agent && u->agent->profile &&
              profile_delete_custom_pack(u->agent->profile, name, true, err, sizeof err);
         if (ok) agent_refresh_system_prompt(u->agent);
@@ -1118,9 +1118,9 @@ static void editor_save(UI *u) {
                                           st->ed_buf->str, ws_root, &installed_name, err,
                                           sizeof err);
         if (ok) agent_refresh_system_prompt(u->agent);
-    } else if (st->ed_kind == STUDIO_KIND_PERSONA) {
+    } else if (st->ed_kind == STUDIO_KIND_AGENT) {
         ok = u->agent && u->agent->profile &&
-             profile_install_persona_content(u->agent->profile, st->ed_val->filename,
+             profile_install_agent_content(u->agent->profile, st->ed_val->filename,
                                              st->ed_buf->str, ws_root, &installed_name, err,
                                              sizeof err);
         if (ok) agent_refresh_system_prompt(u->agent);
@@ -1243,7 +1243,7 @@ static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int id
         ui_add_hit(u, cx, y, 3, HIT_STUDIO_TOGGLE, idx, NULL, false, true);
         label(c, cx, y, 3, card->enabled ? ADDED : MUTED, card->enabled, chk);
         cx += 4;
-    } else if (card->kind == ST_TAB_PERSONAS) {
+    } else if (card->kind == ST_TAB_AGENTS) {
         const char *mk = card->active ? "★" : "○";
         label(c, cx, y, 1, card->active ? ADDED : MUTED, card->active, mk);
         cx += 2;
@@ -1253,7 +1253,7 @@ static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int id
     }
     int name_w = MAX(4, inner_x + inner_w - cx - b_len - 1);
     ui_label_marquee(u, cx, y, name_w,
-                     (card->active || (card->enabled && card->kind != ST_TAB_PERSONAS)) ? ACCENT
+                     (card->active || (card->enabled && card->kind != ST_TAB_AGENTS)) ? ACCENT
                                                                                         : TEXT,
                      selected || card->active, card->name, selected || hov, now);
     if (card->badge && b_len > 0 && inner_x + inner_w - b_len > cx + 2) {
@@ -1335,7 +1335,7 @@ static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int id
         label(c, right_x, y + 3, lw, ADDED, false, lbl);
         right_x -= 1;
     }
-    if (card->kind == ST_TAB_PERSONAS && !card->active) {
+    if (card->kind == ST_TAB_AGENTS && !card->active) {
         const char *lbl = "[Use]";
         int lw = 5;
         right_x -= lw;
@@ -1382,7 +1382,7 @@ void studio_render(UI *u, gint64 now) {
     // Tabs + global actions bar
     int ty = y + 2;
     static const char *const tab_lbls[ST_TAB_COUNT] = {
-        " 1:Packs ", " 2:Personas ", " 3:Skills ", " 4:MCP "};
+        " 1:Packs ", " 2:Agents ", " 3:Skills ", " 4:MCP "};
     int tx = x + 3;
     for (int t = 0; t < ST_TAB_COUNT; t++) {
         int tw = (int)strlen(tab_lbls[t]);
@@ -1851,7 +1851,7 @@ void editor_render(UI *u, gint64 now) {
             rx -= 1;
         }
 
-        if ((st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_PERSONA) &&
+        if ((st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_AGENT) &&
             rx - 7 > hx + 2) {
             const char *fl = st->ed_prefer_ini ? " INI " : " Lua ";
             int flw = (int)strlen(fl);
@@ -2321,7 +2321,7 @@ bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
         st->ed_editing_filename = false;
         return true;
     case HIT_EDITOR_FMT:
-        if (st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_PERSONA) {
+        if (st->ed_kind == STUDIO_KIND_PACK || st->ed_kind == STUDIO_KIND_AGENT) {
             st->ed_prefer_ini = !st->ed_prefer_ini;
             g_autofree char *fn = NULL;
             g_autofree char *tpl = studio_template_for(st->ed_kind, st->ed_prefer_ini, &fn);

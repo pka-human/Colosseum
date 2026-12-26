@@ -4,15 +4,15 @@
   }
 
   function setEditorKind(kind: any) {
-    state.editorKind = kind === "persona" ? "persona" : "pack";
+    state.editorKind = kind === "agent" ? "agent" : "pack";
     const kb = $("pi-kind-badge");
-    if (kb) kb.textContent = state.editorKind === "persona" ? "PERSONA" : "PACK";
+    if (kb) kb.textContent = state.editorKind === "agent" ? "AGENT" : "PACK";
     qsa("#pi-kind-toggle .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.kind === state.editorKind);
     });
     const saveBtn = $("btn-pi-save");
     if (saveBtn) {
-      saveBtn.textContent = state.editorKind === "persona" ? "Save Persona" : "Save & Enable Pack";
+      saveBtn.textContent = state.editorKind === "agent" ? "Save Agent" : "Save & Enable Pack";
     }
   }
 
@@ -343,7 +343,7 @@
       if (res.valid) {
         const cmds = (res.commands || []).length;
         const sks = (res.skills || []).length;
-        const kindTag = res.is_persona ? "persona" : "pack";
+        const kindTag = res.is_agent ? "agent" : "pack";
         setEditorValStatus(
           "ok",
           `✓ Valid ${kindTag} '${res.name}' (${cmds} cmd${cmds === 1 ? "" : "s"}${sks ? `, ${sks} skill${sks === 1 ? "" : "s"}` : ""})`
@@ -370,7 +370,7 @@
         : (promptEl && promptEl.value.trim()) || "";
     const prompt = rawPrompt;
     if (!prompt) {
-      toast("Describe the Lua pack or persona you want to build", "err");
+      toast("Describe the Lua pack or agent you want to build", "err");
       if (promptEl) promptEl.focus();
       return;
     }
@@ -435,8 +435,8 @@
         if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = false;
       }
       if (draft.filename) $("pi-filename").value = draft.filename;
-      if (typeof draft.is_persona === "boolean") {
-        setEditorKind(draft.is_persona ? "persona" : "pack");
+      if (typeof draft.is_agent === "boolean") {
+        setEditorKind(draft.is_agent ? "agent" : "pack");
       }
       $("pi-content").value = draft.code;
       $("pi-content").scrollTop = 0;
@@ -444,7 +444,7 @@
       if (draft.valid) {
         setEditorValStatus(
           "ok",
-          `✓ Valid ${draft.is_persona ? "persona" : "pack"} '${draft.pack_name || ""}'`
+          `✓ Valid ${draft.is_agent ? "agent" : "pack"} '${draft.pack_name || ""}'`
         );
       } else if (draft.validation_error) {
         setEditorValStatus("err", `✗ ${draft.validation_error}`);
@@ -617,7 +617,7 @@
         if (promptEl) promptEl.focus();
       } else {
         const badgeHtml = res.valid
-          ? `<span class="editor-val-badge ok">✓ Valid ${res.is_persona ? "persona" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+          ? `<span class="editor-val-badge ok">✓ Valid ${res.is_agent ? "agent" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
           : res.has_draft
           ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
           : `<span class="editor-val-badge err">No draft emitted</span>`;
@@ -626,7 +626,7 @@
         setEditorValStatus(
           res.valid ? "ok" : "err",
           res.valid
-            ? `✓ Valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || ""}'`
+            ? `✓ Valid ${res.is_agent ? "agent" : "pack"} '${res.pack_name || ""}'`
             : `✗ ${res.validation_error || res.error || "Check code"}`
         );
         state.aiBuilderLive = null;
@@ -638,7 +638,7 @@
         });
         renderAiBuilderLog();
         if (res.valid) {
-          toast(`AI built valid ${res.is_persona ? "persona" : "pack"} '${res.pack_name || res.filename}'`);
+          toast(`AI built valid ${res.is_agent ? "agent" : "pack"} '${res.pack_name || res.filename}'`);
         } else if (res.error) {
           toast(res.error, "err");
         }
@@ -694,7 +694,7 @@
     if (ref) {
       ref.textContent =
         lang === "ini"
-          ? "[pack]/[persona] · enable_packs / disable_packs · [command.<name>] · [skill.<name>]"
+          ? "[pack]/[agent] · enable_packs / disable_packs · [command.<name>] · [skill.<name>]"
           : "ctx: arg, body, root · colo: ok, err, http, json_encode/decode, state_get/set, attach_image, exec";
     }
 
@@ -724,15 +724,15 @@
   }
 
   function openPackInstallModal(opts: PackInstallOptions = {}) {
-    const kind = opts.kind === "persona" ? "persona" : "pack";
+    const kind = opts.kind === "agent" ? "agent" : "pack";
     setEditorKind(kind);
     $("pack-install-title").textContent =
-      opts.title || (kind === "persona" ? "Persona Code Editor" : "LuaJIT / INI Pack Editor");
-    $("pi-filename").value = opts.filename || (kind === "persona" ? "my-persona.lua" : "mytools.lua");
+      opts.title || (kind === "agent" ? "Agent Code Editor" : "LuaJIT / INI Pack Editor");
+    $("pi-filename").value = opts.filename || (kind === "agent" ? "my-agent.lua" : "mytools.lua");
     $("pi-scope").value = opts.scope || "global";
     $("pi-source").value = "";
     if ($("pi-source-wrap")) $("pi-source-wrap").hidden = true;
-    // Start EMPTY for new packs/personas so template buttons appear safely and never overwrite code!
+    // Start EMPTY for new packs/agents so template buttons appear safely and never overwrite code!
     $("pi-content").value = opts.content !== undefined ? opts.content : "";
     state.aiBuilderHistory = [];
     state.aiBuilderPendingAsk = null;

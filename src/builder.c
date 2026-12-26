@@ -31,7 +31,7 @@ StudioValidation *studio_validation_copy(const StudioValidation *src) {
     dst->valid = src->valid;
     dst->filename = g_strdup(src->filename);
     dst->name = g_strdup(src->name);
-    dst->is_persona = src->is_persona;
+    dst->is_agent = src->is_agent;
     dst->error = g_strdup(src->error);
     dst->commands = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; src->commands && i < src->commands->len; i++) {
@@ -52,8 +52,8 @@ static char *normalize_studio_filename(StudioKind kind, bool prefer_ini, const c
                    ? "my-skill.md"
                    : (kind == STUDIO_KIND_MCP
                           ? "mcp.json"
-                          : (kind == STUDIO_KIND_PERSONA
-                                 ? (prefer_ini ? "persona.ini" : "persona.lua")
+                          : (kind == STUDIO_KIND_AGENT
+                                 ? (prefer_ini ? "agent.ini" : "agent.lua")
                                  : (prefer_ini ? "addon.ini" : "addon.lua"))));
     g_autofree char *base = g_path_get_basename(raw);
     if (kind == STUDIO_KIND_SKILL) {
@@ -108,7 +108,7 @@ StudioValidation *studio_validate_draft(StudioKind kind, bool prefer_ini, const 
     v->filename = normalize_studio_filename(kind, prefer_ini, filename);
     v->commands = g_ptr_array_new_with_free_func(g_free);
     v->skills = g_ptr_array_new_with_free_func(g_free);
-    v->is_persona = (kind == STUDIO_KIND_PERSONA);
+    v->is_agent = (kind == STUDIO_KIND_AGENT);
 
     if (!code || !*code) {
         v->error = g_strdup("draft body is empty");
@@ -272,13 +272,13 @@ StudioValidation *studio_validate_draft(StudioKind kind, bool prefer_ini, const 
         return v;
     }
 
-    // STUDIO_KIND_PACK or STUDIO_KIND_PERSONA
+    // STUDIO_KIND_PACK or STUDIO_KIND_AGENT
     g_autofree char *tmp_dir = g_dir_make_tmp("colo-studio-check-XXXXXX", NULL);
     if (!tmp_dir) {
         v->error = g_strdup("failed to allocate temp validation directory");
         return v;
     }
-    bool as_persona = (kind == STUDIO_KIND_PERSONA);
+    bool as_agent = (kind == STUDIO_KIND_AGENT);
     g_autofree char *tmp_file = g_build_filename(tmp_dir, v->filename, NULL);
     g_autoptr(GError) gerr = NULL;
     if (!g_file_set_contents(tmp_file, code, -1, &gerr)) {
@@ -293,14 +293,14 @@ StudioValidation *studio_validate_draft(StudioKind kind, bool prefer_ini, const 
     bool ok = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
     if (ok && probe->packs->len > before_n) {
         PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
-        if (as_persona && !added->is_persona) {
-            v->error = g_strdup("Persona manifest must set persona = true");
-        } else if (!as_persona && added->is_persona) {
-            v->error = g_strdup("Pack manifest must NOT set persona = true (use Personas tab)");
+        if (as_agent && !added->is_agent) {
+            v->error = g_strdup("Agent manifest must set agent = true");
+        } else if (!as_agent && added->is_agent) {
+            v->error = g_strdup("Pack manifest must NOT set agent = true (use Agents tab)");
         } else {
             v->valid = true;
             v->name = g_strdup(added->name ? added->name : "");
-            v->is_persona = added->is_persona;
+            v->is_agent = added->is_agent;
             for (guint i = 0; probe->commands && i < probe->commands->len; i++) {
                 const CommandSpec *c = probe->commands->pdata[i];
                 if (c->custom && c->pack_name &&
@@ -357,29 +357,29 @@ char *studio_template_for(StudioKind kind, bool prefer_ini, char **default_filen
             "  }\n"
             "}\n");
     }
-    if (kind == STUDIO_KIND_PERSONA) {
+    if (kind == STUDIO_KIND_AGENT) {
         if (prefer_ini) {
-            if (default_filename_out) *default_filename_out = g_strdup("my-persona.ini");
+            if (default_filename_out) *default_filename_out = g_strdup("my-agent.ini");
             return g_strdup(
-                "[pack]\n"
-                "name = my-persona\n"
-                "description = Focused custom agent persona\n"
-                "persona = true\n"
+                "[agent]\n"
+                "name = my-agent\n"
+                "description = Focused custom agent\n"
+                "agent = true\n"
                 "agent_name = Specialist\n"
-                "role = a concise, pragmatic engineering specialist\n"
+                "role = a concise, pragmatic specialist\n"
                 "enable_packs = core, fs, exec\n"
                 "disable_packs = browser\n"
                 "replace_prompt = false\n"
                 "system_prompt = Always explain trade-offs briefly before editing.\n");
         }
-        if (default_filename_out) *default_filename_out = g_strdup("my-persona.lua");
+        if (default_filename_out) *default_filename_out = g_strdup("my-agent.lua");
         return g_strdup(
             "return {\n"
-            "  name = \"my-persona\",\n"
-            "  description = \"Focused custom agent persona\",\n"
-            "  persona = true,\n"
+            "  name = \"my-agent\",\n"
+            "  description = \"Focused custom agent\",\n"
+            "  agent = true,\n"
             "  agent_name = \"Specialist\",\n"
-            "  role = \"a concise, pragmatic engineering specialist\",\n"
+            "  role = \"a concise, pragmatic specialist\",\n"
             "  enable_packs = { \"core\", \"fs\", \"exec\" },\n"
             "  disable_packs = { \"browser\" },\n"
             "  replace_prompt = false,\n"
@@ -630,12 +630,12 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
                                    m->enabled ? "on" : "off");
         }
     } else if (cur_prof && cur_prof->packs) {
-        g_string_append(inst, "Built-in packs: core, fs, exec, web, vision, subagents, skills, mcp, browser\nInstalled custom packs & personas:\n");
+        g_string_append(inst, "Built-in packs: core, fs, exec, web, vision, subagents, skills, mcp, browser\nInstalled custom packs & agents:\n");
         for (guint i = 0; i < cur_prof->packs->len; i++) {
             const PackInfo *pk = cur_prof->packs->pdata[i];
             if (!pk->builtin) {
                 g_string_append_printf(inst, "- %s (%s): %s\n", pk->name,
-                                       pk->is_persona ? "persona" : "pack",
+                                       pk->is_agent ? "agent" : "pack",
                                        pk->description ? pk->description : "");
             }
         }
@@ -694,9 +694,12 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
             "You are Colosseum Pack Studio. Generate a complete, ready-to-run Colosseum %s in %s.\n"
             "Rules: No FS/shell access at top-level. Call `&set_draft <slug.%s>` with raw %s (no "
             "outer markdown fences). Fix any validation error until `&set_draft` returns `valid:`. "
-            "Packs must NOT set `persona = true`; Personas MUST set `persona = true`. Write code "
-            "strictly in English; reply in the user's language in `&final`.\n\n%s\n",
-            kind == STUDIO_KIND_PERSONA ? "Persona" : "Pack", prefer_ini ? "INI" : "LuaJIT",
+            "Packs must NOT set `agent = true`; Agents MUST set `agent = true`. "
+            "Custom commands may declare `ends_turn = true`, `terminal = true`, `pauses_turn = true`, "
+            "`singleton = true`, `raw_body = true`, `effects = read|mutate|bash|bg|async|cleanup|exec`; "
+            "Agents may declare `turn_end = auto|terminal|no_actions|single_step`, `allow_empty_end`, "
+            "and `no_workspace`. Write code strictly in English; reply in the user's language in `&final`.\n\n%s\n",
+            kind == STUDIO_KIND_AGENT ? "Agent" : "Pack", prefer_ini ? "INI" : "LuaJIT",
             prefer_ini ? "ini" : "lua", prefer_ini ? "INI" : "Lua",
             docs_addons_md_size > 0 ? (const char *)docs_addons_md_data : "");
     }
@@ -704,10 +707,10 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
 
     g_autoptr(GString) msg = g_string_new(NULL);
     g_string_append_printf(msg, "Target: %s\nFormat: %s\n",
-                           kind == STUDIO_KIND_SKILL     ? "Skill (SKILL.md)"
-                           : kind == STUDIO_KIND_MCP     ? "MCP (mcp.json)"
-                           : kind == STUDIO_KIND_PERSONA ? "Persona (persona=true)"
-                                                         : "Pack (tool pack)",
+                           kind == STUDIO_KIND_SKILL ? "Skill (SKILL.md)"
+                           : kind == STUDIO_KIND_MCP ? "MCP (mcp.json)"
+                           : kind == STUDIO_KIND_AGENT ? "Agent (agent=true)"
+                                                       : "Pack (tool pack)",
                            kind == STUDIO_KIND_SKILL ? "md"
                            : kind == STUDIO_KIND_MCP ? "json"
                            : prefer_ini              ? "ini"

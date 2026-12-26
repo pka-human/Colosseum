@@ -86,8 +86,8 @@ typedef struct {
     unsigned builtin_bit;
     bool builtin;
     bool enabled;
-    // Optional Persona / Autonomous Addon metadata
-    bool is_persona;
+    // Optional Agent / Autonomous Addon metadata
+    bool is_agent;
     char *agent_name;
     char *role_description;
     char *system_prompt;
@@ -95,8 +95,8 @@ typedef struct {
     bool has_scratch_override;
     bool scratch_enabled;
     char *preset_packs;        // Optional CSV of packs to keep on ("none" disables all builtins)
-    char *force_enable_packs;  // Optional CSV of built-in or custom packs forced ON by persona
-    char *force_disable_packs; // Optional CSV of built-in or custom packs forced OFF by persona
+    char *force_enable_packs;  // Optional CSV of built-in or custom packs forced ON by agent
+    char *force_disable_packs; // Optional CSV of built-in or custom packs forced OFF by agent
     char *preset_enable;       // Optional CSV of commands to force on
     char *preset_disable;      // Optional CSV of commands to force off
     int wake_interval_sec;
@@ -137,7 +137,7 @@ typedef struct {
 } CommandSpec;
 
 typedef struct {
-    char *active_mode;           // "agent-coding" (default), "chat", "custom", or persona pack name
+    char *active_agent;          // "coding" (default), "chat", "custom", or custom agent name
     bool plain_chat;             // true = pure LLM chat (zero &-protocol, zero packs, custom prompt)
     char *agent_name;
     char *role_description;
@@ -175,7 +175,7 @@ void profile_free(ProtocolProfile *p);
 
 void profile_set_identity(ProtocolProfile *p, const char *name, const char *role);
 void profile_set_system_prompt(ProtocolProfile *p, const char *prompt, bool replace);
-bool profile_set_mode(ProtocolProfile *p, const char *mode_name);
+bool profile_set_agent(ProtocolProfile *p, const char *agent_name);
 void profile_set_packs(ProtocolProfile *p, unsigned pack_mask);
 bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool enabled);
 PackInfo *profile_find_pack(const ProtocolProfile *p, const char *pack_name);
@@ -212,21 +212,21 @@ unsigned profile_parse_effect_flags(const char *csv);
 PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const char *description,
                                      const char *instructions, bool enabled,
                                      const char *source_path);
-// Configure persona / autonomous metadata on an existing custom pack.
-void profile_set_pack_persona(PackInfo *pk, bool is_persona, const char *agent_name,
-                              const char *role_description, const char *system_prompt,
-                              bool replace_system_prompt, bool has_scratch_override,
-                              bool scratch_enabled, const char *preset_packs,
-                              const char *preset_enable, const char *preset_disable,
-                              int wake_interval_sec, const char *wake_prompt, bool has_watcher,
-                              int watch_interval_sec);
-// Set explicit packs forced ON / forced OFF when this persona is active (built-in or custom CSV).
+// Configure agent / autonomous metadata on an existing custom pack.
+void profile_set_pack_agent(PackInfo *pk, bool is_agent, const char *agent_name,
+                            const char *role_description, const char *system_prompt,
+                            bool replace_system_prompt, bool has_scratch_override,
+                            bool scratch_enabled, const char *preset_packs,
+                            const char *preset_enable, const char *preset_disable,
+                            int wake_interval_sec, const char *wake_prompt, bool has_watcher,
+                            int watch_interval_sec);
+// Set explicit packs forced ON / forced OFF when this agent is active (built-in or custom CSV).
 void profile_set_pack_forced_packs(PackInfo *pk, const char *force_enable_packs,
                                    const char *force_disable_packs);
-// Returns +1 if active mode/persona forces pack ON, -1 if forced OFF, 0 if user-toggleable.
+// Returns +1 if active agent forces pack ON, -1 if forced OFF, 0 if user-toggleable.
 int profile_pack_forced_state(const ProtocolProfile *p, const char *pack_name);
-// True if path resides in a `personas/` directory or is named persona.lua / persona.ini.
-bool profile_path_is_persona_dir(const char *path);
+// True if path resides in an `agents/` directory or is named agent.lua / agent.ini.
+bool profile_path_is_agent_dir(const char *path);
 // Addon-bundled skills (automatically exposed in §env and loadable via &skill <name>).
 // Supports the unified Claude SKILL.md format (YAML frontmatter with `name:` and `description:`).
 void profile_add_addon_skill(ProtocolProfile *p, const char *pack_name, const char *name,
@@ -251,14 +251,14 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok);
 const char *profile_handler_name(CustomCommandHandler kind);
 bool profile_valid_slug(const char *name);
 
-// Standard pack, persona & skill directories:
+// Standard pack, agent & skill directories:
 //   $XDG_CONFIG_HOME/colosseum/packs      and <root>/.colosseum/packs
-//   $XDG_CONFIG_HOME/colosseum/personas   and <root>/.colosseum/personas
+//   $XDG_CONFIG_HOME/colosseum/agents     and <root>/.colosseum/agents
 //   $XDG_CONFIG_HOME/colosseum/skills     and <root>/.colosseum/skills
 char *profile_packs_dir(void);
 char *profile_workspace_packs_dir(const char *workspace_root);
-char *profile_personas_dir(void);
-char *profile_workspace_personas_dir(const char *workspace_root);
+char *profile_agents_dir(void);
+char *profile_workspace_agents_dir(const char *workspace_root);
 char *profile_skills_dir(void);
 char *profile_workspace_skills_dir(const char *workspace_root);
 
@@ -267,9 +267,9 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
 // Save an existing custom pack from the profile to disk (path or default packs dir if NULL).
 bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const char *path,
                             char *err, size_t err_size);
-// Scan a directory for *.ini, *.lua, and addon folders (<dir>/pack.lua|pack.ini|persona.lua|persona.ini) and load them.
+// Scan a directory for *.ini, *.lua, and addon folders (<dir>/pack.lua|pack.ini|agent.lua|agent.ini) and load them.
 int profile_load_packs_dir(ProtocolProfile *p, const char *dir);
-// Load packs and personas from global config dirs and optional workspace .colosseum dirs.
+// Load packs and agents from global config dirs and optional workspace .colosseum dirs.
 void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root);
 // Install a pack addon from a local .lua/.ini file, directory, or http(s) URL into global or workspace packs dir.
 bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_url,
@@ -279,19 +279,19 @@ bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_u
 bool profile_install_pack_content(ProtocolProfile *p, const char *filename, const char *content,
                                   const char *workspace_root_or_null, char **installed_name_out,
                                   char *err, size_t err_size);
-// Install a pack manifest and reject persona manifests (agent self-authoring path). Forces
-// packs/ destination and never activates a persona.
+// Install a pack manifest and reject agent manifests (agent self-authoring path). Forces
+// packs/ destination and never activates an agent.
 bool profile_install_pack_only_content(ProtocolProfile *p, const char *filename, const char *content,
                                        const char *workspace_root_or_null,
                                        char **installed_name_out, char *err, size_t err_size);
-// Install a persona directly from uploaded filename + file text content into personas/ dir.
-bool profile_install_persona_content(ProtocolProfile *p, const char *filename, const char *content,
-                                     const char *workspace_root_or_null, char **installed_name_out,
-                                     char *err, size_t err_size);
-// Install a persona from a local .lua/.ini file, directory, or http(s) URL into personas/ dir.
-bool profile_install_persona_addon(ProtocolProfile *p, const char *source_path_or_url,
+// Install a custom agent directly from uploaded filename + file text content into agents/ dir.
+bool profile_install_agent_content(ProtocolProfile *p, const char *filename, const char *content,
                                    const char *workspace_root_or_null, char **installed_name_out,
                                    char *err, size_t err_size);
+// Install a custom agent from a local .lua/.ini file, directory, or http(s) URL into agents/ dir.
+bool profile_install_agent_addon(ProtocolProfile *p, const char *source_path_or_url,
+                                 const char *workspace_root_or_null, char **installed_name_out,
+                                 char *err, size_t err_size);
 
 // Load overrides from an INI/GKeyFile profile (e.g. colo.conf).
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);

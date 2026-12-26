@@ -47,7 +47,7 @@
   // ---------- Studio tabs (Packs view) ----------
 
   function setStudioTab(name: string) {
-    if (!["modes", "personas", "packs", "skills"].includes(name)) name = "packs";
+    if (!["agents", "packs", "skills"].includes(name)) name = "packs";
     state.studioTab = name;
     localStorage.setItem("colo.studioTab", name);
     qsa("#studio-tabs .seg-btn").forEach((b) => {

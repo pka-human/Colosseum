@@ -19,11 +19,11 @@ const Command commands[] = {
     {"/user-agent", "Set custom HTTP User-Agent (alias for /ua)", true},
     {"/context", "Show or set context window (/context [auto|<tokens>])", true},
     {"/packs", "Open Studio Packs tab (or install/reload via CLI args)", false},
-    {"/studio", "Open Studio tile hub (Packs, Personas, Skills, MCP + Lua/INI editor)", false},
+    {"/studio", "Open Studio tile hub (Packs, Agents, Skills, MCP + Lua/INI editor)", false},
     {"/addons", "Open Studio tile hub (alias for /studio)", false},
-    {"/personas", "Open Studio Personas tab", false},
+    {"/agents", "Open Studio Agents tab", false},
     {"/skills", "Open Studio Skills tab", false},
-    {"/mode", "Open Studio Personas tab (or /mode <name>)", false},
+    {"/agent", "Open Studio Agents tab (or /agent <name>)", false},
     {"/prompt", "Set or clear custom system prompt (/prompt <text|clear>)", false},
     {"/mcp", "Manage & test Model Context Protocol (MCP) servers", false},
     {"/cd", "Change active workspace directory", true},
@@ -3151,11 +3151,11 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/studio") || !strcmp(copy, "/addons")) {
             studio_open(u, 0);
-        } else if (!strcmp(copy, "/personas")) {
+        } else if (!strcmp(copy, "/agents")) {
             studio_open(u, 1);
         } else if (!strcmp(copy, "/skills")) {
             studio_open(u, 2);
-        } else if (!strcmp(copy, "/mode")) {
+        } else if (!strcmp(copy, "/agent")) {
             ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
             if (!prof) {
                 notice(u, "No active profile.");
@@ -3163,15 +3163,15 @@ void submit(UI *u) {
                 studio_open(u, 1);
             } else {
                 bool prev_plain = prof->plain_chat;
-                if (!profile_set_mode(prof, arg)) {
+                if (!profile_set_agent(prof, arg)) {
                     g_autofree char *e = g_strdup_printf(
-                        "Unknown mode '%s'. Expected agent-coding, chat, custom, or persona name.",
+                        "Unknown agent '%s'. Expected coding, chat, custom, or custom agent name.",
                         arg);
                     notice(u, e);
                 } else {
                     if (u->config) {
-                        config_set_agent_mode(u->config, prof->active_mode);
-                        if (g_str_equal(prof->active_mode, "agent-coding")) {
+                        config_set_active_agent(u->config, prof->active_agent);
+                        if (g_str_equal(prof->active_agent, "coding")) {
                             config_set_agent_identity(u->config, "", "");
                             config_set_system_prompt(u->config, "", false);
                             config_set_disabled_packs(u->config, "");
@@ -3189,7 +3189,7 @@ void submit(UI *u) {
                         agent_refresh_system_prompt(u->agent);
                     }
                     g_autofree char *okm = g_strdup_printf(
-                        "Switched mode to '%s'%s.", prof->active_mode,
+                        "Switched agent to '%s'%s.", prof->active_agent,
                         prof->plain_chat ? " (plain LLM chat, zero &-protocol)" : "");
                     notice(u, okm);
                 }

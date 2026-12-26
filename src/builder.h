@@ -6,7 +6,7 @@
 
 typedef enum {
     STUDIO_KIND_PACK = 0,
-    STUDIO_KIND_PERSONA,
+    STUDIO_KIND_AGENT,
     STUDIO_KIND_SKILL,
     STUDIO_KIND_MCP
 } StudioKind;
@@ -15,7 +15,7 @@ typedef struct {
     bool valid;
     char *filename;
     char *name;
-    bool is_persona;
+    bool is_agent;
     char *error;
     GPtrArray *commands; // char*
     GPtrArray *skills;   // char*

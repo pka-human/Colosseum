@@ -7,11 +7,11 @@
       curl: `# 1. Start headless API-only server on any IP/port with auth token
 colo serve --api-only --host 0.0.0.0 --port 8080 --token my-secret
 
-# 2. Switch mode (agent-coding | chat | custom | <persona>)
+# 2. Switch active agent (coding | chat | custom | <agent>)
 curl -sS -X PATCH ${base}/api/profile \\
   -H "Authorization: Bearer my-secret" \\
   -H "Content-Type: application/json" \\
-  -d '{"mode":"chat","system_prompt":"Be concise and factual."}'
+  -d '{"agent":"chat","system_prompt":"Be concise and factual."}'
 
 # 3. Wake an autonomous agent with an external event
 curl -sS -X POST ${base}/api/event \\

@@ -200,7 +200,7 @@
                 </svg>
               </div>
               <h2>Colosseum</h2>
-              <p class="hero-sub">Colosseum Harness &middot; Chat, Coding Agent, Custom Packs &amp; Autonomous Personas</p>
+              <p class="hero-sub">Colosseum Harness &middot; Built-in &amp; Custom Agents, Tool Packs &amp; Skills</p>
               <div class="starter-grid">
                 <button class="starter-card" data-prompt="Explore this repository, summarize its architecture, and point out any potential improvements.">
                   <span class="starter-title">Explore Architecture</span>
@@ -304,13 +304,13 @@
           </div>
         </section>
 
-        <!-- VIEW: PACKS & PERSONAS STUDIO -->
+        <!-- VIEW: AGENTS & PACKS STUDIO -->
         <section class="view" id="view-packs">
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h2>Packs &amp; Personas Studio</h2>
-                <p class="page-sub">Manage <strong>Personas</strong> (identity, prompt, bundled skills, forced pack rules) and <strong>Packs</strong> (built-in &amp; custom <code>&amp;</code> tool packs) separately. Drop <code>.lua</code> / <code>.ini</code> files directly or build them with the AI Pack Builder.</p>
+                <h2>Studio</h2>
+                <p class="page-sub">Manage <strong>Agents</strong> (built-in &amp; custom identity, prompt, bundled skills, turn control &amp; pack rules), <strong>Packs</strong> (built-in &amp; custom <code>&amp;</code> tool packs), and <strong>Skills</strong>. Drop <code>.lua</code> / <code>.ini</code> files directly or build them with the AI Builder.</p>
               </div>
               <div class="page-actions">
                 <button class="btn-ghost" id="btn-packs-prompt">Preview Prompt</button>
@@ -338,80 +338,77 @@
 
             <div class="studio-tabs-row">
               <div class="seg-control studio-tabs" id="studio-tabs" role="tablist" aria-label="Studio sections">
-                <button type="button" class="seg-btn" data-tab="modes" role="tab">Modes</button>
-                <button type="button" class="seg-btn" data-tab="personas" role="tab">Personas</button>
+                <button type="button" class="seg-btn" data-tab="agents" role="tab">Agents</button>
                 <button type="button" class="seg-btn active" data-tab="packs" role="tab">Packs</button>
                 <button type="button" class="seg-btn" data-tab="skills" role="tab">Skills</button>
               </div>
             </div>
 
             <div class="chat-mode-banner" id="chat-mode-banner" hidden>
-              Pure <strong>Chat</strong> mode is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt in <strong>Modes</strong>, or select <strong>Agent Coding</strong> / <strong>Custom</strong> / a Persona to enable tools.
+              Pure <strong>Chat</strong> agent is active — all packs and the <code>&amp;</code> protocol are disabled. Edit your system prompt below, or select <strong>Coding</strong> / <strong>Custom</strong> / a custom Agent to enable tools.
             </div>
 
-            <div data-studio="modes">
+            <!-- AGENTS SECTION (BUILT-IN + CUSTOM) -->
+            <div data-studio="agents">
               <div class="section-row">
-                <h3 class="section-label">Built-in Modes</h3>
-                <span class="muted-text" id="active-mode-hint">Agent Coding</span>
+                <h3 class="section-label">Built-in Agents</h3>
+                <span class="muted-text" id="active-agent-hint">Coding</span>
               </div>
-              <div class="mode-grid" id="mode-cards-grid"></div>
-            </div>
+              <div class="mode-grid" id="builtin-agents-grid"></div>
 
-            <!-- PERSONAS SECTION (SEPARATE FROM PACKS) -->
-            <div class="studio-section" data-studio="personas">
-              <div class="section-row">
-                <div class="section-title-group">
-                  <h3 class="section-label">Personas</h3>
-                  <span class="muted-text" id="personas-count">0 personas</span>
+              <div class="card profile-editor-card" id="profile-editor-card" style="margin-top:16px">
+                <div class="card-hdr">
+                  <div>
+                    <h3 id="profile-editor-title">Identity &amp; System Prompt</h3>
+                    <p class="muted-text" id="profile-editor-sub" style="margin:2px 0 0;font-size:12px">Customize how the model behaves. Switch to Chat for pure LLM chat with zero protocol overhead, or Custom to edit everything freely.</p>
+                  </div>
+                  <button type="button" class="btn-primary" id="btn-save-profile">Save Profile</button>
                 </div>
-                <div class="section-actions">
-                  <input type="file" id="persona-file-input" accept=".lua,.ini" multiple hidden>
-                  <button type="button" class="chip-btn" id="btn-upload-persona">Upload File…</button>
-                  <button type="button" class="chip-btn" id="btn-persona-ai">AI Build Persona</button>
-                  <button type="button" class="chip-btn" id="btn-persona-new">+ New Persona</button>
-                </div>
-              </div>
-              <div class="packs-paths" id="personas-paths"></div>
-              <div class="inline-dropzone" id="persona-drop-zone">
-                <span>Drop <code>.lua</code> or <code>.ini</code> <strong>Persona</strong> files here to install directly</span>
-                <span class="muted-text">Personas set agent identity, prompt, own skills &amp; force packs ON/OFF</span>
-              </div>
-              <div class="packs-grid" id="personas-grid"></div>
-            </div>
-
-            <div data-studio="modes">
-              <div class="card profile-editor-card" id="profile-editor-card">
-              <div class="card-hdr">
-                <div>
-                  <h3 id="profile-editor-title">Identity &amp; System Prompt</h3>
-                  <p class="muted-text" id="profile-editor-sub" style="margin:2px 0 0;font-size:12px">Customize how the model behaves. Switch to Chat for pure LLM chat with zero protocol overhead, or Custom to edit everything freely.</p>
-                </div>
-                <button type="button" class="btn-primary" id="btn-save-profile">Save Profile</button>
-              </div>
-              <form id="profile-form" class="form-stack">
-                <div class="form-row" id="prof-identity-row">
-                  <label>Agent Name<input class="field-input" id="prof-agent-name" placeholder="Colosseum"></label>
-                  <label>Role Description<input class="field-input" id="prof-agent-role" placeholder="a coding agent harness"></label>
-                </div>
-                <label><span id="prof-prompt-label">Custom System Prompt</span>
-                  <textarea class="field-input mono-textarea" id="prof-system-prompt" rows="4" placeholder="Leave blank for default instructions, or write your custom system prompt..."></textarea>
-                </label>
-                <div class="prof-options-row" id="prof-protocol-opts">
-                  <label class="check-row check-row-stack">
-                    <input type="checkbox" id="prof-replace-prompt">
-                    <span class="check-copy">
-                      <strong>Replace default instructions</strong>
-                      <span class="muted-text">Use only your prompt above instead of the built-in coding rules. Enabled <code>&amp;</code> commands still work.</span>
-                    </span>
+                <form id="profile-form" class="form-stack">
+                  <div class="form-row" id="prof-identity-row">
+                    <label>Agent Name<input class="field-input" id="prof-agent-name" placeholder="Colosseum"></label>
+                    <label>Role Description<input class="field-input" id="prof-agent-role" placeholder="a coding agent harness"></label>
+                  </div>
+                  <label><span id="prof-prompt-label">Custom System Prompt</span>
+                    <textarea class="field-input mono-textarea" id="prof-system-prompt" rows="4" placeholder="Leave blank for default instructions, or write your custom system prompt..."></textarea>
                   </label>
+                  <div class="prof-options-row" id="prof-protocol-opts">
+                    <label class="check-row check-row-stack">
+                      <input type="checkbox" id="prof-replace-prompt">
+                      <span class="check-copy">
+                        <strong>Replace default instructions</strong>
+                        <span class="muted-text">Use only your prompt above instead of the built-in coding rules. Enabled <code>&amp;</code> commands still work.</span>
+                      </span>
+                    </label>
+                  </div>
+                </form>
+              </div>
+
+              <div class="chat-mode-banner builtin-lock-banner" id="builtin-mode-banner" hidden></div>
+
+              <div class="studio-section" style="margin-top:20px">
+                <div class="section-row">
+                  <div class="section-title-group">
+                    <h3 class="section-label">Custom Agents</h3>
+                    <span class="muted-text" id="studio-agents-count">0 agents</span>
+                  </div>
+                  <div class="section-actions">
+                    <input type="file" id="agent-file-input" accept=".lua,.ini" multiple hidden>
+                    <button type="button" class="chip-btn" id="btn-upload-agent">Upload File…</button>
+                    <button type="button" class="chip-btn" id="btn-agent-ai">AI Build Agent</button>
+                    <button type="button" class="chip-btn" id="btn-agent-new">+ New Agent</button>
+                  </div>
                 </div>
-              </form>
+                <div class="packs-paths" id="studio-agents-paths"></div>
+                <div class="inline-dropzone" id="agent-drop-zone">
+                  <span>Drop <code>.lua</code> or <code>.ini</code> <strong>Agent</strong> files here to install directly</span>
+                  <span class="muted-text">Agents set identity, prompt, turn control, own skills &amp; force packs ON/OFF</span>
+                </div>
+                <div class="packs-grid" id="studio-agents-grid"></div>
+              </div>
             </div>
 
-            <div class="chat-mode-banner builtin-lock-banner" id="builtin-mode-banner" hidden></div>
-            </div>
-
-            <!-- PACKS SECTION (SEPARATE FROM PERSONAS) -->
+            <!-- PACKS SECTION (SEPARATE FROM AGENTS) -->
             <div data-studio="packs">
             <div id="packs-lists-wrap" class="studio-section">
               <div class="section-row">
@@ -771,7 +768,7 @@
             <span class="field-label">Type</span>
             <div class="seg-toggle" id="pi-kind-toggle">
               <button type="button" class="seg-btn active" data-kind="pack">Pack</button>
-              <button type="button" class="seg-btn" data-kind="persona">Persona</button>
+              <button type="button" class="seg-btn" data-kind="agent">Agent</button>
             </div>
           </div>
           <div class="editor-fmt-field">
@@ -794,7 +791,7 @@
             <span class="muted-text" style="font-size:11.5px">Starters (empty editor only):</span>
             <button type="button" class="chip-btn" data-pi-tpl="lua-tool">Lua Tool Pack</button>
             <button type="button" class="chip-btn" data-pi-tpl="lua-vision">Lua Vision (&amp;look)</button>
-            <button type="button" class="chip-btn" data-pi-tpl="lua-persona">Lua Persona</button>
+            <button type="button" class="chip-btn" data-pi-tpl="lua-agent">Lua Agent</button>
             <button type="button" class="chip-btn" data-pi-tpl="ini-pack">INI Pack</button>
           </div>
           <div class="editor-toolbar-right">
@@ -817,7 +814,7 @@
             <div class="code-editor-gutter" id="pi-gutter" aria-hidden="true">1</div>
             <div class="code-editor-stage">
               <pre class="code-editor-pre" id="pi-pre" aria-hidden="true"><code id="pi-highlight"></code></pre>
-              <textarea class="code-editor-ta" id="pi-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="-- Write your LuaJIT or INI pack/persona here, pick a starter above, drop a file, or click ✦ AI Builder..."></textarea>
+              <textarea class="code-editor-ta" id="pi-content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="-- Write your LuaJIT or INI pack/agent here, pick a starter above, drop a file, or click ✦ AI Builder..."></textarea>
             </div>
           </div>
 
@@ -835,16 +832,16 @@
             </div>
             <div class="editor-ai-log" id="pi-ai-log">
               <div class="editor-ai-empty" id="pi-ai-empty">
-                <p>Describe any Lua pack or persona you want. This sandboxed agent has the Addons docs, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a LuaJIT validator — with zero host shell/FS access.</p>
+                <p>Describe any Lua pack or agent you want. This sandboxed agent has the Addons docs, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a LuaJIT validator — with zero host shell/FS access.</p>
                 <div class="editor-ai-ideas">
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack for checking GitHub repository issues and PRs using colo.http and JSON decoding">GitHub Issues Pack</button>
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack with &amp;price and &amp;convert commands that query live crypto prices via public API and cache state">Crypto Price Pack</button>
-                  <button type="button" class="chip-btn" data-ai-idea="Create a strict Security Auditor persona that forces fs and skills packs ON, forces exec and web packs OFF, and bundles an owasp-checklist skill">Security Auditor Persona</button>
+                  <button type="button" class="chip-btn" data-ai-idea="Create a strict Security Auditor agent that forces fs and skills packs ON, forces exec and web packs OFF, and bundles an owasp-checklist skill">Security Auditor Agent</button>
                 </div>
               </div>
             </div>
             <div class="editor-ai-input-wrap">
-              <textarea class="field-input" id="pi-ai-prompt" rows="3" placeholder="Describe the pack/persona to generate or refine (Ctrl+Enter to build)..."></textarea>
+              <textarea class="field-input" id="pi-ai-prompt" rows="3" placeholder="Describe the pack/agent to generate or refine (Ctrl+Enter to build)..."></textarea>
               <div class="editor-ai-foot">
                 <span class="muted-text" id="pi-ai-status" style="font-size:11px"></span>
                 <button type="button" class="btn-primary btn-sm" id="btn-pi-ai-send">Build with AI</button>

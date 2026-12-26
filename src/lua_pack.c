@@ -2402,7 +2402,7 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
     if (!name || !*name) {
         g_autofree char *base = g_path_get_basename(path);
         if (g_ascii_strcasecmp(base, "pack.lua") == 0 ||
-            g_ascii_strcasecmp(base, "persona.lua") == 0) {
+            g_ascii_strcasecmp(base, "agent.lua") == 0) {
             g_autofree char *pbase = g_path_get_basename(pack_dir);
             g_free(name);
             name = g_strdup(pbase);
@@ -2436,13 +2436,13 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
 
     g_autofree char *desc = lua_field_dup_str(L, root_idx, "description");
     g_autofree char *instr = lua_field_dup_str(L, root_idx, "instructions");
-    bool default_persona = profile_path_is_persona_dir(path);
-    bool is_persona = lua_field_present(L, root_idx, "persona")
-                          ? lua_field_bool(L, root_idx, "persona", default_persona)
-                          : default_persona;
+    bool default_agent = profile_path_is_agent_dir(path);
+    bool is_agent = lua_field_present(L, root_idx, "agent")
+                        ? lua_field_bool(L, root_idx, "agent", default_agent)
+                        : default_agent;
     bool enabled = lua_field_present(L, root_idx, "enabled")
-                       ? lua_field_bool(L, root_idx, "enabled", !is_persona)
-                       : !is_persona;
+                       ? lua_field_bool(L, root_idx, "enabled", !is_agent)
+                       : !is_agent;
 
     PackInfo *pk =
         profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
@@ -2470,8 +2470,8 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
         bool has_watch = lua_isfunction(L, -1);
         lua_pop(L, 1);
         int watch_iv = lua_field_int(L, root_idx, "watch_interval", has_watch ? 30 : 0);
-        profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
-                                 ppacks, penable, pdisable, wake_iv, wprompt, has_watch, watch_iv);
+        profile_set_pack_agent(pk, is_agent, aname, arole, sprompt, rprompt, has_scr, scr_en,
+                               ppacks, penable, pdisable, wake_iv, wprompt, has_watch, watch_iv);
         profile_set_pack_forced_packs(pk, fen, fdis);
         g_autofree char *tend_str = lua_field_dup_str(L, root_idx, "turn_end");
         TurnEndPolicy tend_pol = TURN_END_AUTO;

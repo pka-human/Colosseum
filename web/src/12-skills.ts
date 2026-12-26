@@ -873,7 +873,7 @@
     }
   }
 
-  const LUA_ADDON_TEMPLATE = `-- Colosseum Harness LuaJIT Addon / Persona
+  const LUA_ADDON_TEMPLATE = `-- Colosseum Harness LuaJIT Addon / Agent
 -- Available globals:
 --   ctx  = { command, pack, arg, body, root }
 --   colo = { ok(msg), err(msg), read(path), write(path, data), exists(path),
@@ -886,8 +886,8 @@ return {
   name = "mytools",
   description = "Custom LuaJIT tools for this agent",
   enabled = true,
-  -- Set persona = true to turn this addon into a selectable Agent Mode:
-  -- persona = true,
+  -- Set agent = true to turn this addon into a selectable Agent:
+  -- agent = true,
   -- agent_name = "My Specialist",
   -- role = "a focused autonomous assistant",
   -- system_prompt = "You are ...",
@@ -971,14 +971,14 @@ return {
 }
 `,
     },
-    "lua-persona": {
+    "lua-agent": {
       filename: "security-auditor.lua",
-      kind: "persona",
-      content: `-- Colosseum Persona: sets agent identity, system prompt, own skills & forced packs ON/OFF
+      kind: "agent",
+      content: `-- Colosseum Agent: sets identity, system prompt, turn control, own skills & forced packs ON/OFF
 return {
   name = "security-auditor",
-  description = "Read-only security reviewer persona with forced pack rules and OWASP skill",
-  persona = true,
+  description = "Read-only security reviewer agent with forced pack rules and OWASP skill",
+  agent = true,
   agent_name = "Sentinel",
   role = "an application security auditor",
   replace_prompt = false,

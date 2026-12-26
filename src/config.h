@@ -64,7 +64,7 @@ typedef struct ColoConfig {
     bool use_primer;
     bool auto_title;
     char *disabled_packs;     // CSV of pack names disabled by default (e.g. "web,vision")
-    char *agent_mode;         // "agent-coding" (default), "custom", or persona addon name
+    char *active_agent;       // "coding" (default), "chat", "custom", or custom agent name
     char *agent_name;         // optional custom agent name override
     char *agent_role;         // optional custom role override
     char *system_prompt;      // optional custom system prompt override
@@ -120,7 +120,7 @@ bool config_set_effort(ColoConfig *cfg, const char *effort);
 void config_set_disabled_packs(ColoConfig *cfg, const char *csv);
 bool config_is_pack_disabled(const ColoConfig *cfg, const char *pack_name);
 void config_set_pack_disabled(ColoConfig *cfg, const char *pack_name, bool disabled);
-void config_set_agent_mode(ColoConfig *cfg, const char *mode);
+void config_set_active_agent(ColoConfig *cfg, const char *agent);
 void config_set_agent_identity(ColoConfig *cfg, const char *name, const char *role);
 void config_set_system_prompt(ColoConfig *cfg, const char *prompt, bool replace);
 void config_set_disabled_commands(ColoConfig *cfg, const char *csv);

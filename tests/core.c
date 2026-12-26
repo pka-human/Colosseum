@@ -3191,14 +3191,14 @@ static void server_http_api_and_web(void) {
 
     g_autofree char *u_web_pack = g_strdup_printf("http://127.0.0.1:%d/api/packs/web", port);
     g_autofree char *r_toggle = NULL;
-    // Built-in Agent Coding mode is read-only: toggling a built-in pack is refused.
+    // Built-in coding agent is read-only: toggling a built-in pack is refused.
     g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==, 403);
     g_clear_pointer(&r_toggle, g_free);
     g_autofree char *u_profile = g_strdup_printf("http://127.0.0.1:%d/api/profile", port);
     g_autofree char *r_prof_edit = NULL;
     g_assert_cmpint(test_http_call("PATCH", u_profile, "{\"system_prompt\":\"x\"}", NULL, &r_prof_edit), ==, 403);
     g_clear_pointer(&r_prof_edit, g_free);
-    g_assert_cmpint(test_http_call("PATCH", u_profile, "{\"mode\":\"custom\"}", NULL, &r_prof_edit), ==, 200);
+    g_assert_cmpint(test_http_call("PATCH", u_profile, "{\"agent\":\"custom\"}", NULL, &r_prof_edit), ==, 200);
     g_clear_pointer(&r_prof_edit, g_free);
     g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==,
                     200);
@@ -3764,7 +3764,7 @@ static void updater_semver_and_mock_release_test(void) {
     test_sock_close(lfd);
 }
 
-// ---------- v1.6 tests: say/final, modes, personas, vision, headless server ----------
+// ---------- v1.6 tests: say/final, agents, vision, headless server ----------
 typedef struct {
     test_sock_t listen_fd;
     int port;
@@ -3910,7 +3910,7 @@ static void say_vs_final_test(void) {
     }
 }
 
-static void modes_chat_personas_vision_test(void) {
+static void agents_chat_custom_vision_test(void) {
     g_autofree char *tmp = g_dir_make_tmp("colo-modes-XXXXXX", NULL);
     const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
     g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
@@ -3921,7 +3921,7 @@ static void modes_chat_personas_vision_test(void) {
     ProtocolProfile *prof = profile_new_default();
     g_autofree char *coding = prompt_build(prof);
     g_assert_nonnull(strstr(coding, "&end"));
-    g_assert_true(profile_set_mode(prof, "chat"));
+    g_assert_true(profile_set_agent(prof, "chat"));
     g_assert_true(prof->plain_chat);
     profile_set_system_prompt(prof, "You are a pirate.", true);
     g_autofree char *chat = prompt_build(prof);
@@ -3930,12 +3930,12 @@ static void modes_chat_personas_vision_test(void) {
     profile_set_system_prompt(prof, "", true);
     g_autofree char *chat_empty = prompt_build(prof);
     g_assert_cmpstr(chat_empty, ==, "");
-    g_assert_false(profile_set_mode(prof, "no-such-persona"));
-    g_assert_true(profile_set_mode(prof, "custom"));
+    g_assert_false(profile_set_agent(prof, "no-such-agent"));
+    g_assert_true(profile_set_agent(prof, "custom"));
     g_assert_false(prof->plain_chat);
     g_assert_true(profile_has_pack_enabled(prof, PACK_CORE));
     g_assert_true(profile_has_pack_enabled(prof, PACK_FS));
-    g_assert_true(profile_set_mode(prof, "agent-coding"));
+    g_assert_true(profile_set_agent(prof, "coding"));
     g_assert_false(prof->plain_chat);
     profile_free(prof);
 
@@ -3946,7 +3946,7 @@ static void modes_chat_personas_vision_test(void) {
     Session s;
     g_assert_true(session_open(&s, tmp, ":memory:"));
     prof = agent_default_profile(cfg);
-    g_assert_true(profile_set_mode(prof, "chat"));
+    g_assert_true(profile_set_agent(prof, "chat"));
     profile_set_system_prompt(prof, "You are a pirate.", true);
     Agent *a = agent_new(&s, cfg, prof);
     AgentOutcome out = agent_run_user(a, "hi there", NULL);
@@ -3959,10 +3959,10 @@ static void modes_chat_personas_vision_test(void) {
     config_free(cfg);
     mock_llm_stop(&llm);
 
-    // 3. Persona addon with skills, scriptless event command, state, watcher and vision.
-    const char *persona_lua =
+    // 3. Agent addon with skills, scriptless event command, state, watcher and vision.
+    const char *agent_lua =
         "return {\n"
-        "  name = 'tester', persona = true, agent_name = 'TestBot', role = 'test role',\n"
+        "  name = 'tester', agent = true, agent_name = 'TestBot', role = 'test role',\n"
         "  replace_prompt = true, system_prompt = 'You are TestBot the tester.',\n"
         "  packs = { 'skills' }, enable = { 'say', 'final' }, disable = { 'ask', 'plan' },\n"
         "  skills = { ['rules'] = 'Rule one: be careful.' },\n"
@@ -3984,10 +3984,10 @@ static void modes_chat_personas_vision_test(void) {
     prof = profile_new_default();
     char err[256] = {0};
     g_autofree char *installed = NULL;
-    g_assert_true(profile_install_pack_content(prof, "tester.lua", persona_lua, NULL, &installed,
+    g_assert_true(profile_install_pack_content(prof, "tester.lua", agent_lua, NULL, &installed,
                                                err, sizeof err));
     g_assert_cmpstr(installed, ==, "tester");
-    g_assert_true(profile_set_mode(prof, "tester"));
+    g_assert_true(profile_set_agent(prof, "tester"));
     g_autofree char *pp = prompt_build(prof);
     g_assert_nonnull(strstr(pp, "You are TestBot the tester."));
     g_assert_nonnull(strstr(pp, "&note <t>"));
@@ -4012,8 +4012,8 @@ static void modes_chat_personas_vision_test(void) {
     g_ptr_array_unref(imgs);
 
     // Watcher: first tick keeps state and stays silent, second tick fires (state persists).
-    // Personas now install into <config>/colosseum/personas/ cleanly separated from packs/.
-    g_autofree char *pack_path = g_build_filename(tmp, "colosseum", "personas", "tester.lua", NULL);
+    // Custom agents install into <config>/colosseum/agents/ cleanly separated from packs/.
+    g_autofree char *pack_path = g_build_filename(tmp, "colosseum", "agents", "tester.lua", NULL);
     g_assert_true(g_file_test(pack_path, G_FILE_TEST_IS_REGULAR));
     g_autofree char *w1 = lua_pack_run_watcher(pack_path, "tester", tmp, NULL);
     g_assert_null(w1);
@@ -4099,7 +4099,7 @@ static void headless_auth_profile_events_test(void) {
     g_clear_pointer(&r, g_free);
     // Bearer, X-API-Key and ?token= all work with the exact token.
     g_assert_cmpint(test_http_call("GET", u_prof, NULL, "secret123", &r), ==, 200);
-    g_assert_nonnull(strstr(r, "agent-coding"));
+    g_assert_nonnull(strstr(r, "coding"));
     g_clear_pointer(&r, g_free);
     g_assert_cmpint(test_http_call_key("GET", u_prof, NULL, "X-API-Key: secret123", &r), ==, 200);
     g_clear_pointer(&r, g_free);
@@ -4111,14 +4111,14 @@ static void headless_auth_profile_events_test(void) {
     g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"agent_name\":\"Blocked\"}", "secret123", &r),
                     ==, 403);
     g_clear_pointer(&r, g_free);
-    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"chat\",\"system_prompt\":\"Be brief.\"}",
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"agent\":\"chat\",\"system_prompt\":\"Be brief.\"}",
                                    "secret123", &r), ==, 200);
     g_assert_nonnull(strstr(r, "\"chat\""));
     g_assert_nonnull(strstr(r, "\"plain_chat\":true"));
     g_clear_pointer(&r, g_free);
-    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"bogus\"}", "secret123", &r), ==, 404);
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"agent\":\"bogus\"}", "secret123", &r), ==, 404);
     g_clear_pointer(&r, g_free);
-    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"mode\":\"agent-coding\"}", "secret123", &r),
+    g_assert_cmpint(test_http_call("PATCH", u_prof, "{\"agent\":\"coding\"}", "secret123", &r),
                     ==, 200);
     g_assert_nonnull(strstr(r, "\"plain_chat\":false"));
     g_clear_pointer(&r, g_free);
@@ -4145,7 +4145,7 @@ static void headless_auth_profile_events_test(void) {
         g_unsetenv("XDG_CONFIG_HOME");
     }
 }
-static void v162_personas_activity_compact_builder_test(void) {
+static void v162_agents_activity_compact_builder_test(void) {
     g_autofree char *tmp = g_dir_make_tmp("colo-v162-XXXXXX", NULL);
     const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
     g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
@@ -4191,7 +4191,7 @@ static void v162_personas_activity_compact_builder_test(void) {
     g_assert_nonnull(strstr(e2->body, "\"query\": \"colosseum\""));
     g_assert_cmpstr(e3->kind, ==, "out");
 
-    // 2. Separated Packs & Personas + forced pack enable/disable (built-in & custom) + skills.
+    // 2. Separated Packs & Agents + forced pack enable/disable (built-in & custom) + skills.
     ProtocolProfile *prof = profile_new_default();
     char err[256] = {0};
     const char *pack_a =
@@ -4202,9 +4202,9 @@ static void v162_personas_activity_compact_builder_test(void) {
         "return { name = 'extra-pack', description = 'Extra', enabled = true,\n"
         "  commands = { pingx = { signature = '&pingx', description = 'Ping',\n"
         "    run = function(ctx) return colo.ok('pong') end } } }\n";
-    const char *persona_lua =
+    const char *agent_lua =
         "return {\n"
-        "  name = 'auditor', persona = true, description = 'Security auditor',\n"
+        "  name = 'auditor', agent = true, description = 'Security auditor',\n"
         "  agent_name = 'Sentinel', role = 'a security auditor',\n"
         "  system_prompt = 'Audit carefully.',\n"
         "  enable_packs = { 'fs', 'helper-pack' },\n"
@@ -4216,22 +4216,22 @@ static void v162_personas_activity_compact_builder_test(void) {
     g_autofree char *n3 = NULL;
     g_assert_true(profile_install_pack_content(prof, "helper-pack.lua", pack_a, NULL, &n1, err, sizeof err));
     g_assert_true(profile_install_pack_content(prof, "extra-pack.lua", pack_b, NULL, &n2, err, sizeof err));
-    g_assert_true(profile_install_persona_content(prof, "auditor.lua", persona_lua, NULL, &n3, err, sizeof err));
+    g_assert_true(profile_install_agent_content(prof, "auditor.lua", agent_lua, NULL, &n3, err, sizeof err));
     g_assert_cmpstr(n1, ==, "helper-pack");
     g_assert_cmpstr(n2, ==, "extra-pack");
     g_assert_cmpstr(n3, ==, "auditor");
 
     // Verify separate folders on disk.
     g_autofree char *p_pack = g_build_filename(tmp, "colosseum", "packs", "helper-pack.lua", NULL);
-    g_autofree char *p_pers = g_build_filename(tmp, "colosseum", "personas", "auditor.lua", NULL);
+    g_autofree char *p_agent = g_build_filename(tmp, "colosseum", "agents", "auditor.lua", NULL);
     g_assert_true(g_file_test(p_pack, G_FILE_TEST_IS_REGULAR));
-    g_assert_true(g_file_test(p_pers, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(g_file_test(p_agent, G_FILE_TEST_IS_REGULAR));
 
-    // Before activating auditor, persona skill is NOT exposed.
+    // Before activating auditor, agent skill is NOT exposed.
     g_assert_null(profile_find_addon_skill(prof, "audit-rule"));
 
     // Activate auditor: forced packs apply to both built-in & custom packs, unlisted packs stay toggleable!
-    g_assert_true(profile_set_mode(prof, "auditor"));
+    g_assert_true(profile_set_agent(prof, "auditor"));
     g_assert_cmpstr(prof->agent_name, ==, "Sentinel");
     g_assert_cmpint(profile_pack_forced_state(prof, "fs"), ==, 1);
     g_assert_cmpint(profile_pack_forced_state(prof, "helper-pack"), ==, 1);
@@ -4244,7 +4244,7 @@ static void v162_personas_activity_compact_builder_test(void) {
     g_assert_false(profile_find_pack(prof, "exec")->enabled);
     g_assert_nonnull(profile_find_addon_skill(prof, "audit-rule"));
 
-    // 3. Server API: separated /api/personas & /api/packs, forced toggle 403 vs non-forced 200,
+    // 3. Server API: separated /api/agents & /api/packs, forced toggle 403 vs non-forced 200,
     //    /compact zero deadlock, /api/packs/validate, and sandboxed /api/packs/ai-build!
     MockLlm llm;
     mock_llm_start(
@@ -4274,8 +4274,8 @@ static void v162_personas_activity_compact_builder_test(void) {
     g_assert_nonnull(strstr(r, "\"forced\":\"off\""));
     g_clear_pointer(&r, g_free);
 
-    g_autofree char *u_pers = g_strdup_printf("http://127.0.0.1:%d/api/personas", port);
-    g_assert_cmpint(test_http_call("GET", u_pers, NULL, NULL, &r), ==, 200);
+    g_autofree char *u_agents = g_strdup_printf("http://127.0.0.1:%d/api/agents", port);
+    g_assert_cmpint(test_http_call("GET", u_agents, NULL, NULL, &r), ==, 200);
     g_assert_nonnull(strstr(r, "\"auditor\""));
     g_assert_nonnull(strstr(r, "\"force_enable_packs\":\"fs,helper-pack\""));
     g_clear_pointer(&r, g_free);
@@ -4317,11 +4317,11 @@ static void v162_personas_activity_compact_builder_test(void) {
     g_assert_nonnull(strstr(r, "\"hi\""));
     g_clear_pointer(&r, g_free);
 
-    // Delete persona via /api/personas/:name cleanly restores agent-coding.
-    g_autofree char *u_del_p = g_strdup_printf("http://127.0.0.1:%d/api/personas/auditor", port);
-    g_assert_cmpint(test_http_call("DELETE", u_del_p, NULL, NULL, &r), ==, 200);
-    g_assert_nonnull(strstr(r, "\"agent-coding\""));
-    g_assert_false(g_file_test(p_pers, G_FILE_TEST_EXISTS));
+    // Delete custom agent via /api/agents/:name cleanly restores coding.
+    g_autofree char *u_del_a = g_strdup_printf("http://127.0.0.1:%d/api/agents/auditor", port);
+    g_assert_cmpint(test_http_call("DELETE", u_del_a, NULL, NULL, &r), ==, 200);
+    g_assert_nonnull(strstr(r, "\"coding\""));
+    g_assert_false(g_file_test(p_agent, G_FILE_TEST_EXISTS));
     g_clear_pointer(&r, g_free);
 
     colo_server_free(srv);
@@ -4573,7 +4573,7 @@ static void self_modification_test(void) {
     g_assert_cmpstr(kind, ==, "out");
     g_assert_nonnull(strstr(guide, "# Colosseum Authoring Skill"));
     g_assert_nonnull(strstr(guide, "skill_save"));
-    g_assert_nonnull(strstr(guide, "persona_save"));
+    g_assert_nonnull(strstr(guide, "agent_save"));
     g_assert_nonnull(strstr(guide, "NEVER activate"));
     g_string_free(author.body, true);
     profile_free(prof);
@@ -4586,14 +4586,14 @@ static void self_modification_test(void) {
     cfg->base_url = g_strdup(""); // offline: only direct self-modification calls
     Agent *a = agent_new(&s, cfg, NULL);
     const char *cmds[] = {"skill", "skill_save", "skill_delete", "pack_save", "pack_enable",
-                          "persona_save"};
+                          "agent_save"};
     for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
         g_assert_true(profile_has_command(a->profile, cmds[i]));
     }
     g_autofree char *init_prompt = prompt_build(a->profile);
     g_assert_nonnull(strstr(init_prompt, "&skill_save <name>"));
     g_assert_nonnull(strstr(init_prompt, "&pack_save <name>"));
-    g_assert_nonnull(strstr(init_prompt, "&persona_save <name>"));
+    g_assert_nonnull(strstr(init_prompt, "&agent_save <name>"));
 
     // 2a. skill_save: global scope, immediately loadable, frontmatter mismatch rejected.
     const char *skill_md =
@@ -4672,7 +4672,7 @@ static void self_modification_test(void) {
     g_string_free(pk_save.body, true);
     PackInfo *dp = profile_find_pack(a->profile, "demo-pack");
     g_assert_nonnull(dp);
-    g_assert_false(dp->is_persona);
+    g_assert_false(dp->is_agent);
     g_assert_true(dp->enabled);
     g_assert_true(profile_has_command(a->profile, "demo"));
     g_autofree char *prompt_pack = prompt_build(a->profile);
@@ -4691,7 +4691,7 @@ static void self_modification_test(void) {
     g_assert_nonnull(strstr(demo_out, "demo-ok"));
     g_string_free(demo_blk.body, true);
 
-    // pack_enable toggles live both ways; built-in and persona packs are rejected.
+    // pack_enable toggles live both ways; built-in and custom agent packs are rejected.
     Block pk_off = {.name = "pack_enable",
                     .argument = "demo-pack off",
                     .body = g_string_new("")};
@@ -4720,48 +4720,48 @@ static void self_modification_test(void) {
     g_string_free(builtin_toggle.body, true);
     g_assert_true(profile_has_command(a->profile, "web"));
 
-    // 2c. pack_save rejects persona manifests without installing them.
-    const char *persona_lua =
+    // 2c. pack_save rejects agent manifests without installing them.
+    const char *agent_lua =
         "return {\n"
         "  name = 'writer',\n"
-        "  persona = true,\n"
+        "  agent = true,\n"
         "  description = 'Technical writer',\n"
         "  agent_name = 'Scribe',\n"
         "  role = 'a writer',\n"
         "  system_prompt = 'You are Scribe.',\n"
         "}\n";
-    Block pk_persona = {.name = "pack_save",
-                        .argument = "writer format=lua",
-                        .body = g_string_new(persona_lua)};
-    g_autofree char *pk_persona_out = agent_exec_runtime_command(a, &pk_persona, NULL, &kind);
-    g_assert_cmpstr(kind, ==, "err");
-    g_assert_nonnull(strstr(pk_persona_out, "persona"));
-    g_assert_null(profile_find_pack(a->profile, "writer"));
-    g_string_free(pk_persona.body, true);
-
-    // 2d. persona_save saves ONLY: inactive, active_mode unchanged, pack_enable refused.
-    Block per_save = {.name = "persona_save",
+    Block pk_agent = {.name = "pack_save",
                       .argument = "writer format=lua",
-                      .body = g_string_new(persona_lua)};
-    g_autofree char *per_out = agent_exec_runtime_command(a, &per_save, NULL, &kind);
+                      .body = g_string_new(agent_lua)};
+    g_autofree char *pk_agent_out = agent_exec_runtime_command(a, &pk_agent, NULL, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(pk_agent_out, "agent"));
+    g_assert_null(profile_find_pack(a->profile, "writer"));
+    g_string_free(pk_agent.body, true);
+
+    // 2d. agent_save saves ONLY: inactive, active_agent unchanged, pack_enable refused.
+    Block ag_save = {.name = "agent_save",
+                     .argument = "writer format=lua",
+                     .body = g_string_new(agent_lua)};
+    g_autofree char *ag_out = agent_exec_runtime_command(a, &ag_save, NULL, &kind);
     g_assert_cmpstr(kind, ==, "out");
-    g_assert_nonnull(strstr(per_out, "NOT activated"));
-    g_assert_nonnull(strstr(per_out, "/mode writer"));
-    g_string_free(per_save.body, true);
+    g_assert_nonnull(strstr(ag_out, "NOT activated"));
+    g_assert_nonnull(strstr(ag_out, "/agent writer"));
+    g_string_free(ag_save.body, true);
     PackInfo *wp = profile_find_pack(a->profile, "writer");
     g_assert_nonnull(wp);
-    g_assert_true(wp->is_persona);
+    g_assert_true(wp->is_agent);
     g_assert_false(wp->enabled);
-    g_assert_cmpstr(a->profile->active_mode, ==, "agent-coding");
-    g_autofree char *prompt_persona = prompt_build(a->profile);
-    g_assert_null(strstr(prompt_persona, "You are Scribe."));
-    Block per_on = {.name = "pack_enable", .argument = "writer", .body = g_string_new("")};
-    g_autofree char *per_on_out = agent_exec_runtime_command(a, &per_on, NULL, &kind);
+    g_assert_cmpstr(a->profile->active_agent, ==, "coding");
+    g_autofree char *prompt_agent = prompt_build(a->profile);
+    g_assert_null(strstr(prompt_agent, "You are Scribe."));
+    Block ag_on = {.name = "pack_enable", .argument = "writer", .body = g_string_new("")};
+    g_autofree char *ag_on_out = agent_exec_runtime_command(a, &ag_on, NULL, &kind);
     g_assert_cmpstr(kind, ==, "err");
-    g_assert_nonnull(strstr(per_on_out, "never activated live"));
+    g_assert_nonnull(strstr(ag_on_out, "never activated live"));
     g_assert_false(wp->enabled);
-    g_assert_cmpstr(a->profile->active_mode, ==, "agent-coding");
-    g_string_free(per_on.body, true);
+    g_assert_cmpstr(a->profile->active_agent, ==, "coding");
+    g_string_free(ag_on.body, true);
 
     // 2e. pack_save Lua with enable=false, then pack_enable activates it live (and persists).
     Block dp_off = {.name = "pack_enable", .argument = "demo-pack off", .body = g_string_new("")};
@@ -5795,8 +5795,8 @@ static void studio_validation_and_templates_test(void) {
     } tpls[] = {
         {STUDIO_KIND_PACK, false},
         {STUDIO_KIND_PACK, true},
-        {STUDIO_KIND_PERSONA, false},
-        {STUDIO_KIND_PERSONA, true},
+        {STUDIO_KIND_AGENT, false},
+        {STUDIO_KIND_AGENT, true},
         {STUDIO_KIND_SKILL, false},
         {STUDIO_KIND_MCP, false},
     };
@@ -5811,9 +5811,9 @@ static void studio_validation_and_templates_test(void) {
         studio_validation_free(v);
     }
 
-    // 2. Pack rejects persona=true and invalid Lua syntax.
+    // 2. Pack rejects agent=true and invalid Lua syntax.
     StudioValidation *bad_pack = studio_validate_draft(
-        STUDIO_KIND_PACK, false, "p.lua", "return { name = \"p\", persona = true }");
+        STUDIO_KIND_PACK, false, "p.lua", "return { name = \"p\", agent = true }");
     g_assert_false(bad_pack->valid);
     studio_validation_free(bad_pack);
 
@@ -5822,11 +5822,11 @@ static void studio_validation_and_templates_test(void) {
     g_assert_false(bad_lua->valid);
     studio_validation_free(bad_lua);
 
-    // 3. Persona rejects missing persona=true.
-    StudioValidation *bad_pers = studio_validate_draft(
-        STUDIO_KIND_PERSONA, false, "p.lua", "return { name = \"p\", description = \"no\" }");
-    g_assert_false(bad_pers->valid);
-    studio_validation_free(bad_pers);
+    // 3. Agent rejects missing agent=true.
+    StudioValidation *bad_ag = studio_validate_draft(
+        STUDIO_KIND_AGENT, false, "p.lua", "return { name = \"p\", description = \"no\" }");
+    g_assert_false(bad_ag->valid);
+    studio_validation_free(bad_ag);
 
     // 4. Skill rejects missing YAML frontmatter.
     StudioValidation *bad_sk =
@@ -6951,7 +6951,7 @@ static void critic_and_agents_md_test(void) {
     rmdir(dir);
 }
 
-static void prompt_pack_isolation_and_persona_test(void) {
+static void prompt_pack_isolation_and_agent_test(void) {
     // 1. Disabling vision removes &look everywhere while keeping &browser.
     {
         ProtocolProfile *p = profile_new_default();
@@ -7005,10 +7005,10 @@ static void prompt_pack_isolation_and_persona_test(void) {
         profile_free(p);
     }
 
-    // 6. Custom Support Agent persona replacing &say with &reply_ticket.
+    // 6. Custom Support Agent replacing &say with &reply_ticket.
     const char *support_lua =
         "return {\n"
-        "  name = 'support-agent', persona = true,\n"
+        "  name = 'support-agent', agent = true,\n"
         "  agent_name = 'SupportDesk', role = 'a customer support agent',\n"
         "  packs = { 'core' }, disable = { 'say' },\n"
         "  commands = {\n"
@@ -7023,8 +7023,8 @@ static void prompt_pack_isolation_and_persona_test(void) {
     g_assert_true(profile_install_pack_content(p, "support-agent.lua", support_lua, NULL,
                                                &installed, err, sizeof err));
     g_assert_cmpstr(installed, ==, "support-agent");
-    g_assert_true(profile_set_mode(p, "support-agent"));
-    g_assert_cmpstr(p->active_mode, ==, "support-agent");
+    g_assert_true(profile_set_agent(p, "support-agent"));
+    g_assert_cmpstr(p->active_agent, ==, "support-agent");
     g_assert_false(p->enable_say);
     g_assert_false(p->require_final_say);
     g_assert_false(profile_has_command(p, "say"));
@@ -7045,9 +7045,9 @@ static void prompt_pack_isolation_and_persona_test(void) {
     }
 
     // Switching chat -> support-agent must reset baseline cleanly (no stale plain_chat/packs=0).
-    g_assert_true(profile_set_mode(p, "chat"));
+    g_assert_true(profile_set_agent(p, "chat"));
     g_assert_true(p->plain_chat);
-    g_assert_true(profile_set_mode(p, "support-agent"));
+    g_assert_true(profile_set_agent(p, "support-agent"));
     g_assert_false(p->plain_chat);
     g_assert_true(profile_has_command(p, "reply_ticket"));
     g_assert_true(profile_has_command(p, "end"));
@@ -7486,7 +7486,7 @@ static void declarative_turn_control_test(void) {
         "[pack]\n"
         "name = support_ini\n"
         "description = Support INI\n"
-        "persona = true\n"
+        "agent = true\n"
         "turn_end = terminal\n"
         "allow_empty_end = true\n"
         "no_workspace = true\n"
@@ -7555,7 +7555,7 @@ static void declarative_turn_control_test(void) {
         "return {\n"
         "  name = 'support_lua',\n"
         "  description = 'Support Lua',\n"
-        "  persona = true,\n"
+        "  agent = true,\n"
         "  turn_end = 'no_actions',\n"
         "  allow_empty_end = true,\n"
         "  no_workspace = true,\n"
@@ -7604,8 +7604,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/optimizations/dup-end-wal-etag", dup_end_and_wal_and_etag_test);
     g_test_add_func("/protocol/finish-at-every-byte", gate);
     g_test_add_func("/protocol/composable-profiles", composable_profiles);
-    g_test_add_func("/profile/prompt-pack-isolation-and-persona",
-                    prompt_pack_isolation_and_persona_test);
+    g_test_add_func("/profile/prompt-pack-isolation-and-agent",
+                    prompt_pack_isolation_and_agent_test);
     g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
@@ -7643,10 +7643,10 @@ int main(int argc, char **argv) {
     g_test_add_func("/tools/timer-and-grep-fixes", timer_enhancements_test);
     g_test_add_func("/updater/semver-and-mock-release", updater_semver_and_mock_release_test);
     g_test_add_func("/agent/say-vs-final", say_vs_final_test);
-    g_test_add_func("/profile/modes-chat-personas-vision", modes_chat_personas_vision_test);
+    g_test_add_func("/profile/agents-chat-custom-vision", agents_chat_custom_vision_test);
     g_test_add_func("/server/headless-auth-profile-events", headless_auth_profile_events_test);
-    g_test_add_func("/v162/personas-activity-compact-builder",
-                    v162_personas_activity_compact_builder_test);
+    g_test_add_func("/v162/agents-activity-compact-builder",
+                    v162_agents_activity_compact_builder_test);
     g_test_add_func("/v163/global-skills-and-frontmatter",
                     v163_global_skills_and_frontmatter_test);
     g_test_add_func("/v167/agent-self-modification", self_modification_test);

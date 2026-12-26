@@ -1,20 +1,20 @@
 
   async function loadPacks() {
     const res = await api("/api/packs");
-    state.packs = (res.packs || []).filter((p: any) => !p.is_persona);
+    state.packs = (res.packs || []).filter((p: any) => !p.is_agent);
     state.packsMeta = {
       packs_dir: res.packs_dir || "",
       workspace_packs_dir: res.workspace_packs_dir || "",
     };
-    state.personas = res.personas || state.personas || [];
-    state.personasMeta = {
-      personas_dir: res.personas_dir || state.personasMeta.personas_dir || "",
-      workspace_personas_dir: res.workspace_personas_dir || state.personasMeta.workspace_personas_dir || "",
+    state.customAgents = res.agents || state.customAgents || [];
+    state.customAgentsMeta = {
+      agents_dir: res.agents_dir || state.customAgentsMeta.agents_dir || "",
+      workspace_agents_dir: res.workspace_agents_dir || state.customAgentsMeta.workspace_agents_dir || "",
     };
     if (res.profile) {
       state.profile = res.profile;
     }
-    renderPersonasGrid();
+    renderCustomAgentsGrid();
 
     const enabledCount = state.packs.filter((p) => p.enabled).length;
     $("badge-packs").textContent = `${enabledCount}/${state.packs.length}`;
@@ -28,7 +28,7 @@
     const customs = state.packs.filter((p) => !p.builtin);
     $("custom-packs-count").textContent = `${customs.length} custom pack${customs.length === 1 ? "" : "s"}`;
 
-    const activeLabel = modeDisplayLabel(state.profile ? state.profile.mode : "agent-coding");
+    const activeLabel = agentDisplayLabel(state.profile ? state.profile.agent : "coding");
     const renderCard = (pk: any) => {
       const forced = pk.forced || "";
       const isForced = forced === "on" || forced === "off";

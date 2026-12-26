@@ -25,7 +25,7 @@ static const BuiltinPackDef builtin_packs[] = {
      PACK_SUBAGENTS},
     {"skills",
      "Reusable skills, self-authoring commands & log digestion (&skill, &skill_save, "
-     "&pack_save, &persona_save, &mcp_save, &mcp_enable, &digest)",
+     "&pack_save, &agent_save, &mcp_save, &mcp_enable, &digest)",
      PACK_SKILLS},
     {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
      PACK_MCP},
@@ -319,12 +319,12 @@ static const BuiltinCmd builtins[] = {
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"pack_enable", "&pack_enable list | <name> [off]",
-     "List packs or toggle an installed custom pack live (built-in/personas rejected).",
+     "List packs or toggle an installed custom pack live (built-in/agents rejected).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"persona_save", "&persona_save <name> [scope=global|workspace] [format=ini|lua]",
-     "Save a persona manifest only (activated by user via /mode); load colosseum-authoring first.",
+    {"agent_save", "&agent_save <name> [scope=global|workspace] [format=ini|lua]",
+     "Save an agent manifest only (activated by user via /agent); load colosseum-authoring first.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
@@ -525,7 +525,7 @@ static void refresh_builtin_pack_states(ProtocolProfile *p) {
 
 static ProtocolProfile *alloc_base(const char *name, const char *role) {
     ProtocolProfile *p = g_new0(ProtocolProfile, 1);
-    p->active_mode = g_strdup("agent-coding");
+    p->active_agent = g_strdup("coding");
     p->agent_name = g_strdup(name && *name ? name : "Colosseum");
     p->role_description = g_strdup(role && *role ? role : "a coding agent harness");
     p->custom_system_prompt = g_strdup("");
@@ -663,8 +663,8 @@ ProtocolProfile *profile_new_local(void) {
 
 ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_description) {
     ProtocolProfile *p = alloc_base(agent_name, role_description ? role_description : "an AI agent");
-    g_free(p->active_mode);
-    p->active_mode = g_strdup("custom");
+    g_free(p->active_agent);
+    p->active_agent = g_strdup("custom");
     p->thoughts = THOUGHTS_OFF;
     p->enable_status = false;
     p->enable_say = false;
@@ -686,7 +686,7 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         return profile_new_default();
     }
     ProtocolProfile *p = g_new0(ProtocolProfile, 1);
-    p->active_mode = g_strdup(src->active_mode ? src->active_mode : "agent-coding");
+    p->active_agent = g_strdup(src->active_agent ? src->active_agent : "coding");
     p->plain_chat = src->plain_chat;
     p->agent_name = g_strdup(src->agent_name ? src->agent_name : "Colosseum");
     p->role_description = g_strdup(src->role_description ? src->role_description : "a coding agent harness");
@@ -718,7 +718,7 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         dp->builtin_bit = sp->builtin_bit;
         dp->builtin = sp->builtin;
         dp->enabled = sp->enabled;
-        dp->is_persona = sp->is_persona;
+        dp->is_agent = sp->is_agent;
         dp->agent_name = g_strdup(sp->agent_name);
         dp->role_description = g_strdup(sp->role_description);
         dp->system_prompt = g_strdup(sp->system_prompt);
@@ -787,7 +787,7 @@ void profile_free(ProtocolProfile *p) {
     if (!p) {
         return;
     }
-    g_free(p->active_mode);
+    g_free(p->active_agent);
     g_free(p->agent_name);
     g_free(p->role_description);
     g_free(p->custom_system_prompt);
@@ -868,14 +868,14 @@ static void apply_pack_csv(ProtocolProfile *p, const char *csv, bool enabled) {
         if (g_ascii_strcasecmp(s, "all") == 0) {
             for (guint i = 0; p->packs && i < p->packs->len; i++) {
                 PackInfo *pk = p->packs->pdata[i];
-                if (!pk->is_persona) {
+                if (!pk->is_agent) {
                     profile_set_pack_enabled(p, pk->name, enabled);
                 }
             }
             continue;
         }
         PackInfo *pk = profile_find_pack(p, s);
-        if (pk && !pk->is_persona) {
+        if (pk && !pk->is_agent) {
             profile_set_pack_enabled(p, pk->name, enabled);
         }
     }
@@ -886,39 +886,39 @@ int profile_pack_forced_state(const ProtocolProfile *p, const char *pack_name) {
         return 0;
     }
     PackInfo *pk = profile_find_pack(p, pack_name);
-    if (!pk || pk->is_persona) {
+    if (!pk || pk->is_agent) {
         return 0;
     }
-    const char *mode = (p->active_mode && *p->active_mode) ? p->active_mode : "agent-coding";
-    if (g_ascii_strcasecmp(mode, "custom") == 0) {
+    const char *active = (p->active_agent && *p->active_agent) ? p->active_agent : "coding";
+    if (g_ascii_strcasecmp(active, "custom") == 0) {
         return 0;
     }
-    if (g_ascii_strcasecmp(mode, "chat") == 0 || p->plain_chat) {
+    if (g_ascii_strcasecmp(active, "chat") == 0 || p->plain_chat) {
         return -1;
     }
-    if (g_ascii_strcasecmp(mode, "agent-coding") == 0) {
+    if (g_ascii_strcasecmp(active, "coding") == 0) {
         return pk->builtin ? 1 : 0;
     }
-    PackInfo *persona = profile_find_pack(p, mode);
-    if (!persona || persona->builtin || !persona->is_persona) {
+    PackInfo *agent = profile_find_pack(p, active);
+    if (!agent || agent->builtin || !agent->is_agent) {
         return 0;
     }
-    if (persona->force_enable_packs && *persona->force_enable_packs &&
-        (csv_contains_ci(persona->force_enable_packs, pack_name) ||
-         csv_contains_ci(persona->force_enable_packs, "all"))) {
+    if (agent->force_enable_packs && *agent->force_enable_packs &&
+        (csv_contains_ci(agent->force_enable_packs, pack_name) ||
+         csv_contains_ci(agent->force_enable_packs, "all"))) {
         return 1;
     }
-    if (persona->force_disable_packs && *persona->force_disable_packs &&
-        (csv_contains_ci(persona->force_disable_packs, pack_name) ||
-         csv_contains_ci(persona->force_disable_packs, "all"))) {
+    if (agent->force_disable_packs && *agent->force_disable_packs &&
+        (csv_contains_ci(agent->force_disable_packs, pack_name) ||
+         csv_contains_ci(agent->force_disable_packs, "all"))) {
         return -1;
     }
-    if (persona->preset_packs) {
-        if (csv_contains_ci(persona->preset_packs, pack_name)) {
+    if (agent->preset_packs) {
+        if (csv_contains_ci(agent->preset_packs, pack_name)) {
             return 1;
         }
         if (pk->builtin) {
-            if (csv_contains_ci(persona->preset_packs, "all")) {
+            if (csv_contains_ci(agent->preset_packs, "all")) {
                 return 1;
             }
             return -1;
@@ -927,25 +927,25 @@ int profile_pack_forced_state(const ProtocolProfile *p, const char *pack_name) {
     return 0;
 }
 
-bool profile_path_is_persona_dir(const char *path) {
+bool profile_path_is_agent_dir(const char *path) {
     if (!path || !*path) {
         return false;
     }
     g_autofree char *base = g_path_get_basename(path);
-    if (base && (g_ascii_strcasecmp(base, "persona.lua") == 0 ||
-                 g_ascii_strcasecmp(base, "persona.ini") == 0)) {
+    if (base && (g_ascii_strcasecmp(base, "agent.lua") == 0 ||
+                 g_ascii_strcasecmp(base, "agent.ini") == 0)) {
         return true;
     }
     g_autofree char *dir = g_path_get_dirname(path);
     if (dir && *dir) {
         g_autofree char *dbase = g_path_get_basename(dir);
-        if (dbase && g_ascii_strcasecmp(dbase, "personas") == 0) {
+        if (dbase && g_ascii_strcasecmp(dbase, "agents") == 0) {
             return true;
         }
         g_autofree char *pdir = g_path_get_dirname(dir);
         if (pdir && *pdir) {
             g_autofree char *pbase = g_path_get_basename(pdir);
-            if (pbase && g_ascii_strcasecmp(pbase, "personas") == 0) {
+            if (pbase && g_ascii_strcasecmp(pbase, "agents") == 0) {
                 return true;
             }
         }
@@ -966,23 +966,21 @@ static bool pack_has_bundled_skills(const ProtocolProfile *p, const char *pack_n
     return false;
 }
 
-bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
-    if (!p || !mode_name || !*mode_name) {
+bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
+    if (!p || !agent_name || !*agent_name) {
         return false;
     }
-    g_autofree char *mode = g_strstrip(g_strdup(mode_name));
-    if (g_ascii_strcasecmp(mode, "agent-coding") == 0 ||
-        g_ascii_strcasecmp(mode, "coding") == 0 ||
-        g_ascii_strcasecmp(mode, "default") == 0) {
-        // Disable any active persona addons and restore standard Agent Coding defaults.
+    g_autofree char *agent = g_strstrip(g_strdup(agent_name));
+    if (g_ascii_strcasecmp(agent, "coding") == 0) {
+        // Disable any active custom agents and restore built-in Coding defaults.
         for (guint i = 0; p->packs && i < p->packs->len; i++) {
             PackInfo *pk = p->packs->pdata[i];
-            if (!pk->builtin && pk->is_persona) {
+            if (!pk->builtin && pk->is_agent) {
                 profile_set_pack_enabled(p, pk->name, false);
             }
         }
-        g_free(p->active_mode);
-        p->active_mode = g_strdup("agent-coding");
+        g_free(p->active_agent);
+        p->active_agent = g_strdup("coding");
         p->plain_chat = false;
         profile_set_identity(p, "Colosseum", "a coding agent harness");
         profile_set_system_prompt(p, "", false);
@@ -1002,32 +1000,31 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         profile_set_command_enabled(p, "report", false);
         return true;
     }
-    if (g_ascii_strcasecmp(mode, "chat") == 0 || g_ascii_strcasecmp(mode, "plain-chat") == 0 ||
-        g_ascii_strcasecmp(mode, "plain") == 0) {
-        // Pure LLM chat mode: zero &-protocol, zero packs, verbatim user system prompt.
+    if (g_ascii_strcasecmp(agent, "chat") == 0) {
+        // Pure LLM chat agent: zero &-protocol, zero packs, verbatim user system prompt.
         for (guint i = 0; p->packs && i < p->packs->len; i++) {
             PackInfo *pk = p->packs->pdata[i];
             if (!pk->builtin) {
                 profile_set_pack_enabled(p, pk->name, false);
             }
         }
-        g_free(p->active_mode);
-        p->active_mode = g_strdup("chat");
+        g_free(p->active_agent);
+        p->active_agent = g_strdup("chat");
         p->plain_chat = true;
         p->enable_scratch = false;
         profile_set_packs(p, 0);
         return true;
     }
-    if (g_ascii_strcasecmp(mode, "custom") == 0) {
+    if (g_ascii_strcasecmp(agent, "custom") == 0) {
         bool was_plain = p->plain_chat;
         for (guint i = 0; p->packs && i < p->packs->len; i++) {
             PackInfo *pk = p->packs->pdata[i];
-            if (!pk->builtin && pk->is_persona) {
+            if (!pk->builtin && pk->is_agent) {
                 profile_set_pack_enabled(p, pk->name, false);
             }
         }
-        g_free(p->active_mode);
-        p->active_mode = g_strdup("custom");
+        g_free(p->active_agent);
+        p->active_agent = g_strdup("custom");
         p->plain_chat = false;
         if (was_plain) {
             p->enable_status = true;
@@ -1045,25 +1042,25 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         return true;
     }
 
-    PackInfo *target = profile_find_pack(p, mode);
+    PackInfo *target = profile_find_pack(p, agent);
     if (!target || target->builtin) {
         return false;
     }
 
-    // Disable all other persona packs so only the active persona governs settings.
+    // Disable all other custom agents so only the active agent governs settings.
     for (guint i = 0; p->packs && i < p->packs->len; i++) {
         PackInfo *pk = p->packs->pdata[i];
-        if (!pk->builtin && pk->is_persona && pk != target) {
+        if (!pk->builtin && pk->is_agent && pk != target) {
             profile_set_pack_enabled(p, pk->name, false);
         }
     }
 
-    g_free(p->active_mode);
-    p->active_mode = g_strdup(target->name);
+    g_free(p->active_agent);
+    p->active_agent = g_strdup(target->name);
     p->plain_chat = false;
 
     // Reset identity, system prompt, and core/pack flags to baseline before applying the
-    // selected persona so switching from chat or another persona never leaks prior state.
+    // selected agent so switching from chat or another agent never leaks prior state.
     profile_set_identity(p, "Colosseum", "a coding agent harness");
     profile_set_system_prompt(p, "", false);
     p->enable_status = true;
@@ -1080,7 +1077,7 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
     profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
 
-    // Apply persona identity & system prompt.
+    // Apply agent identity & system prompt.
     if (target->agent_name && *target->agent_name) {
         profile_set_identity(p, target->agent_name, NULL);
     }
@@ -1094,7 +1091,7 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
     }
     if (target->has_scratch_override) {
         p->enable_scratch = target->scratch_enabled;
-    } else if (target->is_persona) {
+    } else if (target->is_agent) {
         p->enable_scratch = false;
     }
     if (target->has_turn_end_override) {
@@ -1107,7 +1104,7 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         p->no_workspace = target->no_workspace;
     }
 
-    // Apply legacy `packs` preset if declared (sets built-in mask AND enables listed custom packs).
+    // Apply `packs` preset if declared (sets built-in mask AND enables listed custom packs).
     if (target->preset_packs) {
         bool ok = true;
         unsigned mask = profile_parse_pack_list(target->preset_packs, &ok);
@@ -1118,7 +1115,7 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
     // Apply explicit pack-level forced disables and forced enables (works for built-in & custom packs).
     apply_pack_csv(p, target->force_disable_packs, false);
     apply_pack_csv(p, target->force_enable_packs, true);
-    // If the persona bundles its own skills, ensure `&skill` is available unless explicitly disabled.
+    // If the agent bundles its own skills, ensure `&skill` is available unless explicitly disabled.
     if (pack_has_bundled_skills(p, target->name) &&
         profile_pack_forced_state(p, "skills") != -1 &&
         !csv_contains_ci(target->preset_disable, "skill")) {
@@ -1314,17 +1311,17 @@ PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const
     return pk;
 }
 
-void profile_set_pack_persona(PackInfo *pk, bool is_persona, const char *agent_name,
-                              const char *role_description, const char *system_prompt,
-                              bool replace_system_prompt, bool has_scratch_override,
-                              bool scratch_enabled, const char *preset_packs,
-                              const char *preset_enable, const char *preset_disable,
-                              int wake_interval_sec, const char *wake_prompt, bool has_watcher,
-                              int watch_interval_sec) {
+void profile_set_pack_agent(PackInfo *pk, bool is_agent, const char *agent_name,
+                            const char *role_description, const char *system_prompt,
+                            bool replace_system_prompt, bool has_scratch_override,
+                            bool scratch_enabled, const char *preset_packs,
+                            const char *preset_enable, const char *preset_disable,
+                            int wake_interval_sec, const char *wake_prompt, bool has_watcher,
+                            int watch_interval_sec) {
     if (!pk || pk->builtin) {
         return;
     }
-    pk->is_persona = is_persona;
+    pk->is_agent = is_agent;
     g_free(pk->agent_name);
     pk->agent_name = (agent_name && *agent_name) ? g_strdup(agent_name) : NULL;
     g_free(pk->role_description);
@@ -1709,8 +1706,8 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
                 g_autofree char *bname = g_path_get_basename(pk->source_path);
                 if (g_ascii_strcasecmp(bname, "pack.lua") == 0 ||
                     g_ascii_strcasecmp(bname, "pack.ini") == 0 ||
-                    g_ascii_strcasecmp(bname, "persona.lua") == 0 ||
-                    g_ascii_strcasecmp(bname, "persona.ini") == 0) {
+                    g_ascii_strcasecmp(bname, "agent.lua") == 0 ||
+                    g_ascii_strcasecmp(bname, "agent.ini") == 0) {
                     // Folder-based addon: remove all files inside the addon folder and the folder itself.
                     g_autofree char *adir = g_path_get_dirname(pk->source_path);
                     GDir *gd = g_dir_open(adir, 0, NULL);
@@ -1732,13 +1729,13 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
                     return false;
                 }
             }
-            bool was_active_mode =
-                p->active_mode && g_ascii_strcasecmp(p->active_mode, pk->name) == 0;
+            bool was_active_agent =
+                p->active_agent && g_ascii_strcasecmp(p->active_agent, pk->name) == 0;
             profile_clear_pack_commands(p, pk->name);
             profile_clear_pack_skills(p, pk->name);
             g_ptr_array_remove_index(p->packs, i);
-            if (was_active_mode) {
-                profile_set_mode(p, "agent-coding");
+            if (was_active_agent) {
+                profile_set_agent(p, "coding");
             }
             return true;
         }
@@ -2184,17 +2181,17 @@ char *profile_workspace_packs_dir(const char *workspace_root) {
     return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "packs", NULL));
 }
 
-char *profile_personas_dir(void) {
+char *profile_agents_dir(void) {
     const char *xdg = g_getenv("XDG_CONFIG_HOME");
     const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
-    return normalize_native_path(g_build_filename(base, "colosseum", "personas", NULL));
+    return normalize_native_path(g_build_filename(base, "colosseum", "agents", NULL));
 }
 
-char *profile_workspace_personas_dir(const char *workspace_root) {
+char *profile_workspace_agents_dir(const char *workspace_root) {
     if (!workspace_root || !*workspace_root) {
         return NULL;
     }
-    return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "personas", NULL));
+    return normalize_native_path(g_build_filename(workspace_root, ".colosseum", "agents", NULL));
 }
 
 char *profile_skills_dir(void) {
@@ -2342,7 +2339,7 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         return false;
     }
     if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-        const char *const candidates[] = {"persona.lua", "persona.ini", "pack.lua", "pack.ini"};
+        const char *const candidates[] = {"agent.lua", "agent.ini", "pack.lua", "pack.ini"};
         for (size_t i = 0; i < G_N_ELEMENTS(candidates); i++) {
             g_autofree char *fp = g_build_filename(path, candidates[i], NULL);
             if (g_file_test(fp, G_FILE_TEST_IS_REGULAR)) {
@@ -2352,7 +2349,7 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         }
         if (err && err_size) {
             snprintf(err, err_size,
-                     "directory '%s' has no pack.lua, pack.ini, persona.lua, or persona.ini", path);
+                     "directory '%s' has no pack.lua, pack.ini, agent.lua, or agent.ini", path);
         }
         return false;
     }
@@ -2376,14 +2373,14 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         return false;
     }
 
-    bool has_persona_grp = g_key_file_has_group(kf, "persona");
-    const char *meta_grp = has_persona_grp ? "persona" : "pack";
+    bool has_agent_grp = g_key_file_has_group(kf, "agent");
+    const char *meta_grp = has_agent_grp ? "agent" : "pack";
 
     g_autofree char *name = g_key_file_get_string(kf, meta_grp, "name", NULL);
     if (!name || !*name) {
         g_autofree char *base = g_path_get_basename(path);
         if (g_ascii_strcasecmp(base, "pack.ini") == 0 ||
-            g_ascii_strcasecmp(base, "persona.ini") == 0) {
+            g_ascii_strcasecmp(base, "agent.ini") == 0) {
             g_autofree char *pdir = g_path_get_dirname(path);
             g_free(name);
             name = g_path_get_basename(pdir);
@@ -2413,13 +2410,13 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
 
     g_autofree char *desc = g_key_file_get_string(kf, meta_grp, "description", NULL);
     g_autofree char *instr = g_key_file_get_string(kf, meta_grp, "instructions", NULL);
-    bool default_persona = has_persona_grp || profile_path_is_persona_dir(path);
-    bool is_persona = g_key_file_has_key(kf, meta_grp, "persona", NULL)
-                          ? g_key_file_get_boolean(kf, meta_grp, "persona", NULL)
-                          : default_persona;
+    bool default_agent = has_agent_grp || profile_path_is_agent_dir(path);
+    bool is_agent = g_key_file_has_key(kf, meta_grp, "agent", NULL)
+                        ? g_key_file_get_boolean(kf, meta_grp, "agent", NULL)
+                        : default_agent;
     bool enabled = g_key_file_has_key(kf, meta_grp, "enabled", NULL)
                        ? g_key_file_get_boolean(kf, meta_grp, "enabled", NULL)
-                       : !is_persona;
+                       : !is_agent;
 
     PackInfo *pk =
         profile_upsert_custom_pack(p, name, desc ? desc : "", instr ? instr : "", enabled, path);
@@ -2447,8 +2444,8 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
                           ? g_key_file_get_integer(kf, meta_grp, "wake_interval", NULL)
                           : 0;
         g_autofree char *wprompt = g_key_file_get_string(kf, meta_grp, "wake_prompt", NULL);
-        profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
-                                 ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
+        profile_set_pack_agent(pk, is_agent, aname, arole, sprompt, rprompt, has_scr, scr_en,
+                               ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
         profile_set_pack_forced_packs(pk, fen, fdis);
         g_autofree char *tend_str = g_key_file_get_string(kf, meta_grp, "turn_end", NULL);
         TurnEndPolicy tend_pol = TURN_END_AUTO;
@@ -2538,8 +2535,8 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_key_file_set_string(kf, "pack", "instructions", pk->instructions);
     }
     g_key_file_set_boolean(kf, "pack", "enabled", pk->enabled);
-    if (pk->is_persona) {
-        g_key_file_set_boolean(kf, "pack", "persona", TRUE);
+    if (pk->is_agent) {
+        g_key_file_set_boolean(kf, "pack", "agent", TRUE);
     }
     if (pk->agent_name && *pk->agent_name) {
         g_key_file_set_string(kf, "pack", "agent_name", pk->agent_name);
@@ -2711,7 +2708,7 @@ int profile_load_packs_dir(ProtocolProfile *p, const char *dir) {
         if (g_str_has_suffix(entry, ".ini") || g_str_has_suffix(entry, ".lua")) {
             g_ptr_array_add(files, g_steal_pointer(&full));
         } else if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-            const char *const candidates[] = {"persona.lua", "persona.ini", "pack.lua", "pack.ini"};
+            const char *const candidates[] = {"agent.lua", "agent.ini", "pack.lua", "pack.ini"};
             for (size_t ci = 0; ci < G_N_ELEMENTS(candidates); ci++) {
                 g_autofree char *fp = g_build_filename(full, candidates[ci], NULL);
                 if (g_file_test(fp, G_FILE_TEST_IS_REGULAR)) {
@@ -2738,21 +2735,21 @@ void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root) 
     }
     g_autofree char *global_dir = profile_packs_dir();
     profile_load_packs_dir(p, global_dir);
-    g_autofree char *global_personas = profile_personas_dir();
-    profile_load_packs_dir(p, global_personas);
+    g_autofree char *global_agents = profile_agents_dir();
+    profile_load_packs_dir(p, global_agents);
     if (workspace_root && *workspace_root) {
         g_autofree char *ws_dir = profile_workspace_packs_dir(workspace_root);
         profile_load_packs_dir(p, ws_dir);
-        g_autofree char *ws_personas = profile_workspace_personas_dir(workspace_root);
-        profile_load_packs_dir(p, ws_personas);
+        g_autofree char *ws_agents = profile_workspace_agents_dir(workspace_root);
+        profile_load_packs_dir(p, ws_agents);
     }
-    if (p->active_mode && *p->active_mode &&
-        g_ascii_strcasecmp(p->active_mode, "agent-coding") != 0 &&
-        g_ascii_strcasecmp(p->active_mode, "chat") != 0 &&
-        g_ascii_strcasecmp(p->active_mode, "custom") != 0) {
-        PackInfo *ap = profile_find_pack(p, p->active_mode);
-        if (ap && !ap->builtin && ap->is_persona) {
-            profile_set_mode(p, ap->name);
+    if (p->active_agent && *p->active_agent &&
+        g_ascii_strcasecmp(p->active_agent, "coding") != 0 &&
+        g_ascii_strcasecmp(p->active_agent, "chat") != 0 &&
+        g_ascii_strcasecmp(p->active_agent, "custom") != 0) {
+        PackInfo *ap = profile_find_pack(p, p->active_agent);
+        if (ap && !ap->builtin && ap->is_agent) {
+            profile_set_agent(p, ap->name);
         }
     }
 }
@@ -2843,12 +2840,12 @@ static char *sanitize_pack_filename(const char *raw_name, bool *is_lua_out) {
 }
 
 static bool install_content_internal(ProtocolProfile *p, const char *filename, const char *content,
-                                     const char *workspace_root_or_null, bool force_persona,
-                                     bool reject_persona, char **installed_name_out, char *err,
+                                     const char *workspace_root_or_null, bool force_agent,
+                                     bool reject_agent, char **installed_name_out, char *err,
                                      size_t err_size) {
     if (!content || !*content) {
         if (err && err_size) {
-            snprintf(err, err_size, "%s content is empty", force_persona ? "persona" : "pack");
+            snprintf(err, err_size, "%s content is empty", force_agent ? "agent" : "pack");
         }
         return false;
     }
@@ -2864,10 +2861,10 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
         return false;
     }
     g_autofree char *check_dir =
-        force_persona ? g_build_filename(tmp_dir, "personas", NULL) : g_strdup(tmp_dir);
-    if (force_persona && g_mkdir_with_parents(check_dir, 0700) < 0) {
+        force_agent ? g_build_filename(tmp_dir, "agents", NULL) : g_strdup(tmp_dir);
+    if (force_agent && g_mkdir_with_parents(check_dir, 0700) < 0) {
         if (err && err_size) {
-            snprintf(err, err_size, "failed to create temp personas dir");
+            snprintf(err, err_size, "failed to create temp agents dir");
         }
         g_rmdir(tmp_dir);
         return false;
@@ -2878,7 +2875,7 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
         if (err && err_size) {
             snprintf(err, err_size, "%s", gerr ? gerr->message : "write temp failed");
         }
-        if (force_persona) {
+        if (force_agent) {
             g_rmdir(check_dir);
         }
         g_rmdir(tmp_dir);
@@ -2889,15 +2886,15 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
     guint before_n = probe->packs->len;
     bool valid = profile_load_pack_file(probe, tmp_file, err, err_size);
     g_autofree char *pack_name = NULL;
-    bool actually_persona = force_persona;
+    bool actually_agent = force_agent;
     if (valid && probe->packs->len > before_n) {
         PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
         pack_name = g_strdup(added->name);
-        actually_persona = added->is_persona;
+        actually_agent = added->is_agent;
     }
     profile_free(probe);
     g_unlink(tmp_file);
-    if (force_persona) {
+    if (force_agent) {
         g_rmdir(check_dir);
     }
     g_rmdir(tmp_dir);
@@ -2907,27 +2904,27 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
         }
         return false;
     }
-    if (reject_persona && actually_persona) {
+    if (reject_agent && actually_agent) {
         if (err && err_size) {
             snprintf(err, err_size,
-                     "manifest defines a persona (persona = true); save personas with "
-                     "persona_save instead (personas are never activated live)");
+                     "manifest defines an agent (agent = true); save agents with "
+                     "agent_save instead (agents are never activated live)");
         }
         return false;
     }
-    if (force_persona && !actually_persona) {
+    if (force_agent && !actually_agent) {
         if (err && err_size) {
             snprintf(err, err_size,
-                     "file explicitly sets persona = false; install it under Packs instead");
+                     "file explicitly sets agent = false; install it under Packs instead");
         }
         return false;
     }
 
     g_autofree char *dest_dir = NULL;
-    if (actually_persona) {
+    if (actually_agent) {
         dest_dir = (workspace_root_or_null && *workspace_root_or_null)
-                       ? profile_workspace_personas_dir(workspace_root_or_null)
-                       : profile_personas_dir();
+                       ? profile_workspace_agents_dir(workspace_root_or_null)
+                       : profile_agents_dir();
     } else {
         dest_dir = (workspace_root_or_null && *workspace_root_or_null)
                        ? profile_workspace_packs_dir(workspace_root_or_null)
@@ -2957,7 +2954,7 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
         }
         return false;
     }
-    // If migrating between packs/ and personas/ or between .ini and .lua, clean up the old path.
+    // If migrating between packs/ and agents/ or between .ini and .lua, clean up the old path.
     if (old_path && !g_str_equal(old_path, final_path) &&
         g_file_test(old_path, G_FILE_TEST_IS_REGULAR)) {
         g_unlink(old_path);
@@ -2966,13 +2963,13 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
         if (!profile_load_pack_file(p, final_path, err, err_size)) {
             return false;
         }
-        if (p->active_mode && *p->active_mode &&
-            g_ascii_strcasecmp(p->active_mode, "agent-coding") != 0 &&
-            g_ascii_strcasecmp(p->active_mode, "chat") != 0 &&
-            g_ascii_strcasecmp(p->active_mode, "custom") != 0) {
-            PackInfo *ap = profile_find_pack(p, p->active_mode);
-            if (ap && !ap->builtin && ap->is_persona) {
-                profile_set_mode(p, ap->name);
+        if (p->active_agent && *p->active_agent &&
+            g_ascii_strcasecmp(p->active_agent, "coding") != 0 &&
+            g_ascii_strcasecmp(p->active_agent, "chat") != 0 &&
+            g_ascii_strcasecmp(p->active_agent, "custom") != 0) {
+            PackInfo *ap = profile_find_pack(p, p->active_agent);
+            if (ap && !ap->builtin && ap->is_agent) {
+                profile_set_agent(p, ap->name);
             }
         }
     }
@@ -2996,15 +2993,15 @@ bool profile_install_pack_only_content(ProtocolProfile *p, const char *filename,
                                     installed_name_out, err, err_size);
 }
 
-bool profile_install_persona_content(ProtocolProfile *p, const char *filename, const char *content,
-                                     const char *workspace_root_or_null, char **installed_name_out,
-                                     char *err, size_t err_size) {
+bool profile_install_agent_content(ProtocolProfile *p, const char *filename, const char *content,
+                                   const char *workspace_root_or_null, char **installed_name_out,
+                                   char *err, size_t err_size) {
     return install_content_internal(p, filename, content, workspace_root_or_null, true, false,
                                     installed_name_out, err, err_size);
 }
 
 static bool install_addon_internal(ProtocolProfile *p, const char *source_path_or_url,
-                                   const char *workspace_root_or_null, bool force_persona,
+                                   const char *workspace_root_or_null, bool force_agent,
                                    char **installed_name_out, char *err, size_t err_size) {
     if (!source_path_or_url || !*source_path_or_url) {
         if (err && err_size) {
@@ -3050,31 +3047,31 @@ static bool install_addon_internal(ProtocolProfile *p, const char *source_path_o
         }
         const char *slash = strrchr(src, '/');
         const char *fname = (slash && slash[1]) ? slash + 1 : "addon.lua";
-        return install_content_internal(p, fname, buf->str, workspace_root_or_null, force_persona,
+        return install_content_internal(p, fname, buf->str, workspace_root_or_null, force_agent,
                                         false, installed_name_out, err, err_size);
     }
 
-    // Local folder addon (must contain pack.lua/pack.ini/persona.lua/persona.ini)
+    // Local folder addon (must contain pack.lua/pack.ini/agent.lua/agent.ini)
     if (g_file_test(src, G_FILE_TEST_IS_DIR)) {
         ProtocolProfile *probe = profile_new_default();
         guint before_n = probe->packs->len;
         bool valid = profile_load_pack_file(probe, src, err, err_size);
         g_autofree char *pack_name = NULL;
-        bool actually_persona = force_persona;
+        bool actually_agent = force_agent;
         if (valid && probe->packs->len > before_n) {
             PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
             pack_name = g_strdup(added->name);
-            actually_persona = force_persona || added->is_persona;
+            actually_agent = force_agent || added->is_agent;
         }
         profile_free(probe);
         if (!valid || !pack_name) {
             return false;
         }
         g_autofree char *dest_base =
-            actually_persona
+            actually_agent
                 ? ((workspace_root_or_null && *workspace_root_or_null)
-                       ? profile_workspace_personas_dir(workspace_root_or_null)
-                       : profile_personas_dir())
+                       ? profile_workspace_agents_dir(workspace_root_or_null)
+                       : profile_agents_dir())
                 : ((workspace_root_or_null && *workspace_root_or_null)
                        ? profile_workspace_packs_dir(workspace_root_or_null)
                        : profile_packs_dir());
@@ -3106,7 +3103,7 @@ static bool install_addon_internal(ProtocolProfile *p, const char *source_path_o
         }
         return false;
     }
-    return install_content_internal(p, src, content, workspace_root_or_null, force_persona, false,
+    return install_content_internal(p, src, content, workspace_root_or_null, force_agent, false,
                                     installed_name_out, err, err_size);
 }
 
@@ -3117,9 +3114,9 @@ bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_u
                                   installed_name_out, err, err_size);
 }
 
-bool profile_install_persona_addon(ProtocolProfile *p, const char *source_path_or_url,
-                                   const char *workspace_root_or_null, char **installed_name_out,
-                                   char *err, size_t err_size) {
+bool profile_install_agent_addon(ProtocolProfile *p, const char *source_path_or_url,
+                                 const char *workspace_root_or_null, char **installed_name_out,
+                                 char *err, size_t err_size) {
     return install_addon_internal(p, source_path_or_url, workspace_root_or_null, true,
                                   installed_name_out, err, err_size);
 }
@@ -3134,9 +3131,9 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
         return false;
     }
     if (g_key_file_has_group(kf, "profile")) {
-        g_autofree char *mode = g_key_file_get_string(kf, "profile", "mode", NULL);
-        if (mode && *mode) {
-            profile_set_mode(p, mode);
+        g_autofree char *agent = g_key_file_get_string(kf, "profile", "agent", NULL);
+        if (agent && *agent) {
+            profile_set_agent(p, agent);
         }
         g_autofree char *name = g_key_file_get_string(kf, "profile", "name", NULL);
         g_autofree char *role = g_key_file_get_string(kf, "profile", "role", NULL);

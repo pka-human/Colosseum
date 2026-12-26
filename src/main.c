@@ -649,9 +649,9 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
     }
 
     g_autofree char *ts0 = daemon_timestamp();
-    fprintf(stderr, "[%s] Colosseum Harness %s daemon started (mode=%s, model=%s)\n", ts0,
+    fprintf(stderr, "[%s] Colosseum Harness %s daemon started (agent=%s, model=%s)\n", ts0,
             COLOSSEUM_VERSION,
-            (prof->active_mode && *prof->active_mode) ? prof->active_mode : "agent-coding",
+            (prof->active_agent && *prof->active_agent) ? prof->active_agent : "coding",
             (cfg->model && *cfg->model) ? cfg->model : "none");
     if (!no_stdin) {
         fprintf(stderr, "[%s] Type a message + Enter to steer/message the agent, or Ctrl+C to stop.\n",
@@ -728,7 +728,7 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
             continue;
         }
 
-        // 3. Check periodic wake interval (CLI or active persona) + Lua watchers
+        // 3. Check periodic wake interval (CLI or active agent) + Lua watchers
         gint64 now = g_get_monotonic_time();
         int eff_wake = wake_interval_sec;
         const char *eff_prompt = (wake_prompt && *wake_prompt) ? wake_prompt : NULL;
@@ -837,7 +837,7 @@ static char *load_text_or_at_file(const char *arg, char *err, size_t err_size) {
 static ProtocolProfile *build_profile_from_cli(
     const ColoConfig *cfg, bool for_print_prompt, const char *workspace_root,
     bool load_default_packs, GPtrArray *pack_dirs, GPtrArray *pack_files, const char *profile_path,
-    const char *cli_mode, const char *agent_name, const char *agent_role,
+    const char *cli_agent, const char *agent_name, const char *agent_role,
     const char *cli_system_prompt, int replace_prompt_opt, const char *packs_csv,
     const char *enable_packs_csv, const char *disable_packs_csv, const char *enable_csv,
     const char *disable_csv, int thoughts_opt, int status_opt, int say_opt, int ask_opt,
@@ -856,13 +856,13 @@ static ProtocolProfile *build_profile_from_cli(
         }
     }
     if (!for_print_prompt) {
-        agent_apply_config_mode(prof, cfg);
+        agent_apply_config_agent(prof, cfg);
     }
-    if (cli_mode && *cli_mode) {
-        if (!profile_set_mode(prof, cli_mode)) {
-            snprintf(err, err_size, "unknown mode or persona '%s' (expected agent-coding, chat, "
-                                    "custom, or installed persona name)",
-                     cli_mode);
+    if (cli_agent && *cli_agent) {
+        if (!profile_set_agent(prof, cli_agent)) {
+            snprintf(err, err_size, "unknown agent '%s' (expected coding, chat, "
+                                    "custom, or installed custom agent name)",
+                     cli_agent);
             profile_free(prof);
             return NULL;
         }
@@ -1124,7 +1124,7 @@ int main(int argc, char **argv) {
     updater_set_launch_args(argc, argv);
     const char *root = ".", *file = NULL, *db = NULL;
     const char *profile_path = NULL, *agent_name = NULL, *agent_role = NULL;
-    const char *cli_mode = NULL, *cli_system_prompt = NULL;
+    const char *cli_agent = NULL, *cli_system_prompt = NULL;
     const char *packs_csv = NULL, *enable_packs_csv = NULL, *disable_packs_csv = NULL;
     const char *enable_csv = NULL, *disable_csv = NULL;
     const char *cli_url = NULL, *cli_key = NULL, *cli_model = NULL, *cli_effort = NULL;
@@ -1220,33 +1220,33 @@ int main(int argc, char **argv) {
             }
             // Default: list
             g_autofree char *gdir = profile_packs_dir();
-            g_autofree char *gpdir = profile_personas_dir();
+            g_autofree char *gadir = profile_agents_dir();
             g_autofree char *gsdir = profile_skills_dir();
-            printf("Global packs dir:    %s\nGlobal personas dir: %s\nGlobal skills dir:   %s\n",
-                   gdir, gpdir, gsdir);
+            printf("Global packs dir:  %s\nGlobal agents dir: %s\nGlobal skills dir: %s\n",
+                   gdir, gadir, gsdir);
             for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
                 const PackInfo *pk = prof->packs->pdata[i];
-                const char *kind_s = pk->builtin ? "builtin" : (pk->is_persona ? "persona" : "custom");
+                const char *kind_s = pk->builtin ? "builtin" : (pk->is_agent ? "agent" : "custom");
                 printf("  %-14s [%s, %s]  %s\n", pk->name, kind_s,
                        pk->enabled ? "on" : "off", pk->description ? pk->description : "");
             }
             profile_free(prof);
             return 0;
-        } else if (g_str_equal(argv[1], "mode") || g_str_equal(argv[1], "modes")) {
+        } else if (g_str_equal(argv[1], "agent") || g_str_equal(argv[1], "agents")) {
             g_autofree char *cwd = g_get_current_dir();
             ColoConfig *mcfg = config_load();
             ProtocolProfile *mprof = agent_default_profile(mcfg);
             profile_load_default_packs(mprof, cwd);
             if (argc >= 3 && !g_str_equal(argv[2], "list")) {
                 const char *target = g_str_equal(argv[2], "set") && argc >= 4 ? argv[3] : argv[2];
-                if (!profile_set_mode(mprof, target)) {
-                    fprintf(stderr, "Unknown mode or persona '%s'\n", target);
+                if (!profile_set_agent(mprof, target)) {
+                    fprintf(stderr, "Unknown agent '%s'\n", target);
                     profile_free(mprof);
                     config_free(mcfg);
                     return 1;
                 }
-                config_set_agent_mode(mcfg, mprof->active_mode);
-                if (g_str_equal(mprof->active_mode, "agent-coding")) {
+                config_set_active_agent(mcfg, mprof->active_agent);
+                if (g_str_equal(mprof->active_agent, "coding")) {
                     config_set_agent_identity(mcfg, "", "");
                     config_set_system_prompt(mcfg, "", false);
                     config_set_disabled_packs(mcfg, "");
@@ -1254,21 +1254,21 @@ int main(int argc, char **argv) {
                     config_set_enabled_commands(mcfg, "");
                 }
                 config_save(mcfg, NULL);
-                printf("Active mode set to '%s'\n", mprof->active_mode);
+                printf("Active agent set to '%s'\n", mprof->active_agent);
             } else {
-                const char *cur = (mcfg->agent_mode && *mcfg->agent_mode) ? mcfg->agent_mode
-                                                                          : "agent-coding";
-                printf("Active mode: %s\n\nBuilt-in modes:\n", cur);
-                printf("  %-16s Full &-protocol coding agent (default packs)\n", "agent-coding");
+                const char *cur = (mcfg->active_agent && *mcfg->active_agent) ? mcfg->active_agent
+                                                                              : "coding";
+                printf("Active agent: %s\n\nBuilt-in agents:\n", cur);
+                printf("  %-16s Full &-protocol coding agent (default packs)\n", "coding");
                 printf("  %-16s Plain LLM chat (zero &-protocol, zero packs, custom prompt)\n", "chat");
                 printf("  %-16s Manual pack, command, identity & system prompt control\n", "custom");
-                bool any_p = false;
+                bool any_a = false;
                 for (guint i = 0; mprof->packs && i < mprof->packs->len; i++) {
                     const PackInfo *pk = mprof->packs->pdata[i];
-                    if (!pk->builtin && pk->is_persona) {
-                        if (!any_p) {
-                            printf("\nInstalled personas:\n");
-                            any_p = true;
+                    if (!pk->builtin && pk->is_agent) {
+                        if (!any_a) {
+                            printf("\nInstalled custom agents:\n");
+                            any_a = true;
                         }
                         printf("  %-16s %s\n", pk->name, pk->description ? pk->description : "");
                     }
@@ -1283,7 +1283,7 @@ int main(int argc, char **argv) {
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "chat")) {
-            cli_mode = "chat";
+            cli_agent = "chat";
             argv[1] = argv[0];
             argv++;
             argc--;
@@ -1433,8 +1433,7 @@ int main(int argc, char **argv) {
         {"gladius-bin", 1, NULL, OPT_GLADIUS_BIN},
         {"gladius-account", 1, NULL, OPT_GLADIUS_ACCOUNT},
         {"profile", 1, NULL, OPT_PROFILE},
-        {"mode", 1, NULL, OPT_MODE},
-        {"persona", 1, NULL, OPT_MODE},
+        {"agent", 1, NULL, OPT_MODE},
         {"chat", 0, NULL, OPT_CHAT},
         {"name", 1, NULL, OPT_NAME},
         {"role", 1, NULL, OPT_ROLE},
@@ -1613,10 +1612,10 @@ int main(int argc, char **argv) {
             profile_path = optarg;
             break;
         case OPT_MODE:
-            cli_mode = optarg;
+            cli_agent = optarg;
             break;
         case OPT_CHAT:
-            cli_mode = "chat";
+            cli_agent = "chat";
             break;
         case OPT_NAME:
             agent_name = optarg;
@@ -1713,7 +1712,7 @@ int main(int argc, char **argv) {
                  "HTTP/SSE API Server (default mode):\n"
                  "  colo-server [--host|--bind 127.0.0.1|0.0.0.0|::|IP] [--port 4096]\n"
                  "              [--token|--access-key KEY[,KEY2,...] | --no-auth] [--cors ORIGIN]\n"
-                 "              [--mode|--persona agent-coding|chat|custom|<persona>]\n"
+                 "              [--agent coding|chat|custom|<agent>]\n"
                  "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "              [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
@@ -1724,13 +1723,13 @@ int main(int argc, char **argv) {
                  "              [--model-explore ID] [--model-work ID] [--model-review ID] [--model-title ID]\n"
                  "              [--wake-every 5m] [--wake-prompt TEXT]\n\n"
                  "Autonomous Daemon, Stdio & Headless CLI:\n"
-                 "  colo-server daemon [--mode <persona>] [--wake-every 5m] [--prompt KICKOFF]\n"
+                 "  colo-server daemon [--agent <agent>] [--wake-every 5m] [--prompt KICKOFF]\n"
                  "                     [--host IP] [--port PORT] [--token KEY] [--no-stdin]\n"
                  "  colo-server stdio  [--root DIR]            (NDJSON stdin/stdout backend engine)\n"
                  "  colo-server --prompt TEXT [--json] [--compact-between] [--verbose]\n"
                  "  colo-server --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
-                 "Modes, Personas, Packs & Updates:\n"
-                 "  colo-server mode   [list | agent-coding | chat | custom | <persona>]\n"
+                 "Agents, Packs & Updates:\n"
+                 "  colo-server agent  [list | coding | chat | custom | <agent>]\n"
                  "  colo-server pack   install <file.lua|file.ini|folder|url> [--workspace]\n"
                  "  colo-server pack   list | colo-server pack remove <name>\n"
                  "  colo-server update [--check]               (update server-only binary from GitHub)\n"
@@ -1749,7 +1748,7 @@ int main(int argc, char **argv) {
 #else
             puts("Colosseum Harness (colo) " COLOSSEUM_VERSION "\n\n"
                  "TUI & Chat:\n"
-                 "  colo [--mode agent-coding|chat|custom|<persona>] [--system-prompt TEXT|@FILE]\n"
+                 "  colo [--agent coding|chat|custom|<agent>] [--system-prompt TEXT|@FILE]\n"
                  "       [--root DIR] [--memory] [--no-motion] [--no-auto-title] [--version]\n"
                  "       [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "       [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
@@ -1764,13 +1763,13 @@ int main(int argc, char **argv) {
                  "             [--token|--access-key SECRET | --no-auth] [--cors ORIGIN] [--web-dir DIR]\n"
                  "             [--wake-every 5m] [--wake-prompt TEXT]\n"
                  "  colo web   [--port 4096]                  (shortcut for `colo serve --open`)\n"
-                 "  colo daemon [--mode <persona>] [--wake-every 5m] [--prompt KICKOFF]\n"
+                 "  colo daemon [--agent <agent>] [--wake-every 5m] [--prompt KICKOFF]\n"
                  "              [--port PORT] [--host IP] [--token SECRET] [--api-only] [--no-stdin]\n"
                  "  colo stdio [--root DIR]                   (NDJSON stdin/stdout backend engine)\n"
                  "  colo --prompt TEXT [--json] [--compact-between] [--verbose]\n"
                  "  colo --replay FILE|- [--verbose] [--finish complete|length|error|filter|unknown]\n\n"
-                 "Modes, Personas, Packs & Updates:\n"
-                 "  colo mode  [list | agent-coding | chat | custom | <persona>]\n"
+                 "Agents, Packs & Updates:\n"
+                 "  colo agent [list | coding | chat | custom | <agent>]\n"
                  "  colo pack  install <file.lua|file.ini|folder|url> [--workspace]\n"
                  "  colo pack  list | colo pack remove <name>\n"
                  "  colo update [--check]                     (check or install latest GitHub release)\n"
@@ -1968,7 +1967,7 @@ int main(int argc, char **argv) {
 
     char perr[256] = {0};
     ProtocolProfile *prof = build_profile_from_cli(
-        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path, cli_mode,
+        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path, cli_agent,
         agent_name, agent_role, cli_system_prompt, replace_prompt_opt, packs_csv, enable_packs_csv,
         disable_packs_csv, enable_csv, disable_csv, thoughts_opt, status_opt, say_opt, ask_opt,
         plan_opt, todo_opt, scratch_opt, perr, sizeof perr);
