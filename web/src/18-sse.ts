@@ -71,7 +71,12 @@
       if (d.session_id && state.activeSession.id && d.session_id !== state.activeSession.id) return;
       state.activeSession.subagents = Array.isArray(d.subagents) ? d.subagents : [];
       renderInspector();
-      renderLiveRegion();
+      renderSessionsList();
+      if (state.viewingSubagent) {
+        scheduleSubagentChatRefresh();
+      } else {
+        renderLiveRegion();
+      }
     });
     es.addEventListener("tool_start", (e) => {
       state.lastSseAt = Date.now();

@@ -345,7 +345,162 @@ static char *question_title(const Event *e) {
     }
     return title;
 }
+static void subagent_chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
+    SubAgentChatView *cv = u->subagent_chat;
+    if (!cv) {
+        wrap(rows, "Subagent transcript unavailable.", width, (Style){.color = MUTED, .indent = 3});
+        return;
+    }
+    const SubAgentSnapshot *meta = cv->meta;
+    bool working = meta && meta->state == SUB_STATE_WORKING;
+    if (cv->events && cv->events->len > 0) {
+        for (guint i = 0; i < cv->events->len; ) {
+            const Event *e = cv->events->pdata[i];
+            if (!e->kind) {
+                i++;
+                continue;
+            }
+            if (g_str_equal(e->kind, "user")) {
+                g_autofree char *hdr = e->turn == 0
+                                           ? g_strdup("Brief")
+                                           : g_strdup_printf("Parent message (step %d)", e->turn);
+                wrap(rows, hdr, width,
+                     (Style){.color = ACCENT, .indent = 3, .bold = true, .selectable = false});
+                wrap(rows, e->body ? e->body : "", width,
+                     (Style){.color = TEXT, .indent = 3, .user = true, .selectable = true});
+                i++;
+            } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "thoughts")) {
+                if (u->config && !u->config->show_thoughts) {
+                    i++;
+                    continue;
+                }
+                const char *heading = g_str_equal(e->kind, "reasoning") ? "Thinking" : "Thoughts";
+                const char *body = e->body ? e->body : "";
+                bool long_body = strlen(body) > 420;
+                int th_key = 0x40000000 | ((e->id ^ 0x05555555) & 0x0fffffff);
+                bool folded = long_body && u->expanded_cmds &&
+                              g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(th_key));
+                bool open = !folded;
+                if (long_body) {
+                    glong chars = g_utf8_strlen(body, -1);
+                    g_autofree char *hdr =
+                        open ? g_strdup_printf("%s (%ld chars · click to fold)", heading, chars)
+                             : g_strdup_printf("%s (%ld chars · click to expand)", heading, chars);
+                    wrap(rows, hdr, width,
+                         (Style){.mark = open ? "▾" : "▸",
+                                 .color = MUTED,
+                                 .ink = ACCENT,
+                                 .indent = 3,
+                                 .bold = true,
+                                 .cmd_id = th_key});
+                } else {
+                    wrap(rows, heading, width,
+                         (Style){.mark = "◇", .color = MUTED, .ink = MUTED, .indent = 3, .bold = true});
+                }
+                if (open && *body) {
+                    wrap(rows, body, width,
+                         (Style){.color = MUTED, .indent = 5, .selectable = true});
+                }
+                i++;
+            } else if (g_str_equal(e->kind, "say")) {
+                formatted(rows, e->body ? e->body : "", width,
+                          (Style){.mark = "●",
+                                  .color = TEXT,
+                                  .ink = ACCENT,
+                                  .indent = 3,
+                                  .selectable = true},
+                          true);
+                i++;
+            } else if (g_str_equal(e->kind, "status") || g_str_equal(e->kind, "command") ||
+                       g_str_equal(e->kind, "out") || g_str_equal(e->kind, "err") ||
+                       g_str_equal(e->kind, "aborted")) {
+                int step = e->turn;
+                const char *st_label = NULL;
+                gint64 el_us = 0;
+                int act_n = 0;
+                bool has_err = false;
+                g_autoptr(GPtrArray) step_evs = g_ptr_array_new();
+                guint j = i;
+                while (j < cv->events->len) {
+                    Event *se = cv->events->pdata[j];
+                    if (se->turn != step || !se->kind) {
+                        break;
+                    }
+                    if (!g_str_equal(se->kind, "status") && !g_str_equal(se->kind, "command") &&
+                        !g_str_equal(se->kind, "out") && !g_str_equal(se->kind, "err") &&
+                        !g_str_equal(se->kind, "aborted")) {
+                        break;
+                    }
+                    if (g_str_equal(se->kind, "status")) {
+                        st_label = se->body;
+                    } else {
+                        g_ptr_array_add(step_evs, se);
+                        if (g_str_equal(se->kind, "out") || g_str_equal(se->kind, "err")) {
+                            act_n++;
+                            if (g_str_equal(se->kind, "err")) {
+                                has_err = true;
+                            }
+                            el_us = MAX(el_us, se->elapsed_us);
+                        }
+                    }
+                    j++;
+                }
+                int step_key = 0x20000000 | (step & 0x0fffffff);
+                bool open = u->expanded_cmds &&
+                            g_hash_table_contains(u->expanded_cmds, GINT_TO_POINTER(step_key));
+                g_autofree char *dt = el_us ? duration(el_us) : NULL;
+                g_autofree char *hdr =
+                    st_label && *st_label
+                        ? g_strdup_printf("%s (%d action%s%s%s)", st_label, act_n,
+                                          act_n == 1 ? "" : "s", dt ? ", " : "", dt ? dt : "")
+                        : g_strdup_printf("Step %d (%d action%s%s%s)", step, act_n,
+                                          act_n == 1 ? "" : "s", dt ? ", " : "", dt ? dt : "");
+                wrap(rows, hdr, width,
+                     (Style){.mark = open ? "▾" : "▸",
+                             .color = has_err ? REMOVED : MUTED,
+                             .ink = has_err ? REMOVED : ACCENT,
+                             .indent = 3,
+                             .cmd_id = step_evs->len > 0 ? step_key : 0,
+                             .selectable = false});
+                if (open && step_evs->len > 0) {
+                    activity_rows(u, step_evs, rows, width);
+                }
+                i = j;
+            } else {
+                i++;
+            }
+            if (i < cv->events->len || working) {
+                gap(rows);
+            }
+        }
+    } else if (!working) {
+        wrap(rows, "No transcript events recorded for this subagent.", width,
+             (Style){.color = MUTED, .indent = 3});
+    }
+    if (working) {
+        if (u->config && u->config->show_thoughts && cv->live_reasoning && *cv->live_reasoning) {
+            wrap(rows, "Thinking", width,
+                 (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
+            wrap(rows, cv->live_reasoning, width,
+                 (Style){.color = MUTED, .indent = 5, .selectable = true});
+            gap(rows);
+        }
+        g_autofree char *st =
+            (cv->live_tool_name && *cv->live_tool_name)
+                ? g_strdup_printf("&%s%s%s", cv->live_tool_name,
+                                  (cv->live_tool_arg && *cv->live_tool_arg) ? " " : "",
+                                  (cv->live_tool_arg && *cv->live_tool_arg) ? cv->live_tool_arg
+                                                                            : "")
+                : g_strdup(cv->live_status && *cv->live_status ? cv->live_status : "Working");
+        status_row(u, rows, &(ChatEntry){.status = st}, width, true, now);
+    }
+}
+
 static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
+    if (u->viewing_subagent_name) {
+        subagent_chat_rows(u, rows, width, now);
+        return;
+    }
     for (guint i = 0; i < u->entries->len; i++) {
         ChatEntry *entry = &g_array_index(u->entries, ChatEntry, i);
         const Event *e = entry->message;
@@ -3981,7 +4136,8 @@ void view(UI *u, gint64 now) {
     }
 
     int top = 2;
-    bool empty = !u->events->len && !u->todo_count && !u->work;
+    bool viewing_sub = (u->viewing_subagent_name != NULL);
+    bool empty = !viewing_sub && !u->events->len && !u->todo_count && !u->work;
     double dt = CLAMP(now - u->art_last, 0, 50000) / 1000000.;
     welcome(u, dx, top, width, h - 4 - top, now, empty);
     u->side_area = (Area){0};
@@ -4005,13 +4161,70 @@ void view(UI *u, gint64 now) {
             width -= side + 2;
         }
     }
+    if (viewing_sub) {
+        const SubAgentSnapshot *sm = u->subagent_chat ? u->subagent_chat->meta : NULL;
+        const char *icon = "·", *st_lbl = "freed";
+        int ink = MUTED;
+        if (sm) {
+            subagent_state_visual(u, sm, now, &icon, &ink, &st_lbl);
+        }
+        rect(c, dx, top, width, 2, PANEL);
+        rect(c, dx, top, 1, 2, ink);
+        const char *back_lbl = "[← Back]";
+        int bw = (int)g_utf8_strlen(back_lbl, -1);
+        bool bhov = hovered(u, dx + 2, top, bw);
+        add_hit(u, dx + 2, top, bw, HIT_SUBAGENT_CHAT_CLOSE, 0, NULL, false, false);
+        label(c, dx + 2, top, bw, bhov ? ACCENT : TEXT, bhov, back_lbl);
+        int hx = dx + 3 + bw;
+        int stop_w = (sm && sm->state == SUB_STATE_WORKING) ? 7 : 0;
+        if (stop_w) {
+            int sx = dx + width - stop_w - 1;
+            bool shov = hovered(u, sx, top, stop_w);
+            add_hit(u, sx, top, stop_w, HIT_SUBAGENT_STOP, -1, NULL, false, false);
+            label(c, sx, top, stop_w, shov ? TEXT : REMOVED, true, "[Stop]");
+        }
+        g_autofree char *rtag =
+            (sm && sm->review_round > 0) ? g_strdup_printf(" R%d", sm->review_round) : g_strdup("");
+        g_autofree char *title = g_strdup_printf(
+            "%s %s [%s%s] · %s · %dt %.1fk tok  (read-only)", icon, u->viewing_subagent_name,
+            sm && sm->role ? sm->role : "work", rtag, st_lbl, sm ? sm->turns : 0,
+            sm ? sm->total_tokens / 1000.0 : 0.0);
+        label(c, hx, top, MAX(4, dx + width - hx - stop_w - 2), TEXT, true, title);
+        g_autofree char *meta_line = g_strdup_printf(
+            "model: %s%s%s%s%s", sm && sm->model && *sm->model ? sm->model : "inherited",
+            sm && sm->owns_csv && *sm->owns_csv ? " · owns: " : "",
+            sm && sm->owns_csv && *sm->owns_csv ? sm->owns_csv : "",
+            sm && sm->verdict && *sm->verdict ? " · verdict: " : "",
+            sm && sm->verdict && *sm->verdict ? sm->verdict : "");
+        label(c, dx + 2, top + 1, MAX(4, width - 3), MUTED, false, meta_line);
+        top += 3;
+    }
     double anim_dt = u->anim_last ? CLAMP(now - u->anim_last, 0, 50000) / 1000000. : 0.016;
     bool asking =
-        u->question && u->page == CHAT && !u->work && !u->notice && u->input->str[0] != '/';
-    int base = asking ? question_dock(u, dx, top, h - 1, width, now)
+        !viewing_sub && u->question && u->page == CHAT && !u->work && !u->notice &&
+        u->input->str[0] != '/';
+    int base = 0;
+    if (viewing_sub) {
+        const SubAgentSnapshot *sm = u->subagent_chat ? u->subagent_chat->meta : NULL;
+        bool is_wk = sm && sm->state == SUB_STATE_WORKING;
+        int ro_h = 3;
+        base = h - 1 - ro_h;
+        u->composer_area = (Area){dx, base, width, ro_h};
+        rect(c, dx, base, width, ro_h, PANEL);
+        rect(c, dx, base, 1, ro_h, BORDER);
+        g_autofree char *ro_title = g_strdup_printf(
+            "Read-only view: subagent %s — direct messaging disabled", u->viewing_subagent_name);
+        label(c, dx + 2, base + 1, MAX(4, width - 4), TEXT, false, ro_title);
+        g_autofree char *ro_hint = g_strdup_printf(
+            "Esc / Backspace back to main chat · ↑↓/PgUp/PgDn scroll · Click step to expand%s",
+            is_wk ? " · X stop" : "");
+        label(c, dx + 2, base + 2, MAX(4, width - 4), MUTED, false, ro_hint);
+    } else {
+        base = asking ? question_dock(u, dx, top, h - 1, width, now)
                       : composer(u, dx, h - 1, width, CLAMP(h - top - 4, 1, 6), anim_dt);
+    }
     // Queued messages banner right above the composer (clickable to edit or clear!)
-    guint qlen = agent_queue_len(u->agent);
+    guint qlen = viewing_sub ? 0 : agent_queue_len(u->agent);
     if (!asking && qlen > 0 && base - top >= 2) {
         int qy = base - 1;
         base = qy;
@@ -4075,6 +4288,9 @@ void view(UI *u, gint64 now) {
     }
     if (u->copied_until > now) {
         label(c, dx + 1, h - 1, width - 2, ACCENT, false, u->copy_message);
+    } else if (viewing_sub) {
+        label(c, dx + 1, h - 1, width - 2, MUTED, false,
+              "Read-only subagent view     Esc/Backspace back     ↑↓/PgUp/PgDn scroll     Ctrl+Q quit");
     } else if (u->work && u->interrupt_until && now < u->interrupt_until) {
         label(c, dx + 1, h - 1, width - 2, REMOVED, true,
               "Press Esc again to stop the current turn");

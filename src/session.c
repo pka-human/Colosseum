@@ -264,6 +264,35 @@ bool session_open(Session *s, const char *root, const char *database) {
             "INSERT OR IGNORE INTO workspace SELECT 1,MAX(id) FROM sessions; COMMIT")) {
         return false;
     }
+    if (!sql(s,
+             "CREATE TABLE IF NOT EXISTS subagent_runs("
+             "id INTEGER PRIMARY KEY,"
+             "sid INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,"
+             "name TEXT NOT NULL,"
+             "review_round INTEGER NOT NULL DEFAULT 0,"
+             "role TEXT NOT NULL DEFAULT 'work',"
+             "model TEXT NOT NULL DEFAULT '',"
+             "owns TEXT NOT NULL DEFAULT '',"
+             "state TEXT NOT NULL DEFAULT 'working',"
+             "turns INTEGER NOT NULL DEFAULT 0,"
+             "total_tokens INTEGER NOT NULL DEFAULT 0,"
+             "verdict TEXT NOT NULL DEFAULT '',"
+             "report_status TEXT NOT NULL DEFAULT '',"
+             "report_path TEXT NOT NULL DEFAULT '',"
+             "brief TEXT NOT NULL DEFAULT '',"
+             "started_us INTEGER NOT NULL DEFAULT 0,"
+             "finished_us INTEGER NOT NULL DEFAULT 0);"
+             "CREATE INDEX IF NOT EXISTS subagent_runs_sid ON subagent_runs(sid,id);"
+             "CREATE TABLE IF NOT EXISTS subagent_events("
+             "id INTEGER PRIMARY KEY,"
+             "run_id INTEGER NOT NULL REFERENCES subagent_runs ON DELETE CASCADE,"
+             "step INTEGER NOT NULL DEFAULT 0,"
+             "kind TEXT NOT NULL,"
+             "body TEXT NOT NULL,"
+             "elapsed_us INTEGER NOT NULL DEFAULT 0);"
+             "CREATE INDEX IF NOT EXISTS subagent_events_run ON subagent_events(run_id,id);")) {
+        return false;
+    }
     sqlite3_stmt *q = prepare(s, "SELECT active FROM workspace");
     if (!q) {
         return false;
@@ -1846,6 +1875,205 @@ GPtrArray *session_list(Session *s) {
         g_ptr_array_add(out, info);
     }
     sqlite3_finalize(q);
+    g_mutex_unlock(&s->lock);
+    return out;
+}
+
+void subagent_run_record_free(gpointer data) {
+    SubAgentRunRecord *r = data;
+    if (!r) {
+        return;
+    }
+    g_free(r->name);
+    g_free(r->role);
+    g_free(r->model);
+    g_free(r->owns);
+    g_free(r->state);
+    g_free(r->verdict);
+    g_free(r->report_status);
+    g_free(r->report_path);
+    g_free(r->brief);
+    g_free(r);
+}
+
+int session_subagent_run_create(Session *s, const char *name, int review_round, const char *role,
+                                const char *model, const char *owns, const char *brief,
+                                gint64 started_us) {
+    if (!s || !name || !*name) {
+        return 0;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q =
+        prepare(s, "INSERT INTO subagent_runs(sid,name,review_round,role,model,owns,state,brief,"
+                   "started_us) VALUES(?,?,?,?,?,?,'working',?,?)");
+    int run_id = 0;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        sqlite3_bind_text(q, 2, name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(q, 3, review_round);
+        sqlite3_bind_text(q, 4, (role && *role) ? role : "work", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, model ? model : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, owns ? owns : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 7, brief ? brief : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 8, started_us);
+        if (sqlite3_step(q) == SQLITE_DONE) {
+            run_id = (int)sqlite3_last_insert_rowid(s->db);
+        } else {
+            fail(s, sqlite3_errmsg(s->db));
+        }
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return run_id;
+}
+
+bool session_subagent_run_update(Session *s, int run_id, const char *state, int turns,
+                                 int total_tokens, const char *verdict, const char *report_status,
+                                 const char *report_path, gint64 finished_us) {
+    if (!s || run_id <= 0) {
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q =
+        prepare(s, "UPDATE subagent_runs SET "
+                   "state=coalesce(nullif(?,''),state),"
+                   "turns=?,"
+                   "total_tokens=?,"
+                   "verdict=coalesce(nullif(?,''),verdict),"
+                   "report_status=coalesce(nullif(?,''),report_status),"
+                   "report_path=coalesce(nullif(?,''),report_path),"
+                   "finished_us=CASE WHEN ?>0 THEN ? ELSE finished_us END "
+                   "WHERE id=?");
+    bool ok = false;
+    if (q) {
+        sqlite3_bind_text(q, 1, state ? state : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(q, 2, turns);
+        sqlite3_bind_int(q, 3, total_tokens);
+        sqlite3_bind_text(q, 4, verdict ? verdict : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, report_status ? report_status : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, report_path ? report_path : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 7, finished_us);
+        sqlite3_bind_int64(q, 8, finished_us);
+        sqlite3_bind_int(q, 9, run_id);
+        ok = done(s, q);
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+
+bool session_subagent_event_add(Session *s, int run_id, int step, const char *kind,
+                                const char *body, gint64 elapsed_us) {
+    if (!s || run_id <= 0 || !kind || !*kind) {
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q =
+        prepare(s, "INSERT INTO subagent_events(run_id,step,kind,body,elapsed_us) "
+                   "VALUES(?,?,?,?,?)");
+    bool ok = false;
+    if (q) {
+        sqlite3_bind_int(q, 1, run_id);
+        sqlite3_bind_int(q, 2, step);
+        sqlite3_bind_text(q, 3, kind, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, body ? body : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 5, elapsed_us);
+        ok = done(s, q);
+    }
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+
+GPtrArray *session_subagent_runs_list(Session *s) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(subagent_run_record_free);
+    if (!s) {
+        return out;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q =
+        prepare(s, "SELECT id,sid,name,review_round,role,model,owns,state,turns,total_tokens,"
+                   "verdict,report_status,report_path,brief,started_us,finished_us "
+                   "FROM subagent_runs WHERE sid=? ORDER BY id ASC");
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            SubAgentRunRecord *r = g_new0(SubAgentRunRecord, 1);
+            r->id = sqlite3_column_int(q, 0);
+            r->sid = sqlite3_column_int(q, 1);
+            r->name = g_strdup((const char *)sqlite3_column_text(q, 2));
+            r->review_round = sqlite3_column_int(q, 3);
+            r->role = g_strdup((const char *)sqlite3_column_text(q, 4));
+            r->model = g_strdup((const char *)sqlite3_column_text(q, 5));
+            r->owns = g_strdup((const char *)sqlite3_column_text(q, 6));
+            r->state = g_strdup((const char *)sqlite3_column_text(q, 7));
+            r->turns = sqlite3_column_int(q, 8);
+            r->total_tokens = sqlite3_column_int(q, 9);
+            r->verdict = g_strdup((const char *)sqlite3_column_text(q, 10));
+            r->report_status = g_strdup((const char *)sqlite3_column_text(q, 11));
+            r->report_path = g_strdup((const char *)sqlite3_column_text(q, 12));
+            r->brief = g_strdup((const char *)sqlite3_column_text(q, 13));
+            r->started_us = sqlite3_column_int64(q, 14);
+            r->finished_us = sqlite3_column_int64(q, 15);
+            g_ptr_array_add(out, r);
+        }
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return out;
+}
+
+GPtrArray *session_subagent_events(Session *s, const char *name, int review_round,
+                                   int *run_id_out) {
+    if (run_id_out) {
+        *run_id_out = 0;
+    }
+    GPtrArray *out = g_ptr_array_new_with_free_func(free_event);
+    if (!s || !name || !*name) {
+        return out;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *rq = NULL;
+    if (review_round > 0) {
+        rq = prepare(s, "SELECT id FROM subagent_runs WHERE sid=? AND name=? AND review_round=? "
+                        "ORDER BY id DESC LIMIT 1");
+    } else {
+        rq = prepare(s, "SELECT id FROM subagent_runs WHERE sid=? AND name=? "
+                        "ORDER BY id DESC LIMIT 1");
+    }
+    int run_id = 0;
+    if (rq) {
+        sqlite3_bind_int(rq, 1, s->id);
+        sqlite3_bind_text(rq, 2, name, -1, SQLITE_TRANSIENT);
+        if (review_round > 0) {
+            sqlite3_bind_int(rq, 3, review_round);
+        }
+        if (sqlite3_step(rq) == SQLITE_ROW) {
+            run_id = sqlite3_column_int(rq, 0);
+        }
+        sqlite3_finalize(rq);
+    }
+    if (run_id <= 0) {
+        g_mutex_unlock(&s->lock);
+        return out;
+    }
+    if (run_id_out) {
+        *run_id_out = run_id;
+    }
+    sqlite3_stmt *eq =
+        prepare(s, "SELECT id,step,kind,body,elapsed_us FROM subagent_events WHERE run_id=? "
+                   "ORDER BY id ASC");
+    if (eq) {
+        sqlite3_bind_int(eq, 1, run_id);
+        while (sqlite3_step(eq) == SQLITE_ROW) {
+            Event *e = g_new0(Event, 1);
+            e->id = sqlite3_column_int(eq, 0);
+            e->turn = sqlite3_column_int(eq, 1);
+            e->kind = g_strdup((const char *)sqlite3_column_text(eq, 2));
+            e->body = g_strdup((const char *)sqlite3_column_text(eq, 3));
+            e->elapsed_us = sqlite3_column_int64(eq, 4);
+            g_ptr_array_add(out, e);
+        }
+        sqlite3_finalize(eq);
+    }
     g_mutex_unlock(&s->lock);
     return out;
 }

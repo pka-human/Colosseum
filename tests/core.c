@@ -6962,6 +6962,103 @@ static void resume_mid_batch_and_hist_subagents_test(void) {
     session_close(&s);
 }
 
+static void subagent_transcript_and_viewer_test(void) {
+    // 1. Persisted subagent_runs & subagent_events roundtrip + cascade delete on session_delete.
+    Session s;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    int first_sid = s.id;
+    g_assert_true(session_note(&s, "Parent task"));
+    int run_id = session_subagent_run_create(&s, "critic", 1, "review", "test-model",
+                                             "src/foo.c", "Review foo.c", 1000);
+    g_assert_cmpint(run_id, >, 0);
+    g_assert_true(session_subagent_event_add(&s, run_id, 0, "user", "Review foo.c", 0));
+    g_assert_true(session_subagent_event_add(&s, run_id, 1, "reasoning", "Checking code...", 0));
+    g_assert_true(session_subagent_event_add(&s, run_id, 1, "command", "&read src/foo.c", 0));
+    g_assert_true(session_subagent_event_add(&s, run_id, 1, "out", "read src/foo.c: 10 lines",
+                                             25000));
+    g_assert_true(session_subagent_event_add(&s, run_id, 1, "say", "All clean!", 0));
+    g_assert_true(session_subagent_run_update(&s, run_id, "freed", 1, 420, "pass", "done", "",
+                                              50000));
+
+    int found_run = 0;
+    g_autoptr(GPtrArray) evs = session_subagent_events(&s, "critic", 1, &found_run);
+    g_assert_cmpint(found_run, ==, run_id);
+    g_assert_cmpuint(evs->len, ==, 5);
+
+    // 2. agent_snapshot_subagent_chat returns full transcript with accurate run metadata.
+    SubAgentChatView *cv = agent_snapshot_subagent_chat(NULL, &s, "critic", 1);
+    g_assert_nonnull(cv);
+    g_assert_true(cv->from_transcript);
+    g_assert_cmpstr(cv->meta->name, ==, "critic");
+    g_assert_cmpstr(cv->meta->model, ==, "test-model");
+    g_assert_cmpint(cv->meta->turns, ==, 1);
+    g_assert_cmpint(cv->meta->total_tokens, ==, 420);
+    g_assert_cmpint(cv->meta->state, ==, SUB_STATE_FREED);
+    g_assert_cmpuint(cv->events->len, ==, 5);
+    subagent_chat_view_free(cv);
+
+    // 3. Legacy fallback synthesizes events when no subagent_events exist.
+    ProtocolProfile *prof = profile_new_default();
+    bool accepted = false;
+    const char *raw_old = "&status Wait\n&wait from=oldbot t=10\n&end\n";
+    Batch *bo = protocol_parse_with_profile(raw_old, strlen(raw_old), COMPLETE, prof);
+    g_autoptr(GPtrArray) te_old = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *teo = g_new0(ToolEvent, 1);
+    teo->kind = g_strdup("out");
+    teo->body = g_strdup("§from oldbot status=done turns=2 tokens=300\nLegacy summary.");
+    g_ptr_array_add(te_old, teo);
+    g_assert_true(
+        session_commit_agent_turn(&s, raw_old, bo, COMPLETE, NULL, te_old, 1000, &accepted));
+    batch_free(bo);
+    SubAgentChatView *lcv = agent_snapshot_subagent_chat(NULL, &s, "oldbot", 0);
+    g_assert_nonnull(lcv);
+    g_assert_false(lcv->from_transcript);
+    g_assert_cmpuint(lcv->events->len, >=, 1);
+    subagent_chat_view_free(lcv);
+
+    // 4. GET /api/subagents/critic/chat serves read_only=true and full events.
+    ColoConfig *cfg = config_load();
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = true};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = htons((uint16_t)port)};
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    const char *req =
+        "GET /api/subagents/critic/chat?round=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Connection: close\r\n\r\n";
+    test_sock_write_all(fd, req, strlen(req));
+    GString *resp = g_string_new(NULL);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(resp, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(resp->str, "HTTP/1.1 200 OK"));
+    g_assert_nonnull(strstr(resp->str, "\"read_only\":true"));
+    g_assert_nonnull(strstr(resp->str, "\"from_transcript\":true"));
+    g_assert_nonnull(strstr(resp->str, "All clean!"));
+    g_string_free(resp, true);
+    colo_server_stop(srv);
+    colo_server_free(srv);
+    config_free(cfg);
+
+    // 5. Cascade delete cleans subagent_runs and subagent_events when session is deleted.
+    g_assert_true(session_new(&s));
+    g_assert_true(session_delete(&s, first_sid));
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM subagent_runs"), ==, 0);
+    g_assert_cmpint(scalar(&s, "SELECT count(*) FROM subagent_events"), ==, 0);
+    session_close(&s);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -7035,5 +7132,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/session1-fixes/max-tokens-browser-write", session1_fixes_test);
     g_test_add_func("/session2/resume-mid-batch-hist-subagents",
                     resume_mid_batch_and_hist_subagents_test);
+    g_test_add_func("/session2/subagent-transcript-and-viewer",
+                    subagent_transcript_and_viewer_test);
     return g_test_run();
 }

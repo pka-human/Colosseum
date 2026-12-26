@@ -61,6 +61,9 @@
   }
 
   function startDraftSession() {
+    if (state.viewingSubagent) {
+      closeSubagentChat(false);
+    }
     state.draftSession = true;
     state.activeSession = null;
     state.streamSay = "";
@@ -121,7 +124,33 @@
       .map((s) => {
         const title = s.title || `Session #${s.id}`;
         const justAdded = state.justAddedSessionId === s.id ? " just-added" : "";
-        const isActive = s.active && !state.draftSession;
+        const viewingSub = state.viewingSubagent && state.viewingSubagent.sessionId === s.id;
+        const isActive = s.active && !state.draftSession && !viewingSub;
+        const subs: any[] =
+          s.active && !state.draftSession && state.activeSession && state.activeSession.id === s.id &&
+          Array.isArray(state.activeSession.subagents)
+            ? state.activeSession.subagents
+            : [];
+        const subRowsHtml = subs
+          .map((sub) => {
+            const stCls = sub.state === "working" ? "working" : sub.state === "aborted" ? "aborted" : sub.state === "idle" ? "idle" : "freed";
+            const subActive =
+              viewingSub &&
+              state.viewingSubagent!.name === sub.name &&
+              (state.viewingSubagent!.round || 0) === (sub.review_round || 0);
+            const dot =
+              sub.state === "working"
+                ? `<span class="spinner accent" aria-hidden="true"></span>`
+                : `<span class="sub-dot ${stCls}" aria-hidden="true"></span>`;
+            const badge = sub.review_round > 0 ? `R${sub.review_round}` : (sub.role || "");
+            return `
+              <button type="button" class="session-sub-row${subActive ? " active" : ""}" data-sub-open-nav="${esc(sub.name)}" data-sub-round="${sub.review_round || 0}" title="Open read-only chat for subagent ${esc(sub.name)}">
+                ${dot}
+                <span class="session-sub-name">${esc(sub.name)}</span>
+                ${badge ? `<span class="session-sub-tag">${esc(badge)}</span>` : ""}
+              </button>`;
+          })
+          .join("");
         return `
           <div class="session-row ${isActive ? "active" : ""}${justAdded}" data-sid="${s.id}" title="${esc(title)} (#${s.id})">
             <span class="session-rail-id">#${s.id}</span>
@@ -133,10 +162,19 @@
               <button type="button" class="tiny-btn" data-act="rename" title="Rename"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
               <button type="button" class="tiny-btn danger" data-act="delete" title="Delete"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
             </div>
-          </div>`;
+          </div>${subRowsHtml ? `<div class="session-sub-list">${subRowsHtml}</div>` : ""}`;
       })
       .join("");
     state.justAddedSessionId = null;
+
+    qselAll(el, ".session-sub-row").forEach((btn) => {
+      btn.addEventListener("click", (ev: Event) => {
+        ev.stopPropagation();
+        const name = btn.dataset.subOpenNav || "";
+        const round = Number(btn.dataset.subRound || 0);
+        if (name) openSubagentChat(name, round);
+      });
+    });
 
     qselAll(el, ".session-row").forEach((row) => {
       const sid = Number(row.dataset.sid);
@@ -162,6 +200,9 @@
             }
           }
           return;
+        }
+        if (state.viewingSubagent) {
+          closeSubagentChat();
         }
         confirmLeaveProviders(async () => {
           if (state.activeSession && state.activeSession.id === sid) {

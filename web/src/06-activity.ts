@@ -264,7 +264,8 @@
           continue;
         }
         const isStatus = e.kind === "status";
-        if (!isStatus && e.kind !== "out" && e.kind !== "err") continue;
+        const isInlineCmd = e.kind === "command" || e.kind === "aborted";
+        if (!isStatus && !isInlineCmd && e.kind !== "out" && e.kind !== "err") continue;
 
         const protoErr = e.kind === "err" && isProtocolErrorBody(e.body);
         if (!group || protoErr || (isStatus && group.status !== e.body)) {
@@ -274,6 +275,7 @@
             status: isStatus ? e.body : "",
             explicitStatus: isStatus,
             events: [],
+            inlineDetails: null as Map<number, any[]> | null,
             thoughts: [],
             turnThoughts: new Map(),
             allTurns: [],
@@ -286,7 +288,21 @@
           entries.push(group);
         }
         attachPendingThoughtsToGroup(group, e.turn);
+        if (isInlineCmd) {
+          if (!group.inlineDetails) group.inlineDetails = new Map();
+          const list = group.inlineDetails.get(e.turn) || [];
+          list.push(e);
+          group.inlineDetails.set(e.turn, list);
+          if (!group.turns.includes(e.turn)) group.turns.push(e.turn);
+          if (!group.allTurns.includes(e.turn)) group.allTurns.push(e.turn);
+          continue;
+        }
         group.events.push(e);
+        if (group.inlineDetails && (e.kind === "out" || e.kind === "err")) {
+          const list = group.inlineDetails.get(e.turn) || [];
+          list.push(e);
+          group.inlineDetails.set(e.turn, list);
+        }
         if (e.kind === "out" || e.kind === "err") {
           group.actionCount++;
           if (e.kind === "err") group.errorCount++;

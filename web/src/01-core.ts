@@ -4,6 +4,8 @@
     profile: null as Profile | null,
     sessions: [] as Session[],
     activeSession: null as Session | null,
+    viewingSubagent: null as { name: string; round: number; sessionId: number; data: any } | null,
+    subagentChatTimer: null as ReturnType<typeof setTimeout> | null,
     draftSession: false,
     themes: [] as Theme[],
     themesMeta: { themes_dir: "", workspace_themes_dir: "" },

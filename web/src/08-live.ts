@@ -1,4 +1,8 @@
   function renderChat() {
+    if (state.viewingSubagent && state.viewingSubagent.data) {
+      renderSubagentChatView();
+      return;
+    }
     const sess = state.activeSession;
     const sid = sess ? sess.id : 0;
     const events = (sess && sess.events) || [];
@@ -280,6 +284,7 @@
             ${hasDetails ? `<span class="chev ${isOpen ? "open" : ""}" aria-hidden="true"></span>` : ""}
           </button>
           <div class="sub-card-actions">
+            <button type="button" class="chip-btn sub-act-btn" data-sub-open="${esc(s.name)}" data-sub-round="${s.review_round || 0}" title="Open subagent chat (read-only)">Open</button>
             ${compact ? `<button type="button" class="chip-btn sub-act-btn" data-sub-inspect="1" title="Open Agents panel">Agents</button>` : ""}
             ${isWork ? `<button type="button" class="chip-btn sub-stop-btn" data-sub-stop="${esc(s.name)}" title="Stop subagent">Stop</button>` : ""}
           </div>
@@ -339,14 +344,288 @@
         state.activeSession.subagents = res.subagents;
       }
       renderInspector();
-      renderLiveRegion();
+      if (state.viewingSubagent && state.viewingSubagent.name === name) {
+        await refreshSubagentChat();
+      } else {
+        renderLiveRegion();
+      }
+      renderSessionsList();
       toast(res.message || `Stopped subagent ${name}`);
     } catch (e: any) {
       toast(e.message, "err");
     }
   }
 
+  function syncSubagentViewChrome() {
+    const vs = state.viewingSubagent;
+    const backBtn = $("btn-subagent-back");
+    const roBadge = $("topbar-ro-badge");
+    const roBar = $("subagent-ro-bar");
+    const roText = $("subagent-ro-text");
+    const roStop = $("btn-subagent-ro-stop");
+    const form = $("composer-form");
+    const compactBtn = $("btn-compact");
+    const queueBar = $("queue-bar");
+    const statusStrip = $("status-strip");
+    const slashMenu = $("slash-menu");
+    const mentionMenu = $("mention-menu");
+    const attBox = $("composer-attachments");
+
+    if (vs && vs.data) {
+      const sub = vs.data.subagent || {};
+      const rtag = sub.review_round > 0 ? ` R${sub.review_round}` : "";
+      const roleTag = sub.role ? ` · ${sub.role}${rtag}` : rtag;
+      if (backBtn) backBtn.hidden = false;
+      if (roBadge) roBadge.hidden = false;
+      if (compactBtn) compactBtn.hidden = true;
+      $("topbar-title").textContent = `${sub.name || vs.name}${roleTag}`;
+      $("topbar-title").title = `Subagent ${sub.name || vs.name}${roleTag} (read-only)`;
+      if (form) form.hidden = true;
+      if (queueBar) queueBar.hidden = true;
+      if (statusStrip) statusStrip.hidden = true;
+      if (slashMenu) slashMenu.hidden = true;
+      if (mentionMenu) mentionMenu.hidden = true;
+      if (attBox) attBox.hidden = true;
+      if (roBar) roBar.hidden = false;
+      if (roText) {
+        roText.textContent = `Viewing subagent ${sub.name || vs.name} (read-only) — direct messaging is disabled`;
+      }
+      if (roStop) roStop.hidden = sub.state !== "working";
+    } else {
+      if (backBtn) backBtn.hidden = true;
+      if (roBadge) roBadge.hidden = true;
+      if (compactBtn) compactBtn.hidden = false;
+      if (form) form.hidden = false;
+      if (roBar) roBar.hidden = true;
+      if (state.activeSession) {
+        $("topbar-title").textContent = state.activeSession.title || `Session #${state.activeSession.id}`;
+        $("topbar-title").title = state.activeSession.title || `Session #${state.activeSession.id}`;
+      }
+      updateQueueUI(state.queueLen, state.queuedText);
+      updateBusyUI(!!(state.status && state.status.busy), (state.status && state.status.live_status) || "");
+    }
+  }
+
+  function renderSubagentChatView() {
+    const vs = state.viewingSubagent;
+    if (!vs || !vs.data) return;
+    const data = vs.data;
+    const sub = data.subagent || {};
+    const sid = data.session_id || (state.activeSession && state.activeSession.id) || 0;
+    const events: any[] = Array.isArray(data.events) ? data.events : [];
+    const hero = $("welcome-hero");
+    const box = $("chat-messages");
+    const isWorking = sub.state === "working";
+    hero.hidden = true;
+    syncSubagentViewChrome();
+
+    const stCls = sub.state === "working" ? "working" : sub.state === "aborted" ? "aborted" : sub.state === "idle" ? "idle" : "freed";
+    const metaBits: string[] = [];
+    if (sub.role) metaBits.push(`role: ${sub.role}`);
+    if (sub.review_round > 0) metaBits.push(`round ${sub.review_round}`);
+    if (sub.model) metaBits.push(sub.model);
+    if (sub.turns) metaBits.push(`${sub.turns} turn${sub.turns === 1 ? "" : "s"}`);
+    if (sub.total_tokens) metaBits.push(`${Number(sub.total_tokens).toLocaleString()} tok`);
+    const elStr = fmtSubElapsed(sub.elapsed_ms);
+    if (elStr) metaBits.push(elStr);
+    if (sub.verdict) metaBits.push(`verdict: ${sub.verdict}`);
+    const extraRows: string[] = [];
+    if (sub.owns) extraRows.push(`<div class="sub-chat-meta-row"><span>Owns:</span> <code>${esc(sub.owns)}</code></div>`);
+    if (sub.report_path) extraRows.push(`<div class="sub-chat-meta-row"><span>Report:</span> <code>${esc(sub.report_path)}</code></div>`);
+    if (!data.from_transcript) {
+      extraRows.push(`<div class="sub-chat-meta-row muted-text">Legacy session record — showing archived brief, trace, and report.</div>`);
+    }
+    const metaCard = `
+      <div class="sub-chat-meta-card ${stCls}">
+        <div class="sub-chat-meta-top">
+          ${isWorking ? `<span class="spinner accent" aria-hidden="true"></span>` : `<span class="sub-dot ${stCls}" aria-hidden="true"></span>`}
+          <strong>${esc(sub.name || vs.name)}</strong>
+          <span class="sub-pill state ${stCls}">${esc(sub.state || "freed")}</span>
+          ${sub.verdict ? `<span class="sub-pill verdict">${esc(sub.verdict)}</span>` : ""}
+        </div>
+        ${metaBits.length ? `<div class="sub-meta">${esc(metaBits.join(" · "))}</div>` : ""}
+        ${extraRows.join("")}
+      </div>`;
+
+    const entries = projectChat(events);
+    state.statusEntries = new Map();
+    const blocks: any[] = [{ type: "html", html: metaCard }];
+    let curSeg: any = null;
+    const flushSeg = () => {
+      if (curSeg && curSeg.items.length) {
+        blocks.push({ type: "rail", seg: curSeg });
+      }
+      curSeg = null;
+    };
+    const pushRailItem = (key: any, item: any) => {
+      if (!curSeg) curSeg = { firstKey: key, items: [] };
+      curSeg.items.push(item);
+    };
+
+    for (const entry of entries) {
+      if (entry.type === "status") {
+        entry.key = `sub-${entry.key}`;
+        state.statusEntries.set(entry.key, entry);
+        pushRailItem(entry.key, { kind: "status", entry });
+        continue;
+      }
+      const e = entry.event;
+      if (e.kind === "reasoning" || e.kind === "thoughts") {
+        if (e.body && e.body.trim()) {
+          pushRailItem(`sth-${e.id}`, { kind: "thought", html: renderThoughtRow({ ...e, id: `sub-${e.id}` }) });
+        }
+        continue;
+      }
+      flushSeg();
+      if (e.kind === "user") {
+        const lbl = e.turn === 0 ? "Brief" : `Parent · step ${e.turn}`;
+        blocks.push({
+          type: "html",
+          html: `
+          <article class="msg-user sub-parent-msg" data-raw="${esc(e.body)}">
+            <div class="sub-msg-label">${esc(lbl)}</div>
+            <div class="msg-body">${renderMarkdown(e.body)}</div>
+            <div class="msg-hover-bar">
+              <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy message" aria-label="Copy message">${ICON_COPY}</button>
+            </div>
+          </article>`,
+        });
+      } else if (e.kind === "say") {
+        if (e.body && e.body.trim()) {
+          blocks.push({
+            type: "html",
+            html: `
+            <article class="msg-agent" data-raw="${esc(e.body)}">
+              <div class="msg-agent-inner">
+                <div class="msg-body">${renderMarkdown(e.body)}</div>
+                <div class="msg-foot-row">
+                  <span class="msg-foot">${e.turn ? `Step ${e.turn}` : "Report"}</span>
+                  <div class="msg-foot-actions">
+                    <button type="button" class="tiny-copy-btn" data-copy-msg title="Copy report" aria-label="Copy report">${ICON_COPY}</button>
+                  </div>
+                </div>
+              </div>
+            </article>`,
+          });
+        }
+      }
+    }
+    flushSeg();
+
+    box.innerHTML = blocks
+      .map((blk, i) => {
+        if (blk.type === "html") return blk.html;
+        return renderWorkSegment(`sub-${sid}`, blk.seg, isWorking && i === blocks.length - 1);
+      })
+      .join("");
+
+    // Render live subagent streaming status / thinking inside #live-region when working.
+    const liveEl = $("live-region");
+    if (isWorking && (data.live_status || data.live_reasoning || data.live_tool)) {
+      liveEl.hidden = false;
+      const parts: string[] = [];
+      if (data.live_reasoning) {
+        parts.push(`
+          <div class="work-rail live live-think-rail">
+            <div class="think think-live open">
+              <div class="think-head">
+                <span class="spinner accent" aria-hidden="true"></span>
+                <span class="think-title shimmer">Thinking</span>
+                <span class="think-meta">${fmtChars(String(data.live_reasoning).length)} chars</span>
+              </div>
+              <div class="think-window">${esc(data.live_reasoning)}</div>
+            </div>
+          </div>`);
+      }
+      const stTxt =
+        data.live_tool && data.live_tool.name
+          ? `&${data.live_tool.name}${data.live_tool.argument ? " " + data.live_tool.argument : ""}`
+          : data.live_status || "Working...";
+      parts.push(`
+        <div class="work-rail live">
+          <div class="live-step">
+            <div class="live-step-toggle">
+              <span class="spinner accent" aria-hidden="true"></span>
+              <span class="sb-label shimmer">${esc(stTxt)}</span>
+            </div>
+          </div>
+        </div>`);
+      liveEl.innerHTML = parts.join("");
+    } else {
+      liveEl.hidden = true;
+      liveEl.innerHTML = "";
+    }
+    $("ask-banner").hidden = true;
+    scrollChatBottom();
+  }
+
+  async function refreshSubagentChat() {
+    const vs = state.viewingSubagent;
+    if (!vs) return;
+    try {
+      const q = vs.round > 0 ? `?round=${vs.round}` : "";
+      const data = await api(`/api/subagents/${encodeURIComponent(vs.name)}/chat${q}`);
+      if (!state.viewingSubagent || state.viewingSubagent.name !== vs.name) return;
+      state.viewingSubagent.data = data;
+      renderSubagentChatView();
+    } catch (_: any) {}
+  }
+
+  function scheduleSubagentChatRefresh() {
+    if (!state.viewingSubagent) return;
+    if (state.subagentChatTimer) return;
+    state.subagentChatTimer = setTimeout(() => {
+      state.subagentChatTimer = null;
+      refreshSubagentChat();
+    }, 300);
+  }
+
+  async function openSubagentChat(name: string, round = 0) {
+    if (!name) return;
+    try {
+      const q = round > 0 ? `?round=${round}` : "";
+      const data = await api(`/api/subagents/${encodeURIComponent(name)}/chat${q}`);
+      state.viewingSubagent = {
+        name,
+        round: Number(round) || (data.subagent && data.subagent.review_round) || 0,
+        sessionId: data.session_id || (state.activeSession && state.activeSession.id) || 0,
+        data,
+      };
+      state.stick = true;
+      switchViewNow("chat");
+      renderSessionsList();
+      renderSubagentChatView();
+      scrollChatBottom(true);
+    } catch (e: any) {
+      toast(e.message, "err");
+    }
+  }
+
+  function closeSubagentChat(rerender = true) {
+    if (state.subagentChatTimer) {
+      clearTimeout(state.subagentChatTimer);
+      state.subagentChatTimer = null;
+    }
+    state.viewingSubagent = null;
+    const liveEl = $("live-region");
+    if (liveEl) {
+      liveEl.innerHTML = "";
+      liveEl.dataset.toolsSig = "";
+      liveEl.dataset.sayLen = "";
+      liveEl.dataset.subsSig = "";
+    }
+    syncSubagentViewChrome();
+    if (rerender) {
+      renderSessionsList();
+      renderChat();
+      scrollChatBottom(true);
+    }
+  }
+
   function renderLiveRegion() {
+    if (state.viewingSubagent) {
+      return;
+    }
     const el = $("live-region");
     const busy = !!(state.status && state.status.busy);
     const allSubs: any[] = (state.activeSession && state.activeSession.subagents) || [];

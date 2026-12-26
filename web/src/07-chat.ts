@@ -844,7 +844,11 @@
 
       const hasActionTurn = entry && entry.turns && entry.turns.includes(turn);
       if (hasActionTurn) {
-        if (!state.activityCache.has(`${sid}:${turn}`)) {
+        const inlineEvs =
+          entry && entry.inlineDetails && entry.inlineDetails.has(turn)
+            ? entry.inlineDetails.get(turn)
+            : null;
+        if (!inlineEvs && !state.activityCache.has(`${sid}:${turn}`)) {
           if (state.activityLoading.has(`${sid}:${turn}`)) {
             stepParts.push(
               `<div class="sb-loading"><span class="spinner" aria-hidden="true"></span><span>Loading command details…</span></div>`
@@ -859,8 +863,8 @@
             }
           }
         } else {
-          const evs = state.activityCache.get(`${sid}:${turn}`) || [];
-          const cmdTotal = evs.filter((x) => x.kind === "command").length;
+          const evs = inlineEvs || state.activityCache.get(`${sid}:${turn}`) || [];
+          const cmdTotal = evs.filter((x: any) => x.kind === "command").length;
           for (let i = 0; i < evs.length; i++) {
             const ev = evs[i];
             if (ev.kind === "command") {
@@ -960,6 +964,9 @@
   }
 
   async function ensureTurnsLoaded(sid: any, turns: any[], blockEl: any) {
+    if (state.viewingSubagent) {
+      return;
+    }
     const entry = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : null;
     const detailEl =
       blockEl && (qsel(blockEl, ".sb-details") || qsel(blockEl, ".sb-body"));

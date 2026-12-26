@@ -193,9 +193,21 @@ AgentOutcome agent_resume_ask(Agent *a, const char *question_title, const char *
 bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char **summary_out);
 
 // Subagent telemetry & control for TUI/runtime/WebUI.
+typedef struct {
+    SubAgentSnapshot *meta;
+    GPtrArray *events; // Event* (turn = step)
+    char *live_status;
+    char *live_reasoning;
+    char *live_tool_name;
+    char *live_tool_arg;
+    bool from_transcript;
+} SubAgentChatView;
 void subagent_snapshot_free(gpointer data);
+void subagent_chat_view_free(SubAgentChatView *v);
 GPtrArray *agent_snapshot_subagents(Agent *a);
 GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session);
+SubAgentChatView *agent_snapshot_subagent_chat(Agent *a, Session *session, const char *name,
+                                               int review_round);
 guint agent_working_subagent_count(Agent *a);
 bool agent_stop_subagent(Agent *a, const char *name, char **msg_out);
 

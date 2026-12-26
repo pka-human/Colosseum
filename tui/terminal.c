@@ -607,6 +607,8 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_clear_pointer(&u.sidebar_rows, g_ptr_array_unref);
     g_clear_pointer(&u.sessions, g_ptr_array_unref);
     g_clear_pointer(&u.subagents, g_ptr_array_unref);
+    g_clear_pointer(&u.viewing_subagent_name, g_free);
+    g_clear_pointer(&u.subagent_chat, subagent_chat_view_free);
     g_clear_pointer(&u.fetched_models, g_ptr_array_unref);
     g_clear_pointer(&u.filtered_models, g_ptr_array_unref);
     g_clear_pointer(&u.workspace_files, g_ptr_array_unref);

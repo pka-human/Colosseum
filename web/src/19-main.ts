@@ -262,8 +262,24 @@
         if (t.dataset.tab === "diff") refreshDiff();
       });
     });
+    if ($("btn-subagent-back")) {
+      $("btn-subagent-back").addEventListener("click", () => closeSubagentChat());
+    }
+    if ($("btn-subagent-ro-back")) {
+      $("btn-subagent-ro-back").addEventListener("click", () => closeSubagentChat());
+    }
+    if ($("btn-subagent-ro-stop")) {
+      $("btn-subagent-ro-stop").addEventListener("click", () => {
+        if (state.viewingSubagent) stopSubagentByName(state.viewingSubagent.name);
+      });
+    }
     if ($("insp-agents")) {
       $("insp-agents").addEventListener("click", (ev: any) => {
+        const openBtn = tgt(ev).closest("[data-sub-open]");
+        if (openBtn) {
+          openSubagentChat(openBtn.dataset.subOpen, Number(openBtn.dataset.subRound || 0));
+          return;
+        }
         const stopBtn = tgt(ev).closest("[data-sub-stop]");
         if (stopBtn) {
           stopSubagentByName(stopBtn.dataset.subStop);
@@ -377,6 +393,7 @@
 
     $("composer-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
+      if (state.viewingSubagent) return;
       const rawText = ta.value.trim();
       const pendingAttachments = state.attachments.slice();
       if (!rawText && !pendingAttachments.length) return;
@@ -1032,7 +1049,11 @@
             }
           }
         }
-        if ($("sidebar").classList.contains("open")) setSidebarOpen(false);
+        if ($("sidebar").classList.contains("open")) {
+          setSidebarOpen(false);
+        } else if (state.viewingSubagent && !qs(".modal-backdrop:not([hidden])")) {
+          closeSubagentChat();
+        }
       }
     });
     $("btn-add-cmd-row").addEventListener("click", () => addCmdEditorRow());

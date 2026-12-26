@@ -366,6 +366,47 @@ static void apply_mention(UI *u, int idx) {
     }
 }
 
+static void open_subagent_chat(UI *u, const char *name, int round) {
+    if (!u || !name || !*name) {
+        return;
+    }
+    SubAgentChatView *cv = agent_snapshot_subagent_chat(u->agent, u->session, name, round);
+    if (!cv) {
+        ui_notice(u, "Subagent transcript not found.");
+        return;
+    }
+    if (!u->viewing_subagent_name) {
+        u->saved_main_chat_scroll = u->chat_scroll;
+        u->saved_main_prev_chat_len = u->prev_chat_len;
+    }
+    g_free(u->viewing_subagent_name);
+    u->viewing_subagent_name = g_strdup(name);
+    u->viewing_subagent_round = cv->meta ? cv->meta->review_round : round;
+    g_clear_pointer(&u->subagent_chat, subagent_chat_view_free);
+    u->subagent_chat = cv;
+    u->page = CHAT;
+    u->chat_scroll = 0;
+    u->anchor_turn = 0;
+    u->anchor_cmd = 0;
+    g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+    u->dirty = true;
+}
+
+static void close_subagent_chat(UI *u) {
+    if (!u || !u->viewing_subagent_name) {
+        return;
+    }
+    g_clear_pointer(&u->viewing_subagent_name, g_free);
+    u->viewing_subagent_round = 0;
+    g_clear_pointer(&u->subagent_chat, subagent_chat_view_free);
+    u->chat_scroll = u->saved_main_chat_scroll;
+    u->prev_chat_len = u->saved_main_prev_chat_len;
+    u->anchor_turn = 0;
+    u->anchor_cmd = 0;
+    g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
+    u->dirty = true;
+}
+
 static void refresh_subagents(UI *u) {
     GPtrArray *list = agent_snapshot_subagents_full(u->agent, u->session);
     if (u->agent) {
@@ -375,6 +416,13 @@ static void refresh_subagents(UI *u) {
     u->subagents = list;
     if (u->subagent_detail_idx >= (int)u->subagents->len) {
         u->subagent_detail_idx = -1;
+    }
+    if (u->viewing_subagent_name) {
+        SubAgentChatView *cv = agent_snapshot_subagent_chat(
+            u->agent, u->session, u->viewing_subagent_name, u->viewing_subagent_round);
+        g_clear_pointer(&u->subagent_chat, subagent_chat_view_free);
+        u->subagent_chat = cv;
+        g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
     }
 }
 
@@ -1594,6 +1642,12 @@ void work_tick(UI *u, gint64 now) {
         gint64 interval = u->motion ? 80000 : 500000;
         if (now - last_sub_tick >= interval) {
             last_sub_tick = now;
+            if (u->viewing_subagent_name) {
+                SubAgentChatView *cv = agent_snapshot_subagent_chat(
+                    u->agent, u->session, u->viewing_subagent_name, u->viewing_subagent_round);
+                g_clear_pointer(&u->subagent_chat, subagent_chat_view_free);
+                u->subagent_chat = cv;
+            }
             g_clear_pointer(&u->chat_rows, g_ptr_array_unref);
             if (u->page == SUBAGENTS) {
                 g_clear_pointer(&u->rows, g_ptr_array_unref);
@@ -3274,6 +3328,7 @@ void submit(UI *u) {
                 notice(u, "Stop the current turn before switching sessions.");
             } else if (g_ascii_string_to_unsigned(arg, 10, 1, G_MAXINT, &id, NULL) &&
                        session_resume(u->session, (int)id)) {
+                close_subagent_chat(u);
                 agent_reset(u->agent);
                 agent_queue_clear(u->agent);
                 g_hash_table_remove_all(u->expanded_cmds);
@@ -3357,6 +3412,7 @@ void submit(UI *u) {
             if (u->work) {
                 notice(u, "Stop the current turn before starting a new session.");
             } else if (session_new(u->session)) {
+                close_subagent_chat(u);
                 agent_reset(u->agent);
                 agent_queue_clear(u->agent);
                 g_hash_table_remove_all(u->expanded_cmds);
@@ -4183,10 +4239,8 @@ static void activate_picker_item(UI *u) {
         activate_model_pick(u);
     } else if (u->page == SUBAGENTS && u->subagents && u->subagent_detail_idx < 0 &&
                u->picked < (int)u->subagents->len) {
-        u->subagent_detail_idx = u->picked;
-        u->scroll = 0;
-        g_clear_pointer(&u->rows, g_ptr_array_unref);
-        u->dirty = true;
+        const SubAgentSnapshot *sub = u->subagents->pdata[u->picked];
+        open_subagent_chat(u, sub->name, sub->review_round);
     } else if (u->page == DIFF && u->diff_files && u->picked < (int)u->diff_files->len) {
         const DiffFileInfo *df = u->diff_files->pdata[u->picked];
         if (df && df->path) {
@@ -4203,6 +4257,7 @@ static void activate_picker_item(UI *u) {
         open_page(u, CHAT);
         if (ok) {
             if (switching) {
+                close_subagent_chat(u);
                 agent_reset(u->agent);
                 reset_input(u);
             }
@@ -4605,6 +4660,7 @@ static void confirm_pending_delete(UI *u) {
         open_page(u, ok ? SESSIONS : CHAT);
         if (ok) {
             if (deleting_open) {
+                close_subagent_chat(u);
                 agent_reset(u->agent);
                 reset_input(u);
             }
@@ -4872,12 +4928,14 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         refresh(u);
                         break;
                     case HIT_SUBAGENT_INSPECT:
-                        open_page(u, SUBAGENTS);
+                    case HIT_SUBAGENT_CHAT:
                         if (u->subagents && hit.arg >= 0 && hit.arg < (int)u->subagents->len) {
-                            u->picked = hit.arg;
-                            u->subagent_detail_idx = hit.arg;
-                            g_clear_pointer(&u->rows, g_ptr_array_unref);
+                            const SubAgentSnapshot *sub = u->subagents->pdata[hit.arg];
+                            open_subagent_chat(u, sub->name, sub->review_round);
                         }
+                        break;
+                    case HIT_SUBAGENT_CHAT_CLOSE:
+                        close_subagent_chat(u);
                         break;
                     case HIT_SUBAGENT_STOP:
                         if (u->subagents && hit.arg >= 0 && hit.arg < (int)u->subagents->len) {
@@ -4886,6 +4944,14 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                             if (agent_stop_subagent(u->agent, sub->name, &msg)) {
                                 refresh_subagents(u);
                                 g_clear_pointer(&u->rows, g_ptr_array_unref);
+                                if (msg) {
+                                    notice(u, msg);
+                                }
+                            }
+                        } else if (hit.arg == -1 && u->viewing_subagent_name) {
+                            g_autofree char *msg = NULL;
+                            if (agent_stop_subagent(u->agent, u->viewing_subagent_name, &msg)) {
+                                refresh_subagents(u);
                                 if (msg) {
                                     notice(u, msg);
                                 }
@@ -5016,6 +5082,9 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (e.kind == OT_INPUT_PASTE) {
         u->selected = (TextSelection){0};
+        if (u->page == CHAT && u->viewing_subagent_name) {
+            return;
+        }
         if (u->page != CHAT && u->page != CONNECT && u->page != MODELS &&
             u->page != EDITOR && u->page != STUDIO && u->page != PROVIDERS) {
             return;
@@ -5113,6 +5182,32 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
         }
     } else if (u->page != CHAT) {
         modal_key(u, e, payload);
+    } else if (u->viewing_subagent_name) {
+        // Strict read-only viewer: no composer typing, no Enter submission, no direct messaging.
+        if (e.code == OT_INPUT_KEY_ESCAPE || e.code == OT_INPUT_KEY_BACKSPACE || e.code == 8) {
+            close_subagent_chat(u);
+        } else if (e.code == OT_INPUT_KEY_UP || ckey == 'k') {
+            u->chat_scroll = CLAMP(u->chat_scroll + 1, 0, u->max_scroll);
+        } else if (e.code == OT_INPUT_KEY_DOWN || ckey == 'j') {
+            u->chat_scroll = CLAMP(u->chat_scroll - 1, 0, u->max_scroll);
+        } else if (e.code == OT_INPUT_KEY_PAGE_UP) {
+            u->chat_scroll = CLAMP(u->chat_scroll + MAX(1, u->chat_area.h - 2), 0, u->max_scroll);
+        } else if (e.code == OT_INPUT_KEY_PAGE_DOWN) {
+            u->chat_scroll = CLAMP(u->chat_scroll - MAX(1, u->chat_area.h - 2), 0, u->max_scroll);
+        } else if (e.code == OT_INPUT_KEY_HOME) {
+            u->chat_scroll = u->max_scroll;
+        } else if (e.code == OT_INPUT_KEY_END) {
+            u->chat_scroll = 0;
+        } else if ((ckey == 'x' || ckey == 'X') && u->subagent_chat && u->subagent_chat->meta &&
+                   u->subagent_chat->meta->state == SUB_STATE_WORKING) {
+            g_autofree char *msg = NULL;
+            if (agent_stop_subagent(u->agent, u->viewing_subagent_name, &msg)) {
+                refresh_subagents(u);
+                if (msg) {
+                    notice(u, msg);
+                }
+            }
+        }
     } else if ((ctrl && ckey == 'p') ||
                (live_question(u) && !u->editing_answer && e.code == '/')) {
         if (u->input->len && !u->draft && *s != '/') {

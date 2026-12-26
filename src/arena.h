@@ -113,3 +113,35 @@ typedef struct {
     char *title;
 } SessionInfo;
 GPtrArray *session_list(Session *s);
+
+// Persisted subagent run metadata & turn-by-turn transcripts (for read-only viewer).
+typedef struct {
+    int id;
+    int sid;
+    char *name;
+    int review_round;
+    char *role;
+    char *model;
+    char *owns;
+    char *state;
+    int turns;
+    int total_tokens;
+    char *verdict;
+    char *report_status;
+    char *report_path;
+    char *brief;
+    gint64 started_us;
+    gint64 finished_us;
+} SubAgentRunRecord;
+void subagent_run_record_free(gpointer data);
+int session_subagent_run_create(Session *s, const char *name, int review_round, const char *role,
+                                const char *model, const char *owns, const char *brief,
+                                gint64 started_us);
+bool session_subagent_run_update(Session *s, int run_id, const char *state, int turns,
+                                 int total_tokens, const char *verdict, const char *report_status,
+                                 const char *report_path, gint64 finished_us);
+bool session_subagent_event_add(Session *s, int run_id, int step, const char *kind,
+                                const char *body, gint64 elapsed_us);
+GPtrArray *session_subagent_runs_list(Session *s);
+GPtrArray *session_subagent_events(Session *s, const char *name, int review_round,
+                                   int *run_id_out);

@@ -12,7 +12,9 @@
       state.busyTimer = null;
     }
     tickBusyTimer();
-    $("status-strip").hidden = !busy;
+    if (!state.viewingSubagent) {
+      $("status-strip").hidden = !busy;
+    }
     $("btn-stop").hidden = !busy;
     if (statusText) {
       $("status-strip-text").textContent = statusText;
@@ -167,8 +169,13 @@
     if (typeof s.queue_len === "number") {
       updateQueueUI(s.queue_len, s.queued_text || "");
     }
-    $("topbar-title").textContent = s.title || `Session #${s.id}`;
-    $("topbar-title").title = s.title || `Session #${s.id}`;
+    if (state.viewingSubagent && state.viewingSubagent.sessionId !== sid) {
+      closeSubagentChat(false);
+    }
+    if (!state.viewingSubagent) {
+      $("topbar-title").textContent = s.title || `Session #${s.id}`;
+      $("topbar-title").title = s.title || `Session #${s.id}`;
+    }
     renderChat();
     renderInspector();
     if (switched || opts.forceScroll) scrollChatBottom(true);

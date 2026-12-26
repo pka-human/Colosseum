@@ -68,6 +68,8 @@ typedef enum {
     HIT_SUBAGENT_INSPECT,
     HIT_SUBAGENT_STOP,
     HIT_SUBAGENT_BACK,
+    HIT_SUBAGENT_CHAT,
+    HIT_SUBAGENT_CHAT_CLOSE,
     HIT_MODELS_REFRESH,
     HIT_GLADIUS_PREPARE,
     HIT_GLADIUS_PREPARE_CANCEL,
@@ -230,6 +232,11 @@ typedef struct {
     Page page;
     GPtrArray *subagents;       // SubAgentSnapshot* (live + archived + session history)
     int subagent_detail_idx;    // -1 = list view, >= 0 = detail inspector index
+    char *viewing_subagent_name;
+    int viewing_subagent_round;
+    SubAgentChatView *subagent_chat;
+    int saved_main_chat_scroll;
+    int saved_main_prev_chat_len;
     char *pack_detail_name;     // NULL = packs list view, non-NULL = inspecting pack's commands
     gint seen_swarm_seq;
     DiffJob diff;

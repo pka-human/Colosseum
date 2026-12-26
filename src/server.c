@@ -860,77 +860,80 @@ static void cb_on_tool_start(const char *name, const char *arg, const char *body
     broadcast_sse(srv, srv->session->id, "tool_start", js);
 }
 
+static void json_add_subagent_obj(JsonBuilder *b, const SubAgentSnapshot *sn, gint64 now) {
+    const char *st = sn->state == SUB_STATE_WORKING   ? "working"
+                     : sn->state == SUB_STATE_IDLE    ? "idle"
+                     : sn->state == SUB_STATE_ABORTED ? "aborted"
+                                                      : "freed";
+    gint64 elapsed_ms = 0;
+    if (sn->started_us > 0) {
+        gint64 end_us = sn->finished_us > sn->started_us ? sn->finished_us : now;
+        if (end_us > sn->started_us) {
+            elapsed_ms = (end_us - sn->started_us) / 1000;
+        }
+    }
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, sn->name ? sn->name : "");
+    json_builder_set_member_name(b, "role");
+    json_builder_add_string_value(b, sn->role ? sn->role : "");
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, sn->model ? sn->model : "");
+    json_builder_set_member_name(b, "owns");
+    json_builder_add_string_value(b, sn->owns_csv ? sn->owns_csv : "");
+    json_builder_set_member_name(b, "state");
+    json_builder_add_string_value(b, st);
+    json_builder_set_member_name(b, "turns");
+    json_builder_add_int_value(b, sn->turns);
+    json_builder_set_member_name(b, "total_tokens");
+    json_builder_add_int_value(b, sn->total_tokens);
+    json_builder_set_member_name(b, "review_round");
+    json_builder_add_int_value(b, sn->review_round);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, elapsed_ms);
+    json_builder_set_member_name(b, "live_status");
+    json_builder_add_string_value(b, sn->live_status ? sn->live_status : "");
+    json_builder_set_member_name(b, "report_status");
+    json_builder_add_string_value(b, sn->report_status ? sn->report_status : "");
+    json_builder_set_member_name(b, "verdict");
+    json_builder_add_string_value(b, sn->verdict ? sn->verdict : "");
+    if (sn->brief && *sn->brief) {
+        g_autofree char *bs = g_strndup(sn->brief, 1200);
+        json_builder_set_member_name(b, "brief");
+        json_builder_add_string_value(b, bs);
+    }
+    if (sn->report_path && *sn->report_path) {
+        json_builder_set_member_name(b, "report_path");
+        json_builder_add_string_value(b, sn->report_path);
+    }
+    if (sn->report_body && *sn->report_body) {
+        g_autofree char *rb = g_strndup(sn->report_body, 4000);
+        json_builder_set_member_name(b, "report_body");
+        json_builder_add_string_value(b, rb);
+    }
+    json_builder_set_member_name(b, "changed_files");
+    json_builder_begin_array(b);
+    for (guint j = 0; sn->changed_files && j < sn->changed_files->len; j++) {
+        json_builder_add_string_value(b, sn->changed_files->pdata[j]);
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "trace");
+    json_builder_begin_array(b);
+    if (sn->trace && sn->trace->len > 0) {
+        guint start = sn->trace->len > 16 ? sn->trace->len - 16 : 0;
+        for (guint j = start; j < sn->trace->len; j++) {
+            json_builder_add_string_value(b, sn->trace->pdata[j]);
+        }
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+}
+
 static void json_add_subagents_array(JsonBuilder *b, GPtrArray *subs) {
     gint64 now = g_get_monotonic_time();
     json_builder_begin_array(b);
     for (guint i = 0; subs && i < subs->len; i++) {
-        const SubAgentSnapshot *sn = subs->pdata[i];
-        const char *st = sn->state == SUB_STATE_WORKING   ? "working"
-                         : sn->state == SUB_STATE_IDLE    ? "idle"
-                         : sn->state == SUB_STATE_ABORTED ? "aborted"
-                                                          : "freed";
-        gint64 elapsed_ms = 0;
-        if (sn->started_us > 0) {
-            gint64 end_us = sn->finished_us > sn->started_us ? sn->finished_us : now;
-            if (end_us > sn->started_us) {
-                elapsed_ms = (end_us - sn->started_us) / 1000;
-            }
-        }
-        json_builder_begin_object(b);
-        json_builder_set_member_name(b, "name");
-        json_builder_add_string_value(b, sn->name ? sn->name : "");
-        json_builder_set_member_name(b, "role");
-        json_builder_add_string_value(b, sn->role ? sn->role : "");
-        json_builder_set_member_name(b, "model");
-        json_builder_add_string_value(b, sn->model ? sn->model : "");
-        json_builder_set_member_name(b, "owns");
-        json_builder_add_string_value(b, sn->owns_csv ? sn->owns_csv : "");
-        json_builder_set_member_name(b, "state");
-        json_builder_add_string_value(b, st);
-        json_builder_set_member_name(b, "turns");
-        json_builder_add_int_value(b, sn->turns);
-        json_builder_set_member_name(b, "total_tokens");
-        json_builder_add_int_value(b, sn->total_tokens);
-        json_builder_set_member_name(b, "review_round");
-        json_builder_add_int_value(b, sn->review_round);
-        json_builder_set_member_name(b, "elapsed_ms");
-        json_builder_add_int_value(b, elapsed_ms);
-        json_builder_set_member_name(b, "live_status");
-        json_builder_add_string_value(b, sn->live_status ? sn->live_status : "");
-        json_builder_set_member_name(b, "report_status");
-        json_builder_add_string_value(b, sn->report_status ? sn->report_status : "");
-        json_builder_set_member_name(b, "verdict");
-        json_builder_add_string_value(b, sn->verdict ? sn->verdict : "");
-        if (sn->brief && *sn->brief) {
-            g_autofree char *bs = g_strndup(sn->brief, 1200);
-            json_builder_set_member_name(b, "brief");
-            json_builder_add_string_value(b, bs);
-        }
-        if (sn->report_path && *sn->report_path) {
-            json_builder_set_member_name(b, "report_path");
-            json_builder_add_string_value(b, sn->report_path);
-        }
-        if (sn->report_body && *sn->report_body) {
-            g_autofree char *rb = g_strndup(sn->report_body, 4000);
-            json_builder_set_member_name(b, "report_body");
-            json_builder_add_string_value(b, rb);
-        }
-        json_builder_set_member_name(b, "changed_files");
-        json_builder_begin_array(b);
-        for (guint j = 0; sn->changed_files && j < sn->changed_files->len; j++) {
-            json_builder_add_string_value(b, sn->changed_files->pdata[j]);
-        }
-        json_builder_end_array(b);
-        json_builder_set_member_name(b, "trace");
-        json_builder_begin_array(b);
-        if (sn->trace && sn->trace->len > 0) {
-            guint start = sn->trace->len > 16 ? sn->trace->len - 16 : 0;
-            for (guint j = start; j < sn->trace->len; j++) {
-                json_builder_add_string_value(b, sn->trace->pdata[j]);
-            }
-        }
-        json_builder_end_array(b);
-        json_builder_end_object(b);
+        json_add_subagent_obj(b, subs->pdata[i], now);
     }
     json_builder_end_array(b);
 }
@@ -4851,6 +4854,73 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_add_subagents_array(b, subs);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "GET") && g_str_has_prefix(p, "/api/subagents/") &&
+        g_str_has_suffix(p, "/chat")) {
+        const char *ns = p + strlen("/api/subagents/");
+        size_t nlen = strlen(ns) - strlen("/chat");
+        g_autofree char *sub_name = srv_url_decode(ns, nlen);
+        g_autofree char *round_s = srv_query_param(req->query, "round");
+        int round = round_s ? atoi(round_s) : 0;
+        g_mutex_lock(&srv->lock);
+        int sid = srv->session ? srv->session->id : 0;
+        SubAgentChatView *cv =
+            agent_snapshot_subagent_chat(srv->agent, srv->session, sub_name, round);
+        if (!cv) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 404, "Subagent not found");
+            return;
+        }
+        gint64 now = g_get_monotonic_time();
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "session_id");
+        json_builder_add_int_value(b, sid);
+        json_builder_set_member_name(b, "read_only");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "from_transcript");
+        json_builder_add_boolean_value(b, cv->from_transcript);
+        json_builder_set_member_name(b, "subagent");
+        json_add_subagent_obj(b, cv->meta, now);
+        json_builder_set_member_name(b, "live_status");
+        json_builder_add_string_value(b, cv->live_status ? cv->live_status : "");
+        json_builder_set_member_name(b, "live_reasoning");
+        json_builder_add_string_value(b, cv->live_reasoning ? cv->live_reasoning : "");
+        if (cv->live_tool_name && *cv->live_tool_name) {
+            json_builder_set_member_name(b, "live_tool");
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, cv->live_tool_name);
+            json_builder_set_member_name(b, "argument");
+            json_builder_add_string_value(b, cv->live_tool_arg ? cv->live_tool_arg : "");
+            json_builder_end_object(b);
+        }
+        json_builder_set_member_name(b, "events");
+        json_builder_begin_array(b);
+        for (guint i = 0; cv->events && i < cv->events->len; i++) {
+            const Event *e = cv->events->pdata[i];
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "id");
+            json_builder_add_int_value(b, e->id);
+            json_builder_set_member_name(b, "turn");
+            json_builder_add_int_value(b, e->turn);
+            json_builder_set_member_name(b, "kind");
+            json_builder_add_string_value(b, e->kind ? e->kind : "");
+            json_builder_set_member_name(b, "body");
+            json_builder_add_string_value(b, e->body ? e->body : "");
+            json_builder_set_member_name(b, "elapsed_ms");
+            json_builder_add_int_value(b, e->elapsed_us > 0 ? e->elapsed_us / 1000 : 0);
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        subagent_chat_view_free(cv);
         g_mutex_unlock(&srv->lock);
         send_json(srv, fd, 200, js);
         return;

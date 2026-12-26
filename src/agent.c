@@ -30,7 +30,12 @@ typedef struct SubAgent {
     int turns;
     int total_tokens;
     int report_seq;
+    int db_run_id;
     char *live_status;
+    GString *live_reasoning_buf;
+    char *live_tool_name;
+    char *live_tool_arg;
+    gint64 last_reason_emit_us;
     char *brief;
     char *verdict;
     char *report_status;
@@ -177,6 +182,11 @@ static void subagent_free(gpointer data) {
     g_free(sub->role);
     g_free(sub->owns_csv);
     g_free(sub->live_status);
+    if (sub->live_reasoning_buf) {
+        g_string_free(sub->live_reasoning_buf, true);
+    }
+    g_free(sub->live_tool_name);
+    g_free(sub->live_tool_arg);
     g_free(sub->brief);
     g_free(sub->verdict);
     g_free(sub->report_status);
@@ -2018,7 +2028,18 @@ static void deliver_subagent_report(SubAgent *sub, const char *report_arg,
                                         verdict && *verdict ? " verdict=" : "",
                                         verdict && *verdict ? verdict : ""));
     }
+    int rep_run_id = sub->db_run_id;
+    int rep_turns = sub->turns;
+    int rep_toks = sub->total_tokens;
+    gint64 rep_fin_us = sub->finished_us;
     g_mutex_unlock(&sub->lock);
+    if (rep_run_id > 0 && parent && parent->session) {
+        if (*body) {
+            session_subagent_event_add(parent->session, rep_run_id, rep_turns, "say", body, 0);
+        }
+        session_subagent_run_update(parent->session, rep_run_id, "idle", rep_turns, rep_toks,
+                                    verdict, status, saved_rel, rep_fin_us);
+    }
     g_atomic_int_inc(&parent->swarm_seq);
 
     g_string_free(files, true);
@@ -2253,6 +2274,67 @@ static void sub_on_status(const char *status, void *userdata) {
     }
 }
 
+static void sub_on_reasoning(const char *delta, size_t len, void *userdata) {
+    SubAgent *sub = userdata;
+    if (!sub || !delta || len == 0) {
+        return;
+    }
+    g_mutex_lock(&sub->lock);
+    if (!sub->live_reasoning_buf) {
+        sub->live_reasoning_buf = g_string_new(NULL);
+    }
+    if (sub->live_reasoning_buf->len < 65536) {
+        size_t room = 65536 - sub->live_reasoning_buf->len;
+        g_string_append_len(sub->live_reasoning_buf, delta, (gssize)MIN(len, room));
+    }
+    gint64 now = g_get_monotonic_time();
+    bool bump = (sub->last_reason_emit_us == 0 || now - sub->last_reason_emit_us >= 150000);
+    if (bump) {
+        sub->last_reason_emit_us = now;
+    }
+    g_mutex_unlock(&sub->lock);
+    if (bump && sub->parent) {
+        g_atomic_int_inc(&sub->parent->swarm_seq);
+    }
+}
+
+static void sub_on_reset(const char *reason, void *userdata) {
+    (void)reason;
+    SubAgent *sub = userdata;
+    if (!sub) {
+        return;
+    }
+    g_mutex_lock(&sub->lock);
+    if (sub->live_reasoning_buf) {
+        g_string_truncate(sub->live_reasoning_buf, 0);
+    }
+    sub->last_reason_emit_us = 0;
+    g_mutex_unlock(&sub->lock);
+    if (sub->parent) {
+        g_atomic_int_inc(&sub->parent->swarm_seq);
+    }
+}
+
+static char *format_sub_command_body(const Block *blk) {
+    if (!blk) {
+        return g_strdup("");
+    }
+    GString *s = g_string_new("&");
+    g_string_append(s, blk->name ? blk->name : "");
+    if (blk->argument && *blk->argument) {
+        g_string_append_printf(s, " %s", blk->argument);
+    }
+    if (blk->body && blk->body->len > 0) {
+        size_t take = MIN(blk->body->len, (size_t)(64 * 1024));
+        g_string_append_c(s, '\n');
+        g_string_append_len(s, blk->body->str, (gssize)take);
+        while (s->len > 0 && (s->str[s->len - 1] == '\n' || s->str[s->len - 1] == '\r')) {
+            g_string_truncate(s, s->len - 1);
+        }
+    }
+    return g_string_free(s, false);
+}
+
 static gpointer subagent_thread_run(SubAgent *sub) {
     int noreport_nudges = 0, empty_report_nudges = 0, parse_errors = 0, empty_errors = 0;
     bool overflow_retried = false, media_retried = false;
@@ -2265,10 +2347,29 @@ static gpointer subagent_thread_run(SubAgent *sub) {
             sub->finished_us = g_get_monotonic_time();
             g_free(sub->live_status);
             sub->live_status = g_strdup("aborted");
+            if (sub->live_reasoning_buf) {
+                g_string_truncate(sub->live_reasoning_buf, 0);
+            }
+            g_clear_pointer(&sub->live_tool_name, g_free);
+            g_clear_pointer(&sub->live_tool_arg, g_free);
             g_mutex_unlock(&sub->lock);
+            if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                session_subagent_run_update(sub->parent->session, sub->db_run_id, "aborted",
+                                            sub->turns, sub->total_tokens, NULL, NULL, NULL,
+                                            sub->finished_us);
+            }
             g_atomic_int_inc(&sub->parent->swarm_seq);
             return NULL;
         }
+        gint64 step_t0 = g_get_monotonic_time();
+        g_mutex_lock(&sub->lock);
+        if (sub->live_reasoning_buf) {
+            g_string_truncate(sub->live_reasoning_buf, 0);
+        }
+        sub->last_reason_emit_us = 0;
+        g_clear_pointer(&sub->live_tool_name, g_free);
+        g_clear_pointer(&sub->live_tool_arg, g_free);
+        g_mutex_unlock(&sub->lock);
         sub_set_live_status(sub, "step %d · Thinking", step + 1);
         // Drain inbox messages ONLY when waking up directly from assistant turn (e.g. after idle);
         // mid-work steering messages are merged into the single harness reply at end of step.
@@ -2282,6 +2383,10 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 const char *m = sub->inbox->pdata[i];
                 g_autofree char *esc = tools_escape_sigils(m);
                 g_string_append_printf(combined, "%s§parent\n%s", i ? "\n\n" : "", esc);
+                if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                    session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
+                                               "user", m, 0);
+                }
             }
             g_ptr_array_set_size(sub->inbox, 0);
             append_message_to(sub->history, "user", combined->str, NULL);
@@ -2290,7 +2395,9 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         prune_old_history_images(sub->history, 4);
         g_autofree char *ckey = g_strdup_printf("%s-sub-%s", sub->parent->cache_key, sub->name);
-        LlmCallbacks lcb = {.on_status = sub_on_status,
+        LlmCallbacks lcb = {.on_reasoning = sub_on_reasoning,
+                            .on_status = sub_on_status,
+                            .on_reset = sub_on_reset,
                             .should_cancel = sub_should_cancel,
                             .max_retries = 3,
                             .userdata = sub};
@@ -2317,7 +2424,17 @@ static gpointer subagent_thread_run(SubAgent *sub) {
             sub->finished_us = g_get_monotonic_time();
             g_free(sub->live_status);
             sub->live_status = g_strdup("aborted");
+            if (sub->live_reasoning_buf) {
+                g_string_truncate(sub->live_reasoning_buf, 0);
+            }
+            g_clear_pointer(&sub->live_tool_name, g_free);
+            g_clear_pointer(&sub->live_tool_arg, g_free);
             g_mutex_unlock(&sub->lock);
+            if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                session_subagent_run_update(sub->parent->session, sub->db_run_id, "aborted",
+                                            sub->turns, sub->total_tokens, NULL, NULL, NULL,
+                                            sub->finished_us);
+            }
             g_atomic_int_inc(&sub->parent->swarm_seq);
             return NULL;
         }
@@ -2362,6 +2479,26 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         sub->turns++;
         sub->total_tokens += resp->usage.prompt_tokens + resp->usage.completion_tokens;
+        g_autofree char *step_reasoning = NULL;
+        if (resp->reasoning && *resp->reasoning) {
+            step_reasoning = g_strdup(resp->reasoning);
+        }
+        g_mutex_lock(&sub->lock);
+        if (!step_reasoning && sub->live_reasoning_buf && sub->live_reasoning_buf->len > 0) {
+            step_reasoning = g_strdup(sub->live_reasoning_buf->str);
+        }
+        if (sub->live_reasoning_buf) {
+            g_string_truncate(sub->live_reasoning_buf, 0);
+        }
+        g_mutex_unlock(&sub->lock);
+        if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+            if (step_reasoning && *step_reasoning) {
+                session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
+                                           "reasoning", step_reasoning, 0);
+            }
+            session_subagent_run_update(sub->parent->session, sub->db_run_id, "working",
+                                        sub->turns, sub->total_tokens, NULL, NULL, NULL, 0);
+        }
         g_atomic_int_inc(&sub->parent->swarm_seq);
         const char *raw = resp->content ? resp->content : "";
         g_autofree char *trimmed = g_strstrip(g_strdup(raw));
@@ -2436,6 +2573,15 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     continue;
                 }
                 if (is_meta_command(blk->name)) {
+                    if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                        const char *mb = (*blk->argument) ? blk->argument
+                                                          : (blk->body ? blk->body->str : "");
+                        g_autofree char *mb_trim = g_strchomp(g_strdup(mb));
+                        if (*mb_trim) {
+                            session_subagent_event_add(sub->parent->session, sub->db_run_id,
+                                                       step + 1, blk->name, mb_trim, 0);
+                        }
+                    }
                     continue;
                 }
                 had_actions = true;
@@ -2445,15 +2591,36 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "", blk->name);
                     continue;
                 }
+                g_mutex_lock(&sub->lock);
+                g_free(sub->live_tool_name);
+                g_free(sub->live_tool_arg);
+                sub->live_tool_name = g_strdup(blk->name);
+                sub->live_tool_arg = g_strdup(blk->argument ? blk->argument : "");
+                g_mutex_unlock(&sub->lock);
                 if (blk->argument && *blk->argument) {
                     g_autofree char *a80 = g_strndup(blk->argument, 48);
                     sub_set_live_status(sub, "step %d · &%s %s", step + 1, blk->name, a80);
                 } else {
                     sub_set_live_status(sub, "step %d · &%s", step + 1, blk->name);
                 }
+                if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                    g_autofree char *cmd_str = format_sub_command_body(blk);
+                    session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
+                                               "command", cmd_str, 0);
+                }
                 const char *kind = "out";
                 g_autofree char *res =
                     tool_execute_with_profile(sub->tools, sub->profile, blk, &kind);
+                g_mutex_lock(&sub->lock);
+                g_clear_pointer(&sub->live_tool_name, g_free);
+                g_clear_pointer(&sub->live_tool_arg, g_free);
+                g_mutex_unlock(&sub->lock);
+                if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                    g_autofree char *res_clip = g_strndup(res ? res : "", 64 * 1024);
+                    gint64 el_us = MAX(0, g_get_monotonic_time() - step_t0);
+                    session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
+                                               kind, res_clip, el_us);
+                }
                 sub_append_trace(sub, "step %d: &%s%s%s -> %s", step + 1, blk->name,
                                  (blk->argument && *blk->argument) ? " " : "",
                                  (blk->argument && *blk->argument) ? blk->argument : "", kind);
@@ -2479,7 +2646,22 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 }
             }
             if (skipped->len > 0) {
+                if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+                    session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
+                                               "aborted", skipped->str, 0);
+                }
                 g_string_append_printf(reply, "§aborted %s\n", skipped->str);
+            }
+            if (batch->mid_batch_end) {
+                g_string_append(
+                    reply,
+                    "§note: '&end' appeared between commands (subsequent commands were still "
+                    "executed); put '&end' once at the very end of your message.\n");
+            } else if (batch->trailing_after_end) {
+                g_string_append(
+                    reply,
+                    "§err trailing: text after &end was ignored. Write &end only once at the very "
+                    "end of your message.\n");
             }
             if (batch->issue && g_str_equal(batch->issue, "truncated")) {
                 had_actions = true;
@@ -2493,7 +2675,16 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         // Merge any live parent steering right into this harness reply (single user message!).
         // If parent sent a correction while the subagent was emitting &report, keep working.
+        size_t reply_before_parent = reply->len;
         int n_parent = drain_subagent_inbox(sub, reply);
+        if (n_parent > 0 && sub->db_run_id > 0 && sub->parent && sub->parent->session) {
+            const char *added = reply->str + reply_before_parent;
+            if (added && *added) {
+                g_autofree char *p_trim = g_strchomp(g_strdup(added));
+                session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1, "user",
+                                           p_trim, 0);
+            }
+        }
         if (report_blk && n_parent > 0) {
             had_actions = true;
             sub_append_trace(sub, "step %d: held &report for %d live parent message(s)", step + 1,
@@ -2717,7 +2908,17 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     sub->started_us = g_get_monotonic_time();
     sub->brief = g_strdup(brief);
     sub->live_status = g_strdup("Starting");
+    sub->live_reasoning_buf = g_string_new(NULL);
     sub->cfg = clone_config_for_sub(a->config, role, model_alias);
+    if (a->session) {
+        sub->db_run_id = session_subagent_run_create(
+            a->session, name, review_round, role,
+            (sub->cfg && sub->cfg->model) ? sub->cfg->model : "",
+            owns ? owns : "", brief, sub->started_us);
+        if (sub->db_run_id > 0) {
+            session_subagent_event_add(a->session, sub->db_run_id, 0, "user", brief, 0);
+        }
+    }
     sub->profile = make_subagent_profile(a, role);
     sub->tools = tool_context_new(a->session->root, a->session->path);
     tool_context_share_hashes(sub->tools, a->tools->read_hashes, &a->hash_lock);
@@ -2816,8 +3017,15 @@ static char *do_submsg(Agent *a, const char *arg, const char *body, const char *
         }
         g_ptr_array_add(sub->trace, g_strdup("Parent follow-up received"));
     }
+    int restart_run_id = restart ? sub->db_run_id : 0;
+    int restart_turns = sub->turns;
+    int restart_toks = sub->total_tokens;
     g_mutex_unlock(&sub->lock);
     g_mutex_unlock(&a->swarm_lock);
+    if (restart_run_id > 0 && a->session) {
+        session_subagent_run_update(a->session, restart_run_id, "working", restart_turns,
+                                    restart_toks, NULL, NULL, NULL, 0);
+    }
     g_atomic_int_inc(&a->swarm_seq);
 
     if (old_thread) {
@@ -2857,9 +3065,19 @@ static bool free_single_subagent(Agent *a, const char *name, GString *summary, b
     if (!sub->finished_us) {
         sub->finished_us = g_get_monotonic_time();
     }
-    SubAgentSnapshot *arch =
-        sub_snapshot_locked(sub, was_working ? SUB_STATE_ABORTED : SUB_STATE_FREED, true);
+    SubAgentState end_st = was_working ? SUB_STATE_ABORTED : SUB_STATE_FREED;
+    int run_id = sub->db_run_id;
+    int end_turns = sub->turns;
+    int end_toks = sub->total_tokens;
+    gint64 end_us = sub->finished_us;
+    SubAgentSnapshot *arch = sub_snapshot_locked(sub, end_st, true);
     g_mutex_unlock(&sub->lock);
+
+    if (run_id > 0 && a->session) {
+        session_subagent_run_update(a->session, run_id,
+                                    end_st == SUB_STATE_ABORTED ? "aborted" : "freed", end_turns,
+                                    end_toks, NULL, NULL, NULL, end_us);
+    }
 
     g_mutex_lock(&a->swarm_lock);
     archive_subagent_locked(a, arch);
@@ -3240,8 +3458,220 @@ GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session) {
             }
         }
     }
+    // Enrich with persisted subagent_runs rows (accurate model, owns, turns, tokens, timestamps,
+    // and state across restarts).
+    g_autoptr(GPtrArray) runs = session_subagent_runs_list(session);
+    for (guint ri = 0; runs && ri < runs->len; ri++) {
+        const SubAgentRunRecord *r = runs->pdata[ri];
+        bool created = false;
+        SubAgentSnapshot *s = sub_hist_ensure(list, r->name, r->review_round, &created);
+        bool is_live_ram = false;
+        for (guint li = 0; li < live_count && li < list->len; li++) {
+            if (list->pdata[li] == s) {
+                is_live_ram = true;
+                break;
+            }
+        }
+        if (r->role && *r->role) {
+            g_free(s->role);
+            s->role = g_strdup(r->role);
+        }
+        if (r->model && *r->model && (!s->model || !*s->model)) {
+            g_free(s->model);
+            s->model = g_strdup(r->model);
+        }
+        if (r->owns && *r->owns && (!s->owns_csv || !*s->owns_csv)) {
+            g_free(s->owns_csv);
+            s->owns_csv = g_strdup(r->owns);
+        }
+        if (r->brief && *r->brief && (!s->brief || !*s->brief)) {
+            g_free(s->brief);
+            s->brief = g_strdup(r->brief);
+        }
+        if (r->verdict && *r->verdict && (!s->verdict || !*s->verdict)) {
+            g_free(s->verdict);
+            s->verdict = g_strdup(r->verdict);
+        }
+        if (r->report_status && *r->report_status && (!s->report_status || !*s->report_status)) {
+            g_free(s->report_status);
+            s->report_status = g_strdup(r->report_status);
+        }
+        if (r->report_path && *r->report_path && (!s->report_path || !*s->report_path)) {
+            g_free(s->report_path);
+            s->report_path = g_strdup(r->report_path);
+        }
+        if (r->turns > s->turns) {
+            s->turns = r->turns;
+        }
+        if (r->total_tokens > s->total_tokens) {
+            s->total_tokens = r->total_tokens;
+        }
+        if (r->started_us > 0 && !s->started_us) {
+            s->started_us = r->started_us;
+        }
+        if (r->finished_us > 0 && !s->finished_us) {
+            s->finished_us = r->finished_us;
+        }
+        if (!is_live_ram) {
+            if (r->state && g_str_equal(r->state, "freed")) {
+                s->state = SUB_STATE_FREED;
+            } else if (r->state && g_str_equal(r->state, "idle")) {
+                s->state = SUB_STATE_FREED;
+            } else if (r->report_status && *r->report_status) {
+                s->state = SUB_STATE_FREED;
+            } else {
+                s->state = SUB_STATE_ABORTED;
+            }
+            if (!s->live_status || !*s->live_status) {
+                s->live_status =
+                    (s->verdict && *s->verdict)
+                        ? g_strdup_printf("%s (verdict=%s)",
+                                          s->report_status ? s->report_status : "done", s->verdict)
+                        : g_strdup(s->report_status && *s->report_status
+                                       ? s->report_status
+                                       : (s->state == SUB_STATE_FREED ? "freed" : "aborted"));
+            }
+        }
+    }
     g_ptr_array_sort(list, cmp_snapshot_order);
     return list;
+}
+
+static void free_chat_view_event(gpointer data) {
+    Event *e = data;
+    if (!e) {
+        return;
+    }
+    g_free(e->kind);
+    g_free(e->body);
+    g_free(e->answer);
+    g_free(e);
+}
+
+void subagent_chat_view_free(SubAgentChatView *v) {
+    if (!v) {
+        return;
+    }
+    if (v->meta) {
+        subagent_snapshot_free(v->meta);
+    }
+    g_clear_pointer(&v->events, g_ptr_array_unref);
+    g_free(v->live_status);
+    g_free(v->live_reasoning);
+    g_free(v->live_tool_name);
+    g_free(v->live_tool_arg);
+    g_free(v);
+}
+
+SubAgentChatView *agent_snapshot_subagent_chat(Agent *a, Session *session, const char *name,
+                                               int review_round) {
+    if (!name || !*name) {
+        return NULL;
+    }
+    g_autoptr(GPtrArray) all = agent_snapshot_subagents_full(a, session);
+    SubAgentSnapshot *matched = NULL;
+    for (guint i = 0; all && i < all->len; i++) {
+        SubAgentSnapshot *sn = all->pdata[i];
+        if (g_strcmp0(sn->name, name) != 0) {
+            continue;
+        }
+        if (review_round > 0 && sn->review_round == review_round) {
+            matched = sn;
+            break;
+        }
+        if (review_round <= 0 && !matched) {
+            matched = sn;
+        }
+    }
+    if (!matched && review_round > 0) {
+        for (guint i = 0; all && i < all->len; i++) {
+            SubAgentSnapshot *sn = all->pdata[i];
+            if (g_strcmp0(sn->name, name) == 0) {
+                matched = sn;
+                break;
+            }
+        }
+    }
+    if (!matched) {
+        return NULL;
+    }
+
+    SubAgentChatView *v = g_new0(SubAgentChatView, 1);
+    v->meta = subagent_snapshot_copy(matched);
+
+    int run_id = 0;
+    GPtrArray *events = session ? session_subagent_events(session, name, matched->review_round, &run_id)
+                                : NULL;
+    if (events && events->len > 0) {
+        v->events = events;
+        v->from_transcript = true;
+    } else {
+        if (events) {
+            g_ptr_array_unref(events);
+        }
+        // Legacy fallback for sessions created before subagent_events existed.
+        v->events = g_ptr_array_new_with_free_func(free_chat_view_event);
+        v->from_transcript = false;
+        int next_id = 1;
+        if (matched->brief && *matched->brief) {
+            Event *eb = g_new0(Event, 1);
+            eb->id = next_id++;
+            eb->turn = 0;
+            eb->kind = g_strdup("user");
+            eb->body = g_strdup(matched->brief);
+            g_ptr_array_add(v->events, eb);
+        }
+        if (matched->trace && matched->trace->len > 0) {
+            for (guint ti = 0; ti < matched->trace->len; ti++) {
+                Event *et = g_new0(Event, 1);
+                et->id = next_id++;
+                et->turn = (int)ti + 1;
+                et->kind = g_strdup("out");
+                et->body = g_strdup(matched->trace->pdata[ti]);
+                g_ptr_array_add(v->events, et);
+            }
+        }
+        g_autofree char *disk_report = NULL;
+        const char *rep = (matched->report_body && *matched->report_body) ? matched->report_body : NULL;
+        if (!rep && matched->report_path && *matched->report_path && session && session->path) {
+            g_autofree char *abs_rep = g_build_filename(session->path, matched->report_path, NULL);
+            if (g_file_get_contents(abs_rep, &disk_report, NULL, NULL) && disk_report &&
+                *disk_report) {
+                rep = disk_report;
+            }
+        }
+        if (rep && *rep) {
+            Event *er = g_new0(Event, 1);
+            er->id = next_id++;
+            er->turn = MAX(1, matched->turns);
+            er->kind = g_strdup("say");
+            er->body = g_strdup(rep);
+            g_ptr_array_add(v->events, er);
+        }
+    }
+
+    // Attach live streaming state if the subagent is currently active in RAM.
+    if (a && a->subagents) {
+        g_mutex_lock(&a->swarm_lock);
+        SubAgent *live = g_hash_table_lookup(a->subagents, name);
+        if (live) {
+            g_mutex_lock(&live->lock);
+            bool round_ok = (review_round <= 0 || live->review_round == review_round);
+            if (round_ok) {
+                v->live_status = g_strdup(live->live_status ? live->live_status : "");
+                if (live->live_reasoning_buf && live->live_reasoning_buf->len > 0) {
+                    v->live_reasoning = g_strdup(live->live_reasoning_buf->str);
+                }
+                if (live->live_tool_name && *live->live_tool_name) {
+                    v->live_tool_name = g_strdup(live->live_tool_name);
+                    v->live_tool_arg = g_strdup(live->live_tool_arg ? live->live_tool_arg : "");
+                }
+            }
+            g_mutex_unlock(&live->lock);
+        }
+        g_mutex_unlock(&a->swarm_lock);
+    }
+    return v;
 }
 
 guint agent_working_subagent_count(Agent *a) {

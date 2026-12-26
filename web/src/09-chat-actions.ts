@@ -221,6 +221,11 @@
         renderInspector();
         return;
       }
+      const subOpen = tgt(ev).closest("[data-sub-open]");
+      if (subOpen) {
+        openSubagentChat(subOpen.dataset.subOpen, Number(subOpen.dataset.subRound || 0));
+        return;
+      }
       const subStop = tgt(ev).closest("[data-sub-stop]");
       if (subStop) {
         stopSubagentByName(subStop.dataset.subStop);

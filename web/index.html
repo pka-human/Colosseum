@@ -122,7 +122,9 @@
           <button class="icon-btn mobile-only" id="btn-sidebar-toggle" title="Toggle sidebar">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
           </button>
+          <button type="button" class="btn-ghost sub-back-btn" id="btn-subagent-back" hidden title="Back to main chat">&larr; Back</button>
           <h1 class="topbar-title" id="topbar-title">Session #1</h1>
+          <span class="sub-ro-badge" id="topbar-ro-badge" hidden>Read-only</span>
         </div>
 
         <div class="topbar-right">
@@ -225,6 +227,16 @@
             <div class="slash-menu" id="slash-menu" hidden></div>
             <div class="slash-menu mention-menu" id="mention-menu" hidden></div>
             <div class="composer-attachments" id="composer-attachments" hidden></div>
+            <div class="subagent-ro-bar" id="subagent-ro-bar" hidden>
+              <div class="subagent-ro-info">
+                <span class="sub-ro-dot" aria-hidden="true"></span>
+                <span id="subagent-ro-text">Viewing subagent (read-only) — direct messaging is disabled</span>
+              </div>
+              <div class="subagent-ro-actions">
+                <button type="button" class="btn-danger" id="btn-subagent-ro-stop" hidden>Stop</button>
+                <button type="button" class="btn-ghost" id="btn-subagent-ro-back">&larr; Back to main chat</button>
+              </div>
+            </div>
             <form class="composer-box" id="composer-form">
               <div class="composer-mention-layer" id="composer-mention-layer" aria-hidden="true"></div>
               <textarea id="composer-input" rows="1" placeholder="Ask Colosseum anything… · / commands · @ tag files · paste / drop images" title="Enter to send, Shift+Enter for newline · / commands · @ files · paste or drop images"></textarea>

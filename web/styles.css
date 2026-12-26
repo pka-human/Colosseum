@@ -3059,6 +3059,82 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .sub-files { display: flex; flex-wrap: wrap; gap: 4px; }
 .sub-files code { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--surface-1); }
 
+/* Read-only subagent chat viewer */
+.sub-back-btn { padding: 4px 10px; font-size: 12px; flex-shrink: 0; }
+.sub-ro-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  color: var(--text-quiet);
+  background: var(--surface-sunken);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.subagent-ro-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+.subagent-ro-bar[hidden] { display: none; }
+.subagent-ro-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sub-ro-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-quiet); flex-shrink: 0; }
+.subagent-ro-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.sub-chat-meta-card {
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.sub-chat-meta-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sub-chat-meta-row { margin-top: 4px; font-size: 11.5px; color: var(--text-soft); }
+.sub-chat-meta-row code { font-size: 11px; }
+.sub-msg-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-quiet);
+  margin-bottom: 4px;
+}
+.session-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--hairline);
+}
+.session-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.session-sub-row:hover { background: var(--surface-1); color: var(--text); }
+.session-sub-row.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
+.session-sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-sub-tag { font-family: var(--font-mono); font-size: 10px; color: var(--text-quiet); flex-shrink: 0; }
+
 /* ==========================================================
    14. Utility states & animations
    ========================================================== */
