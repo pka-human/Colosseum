@@ -1,14 +1,28 @@
+  function syncJumpBottom() {
+    const sc = $("chat-scroll");
+    const jump = $("btn-jump-bottom");
+    if (!sc || !jump) return;
+    const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    const scrollable = sc.scrollHeight > sc.clientHeight + 2;
+    state.stick = !scrollable || gap <= 24;
+    jump.hidden = state.stick;
+  }
+
   function scrollChatBottom(force = false) {
     const sc = $("chat-scroll");
     if (!sc) return;
     if (force) state.stick = true;
-    if (!state.stick) return;
+    if (!state.stick) {
+      syncJumpBottom();
+      return;
+    }
     // Jump instantly: the CSS smooth scroll would fire intermediate scroll events whose
     // large bottom gap would flip `stick` off and stop following new content.
     const prev = sc.style.scrollBehavior;
     sc.style.scrollBehavior = "auto";
     sc.scrollTop = sc.scrollHeight;
     sc.style.scrollBehavior = prev;
+    syncJumpBottom();
   }
 
   // Copy controls are icon-only: flash a check glyph and restore the original icon/title.
@@ -34,11 +48,10 @@
     const sc = $("chat-scroll");
     const jump = $("btn-jump-bottom");
     sc.addEventListener("scroll", () => {
-      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-      state.stick = gap <= 24;
-      jump.hidden = state.stick;
+      syncJumpBottom();
       updateColosseumArt();
     });
+    window.addEventListener("resize", syncJumpBottom);
     jump.addEventListener("click", () => {
       scrollChatBottom(true);
       jump.hidden = true;
@@ -309,6 +322,7 @@
         state.streamReasoning = "";
         state.liveTools = [];
         state.liveStepOpen = false;
+        if (st.last_error) showChatError(st.last_error);
         updateBusyUI(false);
         await loadSessions();
         if (state.activeSession) {
@@ -318,7 +332,7 @@
         if (st.live_status) {
           updateBusyUI(true, st.live_status);
         }
-        // Sync streaming text if SSE missed updates while tab was throttled
+        // Sync committed events AND streaming text if SSE missed updates while tab was throttled.
         if (state.activeSession) {
           const s = await api(`/api/sessions/${state.activeSession.id}`);
           if (!s.busy) {
@@ -326,19 +340,41 @@
             state.streamReasoning = "";
             state.liveTools = [];
             state.liveStepOpen = false;
+            state.liveStepSeq = Number(s.step_seq || 0);
+            if (st.last_error) showChatError(st.last_error);
             updateBusyUI(false);
             state.activeSession = s;
             renderChat();
             renderInspector();
             await loadSessions();
           } else {
-            if (s.stream_say && s.stream_say.length > (state.streamSay || "").length) {
-              state.streamSay = s.stream_say;
+            const prevEvs = (state.activeSession && state.activeSession.events) || [];
+            const nextEvs = s.events || [];
+            const prevLastId = prevEvs.length ? prevEvs[prevEvs.length - 1].id : 0;
+            const nextLastId = nextEvs.length ? nextEvs[nextEvs.length - 1].id : 0;
+            const eventsChanged = prevEvs.length !== nextEvs.length || prevLastId !== nextLastId;
+            const serverSeq = Number(s.step_seq || 0);
+            if (serverSeq > state.liveStepSeq) {
+              state.liveStepSeq = serverSeq;
+              state.streamSay = s.stream_say || "";
+              state.streamReasoning = s.stream_reasoning || "";
+              state.liveTools = [];
+              state.liveStepOpen = false;
+            } else if (serverSeq === state.liveStepSeq) {
+              state.streamSay = s.stream_say || "";
+              state.streamReasoning = s.stream_reasoning || "";
             }
-            if (s.stream_reasoning && s.stream_reasoning.length > (state.streamReasoning || "").length) {
-              state.streamReasoning = s.stream_reasoning;
+            if (eventsChanged) {
+              state.activeSession = s;
+              renderChat();
+              renderInspector();
+            } else {
+              if (Array.isArray(s.subagents)) {
+                state.activeSession.subagents = s.subagents;
+                renderInspector();
+              }
+              renderLiveRegion();
             }
-            renderLiveRegion();
           }
         }
       }

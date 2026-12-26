@@ -220,6 +220,7 @@
       // Preserve exact chronological order inside each turn so &say is never reordered or wrapped,
       // and thoughts before &say stay before &say instead of teleporting beneath it.
       const pendingThoughts: ChatEvent[] = [];
+      let carriedStatus: ChatEvent | null = null;
       let timedTurn = 0;
       const attachPendingThoughtsToGroup = (g: any, turn: any) => {
         if (!pendingThoughts.length) return;
@@ -258,6 +259,25 @@
           e.kind === "compact" ||
           e.kind === "ask"
         ) {
+          // If this turn emitted an explicit &status BEFORE &say with zero actions yet,
+          // defer it onto the turn's actual action group after &say instead of leaving an
+          // orphan empty status line floating above &say (matches TUI order).
+          if (
+            e.kind === "say" &&
+            group &&
+            group.explicitStatus &&
+            group.actionCount === 0 &&
+            group.turns.length === 0 &&
+            entries[entries.length - 1] === group
+          ) {
+            const hasMoreActions = events
+              .slice(i + 1, end)
+              .some((x) => x.kind === "out" || x.kind === "err" || x.kind === "command");
+            if (hasMoreActions) {
+              carriedStatus = group.events.find((x: any) => x.kind === "status") || null;
+              entries.pop();
+            }
+          }
           flushPendingThoughtsAsMessages();
           entries.push({ type: "message", event: e });
           group = null;
@@ -269,22 +289,24 @@
 
         const protoErr = e.kind === "err" && isProtocolErrorBody(e.body);
         if (!group || protoErr || (isStatus && group.status !== e.body)) {
+          const useCarried = !isStatus && carriedStatus;
           group = {
             type: "status",
-            key: `sb-${e.turn}-${e.id}`,
-            status: isStatus ? e.body : "",
-            explicitStatus: isStatus,
-            events: [],
+            key: `sb-${e.turn}-${useCarried ? carriedStatus!.id : e.id}`,
+            status: isStatus ? e.body : (useCarried ? carriedStatus!.body : ""),
+            explicitStatus: isStatus || !!useCarried,
+            events: useCarried ? [carriedStatus] : [],
             inlineDetails: null as Map<number, any[]> | null,
             thoughts: [],
             turnThoughts: new Map(),
             allTurns: [],
             turns: [],
-            elapsedMs: 0,
+            elapsedMs: useCarried ? (carriedStatus!.elapsed_ms || 0) : 0,
             actionCount: 0,
             errorCount: 0,
             hasError: false,
           };
+          if (useCarried) carriedStatus = null;
           entries.push(group);
         }
         attachPendingThoughtsToGroup(group, e.turn);

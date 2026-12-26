@@ -16,23 +16,31 @@
       <div class="sidebar-brand">
         <div class="brand-left">
           <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 500 500" width="26" height="26" fill="none">
+            <svg viewBox="0 0 500 500" width="26" height="26" fill="none" role="img" aria-label="Colosseum">
               <defs>
-                <clipPath id="colo-sb-tile"><rect x="16" y="16" width="468" height="468" rx="68"/></clipPath>
+                <clipPath id="colo-sb-tile"><rect x="14" y="14" width="472" height="472" rx="70"/></clipPath>
+                <linearGradient id="colo-sb-bg" x1="250" y1="14" x2="250" y2="486" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#1E1E1E"/>
+                  <stop offset="100%" stop-color="#121212"/>
+                </linearGradient>
+                <linearGradient id="colo-sb-ring" x1="120" y1="40" x2="480" y2="430" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#FFFFFF"/>
+                  <stop offset="100%" stop-color="#DCE4EC"/>
+                </linearGradient>
               </defs>
               <g clip-path="url(#colo-sb-tile)">
-                <rect x="15.5" y="15.5" width="469" height="469" rx="68.5" fill="var(--panel)"/>
-                <g transform="translate(16 16) scale(0.936)">
-                  <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="var(--text)"/>
-                  <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="var(--text)"/>
+                <rect x="13.5" y="13.5" width="473" height="473" rx="70.5" fill="url(#colo-sb-bg)"/>
+                <g transform="translate(14 14) scale(0.944)">
+                  <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="url(#colo-sb-ring)"/>
+                  <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="url(#colo-sb-ring)"/>
                 </g>
               </g>
-              <rect x="8" y="8" width="484" height="484" rx="76" fill="none" stroke="var(--hairline-strong)" stroke-width="16"/>
+              <rect class="colo-mark-rim" x="7" y="7" width="486" height="486" rx="77" fill="none" stroke="#5A5A5A" stroke-width="14"/>
             </svg>
           </div>
           <div class="brand-text">
             <span class="brand-name">Colosseum</span>
-            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates">v1.8.0</button>
+            <button type="button" class="brand-ver" id="brand-ver" title="Check for updates"></button>
           </div>
         </div>
         <div class="brand-right">
@@ -169,16 +177,26 @@
           <div class="chat-scroll" id="chat-scroll">
             <div class="welcome-hero" id="welcome-hero">
               <div class="hero-emblem">
-                <svg viewBox="0 0 500 500" width="56" height="56" fill="none">
+                <svg viewBox="0 0 500 500" width="56" height="56" fill="none" role="img" aria-label="Colosseum">
                   <defs>
-                    <clipPath id="colo-hero-tile"><rect width="500" height="500" rx="84"/></clipPath>
+                    <clipPath id="colo-hero-tile"><rect x="14" y="14" width="472" height="472" rx="70"/></clipPath>
+                    <linearGradient id="colo-hero-bg" x1="250" y1="14" x2="250" y2="486" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#1E1E1E"/>
+                      <stop offset="100%" stop-color="#121212"/>
+                    </linearGradient>
+                    <linearGradient id="colo-hero-ring" x1="120" y1="40" x2="480" y2="430" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#FFFFFF"/>
+                      <stop offset="100%" stop-color="#DCE4EC"/>
+                    </linearGradient>
                   </defs>
                   <g clip-path="url(#colo-hero-tile)">
-                    <rect width="500" height="500" rx="84" fill="var(--panel)"/>
-                    <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="var(--text)"/>
-                    <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="var(--text)"/>
-                    <rect x="7" y="7" width="486" height="486" rx="78" stroke="var(--hairline-strong)" stroke-opacity="1" stroke-width="14"/>
+                    <rect x="13.5" y="13.5" width="473" height="473" rx="70.5" fill="url(#colo-hero-bg)"/>
+                    <g transform="translate(14 14) scale(0.944)">
+                      <path d="M607 237.5C607 346.024 481.192 434 326 434C170.808 434 45 346.024 45 237.5C45 128.976 170.808 41 326 41C481.192 41 607 128.976 607 237.5ZM117.183 237.5C117.183 318.146 210.674 383.523 326 383.523C441.326 383.523 534.817 318.146 534.817 237.5C534.817 156.854 441.326 91.4771 326 91.4771C210.674 91.4771 117.183 156.854 117.183 237.5Z" fill="url(#colo-hero-ring)"/>
+                      <path d="M500 237.5C500 304.603 422.098 359 326 359C229.902 359 152 304.603 152 237.5C152 170.397 229.902 116 326 116C422.098 116 500 170.397 500 237.5ZM220.206 237.5C220.206 278.299 267.572 311.373 326 311.373C384.428 311.373 431.794 278.299 431.794 237.5C431.794 196.701 384.428 163.627 326 163.627C267.572 163.627 220.206 196.701 220.206 237.5Z" fill="url(#colo-hero-ring)"/>
+                    </g>
                   </g>
+                  <rect class="colo-mark-rim" x="7" y="7" width="486" height="486" rx="77" fill="none" stroke="#5A5A5A" stroke-width="14"/>
                 </svg>
               </div>
               <h2>Colosseum</h2>
@@ -227,6 +245,10 @@
             <div class="slash-menu" id="slash-menu" hidden></div>
             <div class="slash-menu mention-menu" id="mention-menu" hidden></div>
             <div class="composer-attachments" id="composer-attachments" hidden></div>
+            <div class="chat-error-banner" id="chat-error-banner" role="alert" hidden>
+              <span class="chat-error-text" id="chat-error-text"></span>
+              <button type="button" class="tiny-btn" id="btn-chat-error-dismiss" title="Dismiss error" aria-label="Dismiss error">&times;</button>
+            </div>
             <div class="subagent-ro-bar" id="subagent-ro-bar" hidden>
               <div class="subagent-ro-info">
                 <span class="sub-ro-dot" aria-hidden="true"></span>
@@ -272,8 +294,7 @@
                     <svg class="ico-expand" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M16 21h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
                     <svg class="ico-collapse" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M16 21v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
                   </button>
-                  <button type="button" class="btn-danger" id="btn-stop" hidden>Stop</button>
-                  <button type="submit" class="btn-primary" id="btn-send">
+                  <button type="submit" class="btn-primary composer-submit-btn" id="btn-send" data-mode="send">
                     <span>Send</span>
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   </button>

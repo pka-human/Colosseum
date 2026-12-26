@@ -1,11 +1,94 @@
+  function showChatError(msg: string) {
+    const bar = $("chat-error-banner");
+    const txt = $("chat-error-text");
+    if (!bar || !txt || !msg) return;
+    txt.textContent = String(msg);
+    bar.hidden = false;
+  }
+
+  function clearChatError() {
+    const bar = $("chat-error-banner");
+    const txt = $("chat-error-text");
+    if (bar) bar.hidden = true;
+    if (txt) txt.textContent = "";
+  }
+
+  function setConnState(online: boolean, title?: string) {
+    const dot = $("conn-dot");
+    if (!dot) return;
+    dot.classList.toggle("offline", !online);
+    if (title) dot.title = title;
+  }
+
+  function markSseAlive() {
+    state.lastSseAt = Date.now();
+    setConnState(true, "Connected");
+  }
+
+  function syncLiveStepSeq(stepSeq: any) {
+    if (typeof stepSeq !== "number") return;
+    if (stepSeq > state.liveStepSeq) {
+      state.liveStepSeq = stepSeq;
+      state.streamSay = "";
+      state.streamReasoning = "";
+      state.liveTools = [];
+      state.liveStepOpen = false;
+    }
+  }
+
+  function scheduleSseReconnect(delayMs = 2000) {
+    if (state.sseReconnectTimer) return;
+    state.sseReconnectTimer = setTimeout(() => {
+      state.sseReconnectTimer = null;
+      connectSSE();
+    }, delayMs);
+  }
+
+  function ensureConnWatchdog() {
+    if (state.connWatchdogStarted) return;
+    state.connWatchdogStarted = true;
+    window.addEventListener("online", () => connectSSE());
+    window.addEventListener("offline", () => {
+      state.wasOffline = true;
+      setConnState(false, "Offline");
+    });
+    setInterval(async () => {
+      if (state.restartingForUpdate) return;
+      const es = state.sse;
+      const stale = !es || es.readyState === EventSource.CLOSED || Date.now() - state.lastSseAt > 35000;
+      if (!stale) return;
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (res.ok) {
+          setConnState(true, "Connected");
+          if (!es || es.readyState === EventSource.CLOSED || Date.now() - state.lastSseAt > 40000) {
+            connectSSE();
+          }
+        } else {
+          state.wasOffline = true;
+          setConnState(false, "Reconnecting...");
+        }
+      } catch (_: any) {
+        state.wasOffline = true;
+        setConnState(false, "Disconnected");
+      }
+    }, 5000);
+  }
+
   function connectSSE() {
+    ensureConnWatchdog();
+    if (state.sseReconnectTimer) {
+      clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = null;
+    }
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
     state.sse = es;
+    es.onopen = () => {
+      markSseAlive();
+    };
     es.addEventListener("connected", async () => {
-      state.lastSseAt = Date.now();
-      $("conn-dot").classList.remove("offline");
-      $("conn-dot").title = "Connected";
+      markSseAlive();
       if (state.wasOffline || (state.status && state.status.busy)) {
         state.wasOffline = false;
         try {
@@ -14,42 +97,50 @@
         } catch (_: any) {}
       }
     });
+    es.addEventListener("ping", () => {
+      markSseAlive();
+    });
     es.onerror = () => {
       state.wasOffline = true;
-      $("conn-dot").classList.add("offline");
-      $("conn-dot").title = "Reconnecting...";
+      setConnState(false, "Reconnecting...");
+      if (es.readyState === EventSource.CLOSED) {
+        scheduleSseReconnect(2000);
+      }
     };
     es.addEventListener("status", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
+      syncLiveStepSeq(d.step_seq);
       const txt = d.status || "Working...";
       if (state.status) state.status.live_status = txt;
       updateBusyUI(true, txt);
       renderLiveRegion();
     });
     es.addEventListener("say", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       state.sseStreamSeq++;
       const d = JSON.parse(e.data);
+      syncLiveStepSeq(d.step_seq);
       state.streamSay = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("reasoning", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       state.sseStreamSeq++;
       const d = JSON.parse(e.data);
+      syncLiveStepSeq(d.step_seq);
       state.streamReasoning = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("queue", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       try {
         const d = JSON.parse(e.data);
         updateQueueUI(d.queue_len || 0, d.queued_text || "");
       } catch (_: any) {}
     });
     es.addEventListener("plan", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
       if (state.activeSession) {
         state.activeSession.plan = d.plan || "";
@@ -57,7 +148,7 @@
       }
     });
     es.addEventListener("todo", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
       if (state.activeSession) {
         state.activeSession.todo = d.todo || "";
@@ -65,7 +156,7 @@
       }
     });
     es.addEventListener("subagents", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
       if (!state.activeSession) return;
       if (d.session_id && state.activeSession.id && d.session_id !== state.activeSession.id) return;
@@ -79,14 +170,16 @@
       }
     });
     es.addEventListener("tool_start", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
+      syncLiveStepSeq(d.step_seq);
       state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
       renderLiveRegion();
     });
     es.addEventListener("tool_result", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
+      syncLiveStepSeq(d.step_seq);
       const last = state.liveTools[state.liveTools.length - 1];
       if (last && last.name === d.name && !last.output) {
         last.kind = d.kind;
@@ -97,9 +190,12 @@
       renderLiveRegion();
     });
     es.addEventListener("step_done", async (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       try {
         const d = JSON.parse(e.data || "{}");
+        if (typeof d.step_seq === "number" && d.step_seq > state.liveStepSeq) {
+          state.liveStepSeq = d.step_seq;
+        }
         if (typeof d.queue_len === "number") {
           updateQueueUI(d.queue_len, d.queued_text || "");
         }
@@ -110,7 +206,7 @@
       }
     });
     es.addEventListener("workspace", async () => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       state.activityCache.clear();
       state.openKeys.clear();
       state.mcpToolsCache.clear();
@@ -118,14 +214,14 @@
       await refreshAll();
     });
     es.addEventListener("update", (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       try {
         const u = JSON.parse(e.data);
         renderUpdateUI(u, false);
       } catch (_: any) {}
     });
     es.addEventListener("done", async (e) => {
-      state.lastSseAt = Date.now();
+      markSseAlive();
       const d = JSON.parse(e.data);
       state.streamSay = "";
       state.streamReasoning = "";
@@ -133,7 +229,11 @@
       state.liveStepOpen = false;
       updateBusyUI(false);
       updateQueueUI(0, "");
-      if (d.error) toast(d.error, "err");
+      if (d.outcome === "error" || d.error) {
+        const errMsg = d.error || "Request failed";
+        toast(errMsg, "err");
+        showChatError(errMsg);
+      }
       if (d.restored_prompt && typeof d.restored_prompt === "string") {
         const ta = $("composer-input");
         if (ta) {
@@ -158,8 +258,13 @@
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.status && state.status.busy) {
-      reconcileBusyState(true);
+    if (!document.hidden) {
+      if (!state.sse || state.sse.readyState === EventSource.CLOSED) {
+        connectSSE();
+      }
+      if (state.status && state.status.busy) {
+        reconcileBusyState(true);
+      }
     }
   });
 

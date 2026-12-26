@@ -64,6 +64,7 @@
     if (state.viewingSubagent) {
       closeSubagentChat(false);
     }
+    clearChatError();
     state.draftSession = true;
     state.activeSession = null;
     state.streamSay = "";

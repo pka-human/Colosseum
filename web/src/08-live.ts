@@ -143,6 +143,7 @@
     // renderLiveRegion returns early when idle; a full chat rebuild must still follow the
     // bottom when the user is pinned there.
     scrollChatBottom();
+    syncJumpBottom();
   }
 
   function liveToolRowHtml(t: any, idx: number) {
@@ -214,7 +215,6 @@
         </div>
       </div>
       <article class="msg-agent streaming" data-live-say hidden>
-        <span class="agent-dot live" aria-hidden="true">●</span>
         <div class="msg-agent-inner"><div class="msg-body" data-live-say-body></div></div>
       </article>
       <div class="work-rail live" data-live-rail hidden>
@@ -229,8 +229,8 @@
             <div class="live-tools" data-live-tools hidden></div>
           </div>
         </div>
-        <div class="live-subagents" data-live-subagents hidden></div>
-      </div>`;
+      </div>
+      <div class="live-subagents" data-live-subagents hidden></div>`;
     const tWinInit = qsel(el, "[data-live-think-win]");
     if (tWinInit) {
       tWinInit.dataset.stick = "1";
@@ -275,12 +275,14 @@
       <div class="sub-card ${stateCls}${compact ? " compact" : ""}">
         <div class="sub-card-hdr">
           <button type="button" class="sub-card-toggle" data-sub-toggle="${esc(key)}" ${hasDetails ? "" : "disabled"}>
-            ${statusDot}
-            <strong class="sub-name">${esc(s.name)}</strong>
-            ${s.role ? `<span class="sub-pill role">${esc(s.role)}</span>` : ""}
-            ${s.review_round > 0 ? `<span class="sub-pill round">R${s.review_round}</span>` : ""}
-            <span class="sub-pill state ${stateCls}">${esc(s.state || "idle")}</span>
-            ${s.verdict ? `<span class="sub-pill verdict">${esc(s.verdict)}</span>` : ""}
+            <span class="sub-card-pills">
+              ${statusDot}
+              <strong class="sub-name">${esc(s.name)}</strong>
+              ${s.role ? `<span class="sub-pill role">${esc(s.role)}</span>` : ""}
+              ${s.review_round > 0 ? `<span class="sub-pill round">R${s.review_round}</span>` : ""}
+              <span class="sub-pill state ${stateCls}">${esc(s.state || "idle")}</span>
+              ${s.verdict ? `<span class="sub-pill verdict">${esc(s.verdict)}</span>` : ""}
+            </span>
             ${hasDetails ? `<span class="chev ${isOpen ? "open" : ""}" aria-hidden="true"></span>` : ""}
           </button>
           <div class="sub-card-actions">
@@ -557,6 +559,7 @@
     }
     $("ask-banner").hidden = true;
     scrollChatBottom();
+    syncJumpBottom();
   }
 
   async function refreshSubagentChat() {
@@ -636,6 +639,7 @@
       el.dataset.toolsSig = "";
       el.dataset.sayLen = "";
       el.dataset.subsSig = "";
+      syncJumpBottom();
       return;
     }
     el.hidden = false;
@@ -643,8 +647,14 @@
 
     const actCount = state.liveTools.length;
     const hasThink = !!state.streamReasoning;
-    const thinkDone = !!(state.streamSay || actCount > 0 || !busy);
-    const lbl = (state.status && state.status.live_status) || (hasThink ? "Thinking" : "Working");
+    const liveStatus = (state.status && state.status.live_status) || "";
+    const thinkDone = !!(
+      state.streamSay ||
+      actCount > 0 ||
+      !busy ||
+      (liveStatus && !/^Thinking/i.test(liveStatus))
+    );
+    const lbl = liveStatus || (hasThink ? "Thinking" : "Working");
     const dots = /(\.\.\.|…)$/.test(lbl) ? "" : "...";
     const fullLabel = lbl + dots;
     const metaLabel =
@@ -652,8 +662,12 @@
         ? `${actCount} action${actCount === 1 ? "" : "s"}`
         : "";
     const canExpand = actCount > 0;
-    const showThinkingOnly = hasThink && !state.streamSay && actCount === 0 && !activeSubs.length && (!state.status || !state.status.live_status || /^Thinking/i.test(state.status.live_status));
-    const showRail = (busy && !showThinkingOnly) || canExpand || activeSubs.length > 0;
+    const showThinkingOnly =
+      hasThink &&
+      !state.streamSay &&
+      actCount === 0 &&
+      (!liveStatus || /^Thinking/i.test(liveStatus));
+    const showRail = (busy && !showThinkingOnly) || canExpand;
 
     // 1. Live thinking always stays ABOVE streamed text (matches TUI & committed chat).
     const thinkRail = qsel(el, "[data-live-think-rail]");
@@ -669,6 +683,7 @@
         const tWin = qsel(el, "[data-live-think-win]");
         const wasOpen = thinkBox.classList.contains("open");
         thinkBox.classList.toggle("open", state.liveThinkOpen);
+        thinkBox.classList.toggle("done", thinkDone);
         if (tSpin) tSpin.hidden = thinkDone;
         if (tDot) tDot.hidden = !thinkDone;
         if (tTitle) {
@@ -721,24 +736,24 @@
           toolsEl.innerHTML = actCount ? state.liveTools.map(liveToolRowHtml).join("") : "";
         }
       }
+    }
 
-      const subBox = qsel(el, "[data-live-subagents]");
-      if (subBox) {
-        subBox.hidden = activeSubs.length === 0;
-        const subsSig = activeSubs
-          .map(
-            (s: any) =>
-              `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${(s.trace && s.trace.length) || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
-          )
-          .join(";");
-        if (el.dataset.subsSig !== subsSig) {
-          el.dataset.subsSig = subsSig;
-          subBox.innerHTML = activeSubs.length
-            ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x: any) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
-                .map((s: any) => subagentCardHtml(s, { compact: true }))
-                .join("")}`
-            : "";
-        }
+    const subBox = qsel(el, "[data-live-subagents]");
+    if (subBox) {
+      subBox.hidden = activeSubs.length === 0;
+      const subsSig = activeSubs
+        .map(
+          (s: any) =>
+            `${s.name}|${s.state}|${s.turns}|${s.total_tokens}|${s.live_status || ""}|${(s.trace && s.trace.length) || 0}|${s.verdict || ""}|${state.openKeys.has(`sub:live:${s.name}:${s.review_round || 0}`) ? 1 : 0}`
+        )
+        .join(";");
+      if (el.dataset.subsSig !== subsSig) {
+        el.dataset.subsSig = subsSig;
+        subBox.innerHTML = activeSubs.length
+          ? `<div class="live-subagents-hdr"><span>Subagents (${activeSubs.filter((x: any) => x.state === "working").length} working / ${activeSubs.length})</span></div>${activeSubs
+              .map((s: any) => subagentCardHtml(s, { compact: true }))
+              .join("")}`
+          : "";
       }
     }
 
@@ -755,6 +770,7 @@
     }
 
     scrollChatBottom();
+    syncJumpBottom();
   }
 
   function renderAskBanner() {

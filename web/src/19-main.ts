@@ -394,6 +394,8 @@
     $("composer-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
       if (state.viewingSubagent) return;
+      if ($("btn-send").dataset.mode === "stop") return;
+      clearChatError();
       const rawText = ta.value.trim();
       const pendingAttachments = state.attachments.slice();
       if (!rawText && !pendingAttachments.length) return;
@@ -472,8 +474,14 @@
       }
     });
 
+    if ($("btn-chat-error-dismiss")) {
+      $("btn-chat-error-dismiss").addEventListener("click", () => clearChatError());
+    }
     if ($("btn-redo")) $("btn-redo").addEventListener("click", () => redoSessionTurn());
-    $("btn-stop").addEventListener("click", async () => {
+    $("btn-send").addEventListener("click", async (e: any) => {
+      const btn = $("btn-send");
+      if (btn.dataset.mode !== "stop") return;
+      e.preventDefault();
       if (!state.activeSession) return;
       await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });
       toast("Cancellation requested");

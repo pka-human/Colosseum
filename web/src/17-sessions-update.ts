@@ -15,7 +15,6 @@
     if (!state.viewingSubagent) {
       $("status-strip").hidden = !busy;
     }
-    $("btn-stop").hidden = !busy;
     if (statusText) {
       $("status-strip-text").textContent = statusText;
       $("status-strip-text").title = statusText;
@@ -73,15 +72,44 @@
     refreshAiBuilderModelBadge();
   }
 
+  const ICON_SEND_BTN =
+    `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`;
+  const ICON_STOP_BTN =
+    `<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`;
+
   function syncComposerSendState() {
     const ta = $("composer-input");
     const btn = $("btn-send");
     if (!ta || !btn) return;
     const busy = !!(state.status && state.status.busy);
-    btn.disabled = !ta.value.trim() && !state.attachments.length;
-    btn.title = "";
+    const hasDraft = !!ta.value.trim() || state.attachments.length > 0;
+    if (busy && !hasDraft) {
+      btn.type = "button";
+      btn.dataset.mode = "stop";
+      btn.classList.remove("btn-primary");
+      btn.classList.add("btn-danger");
+      btn.disabled = false;
+      btn.title = "Stop active turn";
+      btn.innerHTML = `${ICON_STOP_BTN}<span>Stop</span>`;
+    } else if (busy && hasDraft) {
+      btn.type = "submit";
+      btn.dataset.mode = "steer";
+      btn.classList.remove("btn-danger");
+      btn.classList.add("btn-primary");
+      btn.disabled = false;
+      btn.title = "Send steering message (clear text to stop)";
+      btn.innerHTML = `<span>Send</span>${ICON_SEND_BTN}`;
+    } else {
+      btn.type = "submit";
+      btn.dataset.mode = "send";
+      btn.classList.remove("btn-danger");
+      btn.classList.add("btn-primary");
+      btn.disabled = !hasDraft;
+      btn.title = "Send message";
+      btn.innerHTML = `<span>Send</span>${ICON_SEND_BTN}`;
+    }
     ta.placeholder = busy
-      ? "Agent is running — send a message to steer mid-turn (multiple messages group)..."
+      ? "Agent is running — type to steer mid-turn (or click Stop)..."
       : "Ask Colosseum anything… · / commands · @ tag files · paste / drop images";
   }
 
@@ -146,15 +174,24 @@
     if (seq !== state.loadSessionSeq) return;
     state.activeSession = s;
     if (wasDraft) renderSessionsList();
-    // Atomic swap on step_done (or session switch / idle): never clobber newer SSE chunks that arrived in flight.
+    // Atomic swap on step_done (or session switch / idle): use step_seq so prior steps never freeze.
+    const serverSeq = Number(s.step_seq || 0);
     if (switched || !s.busy) {
       state.streamSay = "";
       state.streamReasoning = "";
       state.liveTools = [];
+      state.liveStepSeq = serverSeq;
       if (switched) {
+        clearChatError();
         state.liveThinkOpen = false;
         state.stick = true;
       }
+    } else if (serverSeq > state.liveStepSeq) {
+      state.liveStepSeq = serverSeq;
+      state.streamSay = s.stream_say || "";
+      state.streamReasoning = s.stream_reasoning || "";
+      state.liveTools = [];
+      state.liveStepOpen = false;
     } else if (state.sseStreamSeq === sseBefore) {
       state.streamSay = s.stream_say || "";
       state.streamReasoning = s.stream_reasoning || "";

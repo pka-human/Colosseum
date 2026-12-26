@@ -1694,6 +1694,15 @@ details[open] > summary .chev, .think-live.open .chev { transform: rotate(45deg)
   overflow-y: auto;
   padding: 8px 12px;
 }
+.think-live.done:not(.open) .think-window {
+  max-height: 0;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  opacity: 0;
+  overflow: hidden;
+}
 
 /* Status blocks */
 .status-block { display: flex; flex-direction: column; }
@@ -2975,7 +2984,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
    13. Subagents
    ========================================================== */
 
-.live-subagents { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.live-subagents { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .live-subagents-hdr { font-size: 11px; font-family: var(--font-mono); color: var(--text-quiet); letter-spacing: 0.04em; text-transform: uppercase; }
 .sub-card {
   border-radius: var(--radius-md);
@@ -2987,14 +2996,14 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .sub-card.compact { margin-bottom: 0; background: var(--surface-1); }
 .sub-card.working { background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
 .sub-card.aborted { background: color-mix(in srgb, var(--removed) 5%, var(--panel)); }
-.sub-card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sub-card-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
 .sub-card-toggle {
   flex: 1;
   min-width: 0;
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  gap: 6px;
   background: none;
   border: none;
   padding: 0;
@@ -3002,6 +3011,20 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.sub-card-pills {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.sub-card-toggle .chev {
+  margin-left: 2px;
+  margin-top: 5px;
+  align-self: flex-start;
+  flex-shrink: 0;
 }
 .sub-card-toggle:disabled { cursor: default; }
 .sub-name { font-weight: 600; font-size: 12.5px; color: var(--text); }
@@ -3134,6 +3157,29 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .session-sub-row.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
 .session-sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-sub-tag { font-family: var(--font-mono); font-size: 10px; color: var(--text-quiet); flex-shrink: 0; }
+
+/* Canonical brand mark rim adapts cleanly across dark/light themes */
+.colo-mark-rim { stroke: #5A5A5A; }
+[data-theme-mode="light"] .colo-mark-rim { stroke: #4A4A4A; }
+
+/* Persistent inline turn error banner */
+.chat-error-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--removed) 12%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--removed) 45%, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.chat-error-banner[hidden] { display: none; }
+.chat-error-text { flex: 1; min-width: 0; word-break: break-word; color: var(--removed); }
+.composer-submit-btn { display: inline-flex; align-items: center; gap: 6px; }
 
 /* ==========================================================
    14. Utility states & animations

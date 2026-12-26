@@ -112,6 +112,8 @@ struct ColoServer {
     GThread *accept_thread;
     GThreadPool *http_pool;
     int active_theme;
+    int step_seq;
+    char *last_turn_error;
     char *live_status;
     char *stream_say;
     char *stream_reasoning;
@@ -764,6 +766,8 @@ static void cb_on_status(const char *status, void *ud) {
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
     json_builder_set_member_name(b, "status");
     json_builder_add_string_value(b, srv->live_status);
     json_builder_end_object(b);
@@ -778,16 +782,20 @@ static void cb_on_say_stream(const char *say, void *ud) {
     g_free(srv->stream_say);
     srv->stream_say = g_strdup(say ? say : "");
     gint64 now = g_get_monotonic_time();
-    if (srv->last_say_emit_us > 0 && (now - srv->last_say_emit_us) < 50000) {
+    // Never throttle empty-string resets (retry / step clear).
+    if (srv->stream_say[0] != '\0' && srv->last_say_emit_us > 0 &&
+        (now - srv->last_say_emit_us) < 50000) {
         g_mutex_unlock(&srv->lock);
         return;
     }
-    srv->last_say_emit_us = now;
+    srv->last_say_emit_us = srv->stream_say[0] != '\0' ? now : 0;
     int sid = srv->session->id;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
     json_builder_set_member_name(b, "text");
     json_builder_add_string_value(b, srv->stream_say);
     json_builder_end_object(b);
@@ -802,16 +810,20 @@ static void cb_on_reasoning_stream(const char *r, void *ud) {
     g_free(srv->stream_reasoning);
     srv->stream_reasoning = g_strdup(r ? r : "");
     gint64 now = g_get_monotonic_time();
-    if (srv->last_reasoning_emit_us > 0 && (now - srv->last_reasoning_emit_us) < 50000) {
+    // Never throttle empty-string resets (retry / step clear).
+    if (srv->stream_reasoning[0] != '\0' && srv->last_reasoning_emit_us > 0 &&
+        (now - srv->last_reasoning_emit_us) < 50000) {
         g_mutex_unlock(&srv->lock);
         return;
     }
-    srv->last_reasoning_emit_us = now;
+    srv->last_reasoning_emit_us = srv->stream_reasoning[0] != '\0' ? now : 0;
     int sid = srv->session->id;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
     json_builder_set_member_name(b, "text");
     json_builder_add_string_value(b, srv->stream_reasoning);
     json_builder_end_object(b);
@@ -844,8 +856,13 @@ static void cb_on_todo_stream(const char *todo, void *ud) {
 
 static void cb_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
     ColoServer *srv = ud;
+    g_mutex_lock(&srv->lock);
+    int sid = srv->session->id;
+    int seq = srv->step_seq;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, seq);
     json_builder_set_member_name(b, "name");
     json_builder_add_string_value(b, name ? name : "");
     json_builder_set_member_name(b, "argument");
@@ -857,7 +874,8 @@ static void cb_on_tool_start(const char *name, const char *arg, const char *body
     }
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
-    broadcast_sse(srv, srv->session->id, "tool_start", js);
+    broadcast_sse_locked(srv, sid, "tool_start", js);
+    g_mutex_unlock(&srv->lock);
 }
 
 static void json_add_subagent_obj(JsonBuilder *b, const SubAgentSnapshot *sn, gint64 now) {
@@ -962,8 +980,13 @@ static void broadcast_subagents_locked(ColoServer *srv) {
 static void cb_on_tool_result(const char *name, const char *arg, const char *kind,
                               const char *output, void *ud) {
     ColoServer *srv = ud;
+    g_mutex_lock(&srv->lock);
+    int sid = srv->session->id;
+    int seq = srv->step_seq;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, seq);
     json_builder_set_member_name(b, "name");
     json_builder_add_string_value(b, name ? name : "");
     json_builder_set_member_name(b, "argument");
@@ -975,13 +998,12 @@ static void cb_on_tool_result(const char *name, const char *arg, const char *kin
     json_builder_add_string_value(b, snip);
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
-    broadcast_sse(srv, srv->session->id, "tool_result", js);
+    broadcast_sse_locked(srv, sid, "tool_result", js);
     if (name && (g_str_equal(name, "sub") || g_str_equal(name, "submsg") ||
                  g_str_equal(name, "subfree") || g_str_equal(name, "wait"))) {
-        g_mutex_lock(&srv->lock);
         broadcast_subagents_locked(srv);
-        g_mutex_unlock(&srv->lock);
     }
+    g_mutex_unlock(&srv->lock);
 }
 
 static void broadcast_queue_locked(ColoServer *srv) {
@@ -1006,6 +1028,7 @@ static void broadcast_queue_locked(ColoServer *srv) {
 static void cb_on_step_done(void *ud) {
     ColoServer *srv = ud;
     g_mutex_lock(&srv->lock);
+    srv->step_seq++;
     g_clear_pointer(&srv->stream_say, g_free);
     g_clear_pointer(&srv->stream_reasoning, g_free);
     srv->last_say_emit_us = 0;
@@ -1018,6 +1041,8 @@ static void cb_on_step_done(void *ud) {
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
     json_builder_set_member_name(b, "queue_len");
     json_builder_add_int_value(b, (gint64)qlen);
     json_builder_set_member_name(b, "queued_text");
@@ -1126,6 +1151,16 @@ static gpointer run_turn_thread(gpointer data) {
         g_clear_pointer(&srv->pending_ask_body, g_free);
     }
 
+    // Capture error BEFORE agent_reset() clears srv->agent->last_error on first-message undo!
+    g_autofree char *turn_err = NULL;
+    if (out == AGENT_ERROR) {
+        turn_err = (srv->agent->last_error && *srv->agent->last_error)
+                       ? g_strdup(srv->agent->last_error)
+                       : g_strdup("Request failed");
+    }
+    g_free(srv->last_turn_error);
+    srv->last_turn_error = turn_err ? g_strdup(turn_err) : NULL;
+
     g_autofree char *restored_prompt = NULL;
     if (!job->is_ask_resume && (out == AGENT_CANCELLED || out == AGENT_ERROR) &&
         cur_user_turn > 0 && srv->session->last_turn == cur_user_turn) {
@@ -1164,9 +1199,9 @@ static gpointer run_turn_thread(gpointer data) {
         json_builder_set_member_name(b, "title");
         json_builder_add_string_value(b, generated_title);
     }
-    if (out == AGENT_ERROR && srv->agent->last_error) {
+    if (turn_err && *turn_err) {
         json_builder_set_member_name(b, "error");
-        json_builder_add_string_value(b, srv->agent->last_error);
+        json_builder_add_string_value(b, turn_err);
     }
     if (srv->pending_ask_id > 0) {
         json_builder_set_member_name(b, "ask");
@@ -1840,7 +1875,7 @@ static void handle_sse(ColoServer *srv, srv_sock_t fd, int session_filter) {
                 break;
             }
         } else {
-            const char *ping = ": ping\n\n";
+            const char *ping = "event: ping\ndata: {}\n\n";
             if (!sock_send_all(fd, ping, strlen(ping))) {
                 break;
             }
@@ -2054,6 +2089,12 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_boolean_value(b, config_is_connected(srv->cfg));
     json_builder_set_member_name(b, "live_status");
     json_builder_add_string_value(b, srv->live_status ? srv->live_status : "");
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
+    if (srv->last_turn_error && *srv->last_turn_error) {
+        json_builder_set_member_name(b, "last_error");
+        json_builder_add_string_value(b, srv->last_turn_error);
+    }
     json_builder_set_member_name(b, "provider_id");
     json_builder_add_string_value(b, srv->cfg->active_provider ? srv->cfg->active_provider : "");
     json_builder_set_member_name(b, "provider_kind");
@@ -2466,6 +2507,8 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     json_builder_add_string_value(b, title ? title : "");
     json_builder_set_member_name(b, "busy");
     json_builder_add_boolean_value(b, srv->busy);
+    json_builder_set_member_name(b, "step_seq");
+    json_builder_add_int_value(b, srv->step_seq);
     json_builder_set_member_name(b, "redo_available");
     json_builder_add_boolean_value(b, session_redo_available(srv->session));
     json_builder_set_member_name(b, "live_status");
@@ -6371,6 +6414,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             }
             session_note_ex(srv->session, text, model_text);
             srv->busy = true;
+            srv->step_seq++;
+            g_clear_pointer(&srv->last_turn_error, g_free);
             srv->pending_ask_id = 0;
             g_clear_pointer(&srv->pending_ask_question, g_free);
             g_clear_pointer(&srv->pending_ask_body, g_free);
@@ -6434,6 +6479,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             job->ask_title = g_strdup(srv->pending_ask_question ? srv->pending_ask_question : "");
             job->prompt = g_strdup(answer);
             srv->busy = true;
+            srv->step_seq++;
+            g_clear_pointer(&srv->last_turn_error, g_free);
             srv->pending_ask_id = 0;
             g_clear_pointer(&srv->pending_ask_question, g_free);
             g_clear_pointer(&srv->pending_ask_body, g_free);
@@ -7117,6 +7164,8 @@ bool colo_server_trigger_event(ColoServer *srv, const char *source, const char *
     }
     session_note(srv->session, formatted);
     srv->busy = true;
+    srv->step_seq++;
+    g_clear_pointer(&srv->last_turn_error, g_free);
     srv->pending_ask_id = 0;
     g_clear_pointer(&srv->pending_ask_question, g_free);
     g_clear_pointer(&srv->pending_ask_body, g_free);
@@ -7306,7 +7355,7 @@ bool colo_server_start_async(ColoServer *srv) {
         return false;
     }
     if (!srv->http_pool) {
-        srv->http_pool = g_thread_pool_new(http_pool_worker, srv, 32, FALSE, NULL);
+        srv->http_pool = g_thread_pool_new(http_pool_worker, srv, 64, FALSE, NULL);
         g_thread_pool_set_max_idle_time(10000);
         g_thread_pool_set_max_unused_threads(4);
     }
@@ -7466,6 +7515,7 @@ void colo_server_free(ColoServer *srv) {
     g_free(srv->cors_origin);
     g_free(srv->web_dir);
     g_free(srv->live_status);
+    g_free(srv->last_turn_error);
     g_free(srv->stream_say);
     g_free(srv->stream_reasoning);
     g_free(srv->pending_ask_question);
