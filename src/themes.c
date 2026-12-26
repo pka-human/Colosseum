@@ -445,7 +445,9 @@ static bool parse_theme_ini_file(const char *path, const char *fallback_id,
     if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
         return false;
     }
-    const char *grp = g_key_file_has_group(kf, "theme") ? "theme" : g_key_file_get_start_group(kf);
+    g_autofree char *start_grp =
+        g_key_file_has_group(kf, "theme") ? NULL : g_key_file_get_start_group(kf);
+    const char *grp = start_grp ? start_grp : (g_key_file_has_group(kf, "theme") ? "theme" : NULL);
     if (!grp) {
         return false;
     }

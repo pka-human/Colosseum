@@ -1548,6 +1548,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             resp->retryable = !st.got_session && (rc == CURLE_COULDNT_CONNECT ||
                                                   rc == CURLE_OPERATION_TIMEDOUT ||
                                                   rc == CURLE_RECV_ERROR);
+            g_free(resp->error);
             resp->error = g_strdup_printf("Gladius connection error: %s", curl_easy_strerror(rc));
         } else if (!st.is_sse && http_status >= 400) {
             g_autofree char *ecode = NULL;

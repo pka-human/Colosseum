@@ -1262,6 +1262,14 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
     if (bs->ws_url && br_ws_connect(bs, tc, bs->ws_url, NULL)) {
         return br_enable_domains(bs, tc, err_out);
     }
+    // Reconnect failed: terminate/reap any prior browser process, close handles, and remove old
+    // profile dir before launching a fresh instance.
+    br_kill_process_only(bs);
+    g_clear_pointer(&bs->ws_url, g_free);
+    if (bs->profile_dir) {
+        br_rm_tree(bs->profile_dir);
+        g_clear_pointer(&bs->profile_dir, g_free);
+    }
 
     g_free(bs->exe_path);
     bs->exe_path = browser_find_executable();
@@ -1478,9 +1486,16 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
         return false;
     }
     if (!br_ws_connect(bs, tc, page_ws, err_out)) {
+        browser_session_free(tc->browser);
+        tc->browser = NULL;
         return false;
     }
-    return br_enable_domains(bs, tc, err_out);
+    if (!br_enable_domains(bs, tc, err_out)) {
+        browser_session_free(tc->browser);
+        tc->browser = NULL;
+        return false;
+    }
+    return true;
 }
 
 // ---------- JS Eval Helper ----------

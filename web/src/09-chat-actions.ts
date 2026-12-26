@@ -74,7 +74,7 @@
         const d = tgt(ev);
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         if (d.open) {
-          state.openKeys.add(d.dataset.key);
+          addOpenKey(d.dataset.key);
           state.openKeys.delete(`closed:${d.dataset.key}`);
           if (d.classList.contains("status-block") && state.activeSession) {
             const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);
@@ -88,7 +88,7 @@
         } else {
           state.openKeys.delete(d.dataset.key);
           if (d.classList.contains("act-cmd")) {
-            state.openKeys.add(`closed:${d.dataset.key}`);
+            addOpenKey(`closed:${d.dataset.key}`);
           }
         }
         if (d.classList.contains("work-summary")) {
@@ -132,14 +132,14 @@
           const shouldOpen = !allExpanded;
           if (shouldOpen) {
             summary.open = true;
-            if (summary.dataset.key) state.openKeys.add(summary.dataset.key);
+            if (summary.dataset.key) addOpenKey(summary.dataset.key);
           }
           blocks.forEach((b: HTMLDetailsElement) => {
             b.open = shouldOpen;
             const k = b.dataset.key;
             if (k) {
               if (shouldOpen) {
-                state.openKeys.add(k);
+                addOpenKey(k);
                 state.openKeys.delete(`closed:${k}`);
                 if (state.activeSession) {
                   const turns = (b.dataset.turns || "").split(",").map(Number).filter(Boolean);
@@ -229,7 +229,7 @@
       if (subTog) {
         const k = subTog.dataset.subToggle;
         if (state.openKeys.has(k)) state.openKeys.delete(k);
-        else state.openKeys.add(k);
+        else addOpenKey(k);
         renderLiveRegion();
         renderInspector();
         return;
@@ -262,7 +262,10 @@
         method: "POST",
         body: { ...(turn > 0 ? { turn } : {}), ...(force ? { force: true } : {}) },
       });
-      if (state.activeSession) state.activeSession.redo_available = !!res.redo_available;
+      if (state.activeSession) {
+        state.activeSession.redo_available = !!res.redo_available;
+        pruneActivityForSession(state.activeSession.id, turn > 0 ? turn : 0);
+      }
       await loadSession(state.activeSession.id);
       refreshDiff();
       if (res.prompt) {

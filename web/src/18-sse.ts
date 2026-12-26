@@ -191,6 +191,7 @@
     });
     es.addEventListener("step_done", async (e) => {
       markSseAlive();
+      pruneLiveOpenKeys();
       try {
         const d = JSON.parse(e.data || "{}");
         if (typeof d.step_seq === "number" && d.step_seq > state.liveStepSeq) {
@@ -222,6 +223,7 @@
     });
     es.addEventListener("done", async (e) => {
       markSseAlive();
+      pruneLiveOpenKeys();
       const d = JSON.parse(e.data);
       state.streamSay = "";
       state.streamReasoning = "";

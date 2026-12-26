@@ -3749,6 +3749,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
 
+    bctx.agent = NULL;
     agent_free(ag);
     session_close(&tmp_s);
     if (sandbox_dir) {
@@ -6406,11 +6407,33 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 return;
             }
 
-            if (srv->turn_thread) {
+            while (srv->turn_thread) {
                 GThread *old = g_steal_pointer(&srv->turn_thread);
                 g_mutex_unlock(&srv->lock);
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
+            }
+            if (srv->busy) {
+                agent_queue_push_ex(srv->agent, text, model_text);
+                guint qlen = agent_queue_len(srv->agent);
+                g_autofree char *qtxt = agent_queue_peek_grouped(srv->agent);
+                broadcast_queue_locked(srv);
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                g_autoptr(JsonBuilder) qb = json_builder_new();
+                json_builder_begin_object(qb);
+                json_builder_set_member_name(qb, "ok");
+                json_builder_add_boolean_value(qb, TRUE);
+                json_builder_set_member_name(qb, "queued");
+                json_builder_add_boolean_value(qb, TRUE);
+                json_builder_set_member_name(qb, "queue_len");
+                json_builder_add_int_value(qb, (gint64)qlen);
+                json_builder_set_member_name(qb, "queued_text");
+                json_builder_add_string_value(qb, qtxt ? qtxt : "");
+                json_builder_end_object(qb);
+                g_autofree char *js = json_build_to_string(qb);
+                send_json(srv, fd, 202, js);
+                return;
             }
             session_note_ex(srv->session, text, model_text);
             srv->busy = true;
@@ -6466,13 +6489,19 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 409, "No pending &ask question to answer");
                 return;
             }
-            session_answer(srv->session, srv->pending_ask_id, answer);
-            if (srv->turn_thread) {
+            while (srv->turn_thread) {
                 GThread *old = g_steal_pointer(&srv->turn_thread);
                 g_mutex_unlock(&srv->lock);
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
             }
+            if (srv->busy || srv->pending_ask_id <= 0) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "No pending &ask question to answer");
+                return;
+            }
+            session_answer(srv->session, srv->pending_ask_id, answer);
             TurnJob *job = g_new0(TurnJob, 1);
             job->srv = srv;
             job->is_ask_resume = true;
@@ -6793,11 +6822,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json(srv, fd, 202, "{\"ok\":true,\"checking\":true}");
             return;
         }
-        if (srv->update_thread) {
+        while (srv->update_thread) {
             GThread *old = g_steal_pointer(&srv->update_thread);
             g_mutex_unlock(&srv->lock);
             g_thread_join(old);
             g_mutex_lock(&srv->lock);
+        }
+        if (srv->update_busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json(srv, fd, 202, "{\"ok\":true,\"checking\":true}");
+            return;
         }
         srv->update_busy = true;
         srv->update.state = UPDATE_CHECKING;
@@ -6828,11 +6862,27 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json_error(srv, fd, 400, "No downloadable update available");
             return;
         }
-        if (srv->update_thread) {
+        while (srv->update_thread) {
             GThread *old = g_steal_pointer(&srv->update_thread);
             g_mutex_unlock(&srv->lock);
             g_thread_join(old);
             g_mutex_lock(&srv->lock);
+        }
+        if (srv->update_busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Update already in progress");
+            return;
+        }
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Stop the active agent turn before updating");
+            return;
+        }
+        if (srv->update.state != UPDATE_AVAILABLE || !srv->update.asset_url ||
+            !*srv->update.asset_url) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 400, "No downloadable update available");
+            return;
         }
         srv->update_busy = true;
         srv->update.state = UPDATE_DOWNLOADING;
@@ -6851,15 +6901,15 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
 static gpointer conn_thread(gpointer data) {
     ConnTask *task = data;
-    HttpReq req;
+    HttpReq req = {0};
     if (http_read_request(task->fd, &req)) {
         if (g_str_has_prefix(req.path, "/api/")) {
             handle_api(task->srv, task->fd, &req);
         } else {
             handle_static(task->srv, task->fd, &req);
         }
-        http_req_free(&req);
     }
+    http_req_free(&req);
     srv_sock_shutdown(task->fd);
     srv_sock_close(task->fd);
     g_free(task);

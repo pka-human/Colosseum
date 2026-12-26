@@ -307,6 +307,51 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
+  const MAX_ACTIVITY_CACHE = 80;
+  const MAX_OPEN_KEYS = 500;
+
+  function cacheActivity(key: string, events: any[]) {
+    if (state.activityCache.has(key)) state.activityCache.delete(key);
+    state.activityCache.set(key, events);
+    while (state.activityCache.size > MAX_ACTIVITY_CACHE) {
+      const oldest = state.activityCache.keys().next().value;
+      if (oldest === undefined) break;
+      state.activityCache.delete(oldest);
+    }
+  }
+
+  function pruneActivityForSession(sid: number, minTurn = 0) {
+    const prefix = `${sid}:`;
+    for (const k of Array.from(state.activityCache.keys())) {
+      if (!k.startsWith(prefix)) continue;
+      if (minTurn <= 0) {
+        state.activityCache.delete(k);
+      } else {
+        const t = Number(k.slice(prefix.length));
+        if (t >= minTurn) state.activityCache.delete(k);
+      }
+    }
+  }
+
+  function addOpenKey(key: string) {
+    if (!key) return;
+    if (state.openKeys.has(key)) state.openKeys.delete(key);
+    state.openKeys.add(key);
+    while (state.openKeys.size > MAX_OPEN_KEYS) {
+      const oldest = state.openKeys.values().next().value;
+      if (oldest === undefined) break;
+      state.openKeys.delete(oldest);
+    }
+  }
+
+  function pruneLiveOpenKeys() {
+    for (const k of Array.from(state.openKeys)) {
+      if (k.startsWith("live-") || k.startsWith("sub:live:")) {
+        state.openKeys.delete(k);
+      }
+    }
+  }
+
   function toast(msg: any, kind = "ok") {
     const stack = $("toast-stack");
     const el = document.createElement("div");

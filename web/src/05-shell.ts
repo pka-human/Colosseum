@@ -65,6 +65,7 @@
       closeSubagentChat(false);
     }
     clearChatError();
+    state.openKeys.clear();
     state.draftSession = true;
     state.activeSession = null;
     state.streamSay = "";
@@ -194,6 +195,7 @@
             if (await uiConfirm(`Delete session #${sid}?`, { danger: true, okLabel: "Delete" })) {
               try {
                 await api(`/api/sessions/${sid}`, { method: "DELETE" });
+                pruneActivityForSession(sid);
                 await refreshAll();
               } catch (e: any) {
                 toast(e.message, "err");

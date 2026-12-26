@@ -695,6 +695,13 @@ static int l_colo_exec(lua_State *L) {
             }
             if (fd_out >= 0) close(fd_out);
             if (fd_err >= 0) close(fd_err);
+#ifndef _WIN32
+            if (!done) {
+                int st = 0;
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+                }
+            }
+#endif
             g_spawn_close_pid(pid);
             if (ctx->cancelled || ctx->yielded || ctx->timed_out) {
                 g_string_free(obuf, true);

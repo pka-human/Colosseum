@@ -183,6 +183,7 @@
       state.liveStepSeq = serverSeq;
       if (switched) {
         clearChatError();
+        state.openKeys.clear();
         state.liveThinkOpen = false;
         state.stick = true;
       }

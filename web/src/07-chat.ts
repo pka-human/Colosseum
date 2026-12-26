@@ -989,12 +989,12 @@
     try {
       const res = await api(`/api/sessions/${sid}/activity?turns=${missing.join(",")}`);
       for (const t of res.turns || []) {
-        state.activityCache.set(`${sid}:${t.turn}`, t.events || []);
+        cacheActivity(`${sid}:${t.turn}`, t.events || []);
       }
       // Mark any missing turn IDs empty so we don't re-fetch endlessly
       for (const mt of missing) {
         if (!state.activityCache.has(`${sid}:${mt}`)) {
-          state.activityCache.set(`${sid}:${mt}`, []);
+          cacheActivity(`${sid}:${mt}`, []);
         }
       }
     } catch (e: any) {

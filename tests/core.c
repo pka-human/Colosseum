@@ -7059,6 +7059,72 @@ static void subagent_transcript_and_viewer_test(void) {
     session_close(&s);
 }
 
+static void leak_and_safety_regressions_test(void) {
+    // 1. Custom INI theme without a [theme] group header (start group allocation must be freed).
+    g_autofree char *tmp = g_dir_make_tmp("colo-leak-reg-XXXXXX", NULL);
+    g_autofree char *th_dir = g_build_filename(tmp, ".colosseum", "themes", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(th_dir, 0700), ==, 0);
+    g_autofree char *ini_path = g_build_filename(th_dir, "custom-grp.ini", NULL);
+    const char *ini_body =
+        "[palette]\n"
+        "name=Custom Group Theme\n"
+        "ink=#111214\n"
+        "text=#EEEEEE\n"
+        "accent=#55AAFF\n";
+    g_assert_true(g_file_set_contents(ini_path, ini_body, -1, NULL));
+    int loaded = theme_reload(tmp);
+    g_assert_cmpint(loaded, >=, 1);
+    g_assert_cmpint(theme_find("Custom Group Theme"), >=, 0);
+    unlink(ini_path);
+
+    // 2. Malformed & prematurely-closed HTTP requests against ColoServer must clean up HttpReq cleanly.
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = profile_new_default();
+    ColoServerConfig opts = {.host = "127.0.0.1", .port = 0, .api_only = true};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = htons((uint16_t)port)};
+    const char *bad_reqs[] = {
+        "MALFORMED_REQUEST_LINE\r\n\r\n",
+        "POST /api/sessions/1/message HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\npartial",
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(bad_reqs); i++) {
+        test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+        g_assert_true(fd != TEST_INVALID_SOCK);
+        g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+        test_sock_write_all(fd, bad_reqs[i], strlen(bad_reqs[i]));
+        test_sock_close(fd);
+    }
+    // Server must remain responsive after aborted/malformed requests.
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    const char *ok_req = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    test_sock_write_all(fd, ok_req, strlen(ok_req));
+    GString *resp = g_string_new(NULL);
+    char buf[1024];
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(resp, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(resp->str, "HTTP/1.1 200 OK"));
+    g_string_free(resp, true);
+    colo_server_stop(srv);
+    colo_server_free(srv);
+    config_free(cfg);
+    session_close(&s);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -7134,5 +7200,6 @@ int main(int argc, char **argv) {
                     resume_mid_batch_and_hist_subagents_test);
     g_test_add_func("/session2/subagent-transcript-and-viewer",
                     subagent_transcript_and_viewer_test);
+    g_test_add_func("/audit/leak-and-safety-regressions", leak_and_safety_regressions_test);
     return g_test_run();
 }

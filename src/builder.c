@@ -806,7 +806,6 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
 
     agent_free(ag);
     session_close(&tmp_s);
-    profile_free(prof);
     if (sandbox) g_rmdir(sandbox);
     g_free(bctx.filename);
     g_free(bctx.code);
