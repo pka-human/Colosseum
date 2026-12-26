@@ -1,7 +1,6 @@
 #pragma once
-#include "arena.h"
 #include "config.h"
-#include "tools.h"
+#include "protocol.h"
 #include <glib.h>
 #include <stdbool.h>
 
@@ -48,18 +47,9 @@ typedef struct {
     bool cancelled;
     char *error;
     char *raw_error;
-    // Gladius native session metadata (populated when using Gladius backend).
-    char *gladius_session_id;
-    char *gladius_account_id;
-    char *gladius_mode;
-    char *gladius_model_label;
-    char *gladius_channel;
-    char *gladius_routed_org;
-    char *gladius_fallback;
-    char *gladius_error_code;
-    bool gladius_prepared;
-    double gladius_zebench_score; // <0 when not applicable
-    double gladius_quota_pct;     // <0 when unknown
+    // Optional provider-specific response metadata (opaque to colo-core).
+    void *provider_meta;
+    void (*provider_meta_free)(void *meta);
 } LlmResponse;
 
 typedef enum {
@@ -144,6 +134,16 @@ const char *llm_effort_description(const char *level);
 // Model-aware output token ceiling (upgrades default 32768/0 for higher-output models and honors
 // any cached per-(url, model) lowered cap learned from HTTP 400/422 fallbacks).
 int llm_effective_max_tokens(const ColoConfig *cfg, const char *url);
+
+// Register an optional custom provider backend (e.g. "gladius") outside colo-core.
+typedef LlmResponse *(*LlmProviderChatFn)(const ColoConfig *cfg, GPtrArray *messages,
+                                          const char *prompt_cache_key, const LlmCallbacks *cb,
+                                          void *userdata);
+typedef bool (*LlmProviderFetchModelsFn)(const ColoConfig *cfg, GPtrArray **models_out,
+                                         char **err_out, void *userdata);
+void llm_register_provider_backend(const char *provider_kind, LlmProviderChatFn chat_fn,
+                                   LlmProviderFetchModelsFn fetch_models_fn, void *userdata);
+bool llm_has_provider_backend(const char *provider_kind);
 
 // Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
 void llm_configure_curl_ssl(void *curl_handle);

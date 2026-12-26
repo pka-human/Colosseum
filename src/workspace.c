@@ -1,4 +1,4 @@
-#include "arena.h"
+#include "workspace.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

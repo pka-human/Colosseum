@@ -31,3 +31,6 @@ char *lua_pack_run_watcher(const char *pack_path, const char *pack_name, const c
 // Captures print(), disables ffi, sandboxes os.exit(), enforces workspace policy /undo/owns/read_only,
 // and honors cancel_flag + should_yield. Sets *kind to "out" or "err".
 char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, const char **kind);
+
+// Register Lua pack loader/toggle hooks with colo-core profile.c.
+void lua_pack_register_loader(void);

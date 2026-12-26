@@ -4,6 +4,9 @@
 #include "llm.h"
 #include "lua_pack.h"
 #include "mcp.h"
+#include "packs/packs.h"
+#include "tools_internal.h"
+#include "workspace.h"
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
@@ -829,16 +832,6 @@ static void bg_job_free(gpointer data) {
     g_free(j);
 }
 
-void tool_image_free(gpointer data) {
-    ToolImage *img = data;
-    if (!img) {
-        return;
-    }
-    g_free(img->url);
-    g_free(img->detail);
-    g_free(img);
-}
-
 static char *normalize_tool_root_path(const char *root_path) {
     char *out = g_strdup(root_path ? root_path : ".");
 #ifdef _WIN32
@@ -899,11 +892,57 @@ void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path) 
     tc->root_path = normalize_tool_root_path(root_path);
 }
 
+typedef struct {
+    void *state;
+    GDestroyNotify destroy_fn;
+    void (*reset_fn)(void *state);
+} PackStateEntry;
+
+static void pack_state_entry_free(gpointer data) {
+    PackStateEntry *e = data;
+    if (!e) {
+        return;
+    }
+    if (e->destroy_fn && e->state) {
+        e->destroy_fn(e->state);
+    }
+    g_free(e);
+}
+
+void *tool_context_get_pack_state(ToolContext *tc, const char *key) {
+    if (!tc || !tc->pack_states || !key || !*key) {
+        return NULL;
+    }
+    PackStateEntry *e = g_hash_table_lookup(tc->pack_states, key);
+    return e ? e->state : NULL;
+}
+
+void tool_context_set_pack_state(ToolContext *tc, const char *key, void *state,
+                                 GDestroyNotify destroy_fn, void (*reset_fn)(void *state)) {
+    if (!tc || !key || !*key) {
+        return;
+    }
+    if (!tc->pack_states) {
+        tc->pack_states = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                pack_state_entry_free);
+    }
+    if (!state) {
+        g_hash_table_remove(tc->pack_states, key);
+        return;
+    }
+    PackStateEntry *e = g_new0(PackStateEntry, 1);
+    e->state = state;
+    e->destroy_fn = destroy_fn;
+    e->reset_fn = reset_fn;
+    g_hash_table_replace(tc->pack_states, g_strdup(key), e);
+}
+
 void tool_context_free(ToolContext *tc) {
     if (!tc) {
         return;
     }
     tool_context_close_browser(tc);
+    g_clear_pointer(&tc->pack_states, g_hash_table_unref);
     g_hash_table_unref(tc->bg_jobs);
     if (tc->owns_read_hashes && tc->read_hashes) {
         g_hash_table_unref(tc->read_hashes);
@@ -933,6 +972,17 @@ void tool_context_reset_epoch(ToolContext *tc) {
     g_hash_table_remove_all(tc->read_ranges);
     if (tc->loaded_skills) {
         g_ptr_array_set_size(tc->loaded_skills, 0);
+    }
+    if (tc->pack_states) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, tc->pack_states);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            PackStateEntry *e = v;
+            if (e && e->reset_fn && e->state) {
+                e->reset_fn(e->state);
+            }
+        }
     }
 }
 
@@ -1307,71 +1357,6 @@ static void record_change(ToolContext *tc, const char *op, const char *display_p
         }
     }
     g_ptr_array_add(tc->changed_files, g_steal_pointer(&entry));
-}
-
-GPtrArray *tools_tokenize(const char *header) {
-    GPtrArray *toks = g_ptr_array_new_with_free_func(g_free);
-    if (!header) {
-        return toks;
-    }
-    const char *p = header;
-    while (*p) {
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        if (!*p) {
-            break;
-        }
-        GString *tok = g_string_new(NULL);
-        bool in_quote = false;
-        while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
-            if (*p == '"') {
-                in_quote = !in_quote;
-                p++;
-            } else if (in_quote && *p == '\\' && (p[1] == '"' || p[1] == '\\')) {
-                g_string_append_c(tok, p[1]);
-                p += 2;
-            } else {
-                g_string_append_c(tok, *p++);
-            }
-        }
-        g_ptr_array_add(toks, g_string_free(tok, false));
-    }
-    return toks;
-}
-
-char *tools_escape_sigils(const char *text) {
-    if (!text || !*text) {
-        return g_strdup("");
-    }
-    GString *out = g_string_sized_new(strlen(text) + 16);
-    const char *p = text;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        const char *bare = p;
-        while ((size_t)(bare - p) < len && *bare == '\\') {
-            bare++;
-        }
-        bool esc = false;
-        size_t rem = len - (size_t)(bare - p);
-        if (rem >= 2 && !memcmp(bare, "§", 2)) {
-            esc = true;
-        } else if (rem >= 2 && *bare == '&' && g_ascii_isalpha(bare[1])) {
-            esc = true;
-        }
-        if (esc) {
-            g_string_append_c(out, '\\');
-        }
-        g_string_append_len(out, p, (gssize)len);
-        if (nl) {
-            g_string_append_c(out, '\n');
-            p = nl + 1;
-        } else {
-            break;
-        }
-    }
-    return g_string_free(out, false);
 }
 
 static bool hidden_name(const char *part) {
@@ -5013,65 +4998,9 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
         }
     }
 
-    if (g_str_equal(n, "mcp")) {
-        return mcp_execute_command(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "lua")) {
-        return lua_run_tool(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "browser")) {
-        return browser_execute_command(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "read")) {
-        return do_read(tc, arg, kind);
-    }
-    if (g_str_equal(n, "write")) {
-        return do_write(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "edit")) {
-        return do_edit(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "patch")) {
-        return do_patch(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "find")) {
-        return do_find(tc, arg, kind);
-    }
-    if (g_str_equal(n, "grep")) {
-        return do_grep(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "mv")) {
-        return do_mv(tc, arg, kind);
-    }
-    if (g_str_equal(n, "rm")) {
-        return do_rm(tc, arg, kind);
-    }
-    if (g_str_equal(n, "bash")) {
-        return do_bash(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "bg")) {
-        return do_bg(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "bglog")) {
-        return do_bglog(tc, arg, kind);
-    }
-    if (g_str_equal(n, "bgkill")) {
-        return do_bgkill(tc, arg, kind);
-    }
-    if (g_str_equal(n, "look")) {
-        return do_look(tc, arg, kind);
-    }
-    if (g_str_equal(n, "fetch")) {
-        return do_fetch(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "web")) {
-        return do_web(tc, arg, kind);
-    }
-    if (g_str_equal(n, "digest")) {
-        return do_digest(tc, arg, body, kind);
-    }
-    if (g_str_equal(n, "skill")) {
-        return do_skill(tc, prof, arg, kind);
+    char *pack_res = NULL;
+    if (colo_packs_dispatch_command(tc, prof, block, kind, &pack_res)) {
+        return pack_res;
     }
     *kind = "err";
     return g_strdup_printf("%s unavailable: command is not enabled in this runtime", n);
@@ -5079,4 +5008,57 @@ char *tool_execute_with_profile(ToolContext *tc, const ProtocolProfile *prof, co
 
 char *tool_execute(ToolContext *tc, const Block *block, const char **kind) {
     return tool_execute_with_profile(tc, NULL, block, kind);
+}
+
+char *tools_exec_read(ToolContext *tc, const char *arg, const char **kind) {
+    return do_read(tc, arg, kind);
+}
+char *tools_exec_write(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_write(tc, arg, body, kind);
+}
+char *tools_exec_edit(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_edit(tc, arg, body, kind);
+}
+char *tools_exec_patch(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_patch(tc, arg, body, kind);
+}
+char *tools_exec_find(ToolContext *tc, const char *arg, const char **kind) {
+    return do_find(tc, arg, kind);
+}
+char *tools_exec_grep(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_grep(tc, arg, body, kind);
+}
+char *tools_exec_mv(ToolContext *tc, const char *arg, const char **kind) {
+    return do_mv(tc, arg, kind);
+}
+char *tools_exec_rm(ToolContext *tc, const char *arg, const char **kind) {
+    return do_rm(tc, arg, kind);
+}
+char *tools_exec_bash(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_bash(tc, arg, body, kind);
+}
+char *tools_exec_bg(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_bg(tc, arg, body, kind);
+}
+char *tools_exec_bglog(ToolContext *tc, const char *arg, const char **kind) {
+    return do_bglog(tc, arg, kind);
+}
+char *tools_exec_bgkill(ToolContext *tc, const char *arg, const char **kind) {
+    return do_bgkill(tc, arg, kind);
+}
+char *tools_exec_look(ToolContext *tc, const char *arg, const char **kind) {
+    return do_look(tc, arg, kind);
+}
+char *tools_exec_fetch(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_fetch(tc, arg, body, kind);
+}
+char *tools_exec_web(ToolContext *tc, const char *arg, const char **kind) {
+    return do_web(tc, arg, kind);
+}
+char *tools_exec_digest(ToolContext *tc, const char *arg, const char *body, const char **kind) {
+    return do_digest(tc, arg, body, kind);
+}
+char *tools_exec_skill(ToolContext *tc, const ProtocolProfile *prof, const char *arg,
+                       const char **kind) {
+    return do_skill(tc, prof, arg, kind);
 }

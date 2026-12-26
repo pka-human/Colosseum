@@ -1,6 +1,6 @@
-#include "arena.h"
+#include "session.h"
 #include "snapshot.h"
-#include "tools.h"
+#include "workspace.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <glib/gstdio.h>

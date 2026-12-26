@@ -296,5 +296,54 @@ bool profile_install_agent_addon(ProtocolProfile *p, const char *source_path_or_
 // Load overrides from an INI/GKeyFile profile (e.g. colo.conf).
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);
 
+// Built-in pack and command registration (keeps colo-core independent of concrete C packs).
+typedef struct {
+    const char *name;
+    const char *description;
+    unsigned bit;
+} ColoBuiltinPackDef;
+
+typedef struct {
+    const char *name;
+    const char *signature;
+    const char *description;
+    CmdGroup group;
+    unsigned pack;
+    const char *pack_name;
+    bool takes_header;
+    bool takes_body;
+    CmdTurnRole turn_role;
+    unsigned effect_flags;
+    bool ends_turn_on_ok;
+    bool singleton;
+    bool raw_body;
+    bool allow_order_flex;
+    bool hoist_before_action;
+    bool partial_preview;
+    CmdValidateFn validate_fn;
+} ColoBuiltinCmdDef;
+
+void profile_register_builtin_pack(const ColoBuiltinPackDef *pack,
+                                   const ColoBuiltinCmdDef *cmds, size_t cmd_count);
+
+// Optional Lua pack loader hook registered by colo-packs (NULL in bare colo-core).
+typedef bool (*ProfileLuaLoadFn)(ProtocolProfile *p, const char *path, char *err, size_t err_size);
+typedef bool (*ProfileLuaSetEnabledFn)(const char *path, bool enabled);
+void profile_register_lua_loader(ProfileLuaLoadFn load_fn, ProfileLuaSetEnabledFn set_enabled_fn);
+
+// Pack prompt-hook registry so prompt.c stays free of hardcoded pack/tool branches.
+typedef enum {
+    PROMPT_SLOT_MESSAGE_FORMAT = 0,
+    PROMPT_SLOT_COMM_STYLE,
+    PROMPT_SLOT_PROTOCOL_ABORT,
+    PROMPT_SLOT_SECTION,
+    PROMPT_SLOT_EXAMPLE_KICKOFF,
+    PROMPT_SLOT_EXAMPLE_FINAL
+} PromptHookSlot;
+
+typedef char *(*PackPromptHookFn)(const ProtocolProfile *p, PromptHookSlot slot, void *userdata);
+void profile_register_pack_prompt_hook(const char *pack_name, PackPromptHookFn fn, void *userdata);
+bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out);
+
 // Composable prompt builder (caller frees returned string with g_free).
 char *prompt_build(const ProtocolProfile *p);

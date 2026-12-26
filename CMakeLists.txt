@@ -38,32 +38,59 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 pkg_check_modules(LUAJIT REQUIRED IMPORTED_TARGET luajit)
 
-add_library(arena_core_base
-  src/config.c
+# Bare protocol + profile + prompt + core agent loop + LLM/models client.
+# Zero dependencies on SQLite, LuaJIT, C packs, MCP, browser, Gladius, snapshot, or workspace.
+add_library(colo-core STATIC
+  src/protocol.c
   src/profile.c
+  src/prompt.c
+  src/llm_types.c
+  src/core_loop.c
+  src/config.c
+  src/llm.c
+  src/models_db_live.c)
+target_include_directories(colo-core PUBLIC src)
+target_link_libraries(colo-core PUBLIC
+  PkgConfig::GLIB
+  PkgConfig::CURL
+  PkgConfig::JSON_GLIB)
+if(WIN32)
+  target_link_libraries(colo-core PUBLIC bcrypt ws2_32)
+endif()
+
+# Built-in 9 C packs + tool implementations, LuaJIT addon loader, MCP, browser, workspace, snapshot.
+add_library(colo-packs STATIC
+  src/tools.c
   src/lua_pack.c
   src/mcp.c
   src/browser.c
-  src/prompt.c
-  src/protocol.c
   src/workspace.c
   src/snapshot.c
-  src/tools.c
-  src/gladius.c
-  src/llm.c
-  src/models_db_live.c
-  src/session.c
-  src/agent.c)
-target_include_directories(arena_core_base PUBLIC src)
-target_link_libraries(arena_core_base PUBLIC
-  PkgConfig::GLIB
-  PkgConfig::SQLITE
-  PkgConfig::CURL
-  PkgConfig::JSON_GLIB
+  src/packs/packs_registry.c
+  src/packs/pack_dialog.c
+  src/packs/pack_fs.c
+  src/packs/pack_exec.c
+  src/packs/pack_web.c
+  src/packs/pack_vision.c
+  src/packs/pack_skills.c
+  src/packs/pack_mcp.c
+  src/packs/pack_browser.c
+  src/packs/pack_swarm.c
+  src/packs/pack_install.c)
+target_include_directories(colo-packs PUBLIC src src/packs)
+target_link_libraries(colo-packs PUBLIC
+  colo-core
   PkgConfig::LUAJIT)
-if(WIN32)
-  target_link_libraries(arena_core_base PUBLIC bcrypt ws2_32)
-endif()
+
+# Headless Colosseum runtime (SQLite session store, Gladius backend, full Agent orchestrator).
+add_library(colo-runtime STATIC
+  src/session.c
+  src/gladius.c
+  src/agent.c)
+target_include_directories(colo-runtime PUBLIC src)
+target_link_libraries(colo-runtime PUBLIC
+  colo-packs
+  PkgConfig::SQLITE)
 
 if(NOT COLOSSEUM_ONLY_SERVER)
   set(WEB_ASSETS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.h")
@@ -84,16 +111,16 @@ if(NOT COLOSSEUM_ONLY_SERVER)
       ${CMAKE_CURRENT_SOURCE_DIR}/docs/skills.md
     COMMENT "Embedding web UI assets and addon/skill reference docs into web_assets.h")
 
-  add_library(arena_core
+  add_library(colo-runtime-ui STATIC
     src/builder.c
     src/themes.c
     src/updater.c
     src/server.c
     "${WEB_ASSETS_HEADER}")
-  target_include_directories(arena_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
-  target_link_libraries(arena_core PUBLIC arena_core_base)
+  target_include_directories(colo-runtime-ui PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  target_link_libraries(colo-runtime-ui PUBLIC colo-runtime)
   if(WIN32)
-    target_link_libraries(arena_core PUBLIC shell32)
+    target_link_libraries(colo-runtime-ui PUBLIC shell32)
   endif()
 
   include(cmake/OpenTUI.cmake)
@@ -115,7 +142,7 @@ if(NOT COLOSSEUM_ONLY_SERVER)
   endif()
   add_executable(colo ${COLO_SOURCES})
   target_include_directories(colo PRIVATE tui)
-  target_link_libraries(colo PRIVATE arena_core OpenTUI PkgConfig::CMARK)
+  target_link_libraries(colo PRIVATE colo-runtime-ui OpenTUI PkgConfig::CMARK)
   if(NOT MSVC)
     target_link_libraries(colo PRIVATE m)
     if(APPLE)
@@ -153,7 +180,7 @@ if(COLOSSEUM_BUILD_SERVER OR COLOSSEUM_ONLY_SERVER)
     src/updater.c)
   add_executable(colo-server ${COLO_SERVER_SOURCES})
   target_compile_definitions(colo-server PRIVATE COLOSSEUM_SERVER_ONLY=1)
-  target_link_libraries(colo-server PRIVATE arena_core_base)
+  target_link_libraries(colo-server PRIVATE colo-runtime)
   if(NOT MSVC)
     target_link_libraries(colo-server PRIVATE m)
     if(APPLE)
@@ -177,9 +204,13 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(core_isolated tests/core_isolated.c)
+  target_link_libraries(core_isolated PRIVATE colo-core)
+  add_test(NAME core_isolated COMMAND core_isolated)
+
   if(NOT COLOSSEUM_ONLY_SERVER)
     add_executable(core_tests tests/core.c)
-    target_link_libraries(core_tests PRIVATE arena_core)
+    target_link_libraries(core_tests PRIVATE colo-runtime-ui)
     if(WIN32)
       target_link_libraries(core_tests PRIVATE ws2_32)
     endif()

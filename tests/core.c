@@ -7595,6 +7595,7 @@ int main(int argc, char **argv) {
 #endif
     g_setenv("COLOSSEUM_NO_MODELS_DEV", "1", FALSE);
     g_test_init(&argc, &argv, NULL);
+    colo_runtime_init();
     g_test_add_func("/protocol/grammar", grammar);
     g_test_add_func("/protocol/declarative-turn-control", declarative_turn_control_test);
     g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);

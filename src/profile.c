@@ -1,396 +1,198 @@
 #include "profile.h"
-#include "llm.h"
-#include "lua_pack.h"
-#include <curl/curl.h>
 #include <errno.h>
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef struct {
-    const char *name;
-    const char *description;
+    char *name;
+    char *description;
     unsigned bit;
-} BuiltinPackDef;
-
-static const BuiltinPackDef builtin_packs[] = {
-    {"core", "Core protocol blocks (&thoughts, &status, &plan, &todo, &say, &ask, &end)",
-     PACK_CORE},
-    {"fs", "Workspace filesystem tools (&read, &find, &grep, &write, &edit, &patch, &mv, &rm)",
-     PACK_FS},
-    {"exec", "Shell & async job tools (&bash, &bg, &bglog, &bgkill, &timer, &wait)", PACK_EXEC},
-    {"web", "Internet search & page fetching (&web, &fetch)", PACK_WEB},
-    {"vision", "Direct visual image inspection (&look)", PACK_VISION},
-    {"subagents", "Multi-agent delegation & critique (&sub, &submsg, &subfree, &report)",
-     PACK_SUBAGENTS},
-    {"skills",
-     "Reusable skills, self-authoring commands & log digestion (&skill, &skill_save, "
-     "&pack_save, &agent_save, &mcp_save, &mcp_enable, &digest)",
-     PACK_SKILLS},
-    {"mcp", "Model Context Protocol servers (&mcp list, tools, call, resources, prompts)",
-     PACK_MCP},
-    {"browser", "Built-in headless browser via system Edge/Chrome/Chromium CDP (&browser)",
-     PACK_BROWSER},
-};
-
-static bool valid_todo_body(GString *body, bool lenient) {
-    g_auto(GStrv) lines = g_strsplit(body->str, "\n", -1);
-    GString *cleaned = lenient ? g_string_new(NULL) : NULL;
-    int active = 0;
-    for (char **p = lines; *p; p++) {
-        char *line = *p;
-        if (!*line) {
-            if (cleaned) {
-                g_string_append_c(cleaned, '\n');
-            }
-            continue;
-        }
-        if (lenient && (g_str_has_prefix(line, "- [") || g_str_has_prefix(line, "* ["))) {
-            line += 2;
-        }
-        if (g_str_has_prefix(line, "[~] ")) {
-            active++;
-        } else if (!g_str_has_prefix(line, "[x] ") && !g_str_has_prefix(line, "[ ] ")) {
-            if (cleaned) {
-                g_string_free(cleaned, true);
-            }
-            return false;
-        }
-        if (!line[4]) {
-            if (cleaned) {
-                g_string_free(cleaned, true);
-            }
-            return false;
-        }
-        if (cleaned) {
-            if (cleaned->len) {
-                g_string_append_c(cleaned, '\n');
-            }
-            g_string_append(cleaned, line);
-        }
-    }
-    if (cleaned) {
-        g_string_assign(body, cleaned->str);
-        g_string_free(cleaned, true);
-    }
-    return active <= 1;
-}
-
-static const char *unquote_single_path(char **arg_ptr, bool allow_unquoted_spaces) {
-    char *arg = *arg_ptr;
-    if (*arg == '"') {
-        GString *path = g_string_new(NULL);
-        for (arg++; *arg && *arg != '"'; arg++) {
-            if (*arg == '\\' && (arg[1] == '\\' || arg[1] == '"')) {
-                arg++;
-            }
-            g_string_append_c(path, *arg);
-        }
-        bool valid = *arg && !arg[1] && path->len;
-        g_free(*arg_ptr);
-        *arg_ptr = g_string_free(path, false);
-        if (!valid) {
-            return "invalid quoted path";
-        }
-    } else if (allow_unquoted_spaces) {
-        if (strchr(arg, '"') || strchr(arg, '\t')) {
-            return "enclose paths containing quotes or tabs in double quotes";
-        }
-    } else if (strpbrk(arg, " \t\"")) {
-        return "enclose paths containing spaces in double quotes";
-    }
-    return NULL;
-}
-
-static const char *validate_status(char **arg, GString *body, bool lenient) {
-    (void)lenient;
-    if (!**arg || body->len) {
-        return "&status takes one line of text";
-    }
-    return NULL;
-}
-
-static const char *validate_todo(char **arg, GString *body, bool lenient) {
-    (void)arg;
-    if (!valid_todo_body(body, lenient)) {
-        return "expected [ ], [~], or [x]; only one item may be active";
-    }
-    return NULL;
-}
-
-static const char *validate_read(char **arg, GString *body, bool lenient) {
-    (void)lenient;
-    if (body->len || !**arg) {
-        return "&read takes one path";
-    }
-    return unquote_single_path(arg, false);
-}
-
-static const char *validate_write(char **arg, GString *body, bool lenient) {
-    (void)body;
-    if (!**arg) {
-        return "&write takes one path";
-    }
-    return unquote_single_path(arg, lenient);
-}
-
-static const char *validate_look(char **arg, GString *body, bool lenient) {
-    (void)body;
-    (void)lenient;
-    if (!**arg) {
-        return "&look requires 1 to 4 image paths or URLs";
-    }
-    // In native vision mode, body is optional (one-line command).
-    return NULL;
-}
-
-static const char *validate_ask(char **arg, GString *body, bool lenient) {
-    (void)lenient;
-    g_auto(GStrv) options = g_strsplit(body->str, "\n", -1);
-    guint count = g_strv_length(options);
-    if (!**arg || count < 2 || count > 5) {
-        return "&ask needs a question and 2–5 options";
-    }
-    for (guint i = 0; i < count; i++) {
-        options[i][strcspn(options[i], "|")] = 0;
-        if (!*g_strstrip(options[i])) {
-            return "empty &ask option";
-        }
-    }
-    return NULL;
-}
+} RegisteredPack;
 
 typedef struct {
-    const char *name;
-    const char *signature;
-    const char *description;
+    char *name;
+    char *signature;
+    char *description;
+    char *pack_name;
     CmdGroup group;
     unsigned pack;
-    const char *pack_name;
     bool takes_header;
     bool takes_body;
     CmdTurnRole turn_role;
     unsigned effect_flags;
+    bool ends_turn_on_ok;
     bool singleton;
     bool raw_body;
     bool allow_order_flex;
     bool hoist_before_action;
     bool partial_preview;
     CmdValidateFn validate_fn;
-} BuiltinCmd;
+} RegisteredCmd;
 
-static const BuiltinCmd builtins[] = {
-    {"thoughts", "&thoughts", "Brief private reasoning (English, max 100 words).",
-     CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
-    {"status", "&status <at most 8 words>",
-     "Live progress indicator shown to the user (at most one per message; skip in final report).",
-     CMD_GROUP_STATUS, PACK_CORE, "core", true, false,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
-     .partial_preview = true, .validate_fn = validate_status},
-    {"plan", "&plan",
-     "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial "
-     "tasks and update when scope changes.",
-     CMD_GROUP_PLAN, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
-    {"todo", "&todo",
-     "Body: full replacement task list, one item per line starting with [ ] (pending), [~] "
-     "(in progress, max one), or [x] (done) — no - or * bullets.",
-     CMD_GROUP_TODO, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
-     .validate_fn = validate_todo},
-    {"say", "&say",
-     "Mid-task message to the user while continuing work (full GFM Markdown). Does NOT end your "
-     "turn — pair with action commands. Never use &say to finish; use &final for the final reply.",
-     CMD_GROUP_SAY, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .hoist_before_action = true, .partial_preview = true},
-    {"final", "&final",
-     "Final answer / report to the user (full GFM Markdown) that ENDS your turn. Use only once "
-     "the entire user request is complete (with no action commands), followed by &end.",
-     CMD_GROUP_SAY, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_TERMINAL, .singleton = true, .hoist_before_action = true,
-     .partial_preview = true},
-    {"read", "&read <path>[:<from>-<to>]", "Read a file with line numbers, or list a directory.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ, .validate_fn = validate_read},
-    {"find", "&find <glob> [in=<dir>] [n=100] [ignored]",
-     "Find workspace paths by glob (matches basename, or relative path if glob contains /), "
-     "sorted. Respects ignored dirs by default; pass ignored to include them.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"grep", "&grep <path> [n=100] [ctx=0] [mode=lines|files|count] [glob=<g>] [ci] [lit]",
-     "Body (next line, required): regex pattern (or literal with lit). Search <path> (use . for "
-     "root). ci=case-insensitive, ctx=context lines, mode=files lists paths (start here), "
-     "mode=count prints path:count.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"write", "&write <path>",
-     "Body: full file (auto-creates parent dirs). For new files, or existing files already "
-     "read/written in this session.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true,
-     .validate_fn = validate_write},
-    {"edit", "&edit <path> [all]",
-     "Body: one or more &search / &replace pairs (exact verbatim match; each &search must be "
-     "unique unless all is passed to replace every occurrence).",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
-    {"patch", "&patch <path>", "Body: unified diff patch for an existing file.", CMD_GROUP_ACTION,
-     PACK_FS, "fs", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
-    {"mv", "&mv <src> <dst>", "Move or rename a path.", CMD_GROUP_ACTION, PACK_FS, "fs", true,
-     false, .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE},
-    {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).", CMD_GROUP_ACTION,
-     PACK_FS, "fs", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE},
-    {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
-     "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
-     "(default 200, max 500; overflow spills to an OS temp log path). Timed-out or user-interrupted "
-     "non-sleep commands move to background as job<N>; inspect with &bglog, wait with &wait "
-     "from=<jobN>, or stop with &bgkill.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BASH, .raw_body = true},
-    {"lua", "&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]",
-     "Run built-in LuaJIT (inline body or file=). Zero-dependency colo.* API covers FS/glob/stat, "
-     "PCRE2 regex, JSON, parallel HTTP, SQLite, hashing/base64, time, exec, and vision.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BASH, .raw_body = true},
-    {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
-     "Body: script. Start background process and return immediately (or wait up to wait=30s until "
-     "ready= appears in log). Read output with &bglog, stop with &bgkill.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BG, .raw_body = true},
-    {"bglog", "&bglog <name> [n=50] [new]",
-     "Read last n lines (1-200) of a background job log. Pass new to show only output written "
-     "since the previous &bglog call.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"bgkill", "&bgkill <name>", "Stop a background process.", CMD_GROUP_ACTION, PACK_EXEC, "exec",
-     true, false, .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP},
-    {"timer", "&timer <sec|ISO8601> [label=<text>|<label>] | off <label|all> | list",
-     "Arm a timer (seconds, ISO8601 duration like PT30S, or ISO8601 timestamp with TZ like "
-     "2026-12-16T18:00:00Z). Duplicate label updates existing timer. Fires §wake <label> collected "
-     "via &wait. Use off <label|all> to cancel or list to inspect active timers.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP | CMD_EFFECT_NO_SUBAGENT},
-    {"wait", "&wait [all | any | from=<name1>,<name2>] [t=<sec>]",
-     "Block until the next async event (default: any), all working subagents (all), or specific "
-     "subagent(s)/background job(s) (from=a,b,job1), incoming user message (returns active task "
-     "summary without killing anything), or timeout t (default 600s; t=0 waits with no deadline).",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT},
-    {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
-     "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,
-     PACK_WEB, "web", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"fetch", "&fetch <url> [raw]",
-     "Fetch an HTTP(S) page (untrusted data). Optional body: extraction question answered by an "
-     "auxiliary reader LLM so main context stays compact; pass raw or omit body for raw stripped "
-     "text (up to 8KB).",
-     CMD_GROUP_ACTION, PACK_WEB, "web", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"look", "&look <path|url> [<path|url> ...] [detail=low|high]",
-     "Inspect up to 4 images directly (one-line command, no body).", CMD_GROUP_ACTION, PACK_VISION,
-     "vision", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ, .validate_fn = validate_look},
-    {"digest", "&digest <path> [n=<lines>]",
-     "Body: question about any long log or text file. Reads up to n lines (default 2000, max "
-     "10000) via an auxiliary reader LLM with verified L<num> citations (falls back to head/tail 20 "
-     "lines).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"skill_save", "&skill_save <name> [scope=global|workspace]",
-     "Save a SKILL.md (YAML frontmatter + Markdown); load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"skill_delete", "&skill_delete <name> [scope=global|workspace]",
-     "Delete a global or workspace skill.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"pack_save",
-     "&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]",
-     "Validate and save a custom .ini/.lua pack; load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"pack_enable", "&pack_enable list | <name> [off]",
-     "List packs or toggle an installed custom pack live (built-in/agents rejected).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"agent_save", "&agent_save <name> [scope=global|workspace] [format=ini|lua]",
-     "Save an agent manifest only (activated by user via /agent); load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
-     "Save and reload an MCP server JSON config; load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"mcp_enable", "&mcp_enable <name> [off]",
-     "Toggle an installed MCP server live in this workspace.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
-    {"mcp",
-     "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
-     "prompts <srv> | prompt <srv> <name>",
-     "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
-     CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
-    {"browser",
-     "&browser <open|shot|wait|snapshot|click|hover|select|type|key|scroll|back|forward|reload|"
-     "resize|eval|js|console|status|close> [args]",
-     "Built-in zero-dependency headless Edge/Chrome/Chromium CDP browser with JS console "
-     "(`eval`/`js`), auto-wait, screenshots (`shot` saves PNG to disk), and auto-cleanup.",
-     CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
-    {"ask", "&ask <question> [multi]",
-     "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
-     "selecting multiple options. User may pick option(s) or reply with free text. Questions "
-     "must come last, right before &end (up to 4 per message, shown one at a time).",
-     CMD_GROUP_ASK, PACK_CORE, "core", true, true,
-     .turn_role = CMD_ROLE_PAUSE, .effect_flags = CMD_EFFECT_NO_SUBAGENT,
-     .validate_fn = validate_ask},
-    {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
-     "Body: self-contained English brief. Spawns async subagent and returns immediately (returns "
-     "§from report asynchronously). fork inherits conversation context; model= accepts a model ID "
-     "or role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT, .raw_body = true},
-    {"submsg", "&submsg <name>",
-     "Body: follow-up/steering message to a live subagent. If it is currently working, the message "
-     "is queued and delivered on its very next harness reply (and holds premature &report); if "
-     "idle, resumes it asynchronously. Returns reply asynchronously.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true,
-     .turn_role = CMD_ROLE_ACTION,
-     .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT, .raw_body = true},
-    {"substatus", "&substatus [<name>]",
-     "Inspect live progress, changed files, turns, tokens, and recent trace steps of running or "
-     "recent subagents without stopping or waiting on them.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ | CMD_EFFECT_NO_SUBAGENT},
-    {"subfree", "&subfree <name>[,<name>]",
-     "Stop any active work and release subagent(s) to free resources.", CMD_GROUP_ACTION,
-     PACK_SUBAGENTS, "subagents", true, false,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP | CMD_EFFECT_NO_SUBAGENT},
-    {"report",
-     "&report [status=done|partial|blocked|failed] [verdict=pass|revise] [better=N same=N worse=N]",
-     "Last block of a subagent's final message before &end. Body: full findings. For role=review, "
-     "set verdict= and optional comparison counts (better/same/worse vs previous round).",
-     CMD_GROUP_REPORT, PACK_SUBAGENTS, "subagents", true, true,
-     .turn_role = CMD_ROLE_TERMINAL, .singleton = true},
-    {"end", "&end", "Mandatory last line of every message. No body. Stop immediately after it.",
-     CMD_GROUP_END, PACK_CORE, "core", false, false,
-     .turn_role = CMD_ROLE_END},
-};
+typedef struct {
+    char *pack_name;
+    PackPromptHookFn fn;
+    void *userdata;
+} RegisteredPromptHook;
+
+static GMutex g_registry_lock;
+static GPtrArray *g_builtin_packs = NULL; // RegisteredPack*
+static GPtrArray *g_builtin_cmds = NULL;  // RegisteredCmd*
+static GPtrArray *g_prompt_hooks = NULL;  // RegisteredPromptHook*
+static ProfileLuaLoadFn g_lua_load_fn = NULL;
+static ProfileLuaSetEnabledFn g_lua_set_enabled_fn = NULL;
+
+static void registered_pack_free(gpointer data) {
+    RegisteredPack *pk = data;
+    if (!pk) {
+        return;
+    }
+    g_free(pk->name);
+    g_free(pk->description);
+    g_free(pk);
+}
+
+static void registered_cmd_free(gpointer data) {
+    RegisteredCmd *c = data;
+    if (!c) {
+        return;
+    }
+    g_free(c->name);
+    g_free(c->signature);
+    g_free(c->description);
+    g_free(c->pack_name);
+    g_free(c);
+}
+
+static void registered_prompt_hook_free(gpointer data) {
+    RegisteredPromptHook *h = data;
+    if (!h) {
+        return;
+    }
+    g_free(h->pack_name);
+    g_free(h);
+}
+
+static void ensure_registry_locked(void) {
+    if (!g_builtin_packs) {
+        g_builtin_packs = g_ptr_array_new_with_free_func(registered_pack_free);
+    }
+    if (!g_builtin_cmds) {
+        g_builtin_cmds = g_ptr_array_new_with_free_func(registered_cmd_free);
+    }
+    if (!g_prompt_hooks) {
+        g_prompt_hooks = g_ptr_array_new_with_free_func(registered_prompt_hook_free);
+    }
+}
+
+void profile_register_builtin_pack(const ColoBuiltinPackDef *pack,
+                                   const ColoBuiltinCmdDef *cmds, size_t cmd_count) {
+    if (!pack || !pack->name || !*pack->name) {
+        return;
+    }
+    g_mutex_lock(&g_registry_lock);
+    ensure_registry_locked();
+    for (guint i = 0; i < g_builtin_packs->len; i++) {
+        const RegisteredPack *ex = g_builtin_packs->pdata[i];
+        if (g_ascii_strcasecmp(ex->name, pack->name) == 0) {
+            g_mutex_unlock(&g_registry_lock);
+            return;
+        }
+    }
+    RegisteredPack *rp = g_new0(RegisteredPack, 1);
+    rp->name = g_strdup(pack->name);
+    rp->description = g_strdup(pack->description ? pack->description : "");
+    rp->bit = pack->bit;
+    g_ptr_array_add(g_builtin_packs, rp);
+    for (size_t i = 0; i < cmd_count; i++) {
+        const ColoBuiltinCmdDef *src = &cmds[i];
+        if (!src->name || !*src->name) {
+            continue;
+        }
+        RegisteredCmd *rc = g_new0(RegisteredCmd, 1);
+        rc->name = g_strdup(src->name);
+        rc->signature = g_strdup(src->signature ? src->signature : "");
+        rc->description = g_strdup(src->description ? src->description : "");
+        rc->pack_name = g_strdup(src->pack_name ? src->pack_name : pack->name);
+        rc->group = src->group;
+        rc->pack = src->pack;
+        rc->takes_header = src->takes_header;
+        rc->takes_body = src->takes_body;
+        rc->turn_role = src->turn_role;
+        rc->effect_flags = src->effect_flags;
+        rc->ends_turn_on_ok = src->ends_turn_on_ok;
+        rc->singleton = src->singleton;
+        rc->raw_body = src->raw_body;
+        rc->allow_order_flex = src->allow_order_flex;
+        rc->hoist_before_action = src->hoist_before_action;
+        rc->partial_preview = src->partial_preview;
+        rc->validate_fn = src->validate_fn;
+        g_ptr_array_add(g_builtin_cmds, rc);
+    }
+    g_mutex_unlock(&g_registry_lock);
+}
+
+void profile_register_lua_loader(ProfileLuaLoadFn load_fn, ProfileLuaSetEnabledFn set_enabled_fn) {
+    g_mutex_lock(&g_registry_lock);
+    g_lua_load_fn = load_fn;
+    g_lua_set_enabled_fn = set_enabled_fn;
+    g_mutex_unlock(&g_registry_lock);
+}
+
+void profile_register_pack_prompt_hook(const char *pack_name, PackPromptHookFn fn, void *userdata) {
+    if (!pack_name || !*pack_name || !fn) {
+        return;
+    }
+    g_mutex_lock(&g_registry_lock);
+    ensure_registry_locked();
+    for (guint i = 0; i < g_prompt_hooks->len; i++) {
+        RegisteredPromptHook *ex = g_prompt_hooks->pdata[i];
+        if (g_ascii_strcasecmp(ex->pack_name, pack_name) == 0 && ex->fn == fn) {
+            ex->userdata = userdata;
+            g_mutex_unlock(&g_registry_lock);
+            return;
+        }
+    }
+    RegisteredPromptHook *h = g_new0(RegisteredPromptHook, 1);
+    h->pack_name = g_strdup(pack_name);
+    h->fn = fn;
+    h->userdata = userdata;
+    g_ptr_array_add(g_prompt_hooks, h);
+    g_mutex_unlock(&g_registry_lock);
+}
+
+bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out) {
+    if (!p || !out) {
+        return false;
+    }
+    g_mutex_lock(&g_registry_lock);
+    if (!g_prompt_hooks || g_prompt_hooks->len == 0) {
+        g_mutex_unlock(&g_registry_lock);
+        return false;
+    }
+    GPtrArray *snapshot = g_ptr_array_new();
+    for (guint i = 0; i < g_prompt_hooks->len; i++) {
+        g_ptr_array_add(snapshot, g_prompt_hooks->pdata[i]);
+    }
+    g_mutex_unlock(&g_registry_lock);
+
+    bool added = false;
+    for (guint i = 0; i < snapshot->len; i++) {
+        const RegisteredPromptHook *h = snapshot->pdata[i];
+        const PackInfo *pk = profile_find_pack(p, h->pack_name);
+        if (!pk || !pk->enabled) {
+            continue;
+        }
+        g_autofree char *chunk = h->fn(p, slot, h->userdata);
+        if (chunk && *chunk) {
+            g_string_append(out, chunk);
+            added = true;
+        }
+    }
+    g_ptr_array_free(snapshot, true);
+    return added;
+}
 
 static void addon_skill_free(gpointer data) {
     AddonSkill *sk = data;
@@ -533,37 +335,65 @@ static ProtocolProfile *alloc_base(const char *name, const char *role) {
     p->commands = g_ptr_array_new_with_free_func(cmd_free);
     p->packs = g_ptr_array_new_with_free_func(pack_info_free);
     p->addon_skills = g_ptr_array_new_with_free_func(addon_skill_free);
-    for (size_t i = 0; i < G_N_ELEMENTS(builtin_packs); i++) {
+    g_mutex_lock(&g_registry_lock);
+    ensure_registry_locked();
+    for (guint i = 0; i < g_builtin_packs->len; i++) {
+        const RegisteredPack *bp = g_builtin_packs->pdata[i];
         PackInfo *pk = g_new0(PackInfo, 1);
-        pk->name = g_strdup(builtin_packs[i].name);
-        pk->description = g_strdup(builtin_packs[i].description);
+        pk->name = g_strdup(bp->name);
+        pk->description = g_strdup(bp->description);
         pk->builtin = true;
-        pk->builtin_bit = builtin_packs[i].bit;
+        pk->builtin_bit = bp->bit;
         pk->enabled = false;
         g_ptr_array_add(p->packs, pk);
     }
-    for (size_t i = 0; i < G_N_ELEMENTS(builtins); i++) {
+    bool has_end = false;
+    for (guint i = 0; i < g_builtin_cmds->len; i++) {
+        const RegisteredCmd *bc = g_builtin_cmds->pdata[i];
         CommandSpec *c = g_new0(CommandSpec, 1);
-        c->name = g_strdup(builtins[i].name);
-        c->signature = g_strdup(builtins[i].signature);
-        c->description = g_strdup(builtins[i].description);
-        c->pack_name = g_strdup(builtins[i].pack_name);
-        c->group = builtins[i].group;
-        c->pack = builtins[i].pack;
-        c->takes_header = builtins[i].takes_header;
-        c->takes_body = builtins[i].takes_body;
+        c->name = g_strdup(bc->name);
+        c->signature = g_strdup(bc->signature);
+        c->description = g_strdup(bc->description);
+        c->pack_name = g_strdup(bc->pack_name);
+        c->group = bc->group;
+        c->pack = bc->pack;
+        c->takes_header = bc->takes_header;
+        c->takes_body = bc->takes_body;
         c->enabled = false;
         c->handler_kind = CMD_HANDLER_NONE;
         c->timeout_sec = 30;
-        c->turn_role = builtins[i].turn_role;
-        c->effect_flags = builtins[i].effect_flags;
-        c->singleton = builtins[i].singleton;
-        c->raw_body = builtins[i].raw_body;
-        c->allow_order_flex = builtins[i].allow_order_flex;
-        c->hoist_before_action = builtins[i].hoist_before_action;
-        c->partial_preview = builtins[i].partial_preview;
-        c->validate_fn = builtins[i].validate_fn;
+        c->turn_role = bc->turn_role;
+        c->effect_flags = bc->effect_flags;
+        c->ends_turn_on_ok = bc->ends_turn_on_ok;
+        c->singleton = bc->singleton;
+        c->raw_body = bc->raw_body;
+        c->allow_order_flex = bc->allow_order_flex;
+        c->hoist_before_action = bc->hoist_before_action;
+        c->partial_preview = bc->partial_preview;
+        c->validate_fn = bc->validate_fn;
+        if (g_str_equal(c->name, "end")) {
+            has_end = true;
+        }
         g_ptr_array_add(p->commands, c);
+    }
+    g_mutex_unlock(&g_registry_lock);
+    if (!has_end) {
+        CommandSpec *endc = g_new0(CommandSpec, 1);
+        endc->name = g_strdup("end");
+        endc->signature = g_strdup("&end");
+        endc->description =
+            g_strdup("Mandatory last line of every message. No body. Stop immediately after it.");
+        endc->pack_name = g_strdup("core");
+        endc->group = CMD_GROUP_END;
+        endc->pack = PACK_CORE;
+        endc->takes_header = false;
+        endc->takes_body = false;
+        endc->enabled = true;
+        endc->handler_kind = CMD_HANDLER_NONE;
+        endc->timeout_sec = 30;
+        endc->turn_role = CMD_ROLE_END;
+        endc->singleton = true;
+        g_ptr_array_add(p->commands, endc);
     }
     return p;
 }
@@ -2025,6 +1855,8 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
     }
     unsigned mask = 0;
     g_auto(GStrv) parts = g_strsplit(csv, ",", -1);
+    g_mutex_lock(&g_registry_lock);
+    ensure_registry_locked();
     for (char **it = parts; *it; it++) {
         char *s = g_strstrip(*it);
         if (!*s || g_str_equal(s, "none")) {
@@ -2032,28 +1864,22 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
         }
         if (g_str_equal(s, "all")) {
             mask |= PACK_ALL;
-        } else if (g_str_equal(s, "core")) {
-            mask |= PACK_CORE;
-        } else if (g_str_equal(s, "fs")) {
-            mask |= PACK_FS;
-        } else if (g_str_equal(s, "exec")) {
-            mask |= PACK_EXEC;
-        } else if (g_str_equal(s, "web")) {
-            mask |= PACK_WEB;
-        } else if (g_str_equal(s, "vision")) {
-            mask |= PACK_VISION;
-        } else if (g_str_equal(s, "subagents")) {
-            mask |= PACK_SUBAGENTS;
-        } else if (g_str_equal(s, "skills")) {
-            mask |= PACK_SKILLS;
-        } else if (g_str_equal(s, "mcp")) {
-            mask |= PACK_MCP;
-        } else if (g_str_equal(s, "browser")) {
-            mask |= PACK_BROWSER;
-        } else if (ok) {
+            continue;
+        }
+        bool matched = false;
+        for (guint i = 0; i < g_builtin_packs->len; i++) {
+            const RegisteredPack *bp = g_builtin_packs->pdata[i];
+            if (g_str_equal(s, bp->name)) {
+                mask |= bp->bit;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && ok) {
             *ok = false;
         }
     }
+    g_mutex_unlock(&g_registry_lock);
     return mask;
 }
 
@@ -2343,8 +2169,21 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         for (size_t i = 0; i < G_N_ELEMENTS(candidates); i++) {
             g_autofree char *fp = g_build_filename(path, candidates[i], NULL);
             if (g_file_test(fp, G_FILE_TEST_IS_REGULAR)) {
-                return g_str_has_suffix(fp, ".lua") ? lua_pack_load_file(p, fp, err, err_size)
-                                                    : profile_load_pack_file(p, fp, err, err_size);
+                if (g_str_has_suffix(fp, ".lua")) {
+                    ProfileLuaLoadFn fn = NULL;
+                    g_mutex_lock(&g_registry_lock);
+                    fn = g_lua_load_fn;
+                    g_mutex_unlock(&g_registry_lock);
+                    if (!fn) {
+                        if (err && err_size) {
+                            snprintf(err, err_size,
+                                     "Lua pack loader is not registered in this runtime");
+                        }
+                        return false;
+                    }
+                    return fn(p, fp, err, err_size);
+                }
+                return profile_load_pack_file(p, fp, err, err_size);
             }
         }
         if (err && err_size) {
@@ -2354,7 +2193,17 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         return false;
     }
     if (g_str_has_suffix(path, ".lua")) {
-        return lua_pack_load_file(p, path, err, err_size);
+        ProfileLuaLoadFn fn = NULL;
+        g_mutex_lock(&g_registry_lock);
+        fn = g_lua_load_fn;
+        g_mutex_unlock(&g_registry_lock);
+        if (!fn) {
+            if (err && err_size) {
+                snprintf(err, err_size, "Lua pack loader is not registered in this runtime");
+            }
+            return false;
+        }
+        return fn(p, path, err, err_size);
     }
     g_autofree char *raw_ini = NULL;
     g_autoptr(GError) gerr = NULL;
@@ -2517,7 +2366,13 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         target = g_strdup_printf("%s%c%s.ini", dir, G_DIR_SEPARATOR, pk->name);
     }
     if (g_str_has_suffix(target, ".lua")) {
-        lua_pack_set_file_enabled(target, pk->enabled);
+        ProfileLuaSetEnabledFn fn = NULL;
+        g_mutex_lock(&g_registry_lock);
+        fn = g_lua_set_enabled_fn;
+        g_mutex_unlock(&g_registry_lock);
+        if (fn) {
+            fn(target, pk->enabled);
+        }
         return true;
     }
     g_autofree char *dir = g_path_get_dirname(target);
@@ -2754,59 +2609,6 @@ void profile_load_default_packs(ProtocolProfile *p, const char *workspace_root) 
     }
 }
 
-static size_t pack_dl_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
-    GString *buf = ud;
-    size_t n = size * nmemb;
-    if (buf->len + n <= 2 * 1024 * 1024) {
-        g_string_append_len(buf, ptr, (gssize)n);
-    }
-    return n;
-}
-
-static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *err,
-                               size_t err_size) {
-    if (g_mkdir_with_parents(dst_dir, 0700) < 0) {
-        if (err && err_size) {
-            snprintf(err, err_size, "failed to create %s: %s", dst_dir, g_strerror(errno));
-        }
-        return false;
-    }
-    g_autoptr(GError) gerr = NULL;
-    GDir *d = g_dir_open(src_dir, 0, &gerr);
-    if (!d) {
-        if (err && err_size) {
-            snprintf(err, err_size, "%s", gerr ? gerr->message : "cannot open addon directory");
-        }
-        return false;
-    }
-    const char *fn;
-    bool ok = true;
-    while (ok && (fn = g_dir_read_name(d)) != NULL) {
-        if (g_str_equal(fn, ".git")) {
-            continue;
-        }
-        g_autofree char *sp = g_build_filename(src_dir, fn, NULL);
-        g_autofree char *dp = g_build_filename(dst_dir, fn, NULL);
-        if (g_file_test(sp, G_FILE_TEST_IS_DIR)) {
-            ok = copy_dir_recursive(sp, dp, err, err_size);
-        } else if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
-            g_autofree char *data = NULL;
-            gsize len = 0;
-            g_autoptr(GError) ferr = NULL;
-            if (!g_file_get_contents(sp, &data, &len, &ferr) ||
-                !g_file_set_contents_full(dp, data, (gssize)len, G_FILE_SET_CONTENTS_CONSISTENT,
-                                          0600, &ferr)) {
-                if (err && err_size) {
-                    snprintf(err, err_size, "%s", ferr ? ferr->message : "copy failed");
-                }
-                ok = false;
-            }
-        }
-    }
-    g_dir_close(d);
-    return ok;
-}
-
 static char *sanitize_pack_filename(const char *raw_name, bool *is_lua_out) {
     g_autofree char *base = g_path_get_basename(raw_name ? raw_name : "addon.lua");
     bool is_lua = g_str_has_suffix(base, ".lua");
@@ -2998,127 +2800,6 @@ bool profile_install_agent_content(ProtocolProfile *p, const char *filename, con
                                    char *err, size_t err_size) {
     return install_content_internal(p, filename, content, workspace_root_or_null, true, false,
                                     installed_name_out, err, err_size);
-}
-
-static bool install_addon_internal(ProtocolProfile *p, const char *source_path_or_url,
-                                   const char *workspace_root_or_null, bool force_agent,
-                                   char **installed_name_out, char *err, size_t err_size) {
-    if (!source_path_or_url || !*source_path_or_url) {
-        if (err && err_size) {
-            snprintf(err, err_size, "missing addon source path or URL");
-        }
-        return false;
-    }
-    g_autofree char *src = g_strdup(source_path_or_url);
-    g_strstrip(src);
-    if (src[0] == '~' && (src[1] == '/' || src[1] == '\\')) {
-        const char *home = g_get_home_dir();
-        if (home && *home) {
-            char *exp = g_strconcat(home, src + 1, NULL);
-            g_free(src);
-            src = exp;
-        }
-    }
-
-    // Remote URL download (.lua or .ini)
-    if (g_str_has_prefix(src, "http://") || g_str_has_prefix(src, "https://")) {
-        CURL *curl = curl_easy_init();
-        if (!curl) {
-            if (err && err_size) snprintf(err, err_size, "curl init failed");
-            return false;
-        }
-        llm_configure_curl_ssl(curl);
-        g_autoptr(GString) buf = g_string_new(NULL);
-        curl_easy_setopt(curl, CURLOPT_URL, src);
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, pack_dl_cb);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
-        CURLcode rc = curl_easy_perform(curl);
-        long status = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        curl_easy_cleanup(curl);
-        if (rc != CURLE_OK || status < 200 || status >= 300) {
-            if (err && err_size) {
-                snprintf(err, err_size, "failed to download addon (HTTP %ld, %s)", status,
-                         curl_easy_strerror(rc));
-            }
-            return false;
-        }
-        const char *slash = strrchr(src, '/');
-        const char *fname = (slash && slash[1]) ? slash + 1 : "addon.lua";
-        return install_content_internal(p, fname, buf->str, workspace_root_or_null, force_agent,
-                                        false, installed_name_out, err, err_size);
-    }
-
-    // Local folder addon (must contain pack.lua/pack.ini/agent.lua/agent.ini)
-    if (g_file_test(src, G_FILE_TEST_IS_DIR)) {
-        ProtocolProfile *probe = profile_new_default();
-        guint before_n = probe->packs->len;
-        bool valid = profile_load_pack_file(probe, src, err, err_size);
-        g_autofree char *pack_name = NULL;
-        bool actually_agent = force_agent;
-        if (valid && probe->packs->len > before_n) {
-            PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
-            pack_name = g_strdup(added->name);
-            actually_agent = force_agent || added->is_agent;
-        }
-        profile_free(probe);
-        if (!valid || !pack_name) {
-            return false;
-        }
-        g_autofree char *dest_base =
-            actually_agent
-                ? ((workspace_root_or_null && *workspace_root_or_null)
-                       ? profile_workspace_agents_dir(workspace_root_or_null)
-                       : profile_agents_dir())
-                : ((workspace_root_or_null && *workspace_root_or_null)
-                       ? profile_workspace_packs_dir(workspace_root_or_null)
-                       : profile_packs_dir());
-        g_autofree char *dest_dir = g_build_filename(dest_base, pack_name, NULL);
-        if (!copy_dir_recursive(src, dest_dir, err, err_size)) {
-            return false;
-        }
-        if (p && !profile_load_pack_file(p, dest_dir, err, err_size)) {
-            return false;
-        }
-        if (installed_name_out) {
-            *installed_name_out = g_steal_pointer(&pack_name);
-        }
-        return true;
-    }
-
-    // Local single file (.lua or .ini)
-    if (!g_file_test(src, G_FILE_TEST_IS_REGULAR)) {
-        if (err && err_size) {
-            snprintf(err, err_size, "addon path not found: %s", src);
-        }
-        return false;
-    }
-    g_autofree char *content = NULL;
-    g_autoptr(GError) gerr = NULL;
-    if (!g_file_get_contents(src, &content, NULL, &gerr)) {
-        if (err && err_size) {
-            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to read addon file");
-        }
-        return false;
-    }
-    return install_content_internal(p, src, content, workspace_root_or_null, force_agent, false,
-                                    installed_name_out, err, err_size);
-}
-
-bool profile_install_pack_addon(ProtocolProfile *p, const char *source_path_or_url,
-                                const char *workspace_root_or_null, char **installed_name_out,
-                                char *err, size_t err_size) {
-    return install_addon_internal(p, source_path_or_url, workspace_root_or_null, false,
-                                  installed_name_out, err, err_size);
-}
-
-bool profile_install_agent_addon(ProtocolProfile *p, const char *source_path_or_url,
-                                 const char *workspace_root_or_null, char **installed_name_out,
-                                 char *err, size_t err_size) {
-    return install_addon_internal(p, source_path_or_url, workspace_root_or_null, true,
-                                  installed_name_out, err, err_size);
 }
 
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {

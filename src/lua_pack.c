@@ -3324,3 +3324,7 @@ char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, cons
     return *esc ? g_strdup_printf("lua (ok, %.2fs)\n%s", dt, esc)
                 : g_strdup_printf("lua (ok, %.2fs)", dt);
 }
+
+void lua_pack_register_loader(void) {
+    profile_register_lua_loader(lua_pack_load_file, lua_pack_set_file_enabled);
+}

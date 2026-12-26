@@ -23,6 +23,70 @@
 
 #define GLADIUS_RETRY_AFTER_MAX_MS 120000
 
+static void gladius_response_meta_free(void *data) {
+    GladiusResponseMeta *m = data;
+    if (!m) {
+        return;
+    }
+    g_free(m->session_id);
+    g_free(m->account_id);
+    g_free(m->mode);
+    g_free(m->model_label);
+    g_free(m->channel);
+    g_free(m->routed_org);
+    g_free(m->fallback);
+    g_free(m->error_code);
+    g_free(m);
+}
+
+const GladiusResponseMeta *gladius_response_meta(const LlmResponse *resp) {
+    if (!resp || !resp->provider_meta || resp->provider_meta_free != gladius_response_meta_free) {
+        return NULL;
+    }
+    return (const GladiusResponseMeta *)resp->provider_meta;
+}
+
+GladiusResponseMeta *gladius_response_meta_ensure(LlmResponse *resp) {
+    if (!resp) {
+        return NULL;
+    }
+    if (resp->provider_meta && resp->provider_meta_free == gladius_response_meta_free) {
+        return (GladiusResponseMeta *)resp->provider_meta;
+    }
+    if (resp->provider_meta && resp->provider_meta_free) {
+        resp->provider_meta_free(resp->provider_meta);
+    }
+    GladiusResponseMeta *m = g_new0(GladiusResponseMeta, 1);
+    m->zebench_score = -1.0;
+    m->quota_pct = -1.0;
+    resp->provider_meta = m;
+    resp->provider_meta_free = gladius_response_meta_free;
+    return m;
+}
+
+static LlmResponse *gladius_llm_chat_adapter(const ColoConfig *cfg, GPtrArray *messages,
+                                             const char *prompt_cache_key, const LlmCallbacks *cb,
+                                             void *userdata) {
+    (void)prompt_cache_key;
+    (void)userdata;
+    GladiusTurnOpts opts = {
+        .is_auxiliary = true,
+        .auto_delete = true,
+    };
+    return gladius_turn_stream(cfg, messages, &opts, cb);
+}
+
+static bool gladius_llm_fetch_models_adapter(const ColoConfig *cfg, GPtrArray **models_out,
+                                             char **err_out, void *userdata) {
+    (void)userdata;
+    return gladius_fetch_models(cfg, false, false, models_out, NULL, err_out);
+}
+
+void gladius_register_llm_backend(void) {
+    llm_register_provider_backend("gladius", gladius_llm_chat_adapter,
+                                  gladius_llm_fetch_models_adapter, NULL);
+}
+
 // ---------------------------------------------------------------------------
 // Process lifecycle (managed `gladius serve` singleton)
 // ---------------------------------------------------------------------------
@@ -990,22 +1054,23 @@ static void handle_gladius_sse_event(GladiusSseState *st, const char *event, con
         }
     } else if (g_str_equal(event, "session")) {
         st->got_session = true;
-        g_free(st->resp->gladius_session_id);
-        st->resp->gladius_session_id = g_strdup(json_str_or(o, "sessionId", NULL));
-        g_free(st->resp->gladius_account_id);
-        st->resp->gladius_account_id = g_strdup(json_str_or(o, "accountId", NULL));
-        g_free(st->resp->gladius_mode);
-        st->resp->gladius_mode = g_strdup(json_str_or(o, "mode", NULL));
-        g_free(st->resp->gladius_model_label);
-        st->resp->gladius_model_label = g_strdup(json_str_or(o, "modelLabel", NULL));
-        g_free(st->resp->gladius_channel);
-        st->resp->gladius_channel = g_strdup(json_str_or(o, "channel", NULL));
-        g_free(st->resp->gladius_fallback);
-        st->resp->gladius_fallback = g_strdup(json_str_or(o, "fallback", NULL));
-        st->resp->gladius_prepared = json_bool_or(o, "prepared", false);
-        st->resp->gladius_zebench_score = json_double_or(o, "zebenchScore", -1.0);
+        GladiusResponseMeta *gm = gladius_response_meta_ensure(st->resp);
+        g_free(gm->session_id);
+        gm->session_id = g_strdup(json_str_or(o, "sessionId", NULL));
+        g_free(gm->account_id);
+        gm->account_id = g_strdup(json_str_or(o, "accountId", NULL));
+        g_free(gm->mode);
+        gm->mode = g_strdup(json_str_or(o, "mode", NULL));
+        g_free(gm->model_label);
+        gm->model_label = g_strdup(json_str_or(o, "modelLabel", NULL));
+        g_free(gm->channel);
+        gm->channel = g_strdup(json_str_or(o, "channel", NULL));
+        g_free(gm->fallback);
+        gm->fallback = g_strdup(json_str_or(o, "fallback", NULL));
+        gm->prepared = json_bool_or(o, "prepared", false);
+        gm->zebench_score = json_double_or(o, "zebenchScore", -1.0);
         if (st->cb && st->cb->on_status) {
-            const char *lbl = st->resp->gladius_model_label ? st->resp->gladius_model_label : "Arena";
+            const char *lbl = gm->model_label ? gm->model_label : "Arena";
             g_autofree char *s = g_strdup_printf("Thinking (%s)", lbl);
             st->cb->on_status(s, st->cb->userdata);
         }
@@ -1028,15 +1093,16 @@ static void handle_gladius_sse_event(GladiusSseState *st, const char *event, con
             }
         }
     } else if (g_str_equal(event, "metadata")) {
+        GladiusResponseMeta *gm = gladius_response_meta_ensure(st->resp);
         const char *org = json_str_or(o, "routedOrganization", NULL);
         if (org && *org) {
-            g_free(st->resp->gladius_routed_org);
-            st->resp->gladius_routed_org = g_strdup(org);
+            g_free(gm->routed_org);
+            gm->routed_org = g_strdup(org);
         }
         const char *mname = json_str_or(o, "modelName", NULL);
         if (mname && *mname) {
-            g_free(st->resp->gladius_model_label);
-            st->resp->gladius_model_label = g_strdup(mname);
+            g_free(gm->model_label);
+            gm->model_label = g_strdup(mname);
         }
     } else if (g_str_equal(event, "reset")) {
         const char *reason = json_str_or(o, "reason", "reset");
@@ -1060,12 +1126,14 @@ static void handle_gladius_sse_event(GladiusSseState *st, const char *event, con
         if (json_object_has_member(o, "quota") && !json_object_get_null_member(o, "quota")) {
             JsonNode *qn = json_object_get_member(o, "quota");
             if (JSON_NODE_HOLDS_OBJECT(qn)) {
-                st->resp->gladius_quota_pct =
+                GladiusResponseMeta *gm = gladius_response_meta_ensure(st->resp);
+                gm->quota_pct =
                     json_double_or(json_node_get_object(qn), "remainingPercent", -1.0);
             }
         }
     } else if (g_str_equal(event, "error")) {
         st->got_error = true;
+        GladiusResponseMeta *gm = gladius_response_meta_ensure(st->resp);
         const char *code = json_str_or(o, "code", "upstream_error");
         const char *msg = json_str_or(o, "message", "Gladius error");
         bool srv_retry = json_bool_or(o, "retryable", false);
@@ -1073,8 +1141,8 @@ static void handle_gladius_sse_event(GladiusSseState *st, const char *event, con
         gint64 ra = json_int_or(o, "retryAfter", -1);
 
         st->resp->http_status = hstat;
-        g_free(st->resp->gladius_error_code);
-        st->resp->gladius_error_code = g_strdup(code);
+        g_free(gm->error_code);
+        gm->error_code = g_strdup(code);
         bool retryable = false;
         st->resp->error_kind = gladius_classify_error_code(code, hstat, srv_retry, &retryable);
         // Some Arena generation failures arrive as generic upstream/invalid_request errors whose
@@ -1273,7 +1341,10 @@ static bool gladius_recover_turn_stream(const char *base_url, const char *token,
 
     g_clear_pointer(&resp->error, g_free);
     g_clear_pointer(&resp->raw_error, g_free);
-    g_clear_pointer(&resp->gladius_error_code, g_free);
+    {
+        GladiusResponseMeta *gm = gladius_response_meta_ensure(resp);
+        g_clear_pointer(&gm->error_code, g_free);
+    }
     resp->error_kind = LLM_ERR_NONE;
 
     CURLcode rrc = curl_easy_perform(curl);
@@ -1307,9 +1378,8 @@ static void gladius_stop_aborted_turn(const ColoConfig *cfg, const LlmResponse *
     if (is_aux) {
         return;
     }
-    const char *sid = (resp && resp->gladius_session_id && *resp->gladius_session_id)
-                          ? resp->gladius_session_id
-                          : arena_sid;
+    const GladiusResponseMeta *gm0 = gladius_response_meta(resp);
+    const char *sid = (gm0 && gm0->session_id && *gm0->session_id) ? gm0->session_id : arena_sid;
     if (!sid || !*sid) {
         return;
     }
@@ -1323,8 +1393,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
     LlmResponse *resp = g_new0(LlmResponse, 1);
     resp->finish = UNKNOWN;
     resp->retry_after_ms = -1;
-    resp->gladius_zebench_score = -1.0;
-    resp->gladius_quota_pct = -1.0;
+    gladius_response_meta_ensure(resp);
 
     if (!cfg || !messages || messages->len == 0) {
         resp->error_kind = LLM_ERR_CONFIG;
@@ -1416,7 +1485,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
         g_clear_pointer(&resp->reasoning, g_free);
         g_clear_pointer(&resp->error, g_free);
         g_clear_pointer(&resp->raw_error, g_free);
-        g_clear_pointer(&resp->gladius_error_code, g_free);
+        g_clear_pointer(&gladius_response_meta_ensure(resp)->error_code, g_free);
         resp->finish = UNKNOWN;
         resp->http_status = 0;
         resp->error_kind = LLM_ERR_NONE;
@@ -1497,9 +1566,8 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             return resp;
         }
 
-        const char *recover_sid = (resp->gladius_session_id && *resp->gladius_session_id)
-                                      ? resp->gladius_session_id
-                                      : arena_sid;
+        GladiusResponseMeta *gm = gladius_response_meta_ensure(resp);
+        const char *recover_sid = (gm->session_id && *gm->session_id) ? gm->session_id : arena_sid;
         // Only recover once Gladius has confirmed the turn started (`event: session`);
         // otherwise a dropped connection before submission on a follow-up turn could
         // read back the previous turn's completed assistant message.
@@ -1507,8 +1575,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             !st.got_done && !st.got_error && st.got_session && recover_sid &&
             (st.silence_timed_out || rc != CURLE_OK || (st.is_sse && http_status < 400));
         if (need_recover) {
-            if (gladius_recover_turn_stream(base_url, token, recover_sid, resp->gladius_channel,
-                                            resp, cb)) {
+            if (gladius_recover_turn_stream(base_url, token, recover_sid, gm->channel, resp, cb)) {
                 g_string_free(st.raw_body, true);
                 size_t total_in_chars = 0;
                 for (guint i = 0; i < messages->len; i++) {
@@ -1557,7 +1624,8 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             int ra_ms = -1;
             if (extract_gladius_error(st.raw_body->str, http_status, &ecode, &emsg, &srv_retry,
                                       &ra_ms)) {
-                resp->gladius_error_code = g_strdup(ecode);
+                g_free(gm->error_code);
+                gm->error_code = g_strdup(ecode);
                 bool retryable = false;
                 resp->error_kind =
                     gladius_classify_error_code(ecode, http_status, srv_retry, &retryable);
@@ -1619,7 +1687,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
         int delay_ms = resp->retry_after_ms > 0 ? resp->retry_after_ms : (2000 << MIN(attempt, 3));
         delay_ms = CLAMP(delay_ms, 500, GLADIUS_RETRY_AFTER_MAX_MS);
         const char *reason =
-            resp->gladius_error_code ? resp->gladius_error_code : "Gladius retryable error";
+            gm->error_code ? gm->error_code : "Gladius retryable error";
         if (!sleep_cancellable(cb, attempt + 1, max_retries, delay_ms, reason)) {
             resp->cancelled = true;
             resp->error_kind = LLM_ERR_CANCELLED;

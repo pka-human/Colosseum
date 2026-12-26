@@ -47,6 +47,24 @@ typedef struct {
 } GladiusRecyclePreview;
 
 typedef struct {
+    char *session_id;
+    char *account_id;
+    char *mode;
+    char *model_label;
+    char *channel;
+    char *routed_org;
+    char *fallback;
+    char *error_code;
+    bool prepared;
+    double zebench_score; // <0 when not applicable
+    double quota_pct;     // <0 when unknown
+} GladiusResponseMeta;
+
+const GladiusResponseMeta *gladius_response_meta(const LlmResponse *resp);
+GladiusResponseMeta *gladius_response_meta_ensure(LlmResponse *resp);
+void gladius_register_llm_backend(void);
+
+typedef struct {
     const char *arena_session_id; // NULL => POST /v1/sessions; non-NULL => POST /v1/sessions/{id}/turns
     const char *model;            // target model for new session (or NULL -> cfg->model)
     const char *account;          // optional account override (or NULL -> cfg->gladius_account)

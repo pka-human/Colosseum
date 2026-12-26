@@ -1120,6 +1120,7 @@ int main(int argc, char **argv) {
 #endif
     setlocale(LC_ALL, "");
     umask(0077);
+    colo_runtime_init();
     updater_cleanup_old_binaries();
     updater_set_launch_args(argc, argv);
     const char *root = ".", *file = NULL, *db = NULL;

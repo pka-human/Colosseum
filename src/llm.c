@@ -1,7 +1,9 @@
 #include "llm.h"
 #include "models_db.h"
-#include "gladius.h"
 #include <curl/curl.h>
+
+extern bool llm_lookup_provider_backend(const char *provider_kind, LlmProviderChatFn *chat_out,
+                                        LlmProviderFetchModelsFn *fetch_out, void **userdata_out);
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,64 +135,6 @@ static void ensure_curl_init(void) {
 static CURLSH *get_llm_curl_share(void) {
     ensure_curl_init();
     return g_llm_curl_share;
-}
-
-LlmMessage *llm_message_new(const char *role, const char *content) {
-    LlmMessage *m = g_new0(LlmMessage, 1);
-    m->role = g_strdup(role);
-    m->content = g_strdup(content ? content : "");
-    return m;
-}
-
-void llm_message_free(gpointer data) {
-    LlmMessage *m = data;
-    if (!m) {
-        return;
-    }
-    g_free(m->role);
-    g_free(m->content);
-    if (m->images) {
-        g_ptr_array_unref(m->images);
-    }
-    g_free(m);
-}
-
-void llm_response_free(LlmResponse *resp) {
-    if (!resp) {
-        return;
-    }
-    g_free(resp->content);
-    g_free(resp->reasoning);
-    g_free(resp->error);
-    g_free(resp->raw_error);
-    g_free(resp->gladius_session_id);
-    g_free(resp->gladius_account_id);
-    g_free(resp->gladius_mode);
-    g_free(resp->gladius_model_label);
-    g_free(resp->gladius_channel);
-    g_free(resp->gladius_routed_org);
-    g_free(resp->gladius_fallback);
-    g_free(resp->gladius_error_code);
-    g_free(resp);
-}
-
-void llm_model_info_free(gpointer data) {
-    LlmModelInfo *info = data;
-    if (!info) {
-        return;
-    }
-    g_free(info->id);
-    g_free(info->label);
-    g_free(info->owned_by);
-    g_free(info->provider_name);
-    g_free(info->model_name);
-    g_free(info->session_id);
-    g_free(info->account_id);
-    g_free(info->channel);
-    g_free(info->capabilities);
-    g_free(info->sibling_summary);
-    g_clear_pointer(&info->effort_levels, g_ptr_array_unref);
-    g_free(info);
 }
 
 static char *truncate_utf8(const char *s, size_t max_bytes) {
@@ -2573,12 +2517,13 @@ static char *format_retry_reason(const LlmResponse *resp) {
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb) {
     ensure_curl_init();
-    if (config_is_gladius(cfg)) {
-        GladiusTurnOpts opts = {
-            .is_auxiliary = true,
-            .auto_delete = true,
-        };
-        return gladius_turn_stream(cfg, messages, &opts, cb);
+    if (cfg && cfg->provider_kind) {
+        LlmProviderChatFn custom_chat = NULL;
+        void *ud = NULL;
+        if (llm_lookup_provider_backend(cfg->provider_kind, &custom_chat, NULL, &ud) &&
+            custom_chat) {
+            return custom_chat(cfg, messages, prompt_cache_key, cb, ud);
+        }
     }
     g_autofree char *url = config_chat_url(cfg);
     if (!url || !cfg->model || !*cfg->model) {
@@ -3159,29 +3104,8 @@ int llm_lookup_model_context(const char *base_url, const char *model_id) {
     return found;
 }
 
-int llm_estimate_tokens(const char *text) {
-    if (!text || !*text) {
-        return 0;
-    }
-    gint64 ascii = 0, non_ascii = 0;
-    for (const unsigned char *p = (const unsigned char *)text; *p;) {
-        if (*p < 0x80) {
-            ascii++;
-            p++;
-        } else {
-            gunichar c = g_utf8_get_char_validated((const char *)p, -1);
-            if (c == (gunichar)-1 || c == (gunichar)-2) {
-                non_ascii++;
-                p++;
-            } else {
-                non_ascii++;
-                p = (const unsigned char *)g_utf8_next_char((const char *)p);
-            }
-        }
-    }
     // ASCII code/prose averages ~4 bytes/token; non-ASCII is deliberately counted 1:1.
-    return (int)((ascii + 3) / 4 + non_ascii + 1);
-}
+    // (llm_estimate_tokens moved to llm_types.c)
 
 int llm_infer_context_window(const char *model_id) {
     if (!model_id || !*model_id) {
@@ -3406,8 +3330,8 @@ static gpointer ctx_probe_thread(gpointer data) {
 }
 
 void llm_probe_model_context_async(const ColoConfig *cfg) {
-    if (!cfg || cfg->context_window_manual || config_is_gladius(cfg) || !config_is_connected(cfg) ||
-        !cfg->base_url || !*cfg->base_url) {
+    if (!cfg || cfg->context_window_manual || llm_has_provider_backend(cfg->provider_kind) ||
+        !config_is_connected(cfg) || !cfg->base_url || !*cfg->base_url) {
         return;
     }
     if (llm_lookup_model_context(cfg->base_url, cfg->model) >= 4096) {
@@ -3455,8 +3379,13 @@ static int cmp_model_info(gconstpointer a, gconstpointer b) {
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out) {
     ensure_curl_init();
     *models_out = NULL;
-    if (config_is_gladius(cfg)) {
-        return gladius_fetch_models(cfg, false, false, models_out, NULL, err_out);
+    if (cfg && cfg->provider_kind) {
+        LlmProviderFetchModelsFn custom_fetch = NULL;
+        void *ud = NULL;
+        if (llm_lookup_provider_backend(cfg->provider_kind, NULL, &custom_fetch, &ud) &&
+            custom_fetch) {
+            return custom_fetch(cfg, models_out, err_out, ud);
+        }
     }
     g_autofree char *url = config_models_url(cfg);
     if (!url) {

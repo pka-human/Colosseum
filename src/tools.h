@@ -1,15 +1,10 @@
 #pragma once
-#include "arena.h"
+#include "protocol.h"
 #include <glib.h>
 #include <stdbool.h>
 
 struct ColoConfig;
 struct BrowserSession;
-
-typedef struct {
-    char *url;    // data:<mime>;base64,... or https://...
-    char *detail; // "low", "high", or NULL
-} ToolImage;
 
 typedef char *(*ToolExternalFn)(const CommandSpec *spec, const char *argument, const char *body,
                                 const char **kind, void *userdata);
@@ -52,7 +47,12 @@ typedef struct {
     ToolYieldFn should_yield;
     void *yield_userdata;
     struct BrowserSession *browser;
+    GHashTable *pack_states; // char* pack_key -> PackStateEntry*
 } ToolContext;
+
+void *tool_context_get_pack_state(ToolContext *tc, const char *key);
+void tool_context_set_pack_state(ToolContext *tc, const char *key, void *state,
+                                 GDestroyNotify destroy_fn, void (*reset_fn)(void *state));
 
 ToolContext *tool_context_new(int root_fd, const char *root_path);
 void tool_context_set_root(ToolContext *tc, int root_fd, const char *root_path);
@@ -85,7 +85,6 @@ char *tool_context_describe_bg(ToolContext *tc);
 char *tool_context_describe_bg_brief(ToolContext *tc);
 char *tool_context_describe_registry(ToolContext *tc);
 char *tool_context_describe_skills(ToolContext *tc);
-void tool_image_free(gpointer data);
 
 // Execute one protocol action block. Sets *kind to "out" or "err", returns newly allocated
 // result text (without leading "§out " / "§err " prefix, matching Session event format).
@@ -132,24 +131,3 @@ bool tools_read_skill_source_for_profile(const char *root_path, const ProtocolPr
 // Delete an installed global or workspace skill (flat .md file or <slug>/SKILL.md folder).
 bool tools_delete_skill(const char *root_path, const char *name, const char *scope_or_null,
                         char *err, size_t err_size);
-
-// Escape protocol sigils at column 0 in tool output body.
-char *tools_escape_sigils(const char *text);
-
-// Helper: parse command header tokens respecting double quotes.
-GPtrArray *tools_tokenize(const char *header);
-
-typedef struct {
-    char *kind; // "out", "err", "aborted"
-    char *body;
-} ToolEvent;
-
-void tool_event_free(gpointer data);
-
-// Commit a completed agent turn (already executed tools) atomically into SQLite.
-bool session_commit_agent_turn(Session *s, const char *raw, const Batch *batch, Finish finish,
-                               const char *reasoning, GPtrArray *tool_events, gint64 elapsed_us,
-                               bool *accepted);
-// Commit a plain-chat assistant turn (zero &-protocol) atomically into SQLite.
-bool session_commit_plain_turn(Session *s, const char *content, Finish finish,
-                               const char *reasoning, gint64 elapsed_us);

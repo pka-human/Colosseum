@@ -1,6 +1,7 @@
 #pragma once
 #include "arena.h"
 #include "config.h"
+#include "core_loop.h"
 #include "llm.h"
 #include "profile.h"
 #include "tools.h"
@@ -225,6 +226,9 @@ char *agent_generate_title(const ColoConfig *cfg, const char *user_prompt,
 // Execute a swarm/async command (&sub, &submsg, &subfree, &timer, &wait) directly (for tests/runtime).
 char *agent_exec_runtime_command(Agent *a, const Block *blk, const AgentCallbacks *cb,
                                  const char **kind);
+
+// Explicitly initialize Colosseum runtime (built-in packs, Lua pack loader, Gladius backend).
+void colo_runtime_init(void);
 
 // Build a clean default runtime profile for colo (all implemented spec tools enabled).
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg);

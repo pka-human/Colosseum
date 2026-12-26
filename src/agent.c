@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "gladius.h"
 #include "mcp.h"
+#include "packs/packs.h"
 #include "snapshot.h"
 #include <ctype.h>
 #include <json-glib/json-glib.h>
@@ -264,7 +265,17 @@ static void archive_subagent_locked(Agent *a, SubAgentSnapshot *snap) {
     g_ptr_array_add(a->subagent_archive, snap);
 }
 
+void colo_runtime_init(void) {
+    static gsize inited = 0;
+    if (g_once_init_enter(&inited)) {
+        colo_packs_init();
+        gladius_register_llm_backend();
+        g_once_init_leave(&inited, 1);
+    }
+}
+
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
+    colo_runtime_init();
     ProtocolProfile *p = profile_new_default();
     // Arena.ai is a stateful chat protocol where hidden reasoning frames may not be
     // carried between turns; enabling protocol &thoughts keeps reasoning visible
@@ -858,38 +869,42 @@ static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
     if (!a || !resp) {
         return;
     }
-    if (resp->gladius_session_id && *resp->gladius_session_id) {
+    const GladiusResponseMeta *gm = gladius_response_meta(resp);
+    if (!gm) {
+        return;
+    }
+    if (gm->session_id && *gm->session_id) {
         g_free(a->gladius_session_id);
-        a->gladius_session_id = g_strdup(resp->gladius_session_id);
+        a->gladius_session_id = g_strdup(gm->session_id);
     }
-    if (resp->gladius_account_id && *resp->gladius_account_id) {
+    if (gm->account_id && *gm->account_id) {
         g_free(a->gladius_account_id);
-        a->gladius_account_id = g_strdup(resp->gladius_account_id);
+        a->gladius_account_id = g_strdup(gm->account_id);
     }
-    if (resp->gladius_mode && *resp->gladius_mode) {
+    if (gm->mode && *gm->mode) {
         g_free(a->gladius_mode);
-        a->gladius_mode = g_strdup(resp->gladius_mode);
+        a->gladius_mode = g_strdup(gm->mode);
     }
-    if (resp->gladius_model_label && *resp->gladius_model_label) {
+    if (gm->model_label && *gm->model_label) {
         g_free(a->gladius_model_label);
-        a->gladius_model_label = g_strdup(resp->gladius_model_label);
+        a->gladius_model_label = g_strdup(gm->model_label);
     }
-    if (resp->gladius_channel && *resp->gladius_channel) {
+    if (gm->channel && *gm->channel) {
         g_free(a->gladius_channel);
-        a->gladius_channel = g_strdup(resp->gladius_channel);
+        a->gladius_channel = g_strdup(gm->channel);
     }
-    if (resp->gladius_routed_org && *resp->gladius_routed_org) {
+    if (gm->routed_org && *gm->routed_org) {
         g_free(a->gladius_routed_org);
-        a->gladius_routed_org = g_strdup(resp->gladius_routed_org);
+        a->gladius_routed_org = g_strdup(gm->routed_org);
     }
-    if (resp->gladius_prepared) {
+    if (gm->prepared) {
         a->gladius_prepared = true;
     }
-    if (resp->gladius_zebench_score >= 0.0) {
-        a->gladius_zebench_score = resp->gladius_zebench_score;
+    if (gm->zebench_score >= 0.0) {
+        a->gladius_zebench_score = gm->zebench_score;
     }
-    if (resp->gladius_quota_pct >= 0.0) {
-        a->gladius_quota_pct = resp->gladius_quota_pct;
+    if (gm->quota_pct >= 0.0) {
+        a->gladius_quota_pct = gm->quota_pct;
     }
     // Prepared chats are strictly single-session: once claimed, roll the configured default
     // from one-shot `prepared:<uuid>:<ch>` back to `frontier` while keeping this live session
@@ -2125,16 +2140,6 @@ static void sub_append_trace(SubAgent *sub, const char *fmt, ...) {
     }
 }
 
-typedef enum {
-    CMD_EFF_READ,
-    CMD_EFF_MUTATE,
-    CMD_EFF_BASH,
-    CMD_EFF_BG,
-    CMD_EFF_EXEC_OTHER,
-    CMD_EFF_ASYNC_SPAWN,
-    CMD_EFF_CLEANUP,
-} CmdEffectClass;
-
 static bool arg_starts_with_word(const char *arg, const char *word) {
     if (!arg || !word) {
         return false;
@@ -2147,83 +2152,61 @@ static bool arg_starts_with_word(const char *arg, const char *word) {
            (arg[len] == '\0' || arg[len] == ' ' || arg[len] == '\t');
 }
 
-static CmdEffectClass effect_class_from_flags(unsigned flags) {
-    if (flags & CMD_EFFECT_CLEANUP) {
-        return CMD_EFF_CLEANUP;
-    }
-    if (flags & CMD_EFFECT_READ) {
-        return CMD_EFF_READ;
-    }
-    if (flags & CMD_EFFECT_MUTATE) {
-        return CMD_EFF_MUTATE;
-    }
-    if (flags & CMD_EFFECT_BASH) {
-        return CMD_EFF_BASH;
-    }
-    if (flags & CMD_EFFECT_BG) {
-        return CMD_EFF_BG;
-    }
-    if (flags & CMD_EFFECT_ASYNC_SPAWN) {
-        return CMD_EFF_ASYNC_SPAWN;
-    }
-    return CMD_EFF_EXEC_OTHER;
-}
-
-static CmdEffectClass classify_command_effect_for(const ProtocolProfile *prof, const char *cmd,
-                                                  const char *arg) {
+static CoreEffectClass classify_command_effect_for(const ProtocolProfile *prof, const char *cmd,
+                                                   const char *arg) {
     if (!cmd || !*cmd) {
-        return CMD_EFF_EXEC_OTHER;
+        return CORE_EFFECT_EXEC_OTHER;
     }
     if (g_str_equal(cmd, "browser")) {
         if (arg_starts_with_word(arg, "snapshot") || arg_starts_with_word(arg, "shot") ||
             arg_starts_with_word(arg, "console") || arg_starts_with_word(arg, "status")) {
-            return CMD_EFF_READ;
+            return CORE_EFFECT_READ;
         }
         if (arg_starts_with_word(arg, "close")) {
-            return CMD_EFF_CLEANUP;
+            return CORE_EFFECT_CLEANUP;
         }
-        return CMD_EFF_EXEC_OTHER;
+        return CORE_EFFECT_EXEC_OTHER;
     }
     if (g_str_equal(cmd, "mcp")) {
         if (arg_starts_with_word(arg, "list") || arg_starts_with_word(arg, "tools") ||
             arg_starts_with_word(arg, "resources") || arg_starts_with_word(arg, "read") ||
             arg_starts_with_word(arg, "prompts")) {
-            return CMD_EFF_READ;
+            return CORE_EFFECT_READ;
         }
-        return CMD_EFF_EXEC_OTHER;
+        return CORE_EFFECT_EXEC_OTHER;
     }
     if (prof) {
         const CommandSpec *spec = profile_find_command(prof, cmd, strlen(cmd));
         if (spec && spec->effect_flags != 0) {
-            return effect_class_from_flags(spec->effect_flags);
+            return core_classify_command_effect(prof, cmd, arg);
         }
     }
     if (g_str_equal(cmd, "read") || g_str_equal(cmd, "find") || g_str_equal(cmd, "grep") ||
         g_str_equal(cmd, "web") || g_str_equal(cmd, "fetch") || g_str_equal(cmd, "look") ||
         g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog") ||
         g_str_equal(cmd, "substatus")) {
-        return CMD_EFF_READ;
+        return CORE_EFFECT_READ;
     }
     if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
         g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
         g_str_equal(cmd, "skill_delete") || g_str_equal(cmd, "pack_save") ||
         g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "agent_save") ||
         g_str_equal(cmd, "mcp_save") || g_str_equal(cmd, "mcp_enable")) {
-        return CMD_EFF_MUTATE;
+        return CORE_EFFECT_MUTATE;
     }
     if (g_str_equal(cmd, "bash") || g_str_equal(cmd, "lua")) {
-        return CMD_EFF_BASH;
+        return CORE_EFFECT_BASH;
     }
     if (g_str_equal(cmd, "bg")) {
-        return CMD_EFF_BG;
+        return CORE_EFFECT_BG;
     }
     if (g_str_equal(cmd, "sub") || g_str_equal(cmd, "submsg") || g_str_equal(cmd, "wait")) {
-        return CMD_EFF_ASYNC_SPAWN;
+        return CORE_EFFECT_ASYNC_SPAWN;
     }
     if (g_str_equal(cmd, "bgkill") || g_str_equal(cmd, "subfree") || g_str_equal(cmd, "timer")) {
-        return CMD_EFF_CLEANUP;
+        return CORE_EFFECT_CLEANUP;
     }
-    return CMD_EFF_EXEC_OTHER;
+    return CORE_EFFECT_EXEC_OTHER;
 }
 
 static bool batch_should_abort_for(const ProtocolProfile *prof, const char *failed_cmd,
@@ -2232,33 +2215,25 @@ static bool batch_should_abort_for(const ProtocolProfile *prof, const char *fail
     if (cancelled || (err_body && strstr(err_body, "cancelled"))) {
         return true;
     }
-    CmdEffectClass fcls = classify_command_effect_for(prof, failed_cmd, failed_arg);
-    CmdEffectClass ncls = classify_command_effect_for(prof, next_cmd, next_arg);
-    if (fcls == CMD_EFF_CLEANUP) {
+    CoreEffectClass fcls = classify_command_effect_for(prof, failed_cmd, failed_arg);
+    CoreEffectClass ncls = classify_command_effect_for(prof, next_cmd, next_arg);
+    if (fcls == CORE_EFFECT_CLEANUP) {
         return false;
     }
-    if (fcls == CMD_EFF_READ) {
-        // A failed read/grep/find/fetch aborts later file mutations so the agent never edits blind,
-        // while allowing other independent reads, fetches, or checks in the batch to proceed.
-        return ncls == CMD_EFF_MUTATE;
+    if (fcls == CORE_EFFECT_READ) {
+        return ncls == CORE_EFFECT_MUTATE;
     }
-    if (fcls == CMD_EFF_BASH) {
-        // A normal non-zero exit code (e.g. failing test or grep returning 1) may be expected:
-        // allow independent reads, cleanups, and subsequent &bash checks, but abort mutations,
-        // background server launches, subagent spawns, and other side-effecting execs.
+    if (fcls == CORE_EFFECT_BASH) {
         if (err_body && g_str_has_prefix(err_body, "bash exit ")) {
-            return ncls == CMD_EFF_MUTATE || ncls == CMD_EFF_BG || ncls == CMD_EFF_EXEC_OTHER ||
-                   ncls == CMD_EFF_ASYNC_SPAWN;
+            return ncls == CORE_EFFECT_MUTATE || ncls == CORE_EFFECT_BG ||
+                   ncls == CORE_EFFECT_EXEC_OTHER || ncls == CORE_EFFECT_ASYNC_SPAWN;
         }
-        // Infra/timeout/denied/parse errors abort everything except pure reads and cleanups.
-        return ncls != CMD_EFF_READ && ncls != CMD_EFF_CLEANUP;
+        return ncls != CORE_EFFECT_READ && ncls != CORE_EFFECT_CLEANUP;
     }
-    if (fcls == CMD_EFF_ASYNC_SPAWN) {
-        return ncls == CMD_EFF_MUTATE;
+    if (fcls == CORE_EFFECT_ASYNC_SPAWN) {
+        return ncls == CORE_EFFECT_MUTATE;
     }
-    // Failed file mutation (write/edit/patch/mv/rm), &bg startup failure, or custom/MCP exec error:
-    // abort all dependent mutations, shell/bg/exec commands, and async spawns; allow pure reads/cleanup.
-    return ncls != CMD_EFF_READ && ncls != CMD_EFF_CLEANUP;
+    return ncls != CORE_EFFECT_READ && ncls != CORE_EFFECT_CLEANUP;
 }
 
 bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,
@@ -2437,10 +2412,10 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 .account = sub->cfg->gladius_account,
             };
             resp = gladius_turn_stream(sub->cfg, sub->history, &gopts, &lcb);
-            if (resp && resp->gladius_session_id && *resp->gladius_session_id &&
-                !sub->gladius_session_id) {
-                sub->gladius_session_id = g_strdup(resp->gladius_session_id);
-                sub->gladius_prepared = resp->gladius_prepared;
+            const GladiusResponseMeta *gm = gladius_response_meta(resp);
+            if (gm && gm->session_id && *gm->session_id && !sub->gladius_session_id) {
+                sub->gladius_session_id = g_strdup(gm->session_id);
+                sub->gladius_prepared = gm->prepared;
             }
         } else {
             resp = llm_chat_stream(sub->cfg, sub->history, ckey, &lcb);
@@ -6269,26 +6244,14 @@ static bool is_meta_command_in(const ProtocolProfile *prof, const char *name) {
     if (prof) {
         const CommandSpec *spec = profile_find_command(prof, name, strlen(name));
         if (spec) {
-            return spec->turn_role != CMD_ROLE_ACTION;
+            return core_is_meta_command(prof, name);
         }
     }
     return is_meta_command(name);
 }
 
 static TurnEndPolicy effective_turn_end_policy(const ProtocolProfile *prof) {
-    if (!prof) {
-        return TURN_END_NO_ACTIONS;
-    }
-    if (prof->turn_end_policy != TURN_END_AUTO) {
-        return prof->turn_end_policy;
-    }
-    if (prof->enable_say && prof->require_final_say) {
-        return TURN_END_TERMINAL_CMD;
-    }
-    if (profile_has_terminal_command(prof)) {
-        return TURN_END_TERMINAL_CMD;
-    }
-    return TURN_END_NO_ACTIONS;
+    return core_effective_turn_end_policy(prof);
 }
 
 static bool todo_has_unfinished(const char *todo) {
@@ -6387,7 +6350,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 a->gladius_last_turn_steps++;
                 a->gladius_undone_once = false;
                 a->gladius_stopped = false;
-            } else if (resp && resp->gladius_session_id && *resp->gladius_session_id &&
+            } else if (resp && gladius_response_meta(resp) &&
+                       gladius_response_meta(resp)->session_id &&
+                       *gladius_response_meta(resp)->session_id &&
                        !a->gladius_session_id) {
                 // Record accepted session even if a late stream error happened.
                 agent_record_gladius_meta(a, resp);

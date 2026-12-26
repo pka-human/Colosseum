@@ -1,5 +1,80 @@
-#include "arena.h"
+#include "protocol.h"
 #include <string.h>
+
+void tool_image_free(gpointer data) {
+    ToolImage *img = data;
+    if (!img) {
+        return;
+    }
+    g_free(img->url);
+    g_free(img->detail);
+    g_free(img);
+}
+
+GPtrArray *tools_tokenize(const char *header) {
+    GPtrArray *toks = g_ptr_array_new_with_free_func(g_free);
+    if (!header) {
+        return toks;
+    }
+    const char *p = header;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        GString *tok = g_string_new(NULL);
+        bool in_quote = false;
+        while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
+            if (*p == '"') {
+                in_quote = !in_quote;
+                p++;
+            } else if (in_quote && *p == '\\' && (p[1] == '"' || p[1] == '\\')) {
+                g_string_append_c(tok, p[1]);
+                p += 2;
+            } else {
+                g_string_append_c(tok, *p++);
+            }
+        }
+        g_ptr_array_add(toks, g_string_free(tok, false));
+    }
+    return toks;
+}
+
+char *tools_escape_sigils(const char *text) {
+    if (!text || !*text) {
+        return g_strdup("");
+    }
+    GString *out = g_string_sized_new(strlen(text) + 16);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        const char *bare = p;
+        while ((size_t)(bare - p) < len && *bare == '\\') {
+            bare++;
+        }
+        bool esc = false;
+        size_t rem = len - (size_t)(bare - p);
+        if (rem >= 2 && !memcmp(bare, "§", 2)) {
+            esc = true;
+        } else if (rem >= 2 && *bare == '&' && g_ascii_isalpha(bare[1])) {
+            esc = true;
+        }
+        if (esc) {
+            g_string_append_c(out, '\\');
+        }
+        g_string_append_len(out, p, (gssize)len);
+        if (nl) {
+            g_string_append_c(out, '\n');
+            p = nl + 1;
+        } else {
+            break;
+        }
+    }
+    return g_string_free(out, false);
+}
 
 static const char *const finishes[] = {"complete", "length", "error", "filter", "unknown"};
 const char *finish_name(Finish f) {
