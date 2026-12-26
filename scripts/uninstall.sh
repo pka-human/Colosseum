@@ -94,8 +94,10 @@ if [ "$PURGE" = "1" ]; then
     "${XDG_CONFIG_HOME:-$HOME/.config}/colosseum" \
     "${XDG_STATE_HOME:-$HOME/.local/state}/colosseum" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/colosseum" \
+    "${XDG_CACHE_HOME:-$HOME/.cache}/colosseum" \
     "$HOME/Library/Application Support/colosseum" \
-    "$HOME/Library/Preferences/colosseum"
+    "$HOME/Library/Preferences/colosseum" \
+    "$HOME/Library/Caches/colosseum"
   do
     if [ -d "$d" ]; then
       rm -rf "$d"

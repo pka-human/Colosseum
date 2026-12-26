@@ -21,6 +21,50 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+static GPtrArray *g_test_tmp_dirs = NULL;
+
+static void test_rm_tree(const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        g_unlink(path);
+        return;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        GDir *d = g_dir_open(path, 0, NULL);
+        if (d) {
+            const char *name;
+            while ((name = g_dir_read_name(d)) != NULL) {
+                g_autofree char *child = g_build_filename(path, name, NULL);
+                test_rm_tree(child);
+            }
+            g_dir_close(d);
+        }
+        if (g_rmdir(path) != 0) {
+            g_chmod(path, 0700);
+            g_rmdir(path);
+        }
+        return;
+    }
+    if (g_unlink(path) != 0) {
+        g_chmod(path, 0600);
+        g_unlink(path);
+    }
+}
+
+static char *test_make_tmp(const char *tmpl, GError **err) {
+    char *dir = g_dir_make_tmp(tmpl, err);
+    if (dir) {
+        if (!g_test_tmp_dirs) {
+            g_test_tmp_dirs = g_ptr_array_new_with_free_func(g_free);
+        }
+        g_ptr_array_add(g_test_tmp_dirs, g_strdup(dir));
+    }
+    return dir;
+}
+#define g_dir_make_tmp(tmpl, err) test_make_tmp((tmpl), (err))
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -7349,5 +7393,13 @@ int main(int argc, char **argv) {
     g_test_add_func("/session2/subagent-transcript-and-viewer",
                     subagent_transcript_and_viewer_test);
     g_test_add_func("/audit/leak-and-safety-regressions", leak_and_safety_regressions_test);
-    return g_test_run();
+    int rc = g_test_run();
+    if (g_test_tmp_dirs) {
+        for (guint i = 0; i < g_test_tmp_dirs->len; i++) {
+            test_rm_tree(g_test_tmp_dirs->pdata[i]);
+        }
+        g_ptr_array_unref(g_test_tmp_dirs);
+        g_test_tmp_dirs = NULL;
+    }
+    return rc;
 }

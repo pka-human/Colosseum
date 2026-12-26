@@ -115,8 +115,16 @@ static bool is_custom_file_active(void) {
 
 static char *cache_file_path(void) {
     const char *xdg = g_getenv("XDG_CACHE_HOME");
-    const char *base = (xdg && *xdg) ? xdg : g_get_user_cache_dir();
-    return g_build_filename(base, "colosseum", "models-catalog.tsv", NULL);
+    if (xdg && *xdg) {
+        return g_build_filename(xdg, "colosseum", "models-catalog.tsv", NULL);
+    }
+#ifdef _WIN32
+    const char *xdg_state = g_getenv("XDG_STATE_HOME");
+    const char *state_base = (xdg_state && *xdg_state) ? xdg_state : g_get_user_state_dir();
+    return g_build_filename(state_base, "colosseum", "cache", "models-catalog.tsv", NULL);
+#else
+    return g_build_filename(g_get_user_cache_dir(), "colosseum", "models-catalog.tsv", NULL);
+#endif
 }
 
 static int cmp_live_entry(const void *a, const void *b) {
