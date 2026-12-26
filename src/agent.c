@@ -553,8 +553,10 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
                                   const char *role, int depth, const char *owns_csv) {
     bool has_fs = !prof || profile_has_pack_enabled(prof, PACK_FS);
     bool has_exec = !prof || profile_has_pack_enabled(prof, PACK_EXEC);
+    bool no_ws = prof && prof->no_workspace;
     char *branch_argv[] = {"git", "rev-parse", "--abbrev-ref", "HEAD", NULL};
-    g_autofree char *branch = (has_fs || has_exec) ? run_git_short(root_path, branch_argv) : NULL;
+    g_autofree char *branch =
+        (!no_ws && (has_fs || has_exec)) ? run_git_short(root_path, branch_argv) : NULL;
 
 #ifdef _WIN32
     g_autofree char *os_str = g_strdup("Windows (x86_64)");
@@ -584,7 +586,7 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
         g_string_append_printf(s, "owns: %s\n", owns_csv);
     }
     g_string_append_printf(s, "os: %s\n", os_str);
-    if (has_fs || has_exec) {
+    if (!no_ws && (has_fs || has_exec)) {
         g_string_append_printf(s, "shell: %s\n", tools_active_shell_desc());
         g_string_append_printf(s, "cwd: %s\n", root_path ? root_path : ".");
         g_string_append_printf(s, "project-root: %s\n", root_path ? root_path : ".");
@@ -601,13 +603,13 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
         }
     }
     g_string_append_printf(s, "time: %s", now_str ? now_str : "");
-    if (has_fs) {
+    if (!no_ws && has_fs) {
         g_string_append(s, "\npaths: relative to cwd or absolute paths allowed");
     }
 
     if (!prof || profile_has_command(prof, "skill")) {
         g_autofree char *skills =
-            tools_list_skills_for_profile(root_path ? root_path : ".", prof);
+            tools_list_skills_for_profile(no_ws ? NULL : (root_path ? root_path : "."), prof);
         if (skills && *skills) {
             g_string_append_printf(s, "\nskills:\n%s", skills);
         }
@@ -631,7 +633,7 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
                 }
                 if (strstr(sp, "/.colosseum/") != NULL) {
                     is_ws = true;
-                } else if (root_path && *root_path) {
+                } else if (!no_ws && root_path && *root_path) {
                     g_autofree char *rp = g_strdup(root_path);
                     for (char *p = rp; *p; p++) {
                         if (*p == '\\') *p = '/';
@@ -662,6 +664,9 @@ static char *build_env_section(const Agent *a) {
 }
 
 char *agent_build_ctx_section(const Agent *a) {
+    if (a && a->profile && a->profile->no_workspace) {
+        return NULL;
+    }
     static const char *const files[] = {"AGENTS.md", ".colosseum/AGENTS.md", "CLAUDE.md",
                                         "CONTEXT.md", ".colosseum/ctx"};
     static const gsize max_bytes = 40000;

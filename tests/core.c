@@ -7588,6 +7588,303 @@ static void declarative_turn_control_test(void) {
     test_rm_tree(tmp);
 }
 
+typedef struct {
+    test_sock_t listen_fd;
+    int port;
+    volatile gint stop;
+    volatile gint saw_workspace_leak;
+    volatile gint reqs;
+    GThread *thread;
+    GThreadPool *workers;
+} PoolMockLlm;
+
+typedef struct {
+    PoolMockLlm *m;
+    test_sock_t cfd;
+} PoolMockConn;
+
+static void pool_mock_handle(gpointer data, gpointer ud) {
+    (void)ud;
+    PoolMockConn *conn = data;
+    PoolMockLlm *m = conn->m;
+    test_sock_t cfd = conn->cfd;
+    g_free(conn);
+
+    size_t used = 0;
+    char buf[65536];
+    for (;;) {
+        struct pollfd cp = {.fd = cfd, .events = TEST_POLLIN};
+        if (test_sock_poll(&cp, 1, 200) <= 0 || used >= sizeof buf - 1) {
+            break;
+        }
+        ssize_t n = test_sock_read(cfd, buf + used, sizeof buf - 1 - used);
+        if (n <= 0) {
+            break;
+        }
+        used += (size_t)n;
+        if (strstr(buf, "\r\n\r\n")) {
+            const char *cl = strstr(buf, "Content-Length:");
+            if (!cl) {
+                cl = strstr(buf, "content-length:");
+            }
+            if (!cl) {
+                break;
+            }
+            size_t want = (size_t)strtoul(cl + 15, NULL, 10);
+            const char *b = strstr(buf, "\r\n\r\n") + 4;
+            if ((size_t)(buf + used - b) >= want) {
+                break;
+            }
+        }
+    }
+    buf[used] = '\0';
+    const char *line_end = strstr(buf, "\r\n");
+    const char *models_at = strstr(buf, "/models");
+    if (models_at && (!line_end || models_at < line_end)) {
+        const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+                         "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+        ssize_t nw = test_sock_write(cfd, nf, strlen(nf));
+        (void)nw;
+        test_sock_close(cfd);
+        return;
+    }
+    const char *body = strstr(buf, "\r\n\r\n");
+    const char *payload = body ? body + 4 : buf;
+    if (strstr(payload, "cwd:") || strstr(payload, "project-root:") || strstr(payload, "temp:") ||
+        strstr(payload, "git:")) {
+        g_atomic_int_set(&m->saw_workspace_leak, 1);
+    }
+    g_atomic_int_inc(&m->reqs);
+
+    const char *ticket = "0";
+    if (strstr(payload, "Ticket 101")) {
+        ticket = "101";
+    } else if (strstr(payload, "Ticket 202")) {
+        ticket = "202";
+    } else if (strstr(payload, "Ticket 303")) {
+        ticket = "303";
+    }
+    g_autofree char *reply = NULL;
+    if (strstr(payload, "§out lookup_ticket")) {
+        reply = g_strdup_printf("&reply_user %s\\nResolved ticket %s!\\n&end\\n", ticket, ticket);
+    } else {
+        if (g_str_equal(ticket, "101")) {
+            g_usleep(50000);
+        }
+        reply = g_strdup_printf("&lookup_ticket %s\\n&end\\n", ticket);
+    }
+    g_autofree char *sse = g_strdup_printf(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n",
+        reply);
+    g_autofree char *resp = g_strdup_printf(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\n"
+        "Connection: close\r\n\r\n%s",
+        strlen(sse), sse);
+    ssize_t wr = test_sock_write(cfd, resp, strlen(resp));
+    (void)wr;
+    test_sock_close(cfd);
+}
+
+static gpointer pool_mock_accept(gpointer data) {
+    PoolMockLlm *m = data;
+    while (!g_atomic_int_get(&m->stop)) {
+        struct pollfd pfd = {.fd = m->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        test_sock_t cfd = accept(m->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
+            continue;
+        }
+        PoolMockConn *c = g_new0(PoolMockConn, 1);
+        c->m = m;
+        c->cfd = cfd;
+        g_thread_pool_push(m->workers, c, NULL);
+    }
+    return NULL;
+}
+
+typedef struct {
+    char *url;
+    char *body;
+    int status;
+    char *resp;
+} PoolPostArg;
+
+static gpointer pool_post_thread(gpointer data) {
+    PoolPostArg *a = data;
+    a->status = test_http_call("POST", a->url, a->body, NULL, &a->resp);
+    return NULL;
+}
+
+static void server_custom_agent_support_bot_pool_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-pool-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    PoolMockLlm pm = {0};
+    pm.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(pm.listen_fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(pm.listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(pm.listen_fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(pm.listen_fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(pm.listen_fd, 16), ==, 0);
+    pm.port = ntohs(addr.sin_port);
+    pm.workers = g_thread_pool_new(pool_mock_handle, NULL, 8, FALSE, NULL);
+    pm.thread = g_thread_new("pool-mock-llm", pool_mock_accept, &pm);
+
+    ColoConfig *cfg = config_load();
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/v1", pm.port);
+    config_set_base_url(cfg, url);
+    config_set_api_key(cfg, "sk-test");
+    config_set_model(cfg, "mock-model");
+
+    ProtocolProfile *prof = profile_new_default();
+    const char *bot_lua =
+        "return {\n"
+        "  name = 'support-bot',\n"
+        "  description = 'No-workspace support bot',\n"
+        "  agent = true,\n"
+        "  agent_name = 'SupportBot',\n"
+        "  role = 'a customer support bot',\n"
+        "  packs = 'none',\n"
+        "  no_workspace = true,\n"
+        "  disable = 'say',\n"
+        "  commands = {\n"
+        "    lookup_ticket = {\n"
+        "      signature = '&lookup_ticket <id>',\n"
+        "      description = 'Lookup ticket',\n"
+        "      header = true, body = false,\n"
+        "      effects = {'read'},\n"
+        "      run = function(ctx) return 'ticket ' .. ctx.arg .. ' open' end,\n"
+        "    },\n"
+        "    reply_user = {\n"
+        "      signature = '&reply_user <id>',\n"
+        "      description = 'Reply and end turn',\n"
+        "      header = true, body = true, ends_turn = true,\n"
+        "      effects = {'exec'},\n"
+        "      run = function(ctx) return ctx.body end,\n"
+        "    },\n"
+        "  }\n"
+        "}\n";
+    char err[256] = {0};
+    g_autofree char *installed = NULL;
+    g_assert_true(profile_install_agent_content(prof, "support-bot.lua", bot_lua, NULL, &installed,
+                                                err, sizeof err));
+    g_assert_true(profile_set_agent(prof, "support-bot"));
+    g_assert_true(prof->no_workspace);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoServerConfig sopts = {
+        .host = "127.0.0.1",
+        .port = 0,
+        .api_only = true,
+        .no_workspace = true,
+        .max_concurrent_sessions = 2,
+    };
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &sopts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+
+    // 1. Workspace FS endpoints must all return 403.
+    g_autofree char *u_wsf = g_strdup_printf("http://127.0.0.1:%d/api/workspace/files", port);
+    g_autofree char *u_fsl = g_strdup_printf("http://127.0.0.1:%d/api/fs/list", port);
+    g_autofree char *u_ws = g_strdup_printf("http://127.0.0.1:%d/api/workspace", port);
+    g_autofree char *u_att = g_strdup_printf("http://127.0.0.1:%d/api/attachments", port);
+    g_autofree char *r_tmp = NULL;
+    g_assert_cmpint(test_http_call("GET", u_wsf, NULL, NULL, &r_tmp), ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+    g_assert_cmpint(test_http_call("GET", u_fsl, NULL, NULL, &r_tmp), ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+    g_assert_cmpint(test_http_call("POST", u_ws, "{\"path\":\".\"}", NULL, &r_tmp), ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+    g_assert_cmpint(test_http_call("POST", u_att, "{\"data\":\"aGVsbG8=\"}", NULL, &r_tmp), ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+
+    // 2. Health endpoint reflects no_workspace, active agent, and pool routes.
+    g_autofree char *u_health = g_strdup_printf("http://127.0.0.1:%d/api/health", port);
+    g_autofree char *r_health = NULL;
+    g_assert_cmpint(test_http_call("GET", u_health, NULL, NULL, &r_health), ==, 200);
+    g_assert_nonnull(strstr(r_health, "\"no_workspace\":true"));
+    g_assert_nonnull(strstr(r_health, "\"agent\":\"support-bot\""));
+    g_assert_nonnull(strstr(r_health, "\"/api/pool/sessions\""));
+    g_assert_null(strstr(r_health, "\"/api/workspace/files\""));
+
+    // 3. Concurrent pooled sessions "alice" and "bob".
+    g_autofree char *u_event = g_strdup_printf("http://127.0.0.1:%d/api/event", port);
+    PoolPostArg pa = {.url = u_event,
+                      .body = "{\"session_id\":\"alice\",\"message\":\"Ticket 101\",\"wait\":true}"};
+    PoolPostArg pb = {.url = u_event,
+                      .body = "{\"session_id\":\"bob\",\"message\":\"Ticket 202\",\"wait\":true}"};
+    GThread *ta = g_thread_new("post-alice", pool_post_thread, &pa);
+    GThread *tb = g_thread_new("post-bob", pool_post_thread, &pb);
+    g_thread_join(ta);
+    g_thread_join(tb);
+    g_assert_cmpint(pa.status, ==, 200);
+    g_assert_cmpint(pb.status, ==, 200);
+    g_assert_nonnull(strstr(pa.resp, "\"outcome\":\"done\""));
+    g_assert_nonnull(strstr(pa.resp, "\"steps\":2"));
+    g_assert_nonnull(strstr(pa.resp, "Resolved ticket 101!"));
+    g_assert_nonnull(strstr(pb.resp, "\"outcome\":\"done\""));
+    g_assert_nonnull(strstr(pb.resp, "\"steps\":2"));
+    g_assert_nonnull(strstr(pb.resp, "Resolved ticket 202!"));
+    g_free(pa.resp);
+    g_free(pb.resp);
+
+    // 4. Verify §env never leaked cwd/project-root/temp/git.
+    g_assert_cmpint(g_atomic_int_get(&pm.saw_workspace_leak), ==, 0);
+
+    // 5. Pool lists alice and bob.
+    g_autofree char *u_pool = g_strdup_printf("http://127.0.0.1:%d/api/pool/sessions", port);
+    g_autofree char *r_pool = NULL;
+    g_assert_cmpint(test_http_call("GET", u_pool, NULL, NULL, &r_pool), ==, 200);
+    g_assert_nonnull(strstr(r_pool, "\"session_id\":\"alice\""));
+    g_assert_nonnull(strstr(r_pool, "\"session_id\":\"bob\""));
+
+    // 6. 3rd session "carol" triggers LRU eviction (max_concurrent_sessions = 2).
+    g_autofree char *r_carol = NULL;
+    g_assert_cmpint(test_http_call("POST", u_event,
+                                   "{\"session_id\":\"carol\",\"message\":\"Ticket 303\",\"wait\":true}",
+                                   NULL, &r_carol),
+                    ==, 200);
+    g_assert_nonnull(strstr(r_carol, "Resolved ticket 303!"));
+
+    g_autofree char *r_pool2 = NULL;
+    g_assert_cmpint(test_http_call("GET", u_pool, NULL, NULL, &r_pool2), ==, 200);
+    g_assert_nonnull(strstr(r_pool2, "\"session_id\":\"carol\""));
+    g_assert_true((strstr(r_pool2, "\"session_id\":\"alice\"") == NULL) !=
+                  (strstr(r_pool2, "\"session_id\":\"bob\"") == NULL));
+
+    // 7. DELETE idle pooled session "carol".
+    g_autofree char *u_del = g_strdup_printf("http://127.0.0.1:%d/api/pool/sessions/carol", port);
+    g_autofree char *r_del = NULL;
+    g_assert_cmpint(test_http_call("DELETE", u_del, NULL, NULL, &r_del), ==, 200);
+
+    colo_server_free(srv);
+    session_close(&s);
+    profile_free(prof);
+    config_free(cfg);
+    g_atomic_int_set(&pm.stop, 1);
+    g_thread_join(pm.thread);
+    g_thread_pool_free(pm.workers, TRUE, TRUE);
+    test_sock_close(pm.listen_fd);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    test_rm_tree(tmp);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -7666,6 +7963,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/session2/subagent-transcript-and-viewer",
                     subagent_transcript_and_viewer_test);
     g_test_add_func("/audit/leak-and-safety-regressions", leak_and_safety_regressions_test);
+    g_test_add_func("/server/custom-agent-support-bot-pool",
+                    server_custom_agent_support_bot_pool_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {

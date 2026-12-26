@@ -1157,6 +1157,8 @@ int main(int argc, char **argv) {
     }
     const char *srv_cors = "*";
     const char *srv_web_dir = NULL;
+    int srv_max_sessions = 0;
+    bool no_workspace_opt = false;
     int wake_interval_sec = 0;
     const char *wake_prompt = NULL;
 
@@ -1384,7 +1386,9 @@ int main(int argc, char **argv) {
         OPT_NO_SCRATCH,
         OPT_WAKE_EVERY,
         OPT_WAKE_PROMPT,
-        OPT_NO_STDIN
+        OPT_NO_STDIN,
+        OPT_NO_WORKSPACE,
+        OPT_MAX_SESSIONS
     };
     const struct option options[] = {
         {"root", 1, NULL, 'r'},
@@ -1459,6 +1463,8 @@ int main(int argc, char **argv) {
         {"wake-every", 1, NULL, OPT_WAKE_EVERY},
         {"wake-prompt", 1, NULL, OPT_WAKE_PROMPT},
         {"no-stdin", 0, NULL, OPT_NO_STDIN},
+        {"no-workspace", 0, NULL, OPT_NO_WORKSPACE},
+        {"max-sessions", 1, NULL, OPT_MAX_SESSIONS},
         {"no-auto-title", 0, NULL, OPT_NO_AUTO_TITLE},
         {"auto-title", 0, NULL, OPT_AUTO_TITLE},
         {"print-prompt", 0, NULL, OPT_PRINT_PROMPT},
@@ -1655,6 +1661,17 @@ int main(int argc, char **argv) {
         case OPT_NO_STDIN:
             daemon_no_stdin = true;
             break;
+        case OPT_NO_WORKSPACE:
+            no_workspace_opt = true;
+            break;
+        case OPT_MAX_SESSIONS:
+            srv_max_sessions = atoi(optarg);
+            if (srv_max_sessions < 1) {
+                srv_max_sessions = 1;
+            } else if (srv_max_sessions > 1024) {
+                srv_max_sessions = 1024;
+            }
+            break;
         case OPT_PACKS:
             packs_csv = optarg;
             break;
@@ -1713,7 +1730,7 @@ int main(int argc, char **argv) {
                  "HTTP/SSE API Server (default mode):\n"
                  "  colo-server [--host|--bind 127.0.0.1|0.0.0.0|::|IP] [--port 4096]\n"
                  "              [--token|--access-key KEY[,KEY2,...] | --no-auth] [--cors ORIGIN]\n"
-                 "              [--agent coding|chat|custom|<agent>]\n"
+                 "              [--agent coding|chat|custom|<agent>] [--no-workspace] [--max-sessions N]\n"
                  "              [--root DIR] [--memory] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "              [--api openai|anthropic|google] [--base-url URL] [--api-key KEY]\n"
                  "              [--model ID] [--effort off|minimal|low|medium|high|xhigh|max] [--user-agent UA]\n"
@@ -1762,7 +1779,7 @@ int main(int argc, char **argv) {
                  "Server, API & Autonomous Daemon:\n"
                  "  colo serve [--host|--bind 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
                  "             [--token|--access-key SECRET | --no-auth] [--cors ORIGIN] [--web-dir DIR]\n"
-                 "             [--wake-every 5m] [--wake-prompt TEXT]\n"
+                 "             [--no-workspace] [--max-sessions N] [--wake-every 5m] [--wake-prompt TEXT]\n"
                  "  colo web   [--port 4096]                  (shortcut for `colo serve --open`)\n"
                  "  colo daemon [--agent <agent>] [--wake-every 5m] [--prompt KICKOFF]\n"
                  "              [--port PORT] [--host IP] [--token SECRET] [--api-only] [--no-stdin]\n"
@@ -1968,14 +1985,18 @@ int main(int argc, char **argv) {
 
     char perr[256] = {0};
     ProtocolProfile *prof = build_profile_from_cli(
-        cfg, print_prompt, root, load_default_packs, pack_dirs, pack_files, profile_path, cli_agent,
-        agent_name, agent_role, cli_system_prompt, replace_prompt_opt, packs_csv, enable_packs_csv,
-        disable_packs_csv, enable_csv, disable_csv, thoughts_opt, status_opt, say_opt, ask_opt,
-        plan_opt, todo_opt, scratch_opt, perr, sizeof perr);
+        cfg, print_prompt, no_workspace_opt ? NULL : root, load_default_packs, pack_dirs,
+        pack_files, profile_path, cli_agent, agent_name, agent_role, cli_system_prompt,
+        replace_prompt_opt, packs_csv, enable_packs_csv, disable_packs_csv, enable_csv, disable_csv,
+        thoughts_opt, status_opt, say_opt, ask_opt, plan_opt, todo_opt, scratch_opt, perr,
+        sizeof perr);
     if (!prof) {
         fprintf(stderr, "colo: profile error: %s\n", perr);
         config_free(cfg);
         return 2;
+    }
+    if (no_workspace_opt) {
+        prof->no_workspace = true;
     }
 
     if (print_prompt) {
@@ -1997,7 +2018,7 @@ int main(int argc, char **argv) {
 #ifndef COLOSSEUM_SERVER_ONLY
     theme_reload(s.path);
 #endif
-    mcp_reload(s.path);
+    mcp_reload(prof->no_workspace ? NULL : s.path);
 
     int code = 0;
     if (file) {
@@ -2015,6 +2036,8 @@ int main(int argc, char **argv) {
             .wake_interval_sec = wake_interval_sec,
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
+            .no_workspace = no_workspace_opt || prof->no_workspace,
+            .max_concurrent_sessions = srv_max_sessions,
         };
         code = run_daemon(&s, cfg, prof, prompts, wake_interval_sec, wake_prompt, daemon_no_stdin,
                           verbose, daemon_with_http, &sopts);
@@ -2033,6 +2056,8 @@ int main(int argc, char **argv) {
             .wake_interval_sec = wake_interval_sec,
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
+            .no_workspace = no_workspace_opt || prof->no_workspace,
+            .max_concurrent_sessions = srv_max_sessions,
         };
 #ifndef COLOSSEUM_SERVER_ONLY
         // `colo web` / `serve --open` is a single-instance launcher: if a Colosseum server
