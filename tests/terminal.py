@@ -1256,13 +1256,15 @@ def subagent_ui_and_compact_expand(exe, root, env):
         return int(pos[-1]) if pos else None
 
     try:
-        # Top bar pill, sidebar section, improved subagent label, and folded summary row render cleanly.
-        until('agents:1')
+        # Historical DB-only subagent is reported as freed (not fake live idle), so header/sidebar
+        # stay clean while wait activity row and folded compact summary render cleanly.
         wait_row = until('Subagent critic finished (revise')
         compact_row = until('Compacted to epoch 2 (LLM summary)')
         until('inspect summary)')
-        until('Subagents  1')
+        until('\x1b[?2026l')
         assert wait_row is not None and compact_row is not None
+        assert b'agents:' not in seen
+        assert b'Subagents  1' not in seen
         assert b'COMPACT_DETAIL_MARKER' not in seen
         assert b'Waited for subagent' not in seen
 
@@ -1280,21 +1282,31 @@ def subagent_ui_and_compact_expand(exe, root, env):
         until('round 1')
         until('Fix hero spacing')
 
-        # 3. Open /subagents inspector modal -> Enter to inspect -> Backspace -> Esc close.
+        # 3. Open /subagents inspector modal -> Enter to open read-only chat viewer -> guard input -> Esc back.
         pending.clear()
         os.write(master, b'/subagents\r')
         until('Subagents (1)')
         until('review#1')
         pending.clear()
+        before = len(seen)
         os.write(master, b'\r')
-        until('Subagent · critic [review]')
-        until('Check layout spacing')
-        pending.clear()
-        os.write(master, b'\x7f')
-        until('Subagents (1)')
+        until('Read-only view: subagent critic')
         until('\x1b[?2026l')
+        frame = bytes(seen[before:])
+        assert b'critic [review R1]' in frame
+        assert b'(read-only)' in frame
+        assert b'Check layout spacing' in frame
+        assert b'Fix hero spacing' in frame
+        pending.clear()
+        os.write(master, b'DO_NOT_ECHO\r')
+        drain_end = time.monotonic() + 0.15
+        while time.monotonic() < drain_end:
+            if select.select([master], [], [], 0.03)[0]:
+                pending.extend(os.read(master, 65536))
+        assert b'DO_NOT_ECHO' not in pending
         pending.clear()
         os.write(master, b'\x1b')
+        until('Compacted to epoch 2 (LLM summary)')
         until('\x1b[?2026l')
 
         os.write(master, b'\x11')
@@ -1705,7 +1717,8 @@ def main():
         subprocess.run(['git', 'init', '-q', root], check=True)
         subprocess.run(['git', '-C', root, 'add', '-f', 'example.txt', '.env'], check=True)
         env = {**os.environ, 'TERM': 'xterm-256color', 'XDG_STATE_HOME': tmp,
-               'XDG_CONFIG_HOME': tmp, 'COLOSSEUM_NO_HOST_CLIPBOARD': '1',
+               'XDG_CONFIG_HOME': tmp, 'XDG_CACHE_HOME': tmp,
+               'COLOSSEUM_NO_MODELS_DEV': '1', 'COLOSSEUM_NO_HOST_CLIPBOARD': '1',
                'COLOSSEUM_NO_UPDATE_CHECK': '1'}
         for k in ('COLOSSEUM_REDUCED_MOTION', 'COLOSSEUM_BASE_URL', 'OPENAI_BASE_URL',
                   'COLOSSEUM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
