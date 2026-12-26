@@ -6509,6 +6509,25 @@ static void dup_end_and_wal_and_etag_test(void) {
     b = protocol_parse_with_profile(trailing, strlen(trailing), COMPLETE, def);
     g_assert_null(b->issue);
     g_assert_true(b->trailing_after_end);
+    g_assert_true(b->mid_batch_end);
+    g_assert_cmpuint(b->blocks->len, ==, 3);
+    batch_free(b);
+
+    const char *trailing_prose = "&status ok\n&read a\n&end\nprose tail\n";
+    b = protocol_parse_with_profile(trailing_prose, strlen(trailing_prose), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_true(b->trailing_after_end);
+    g_assert_false(b->mid_batch_end);
+    g_assert_cmpuint(b->blocks->len, ==, 2);
+    batch_free(b);
+
+    const char *trailing_dup_status = "&status ok\n&read a\n&end\n&status dup\n&end\n";
+    b = protocol_parse_with_profile(trailing_dup_status, strlen(trailing_dup_status), COMPLETE,
+                                    def);
+    g_assert_null(b->issue);
+    g_assert_true(b->trailing_after_end);
+    g_assert_false(b->mid_batch_end);
+    g_assert_cmpuint(b->blocks->len, ==, 2);
     batch_free(b);
 
     ProtocolProfile *strict = profile_new_local();
@@ -6845,6 +6864,104 @@ static void prompt_pack_isolation_and_persona_test(void) {
     profile_free(p);
 }
 
+static void resume_mid_batch_and_hist_subagents_test(void) {
+    Session s;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    ProtocolProfile *prof = profile_new_default();
+
+    // 1. session_first_user_prompt returns earliest user prompt across multiple turns.
+    g_assert_true(session_note(&s, "Build the landing page"));
+    g_assert_true(session_note(&s, "Follow up question"));
+    g_autofree char *first_p = session_first_user_prompt(&s);
+    g_assert_cmpstr(first_p, ==, "Build the landing page");
+
+    // 2. agent_snapshot_subagents_full marks DB-only historical subagents FREED (if reported)
+    //    or ABORTED (if never reported) — never live SUB_STATE_IDLE!
+    bool accepted = false;
+    const char *raw_spawn = "&status Spawning\n&sub critic role=review\nCheck layout\n&end\n";
+    Batch *bs = protocol_parse_with_profile(raw_spawn, strlen(raw_spawn), COMPLETE, prof);
+    g_autoptr(GPtrArray) te_spawn = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *te1 = g_new0(ToolEvent, 1);
+    te1->kind = g_strdup("out");
+    te1->body = g_strdup("sub critic spawned (role=review, round=1)");
+    g_ptr_array_add(te_spawn, te1);
+    g_assert_true(session_commit_agent_turn(&s, raw_spawn, bs, COMPLETE, NULL, te_spawn, 1000,
+                                            &accepted));
+    batch_free(bs);
+
+    g_autoptr(GPtrArray) snaps_unreported = agent_snapshot_subagents_full(NULL, &s);
+    g_assert_cmpuint(snaps_unreported->len, ==, 1);
+    g_assert_cmpint(((SubAgentSnapshot *)snaps_unreported->pdata[0])->state, ==, SUB_STATE_ABORTED);
+
+    const char *raw_wait = "&status Waiting\n&wait from=critic t=60\n&end\n";
+    Batch *bw = protocol_parse_with_profile(raw_wait, strlen(raw_wait), COMPLETE, prof);
+    g_autoptr(GPtrArray) te_wait = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *te2 = g_new0(ToolEvent, 1);
+    te2->kind = g_strdup("out");
+    te2->body = g_strdup("§from critic status=done round=1 verdict=pass turns=4 tokens=1200\n"
+                         "Looks good overall.");
+    g_ptr_array_add(te_wait, te2);
+    g_assert_true(session_commit_agent_turn(&s, raw_wait, bw, COMPLETE, NULL, te_wait, 2000,
+                                            &accepted));
+    batch_free(bw);
+
+    g_autoptr(GPtrArray) snaps_reported = agent_snapshot_subagents_full(NULL, &s);
+    g_assert_cmpuint(snaps_reported->len, ==, 1);
+    const SubAgentSnapshot *cs = snaps_reported->pdata[0];
+    g_assert_cmpint(cs->state, ==, SUB_STATE_FREED);
+    g_assert_cmpstr(cs->verdict, ==, "pass");
+
+    // 3. agent_exec_runtime_command(&substatus) surfaces historical ended subagents cleanly.
+    ColoConfig *cfg = config_load();
+    Agent *a = agent_new(&s, cfg, prof);
+    Block ss = {.name = "substatus", .argument = "critic", .body = g_string_new("")};
+    const char *kind = NULL;
+    g_autofree char *ss_out = agent_exec_runtime_command(a, &ss, NULL, &kind);
+    g_string_free(ss.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(ss_out, "critic"));
+    g_assert_nonnull(strstr(ss_out, "historical"));
+
+    // 4. agent_rebuild_from_session preserves plan/todo/§from report and alternates roles strictly.
+    const char *raw_mid = "&plan Ship site\n&todo\n[~] Polish CSS\n&say Working on it\n&read a\n&end\n";
+    Batch *bm = protocol_parse_with_profile(raw_mid, strlen(raw_mid), COMPLETE, prof);
+    g_autoptr(GPtrArray) te_mid = g_ptr_array_new_with_free_func(tool_event_free);
+    ToolEvent *te3 = g_new0(ToolEvent, 1);
+    te3->kind = g_strdup("out");
+    te3->body = g_strdup("read a lines=1-2/2\n1\thello");
+    g_ptr_array_add(te_mid, te3);
+    g_assert_true(session_commit_agent_turn(&s, raw_mid, bm, COMPLETE, NULL, te_mid, 1000,
+                                            &accepted));
+    batch_free(bm);
+
+    agent_rebuild_from_session(a);
+    g_assert_cmpuint(a->user_requests->len, >=, 1);
+    g_assert_cmpstr((const char *)a->user_requests->pdata[0], ==, "Build the landing page");
+    // Roles must strictly alternate (no consecutive user messages).
+    for (guint i = 1; i < a->history->len; i++) {
+        const LlmMessage *prev = a->history->pdata[i - 1];
+        const LlmMessage *cur = a->history->pdata[i];
+        g_assert_false(g_str_equal(prev->role, "user") && g_str_equal(cur->role, "user"));
+    }
+    bool saw_say_not_final = false;
+    bool saw_from_report = false;
+    for (guint i = 0; i < a->history->len; i++) {
+        const LlmMessage *m = a->history->pdata[i];
+        if (m->content && strstr(m->content, "&say\nWorking on it\n&end")) {
+            saw_say_not_final = true;
+        }
+        if (m->content && strstr(m->content, "Looks good overall.")) {
+            saw_from_report = true;
+        }
+    }
+    g_assert_true(saw_say_not_final);
+    g_assert_true(saw_from_report);
+
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -6916,5 +7033,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/studio/validation-and-templates", studio_validation_and_templates_test);
     g_test_add_func("/llm/models-db-live-cache", models_db_live_cache_test);
     g_test_add_func("/session1-fixes/max-tokens-browser-write", session1_fixes_test);
+    g_test_add_func("/session2/resume-mid-batch-hist-subagents",
+                    resume_mid_batch_and_hist_subagents_test);
     return g_test_run();
 }

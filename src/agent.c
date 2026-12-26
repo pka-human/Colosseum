@@ -1111,12 +1111,81 @@ void agent_rebuild_from_session(Agent *a) {
     a->gladius_quota_pct = keep_quota;
     a->gladius_undone_once = keep_undone;
     a->gladius_remote_undone = keep_remote;
-    g_autoptr(GPtrArray) evs = session_events(a->session, 200);
+    g_autoptr(GPtrArray) evs = session_events(a->session, 2000);
     g_autoptr(GHashTable) model_texts = session_model_texts(evs);
-    bool have_any = false;
+    g_autofree char *first_prompt = session_first_user_prompt(a->session);
+
+    // Find the latest compact event (if any) so we can rebuild cleanly from it.
+    int last_compact_idx = -1;
     for (guint i = 0; i < evs->len; i++) {
+        const Event *e = evs->pdata[i];
+        if (g_str_equal(e->kind, "compact")) {
+            last_compact_idx = (int)i;
+        }
+    }
+    guint start_idx = last_compact_idx >= 0 ? (guint)last_compact_idx + 1 : 0;
+
+    // Preserve the original user goal in user_requests (for auto-title and context).
+    bool have_first_in_window = false;
+    for (guint i = start_idx; i < evs->len; i++) {
+        const Event *e = evs->pdata[i];
+        if (g_str_equal(e->kind, "user")) {
+            const char *ub = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
+            if (!ub || !*ub) {
+                ub = e->body;
+            }
+            if (first_prompt && g_strcmp0(first_prompt, e->body) == 0) {
+                have_first_in_window = true;
+            }
+            break;
+        }
+    }
+    if (first_prompt && *first_prompt && !have_first_in_window) {
+        g_ptr_array_add(a->user_requests, g_strdup(first_prompt));
+    }
+
+    // Build a concise resume preamble when history was compacted or windowed.
+    g_autofree char *resume_preamble = NULL;
+    if (evs->len > 0 && (start_idx > 0 || (first_prompt && !have_first_in_window))) {
+        GString *pre = g_string_new("§resumed\n");
+        if (first_prompt && *first_prompt && !have_first_in_window) {
+            g_autofree char *fp_trunc = g_strndup(first_prompt, 1200);
+            g_autofree char *fp_esc = tools_escape_sigils(fp_trunc);
+            g_string_append_printf(pre, "original goal: %s%s\n", fp_esc,
+                                   strlen(first_prompt) > 1200 ? "…" : "");
+        }
+        if (last_compact_idx >= 0) {
+            const Event *ce = evs->pdata[last_compact_idx];
+            if (ce->body && *ce->body) {
+                g_autofree char *c_trunc = g_strndup(ce->body, 4000);
+                g_autofree char *c_esc = tools_escape_sigils(c_trunc);
+                g_string_append_printf(pre, "summary:\n%s\n", c_esc);
+            }
+        }
+        g_autofree char *latest_plan = session_latest(a->session, "plan");
+        if (latest_plan && *latest_plan) {
+            g_autofree char *p_trunc = g_strndup(latest_plan, 1500);
+            g_autofree char *p_esc = tools_escape_sigils(p_trunc);
+            g_string_append_printf(pre, "active plan:\n%s\n", p_esc);
+        }
+        g_autofree char *latest_todo = session_latest(a->session, "todo");
+        if (latest_todo && *latest_todo) {
+            g_autofree char *t_trunc = g_strndup(latest_todo, 1500);
+            g_autofree char *t_esc = tools_escape_sigils(t_trunc);
+            g_string_append_printf(pre, "active todo:\n%s\n", t_esc);
+        }
+        g_strchomp(pre->str);
+        resume_preamble = g_string_free(pre, false);
+    }
+
+    // Track pending harness reply (tool outputs / §from reports) to guarantee strictly
+    // alternating user/assistant messages and never drop mid-task context or reports.
+    GPtrArray *pending_notes = g_ptr_array_new_with_free_func(g_free);
+    bool have_any = false;
+    bool last_was_user = false;
+    for (guint i = start_idx; i < evs->len; i++) {
         Event *e = evs->pdata[i];
-        if (g_str_equal(e->kind, "user_model")) {
+        if (g_str_equal(e->kind, "user_model") || g_str_equal(e->kind, "compact")) {
             continue;
         }
         if (g_str_equal(e->kind, "user")) {
@@ -1125,35 +1194,148 @@ void agent_rebuild_from_session(Agent *a) {
                 body = e->body;
             }
             g_ptr_array_add(a->user_requests, g_strdup(body));
-            if (a->profile && a->profile->plain_chat) {
+            g_autoptr(GString) combined = g_string_new(NULL);
+            if (!a->epoch_started) {
                 a->epoch_started = true;
-                append_message(a, "user", body, NULL);
-            } else {
-                g_autofree char *esc = tools_escape_sigils(body);
-                if (!a->epoch_started) {
-                    a->epoch_started = true;
+                if (a->profile && a->profile->plain_chat) {
+                    if (resume_preamble && *resume_preamble) {
+                        g_string_append_printf(combined, "%s\n\n", resume_preamble);
+                    }
+                } else {
                     g_autofree char *env = build_env_section(a);
                     g_autofree char *ctx = agent_build_ctx_section(a);
-                    g_autofree char *msg =
-                        ctx ? g_strdup_printf("%s\n%s\n§user\n%s", env, ctx, esc)
-                            : g_strdup_printf("%s\n§user\n%s", env, esc);
-                    append_message(a, "user", msg, NULL);
-                } else {
-                    g_autofree char *msg = g_strdup_printf("§user\n%s", esc);
-                    append_message(a, "user", msg, NULL);
+                    g_string_append(combined, env);
+                    if (ctx) {
+                        g_string_append_printf(combined, "\n%s", ctx);
+                    }
+                    if (resume_preamble && *resume_preamble) {
+                        g_string_append_printf(combined, "\n%s", resume_preamble);
+                    }
+                    g_string_append_c(combined, '\n');
                 }
+                g_clear_pointer(&resume_preamble, g_free);
+            }
+            if (pending_notes->len > 0) {
+                guint pstart = pending_notes->len > 12 ? pending_notes->len - 12 : 0;
+                size_t pbytes = 0;
+                for (guint pi = pstart; pi < pending_notes->len && pbytes < 6000; pi++) {
+                    const char *note = pending_notes->pdata[pi];
+                    g_string_append_printf(combined, "%s\n", note);
+                    pbytes += strlen(note) + 1;
+                }
+                g_ptr_array_set_size(pending_notes, 0);
+            }
+            if (a->profile && a->profile->plain_chat) {
+                g_string_append(combined, body);
+            } else {
+                g_autofree char *esc = tools_escape_sigils(body);
+                g_string_append_printf(combined, "§user\n%s", esc);
+            }
+            if (last_was_user && a->history->len > 0) {
+                // Merge into the previous user message so we never emit consecutive user roles.
+                LlmMessage *prev = a->history->pdata[a->history->len - 1];
+                char *merged = g_strdup_printf("%s\n\n%s", prev->content, combined->str);
+                g_free(prev->content);
+                prev->content = merged;
+            } else {
+                append_message(a, "user", combined->str, NULL);
             }
             have_any = true;
+            last_was_user = true;
+        } else if ((g_str_equal(e->kind, "out") || g_str_equal(e->kind, "err")) && have_any &&
+                   e->body && *e->body) {
+            bool is_from = g_str_has_prefix(e->body, "§from ") || strstr(e->body, "\n§from ") != NULL;
+            size_t cap = is_from ? 2400 : 320;
+            g_autofree char *snippet = g_strndup(e->body, cap);
+            g_autofree char *esc = tools_escape_sigils(snippet);
+            g_autofree char *line = g_strdup_printf("§%s %s%s", e->kind, esc,
+                                                    strlen(e->body) > cap ? "…" : "");
+            g_ptr_array_add(pending_notes, g_steal_pointer(&line));
+            if (pending_notes->len > 24) {
+                g_ptr_array_remove_index(pending_notes, 0);
+            }
         } else if (g_str_equal(e->kind, "say") && have_any) {
-            if (a->profile && a->profile->plain_chat) {
-                append_message(a, "assistant", e->body, NULL);
-            } else {
-                const char *tag = (a->profile && a->profile->require_final_say) ? "final" : "say";
-                g_autofree char *asst = g_strdup_printf("&%s\n%s\n&end", tag, e->body);
-                append_message(a, "assistant", asst, NULL);
+            // Check whether tool actions follow before the next user message (mid-task &say).
+            bool has_subsequent_actions = false;
+            for (guint j = i + 1; j < evs->len; j++) {
+                const Event *ne = evs->pdata[j];
+                if (g_str_equal(ne->kind, "user")) {
+                    break;
+                }
+                if (g_str_equal(ne->kind, "out") || g_str_equal(ne->kind, "err")) {
+                    has_subsequent_actions = true;
+                    break;
+                }
+            }
+            if (last_was_user) {
+                if (pending_notes->len > 0 && a->history->len > 0) {
+                    // Attach tool outputs / §from reports that preceded this &say to the prior
+                    // user message so we never drop subagent reports or create consecutive users.
+                    g_autoptr(GString) pre_notes = g_string_new(NULL);
+                    guint pstart = pending_notes->len > 12 ? pending_notes->len - 12 : 0;
+                    size_t pbytes = 0;
+                    for (guint pi = pstart; pi < pending_notes->len && pbytes < 6000; pi++) {
+                        const char *note = pending_notes->pdata[pi];
+                        g_string_append_printf(pre_notes, "%s\n", note);
+                        pbytes += strlen(note) + 1;
+                    }
+                    g_strchomp(pre_notes->str);
+                    LlmMessage *prev = a->history->pdata[a->history->len - 1];
+                    char *merged = g_strdup_printf("%s\n\n%s", prev->content, pre_notes->str);
+                    g_free(prev->content);
+                    prev->content = merged;
+                }
+                g_ptr_array_set_size(pending_notes, 0);
+                if (a->profile && a->profile->plain_chat) {
+                    append_message(a, "assistant", e->body, NULL);
+                } else {
+                    const char *tag = (!has_subsequent_actions && a->profile &&
+                                       a->profile->require_final_say)
+                                          ? "final"
+                                          : "say";
+                    g_autofree char *asst = g_strdup_printf("&%s\n%s\n&end", tag, e->body);
+                    append_message(a, "assistant", asst, NULL);
+                }
+                last_was_user = false;
+            } else if (a->history->len > 0) {
+                LlmMessage *prev = a->history->pdata[a->history->len - 1];
+                if (a->profile && a->profile->plain_chat) {
+                    char *merged = g_strdup_printf("%s\n\n%s", prev->content, e->body);
+                    g_free(prev->content);
+                    prev->content = merged;
+                } else {
+                    const char *tag = (!has_subsequent_actions && a->profile &&
+                                       a->profile->require_final_say)
+                                          ? "final"
+                                          : "say";
+                    char *merged = g_strdup_printf("%s\n&%s\n%s\n&end", prev->content, tag, e->body);
+                    g_free(prev->content);
+                    prev->content = merged;
+                }
             }
         }
     }
+    // If session ended mid-task with pending tool results / §from reports, surface them clearly.
+    if (pending_notes->len > 0 && have_any) {
+        g_autoptr(GString) tail = g_string_new("§resumed recent actions:\n");
+        guint pstart = pending_notes->len > 12 ? pending_notes->len - 12 : 0;
+        size_t pbytes = 0;
+        for (guint pi = pstart; pi < pending_notes->len && pbytes < 6000; pi++) {
+            const char *note = pending_notes->pdata[pi];
+            g_string_append_printf(tail, "%s\n", note);
+            pbytes += strlen(note) + 1;
+        }
+        g_strchomp(tail->str);
+        if (last_was_user && a->history->len > 0) {
+            LlmMessage *prev = a->history->pdata[a->history->len - 1];
+            char *merged = g_strdup_printf("%s\n\n%s", prev->content, tail->str);
+            g_free(prev->content);
+            prev->content = merged;
+        } else {
+            append_message(a, "user", tail->str, NULL);
+        }
+    }
+    g_ptr_array_unref(pending_notes);
 }
 
 void agent_after_redo(Agent *a) {
@@ -2823,7 +3005,11 @@ static char *sub_hist_kv(const char *hdr, const char *key) {
     return NULL;
 }
 
-static SubAgentSnapshot *sub_hist_ensure(GPtrArray *arr, const char *name, int round) {
+static SubAgentSnapshot *sub_hist_ensure(GPtrArray *arr, const char *name, int round,
+                                         bool *created_out) {
+    if (created_out) {
+        *created_out = false;
+    }
     for (guint i = 0; i < arr->len; i++) {
         SubAgentSnapshot *s = arr->pdata[i];
         if (g_strcmp0(s->name, name) == 0 &&
@@ -2837,11 +3023,16 @@ static SubAgentSnapshot *sub_hist_ensure(GPtrArray *arr, const char *name, int r
     SubAgentSnapshot *s = g_new0(SubAgentSnapshot, 1);
     s->name = g_strdup(name);
     s->role = g_strdup(round > 0 ? "review" : "work");
-    s->state = SUB_STATE_IDLE;
+    // DB-only historical subagents are no longer live in RAM; default to ABORTED until a
+    // §from report or explicit subfree upgrades them to FREED.
+    s->state = SUB_STATE_ABORTED;
     s->review_round = round;
     s->changed_files = g_ptr_array_new_with_free_func(g_free);
     s->trace = g_ptr_array_new_with_free_func(g_free);
     g_ptr_array_add(arr, s);
+    if (created_out) {
+        *created_out = true;
+    }
     return s;
 }
 
@@ -2889,6 +3080,7 @@ GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session) {
     if (!session) {
         return list;
     }
+    guint live_count = list->len;
     g_autoptr(GPtrArray) events = session_chat_ex(session, 400, true);
     int last_turn = -1;
     for (guint i = 0; events && i < events->len; i++) {
@@ -2946,7 +3138,9 @@ GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session) {
                         }
                     }
                 }
-                SubAgentSnapshot *s = sub_hist_ensure(list, name, round);
+                bool created = false;
+                SubAgentSnapshot *s = sub_hist_ensure(list, name, round, &created);
+                (void)created;
                 if (role && *role) {
                     g_free(s->role);
                     s->role = g_strdup(role);
@@ -2982,7 +3176,23 @@ GPtrArray *agent_snapshot_subagents_full(Agent *a, Session *session) {
                         g_autofree char *fl = sub_hist_kv(hline, "files");
                         g_autofree char *rp = sub_hist_kv(hline, "report");
                         int round = rs ? atoi(rs) : 0;
-                        SubAgentSnapshot *s = sub_hist_ensure(list, name, round);
+                        bool created = false;
+                        SubAgentSnapshot *s = sub_hist_ensure(list, name, round, &created);
+                        (void)created;
+                        // Historical DB-only subagent that reported is ended/freed (never live idle).
+                        guint sidx = 0;
+                        bool is_live_ram = false;
+                        for (guint li = 0; li < live_count && li < list->len; li++) {
+                            if (list->pdata[li] == s) {
+                                is_live_ram = true;
+                                sidx = li;
+                                break;
+                            }
+                        }
+                        (void)sidx;
+                        if (!is_live_ram && s->state == SUB_STATE_ABORTED) {
+                            s->state = SUB_STATE_FREED;
+                        }
                         if (st && !s->report_status) {
                             s->report_status = g_strdup(st);
                         }
@@ -3396,54 +3606,76 @@ static char *do_substatus(Agent *a, const char *arg, const char **kind) {
     g_autoptr(GPtrArray) toks = tools_tokenize(arg ? arg : "");
     const char *target = toks->len > 0 ? toks->pdata[0] : NULL;
     g_autoptr(GPtrArray) snaps = agent_snapshot_subagents(a);
+    bool from_history = false;
+    if ((!snaps || snaps->len == 0) && a && a->session) {
+        g_clear_pointer(&snaps, g_ptr_array_unref);
+        snaps = agent_snapshot_subagents_full(a, a->session);
+        from_history = (snaps && snaps->len > 0);
+    }
     if (!snaps || snaps->len == 0) {
         *kind = "out";
         return g_strdup("substatus: no live or recent subagents");
     }
     if (target && *target) {
-        for (guint i = 0; i < snaps->len; i++) {
-            const SubAgentSnapshot *sn = snaps->pdata[i];
-            if (!g_str_equal(sn->name, target)) {
-                continue;
-            }
-            const char *st = sn->state == SUB_STATE_WORKING   ? "working"
-                             : sn->state == SUB_STATE_ABORTED ? "aborted"
-                             : sn->state == SUB_STATE_FREED   ? "freed"
-                                                              : "idle";
-            GString *out = g_string_new(NULL);
-            g_string_append_printf(
-                out, "substatus %s [state=%s, role=%s%s%s, turns=%d, tokens=%d]\nstatus: %s",
-                sn->name, st, sn->role ? sn->role : "work",
-                (sn->owns_csv && *sn->owns_csv) ? ", owns=" : "",
-                (sn->owns_csv && *sn->owns_csv) ? sn->owns_csv : "", sn->turns, sn->total_tokens,
-                sn->live_status ? sn->live_status : st);
-            if (sn->changed_files && sn->changed_files->len > 0) {
-                g_string_append(out, "\nchanged:");
-                for (guint j = 0; j < sn->changed_files->len; j++) {
-                    g_string_append_printf(out, "%s %s", j ? "," : "",
-                                           (const char *)sn->changed_files->pdata[j]);
+        for (int pass = 0; pass < 2; pass++) {
+            for (guint i = 0; i < snaps->len; i++) {
+                const SubAgentSnapshot *sn = snaps->pdata[i];
+                if (!g_str_equal(sn->name, target)) {
+                    continue;
                 }
-            }
-            if (sn->trace && sn->trace->len > 0) {
-                guint start = sn->trace->len > 15 ? sn->trace->len - 15 : 0;
-                g_string_append(out, "\ntrace:");
-                for (guint j = start; j < sn->trace->len; j++) {
-                    g_string_append_printf(out, "\n  %s", (const char *)sn->trace->pdata[j]);
+                const char *st = sn->state == SUB_STATE_WORKING   ? "working"
+                                 : sn->state == SUB_STATE_ABORTED ? "aborted"
+                                 : sn->state == SUB_STATE_FREED   ? "freed"
+                                                                  : "idle";
+                GString *out = g_string_new(NULL);
+                g_string_append_printf(
+                    out,
+                    "substatus %s [state=%s%s, role=%s%s%s, turns=%d, tokens=%d]\nstatus: %s",
+                    sn->name, st,
+                    from_history ? " (historical from earlier run, not live)" : "",
+                    sn->role ? sn->role : "work",
+                    (sn->owns_csv && *sn->owns_csv) ? ", owns=" : "",
+                    (sn->owns_csv && *sn->owns_csv) ? sn->owns_csv : "", sn->turns,
+                    sn->total_tokens, sn->live_status ? sn->live_status : st);
+                if (sn->changed_files && sn->changed_files->len > 0) {
+                    g_string_append(out, "\nchanged:");
+                    for (guint j = 0; j < sn->changed_files->len; j++) {
+                        g_string_append_printf(out, "%s %s", j ? "," : "",
+                                               (const char *)sn->changed_files->pdata[j]);
+                    }
                 }
+                if (sn->trace && sn->trace->len > 0) {
+                    guint start = sn->trace->len > 15 ? sn->trace->len - 15 : 0;
+                    g_string_append(out, "\ntrace:");
+                    for (guint j = start; j < sn->trace->len; j++) {
+                        g_string_append_printf(out, "\n  %s", (const char *)sn->trace->pdata[j]);
+                    }
+                }
+                if (sn->report_status && *sn->report_status) {
+                    g_string_append_printf(out, "\nreport: status=%s%s%s", sn->report_status,
+                                           (sn->verdict && *sn->verdict) ? " verdict=" : "",
+                                           (sn->verdict && *sn->verdict) ? sn->verdict : "");
+                }
+                *kind = "out";
+                return g_string_free(out, false);
             }
-            if (sn->report_status && *sn->report_status) {
-                g_string_append_printf(out, "\nreport: status=%s%s%s", sn->report_status,
-                                       (sn->verdict && *sn->verdict) ? " verdict=" : "",
-                                       (sn->verdict && *sn->verdict) ? sn->verdict : "");
+            if (pass == 0 && !from_history && a && a->session) {
+                g_clear_pointer(&snaps, g_ptr_array_unref);
+                snaps = agent_snapshot_subagents_full(a, a->session);
+                from_history = true;
+                if (!snaps || snaps->len == 0) {
+                    break;
+                }
+            } else {
+                break;
             }
-            *kind = "out";
-            return g_string_free(out, false);
         }
         *kind = "err";
         return g_strdup_printf("substatus notfound: '%s'", target);
     }
 
-    GString *out = g_string_new("substatus:");
+    GString *out = g_string_new(from_history ? "substatus (historical from earlier run, not live):"
+                                             : "substatus:");
     for (guint i = 0; i < snaps->len; i++) {
         const SubAgentSnapshot *sn = snaps->pdata[i];
         const char *st = sn->state == SUB_STATE_WORKING   ? "working"
@@ -6000,7 +6232,12 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     "dropped command in a smaller batch.\n",
                     batch->detail);
             }
-            if (batch->trailing_after_end) {
+            if (batch->mid_batch_end) {
+                g_string_append(
+                    reply,
+                    "§note: '&end' appeared between commands (subsequent commands were still "
+                    "executed); put '&end' once at the very end of your message.\n");
+            } else if (batch->trailing_after_end) {
                 if (batch->trailing_preview && *batch->trailing_preview) {
                     g_string_append_printf(
                         reply,

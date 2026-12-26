@@ -317,6 +317,10 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     bool cut = b->kept_bytes < size;
     size = b->kept_bytes;
     bool ended = false;
+    bool post_end_active = false;
+    guint post_end_start = 0;
+    size_t saved_kept_before_post_end = b->kept_bytes;
+    g_autofree char *post_end_preview = NULL;
     Block *current = NULL;
     int line = 0;
     while (pos < size) {
@@ -333,6 +337,20 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         if (!g_utf8_validate(start, len, &invalid)) {
             if (!partial_line || memchr(start, 0, len) ||
                 g_utf8_get_char_validated(invalid, len - (invalid - start)) != (gunichar)-2) {
+                if (post_end_active) {
+                    while (b->blocks->len > post_end_start) {
+                        g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+                    }
+                    b->kept_bytes = saved_kept_before_post_end;
+                    ended = true;
+                    b->trailing_after_end = true;
+                    if (!b->trailing_preview && post_end_preview) {
+                        b->trailing_preview = g_steal_pointer(&post_end_preview);
+                    }
+                    cut = false;
+                    post_end_active = false;
+                    break;
+                }
                 diagnostic(b, "parse", line, "expected UTF-8 text");
                 return b;
             }
@@ -363,15 +381,32 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                         continue;
                     }
                 }
-                // Ignore trailing text after &end in lenient mode (commands before &end execute).
-                b->trailing_after_end = true;
-                if (!b->trailing_preview) {
-                    b->trailing_preview = g_strndup(text, 80);
+                // If another valid enabled command starts after &end in lenient mode, tentatively
+                // continue parsing it; if the continuation fails validation/cut/truncation, we roll
+                // back to the pre-&end batch cleanly.
+                if (spec && spec->enabled && spec->group != CMD_GROUP_END && !post_end_active &&
+                    current != NULL) {
+                    post_end_active = true;
+                    post_end_start = b->blocks->len;
+                    saved_kept_before_post_end = b->kept_bytes;
+                    g_free(post_end_preview);
+                    post_end_preview = g_strndup(text, 80);
+                    ended = false;
+                } else if (post_end_active && spec && spec->enabled &&
+                           spec->group != CMD_GROUP_END) {
+                    ended = false;
+                } else {
+                    // Ignore trailing text after &end in lenient mode (commands before &end execute).
+                    b->trailing_after_end = true;
+                    if (!b->trailing_preview) {
+                        b->trailing_preview = g_strndup(text, 80);
+                    }
+                    break;
                 }
-                break;
+            } else {
+                diagnostic(b, "parse", line, "unexpected content after &end");
+                return b;
             }
-            diagnostic(b, "parse", line, "unexpected content after &end");
-            return b;
         }
         if (spec) {
             char *tail = text + 1 + strlen(spec->name);
@@ -380,6 +415,20 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
             if (spec->group == CMD_GROUP_END) {
                 if (*tail) {
+                    if (post_end_active) {
+                        while (b->blocks->len > post_end_start) {
+                            g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+                        }
+                        b->kept_bytes = saved_kept_before_post_end;
+                        ended = true;
+                        b->trailing_after_end = true;
+                        if (!b->trailing_preview && post_end_preview) {
+                            b->trailing_preview = g_steal_pointer(&post_end_preview);
+                        }
+                        cut = false;
+                        post_end_active = false;
+                        break;
+                    }
                     diagnostic(b, "parse", line, "&end takes no arguments");
                     return b;
                 }
@@ -400,10 +449,38 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                 current && g_str_equal(current->name, "edit") &&
                 (g_str_equal(text, "&search") || g_str_equal(text, "&replace"));
             if (!in_edit_marker && !in_code_body && close_spelling(profile, text) && !partial_line) {
+                if (post_end_active) {
+                    while (b->blocks->len > post_end_start) {
+                        g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+                    }
+                    b->kept_bytes = saved_kept_before_post_end;
+                    ended = true;
+                    b->trailing_after_end = true;
+                    if (!b->trailing_preview && post_end_preview) {
+                        b->trailing_preview = g_steal_pointer(&post_end_preview);
+                    }
+                    cut = false;
+                    post_end_active = false;
+                    break;
+                }
                 diagnostic(b, "parse", line, "possible misspelled command");
                 return b;
             }
             if (!in_code_body && !partial_line && line_starts_with_leaked_tool_markup(text)) {
+                if (post_end_active) {
+                    while (b->blocks->len > post_end_start) {
+                        g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+                    }
+                    b->kept_bytes = saved_kept_before_post_end;
+                    ended = true;
+                    b->trailing_after_end = true;
+                    if (!b->trailing_preview && post_end_preview) {
+                        b->trailing_preview = g_steal_pointer(&post_end_preview);
+                    }
+                    cut = false;
+                    post_end_active = false;
+                    break;
+                }
                 diagnostic(b, "parse", line,
                            "native XML/DSML tool-call markup is not supported; use plain-text "
                            "&command blocks at column 0");
@@ -428,10 +505,25 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     if (ended && !current) {
         b->only_end = true;
     }
+    bool incomplete = cut || (finish != COMPLETE && !(finish == UNKNOWN && ended));
+    if (post_end_active && incomplete) {
+        // Continuation after early &end was cut/truncated — safely keep the complete pre-&end batch.
+        while (b->blocks->len > post_end_start) {
+            g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+        }
+        b->kept_bytes = saved_kept_before_post_end;
+        b->trailing_after_end = true;
+        if (!b->trailing_preview && post_end_preview) {
+            b->trailing_preview = g_steal_pointer(&post_end_preview);
+        }
+        b->ended = true;
+        post_end_active = false;
+        cut = false;
+        incomplete = false;
+    }
     if (cut) {
         diagnostic(b, "cut", line + 1, "only the harness may start a § section");
     }
-    bool incomplete = cut || (finish != COMPLETE && !(finish == UNKNOWN && ended));
     if (incomplete) {
         const char *last = current ? current->name : "—";
         if (!b->issue) {
@@ -468,8 +560,9 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     }
     // In lenient mode, hoist &say before first action if placed after actions.
     if (lenient && b->blocks->len > 1) {
+        guint hoist_limit = post_end_active ? post_end_start : b->blocks->len;
         int first_action = -1;
-        for (guint i = 0; i < b->blocks->len; i++) {
+        for (guint i = 0; i < hoist_limit; i++) {
             Block *blk = b->blocks->pdata[i];
             const CommandSpec *sp = profile_find_command(profile, blk->name, strlen(blk->name));
             if (sp && sp->group == CMD_GROUP_ACTION) {
@@ -478,7 +571,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
         }
         if (first_action >= 0) {
-            for (guint i = (guint)first_action + 1; i < b->blocks->len; i++) {
+            for (guint i = (guint)first_action + 1; i < hoist_limit; i++) {
                 Block *blk = b->blocks->pdata[i];
                 if (g_str_equal(blk->name, "say") || g_str_equal(blk->name, "final")) {
                     gpointer moved = g_ptr_array_steal_index(b->blocks, i);
@@ -515,9 +608,28 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             g_hash_table_add(seen_singleton, (gpointer)block->name);
         }
         if (err) {
+            if (post_end_active && i >= post_end_start) {
+                while (b->blocks->len > post_end_start) {
+                    g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
+                }
+                b->trailing_after_end = true;
+                if (!b->trailing_preview && post_end_preview) {
+                    b->trailing_preview = g_steal_pointer(&post_end_preview);
+                }
+                b->ended = true;
+                post_end_active = false;
+                break;
+            }
             diagnostic(b, "parse", block->line, err);
             g_clear_pointer(&b->partial, g_free);
             break;
+        }
+    }
+    if (post_end_active && !b->issue && b->blocks->len > post_end_start) {
+        b->trailing_after_end = true;
+        b->mid_batch_end = true;
+        if (!b->trailing_preview && post_end_preview) {
+            b->trailing_preview = g_steal_pointer(&post_end_preview);
         }
     }
     g_hash_table_unref(seen_singleton);

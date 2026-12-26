@@ -1098,19 +1098,8 @@ static gpointer run_turn_thread(gpointer data) {
     g_autofree char *generated_title = NULL;
     if ((out == AGENT_DONE || out == AGENT_WAITING_ASK) && srv->cfg->auto_title &&
         !session_has_custom_title(srv->session, srv->session->id)) {
-        g_autofree char *first_prompt = NULL;
-        const char *title_src = job->prompt;
-        if (job->is_ask_resume) {
-            g_autoptr(GPtrArray) evs = session_events(srv->session, 32);
-            for (guint i = 0; evs && i < evs->len; i++) {
-                const Event *e = evs->pdata[i];
-                if (g_str_equal(e->kind, "user") && e->body && *e->body) {
-                    first_prompt = g_strdup(e->body);
-                    title_src = first_prompt;
-                    break;
-                }
-            }
-        }
+        g_autofree char *first_prompt = session_first_user_prompt(srv->session);
+        const char *title_src = (first_prompt && *first_prompt) ? first_prompt : job->prompt;
         if (title_src && *title_src) {
             generated_title = agent_generate_title(srv->cfg, title_src, &srv->agent->cancel);
             if (generated_title && *generated_title) {

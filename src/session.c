@@ -1785,6 +1785,27 @@ char *session_latest(Session *s, const char *kind) {
     g_mutex_unlock(&s->lock);
     return result ? result : g_strdup("");
 }
+char *session_first_user_prompt(Session *s) {
+    if (!s) {
+        return NULL;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(s, "SELECT e.body FROM events e JOIN turns t ON t.id=e.turn WHERE "
+                                 "t.sid=? AND e.kind='user' ORDER BY t.id ASC, e.id ASC LIMIT 1");
+    char *result = NULL;
+    if (q) {
+        sqlite3_bind_int(q, 1, s->id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *txt = (const char *)sqlite3_column_text(q, 0);
+            if (txt && *txt) {
+                result = g_strdup(txt);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    g_mutex_unlock(&s->lock);
+    return result;
+}
 static void free_info(gpointer data) {
     SessionInfo *info = data;
     g_free(info->title);

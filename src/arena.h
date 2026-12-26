@@ -18,6 +18,7 @@ typedef struct {
     char *partial;          // Display only. Never becomes authoritative state.
     char *trailing_preview; // First non-empty line ignored after &end in lenient mode.
     bool trailing_after_end;
+    bool mid_batch_end; // True when lenient mode recovered valid commands after an early &end.
     bool only_end;
     bool ended;
 } Batch;
@@ -105,6 +106,7 @@ GPtrArray *session_turn_events(Session *s);
 GPtrArray *session_activity(Session *s, int turn);
 char *activity_summary(GPtrArray *events, guint first, guint end, bool group_tools);
 char *session_latest(Session *s, const char *kind);
+char *session_first_user_prompt(Session *s);
 char *session_title(Session *s);
 typedef struct {
     int id, turns;
