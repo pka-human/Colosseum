@@ -2057,7 +2057,7 @@ static void paint_ui(HDC hdc, int w, int h) {
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT i1 = {pad + S(16), S(136), pad + cw - S(16), S(156)};
         draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i1,
-                     L"•  Colosseum binaries, OpenTUI & LuaJIT runtime libraries",
+                     L"•  Colosseum binaries, colo-core, OpenTUI & LuaJIT runtime libraries",
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT i2 = {pad + S(16), S(160), pad + cw - S(16), S(180)};
         draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i2,

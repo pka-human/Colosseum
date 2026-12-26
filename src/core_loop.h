@@ -1,5 +1,10 @@
 #pragma once
+#ifndef COLO_CORE_WITH_LLM
+#define COLO_CORE_WITH_LLM 1
+#endif
+#if COLO_CORE_WITH_LLM
 #include "config.h"
+#endif
 #include "llm.h"
 #include "profile.h"
 #include "protocol.h"
@@ -36,7 +41,9 @@ typedef struct {
     void *userdata;
 } ColoLlmTransport;
 
+#if COLO_CORE_WITH_LLM
 ColoLlmTransport colo_llm_transport_http(const ColoConfig *cfg);
+#endif
 
 // Tool output entry passed to ColoHistoryStore::commit_turn.
 typedef struct {
@@ -68,7 +75,7 @@ typedef struct {
     GPtrArray *pending_images; // ToolImage* attached during tool execution
 } ColoToolExecCtx;
 
-void colo_tool_ctx_attach_image(ColoToolExecCtx *ctx, const char *url, const char *detail);
+void colo_core_tool_ctx_attach_image(ColoToolExecCtx *ctx, const char *url, const char *detail);
 
 // Host tool executor callback. Returns newly g_malloc'd output string (may be unescaped;
 // ColoCoreEngine always escapes sigils via tools_escape_sigils()).

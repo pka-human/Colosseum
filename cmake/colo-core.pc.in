@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: colo-core
+Description: Colosseum bare protocol and agent-loop core library
+Version: @PROJECT_VERSION@
+Requires.private: @COLO_CORE_PC_REQUIRES@
+Libs: -L${libdir} -lcolo-core
+Cflags: -I${includedir}

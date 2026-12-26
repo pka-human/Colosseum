@@ -94,6 +94,7 @@ TurnEndPolicy core_effective_turn_end_policy(const ProtocolProfile *prof) {
     return TURN_END_NO_ACTIONS;
 }
 
+#if COLO_CORE_WITH_LLM
 static LlmResponse *http_transport_chat(GPtrArray *messages, const char *prompt_cache_key,
                                         const LlmCallbacks *cb, void *userdata) {
     const ColoConfig *cfg = userdata;
@@ -107,6 +108,7 @@ ColoLlmTransport colo_llm_transport_http(const ColoConfig *cfg) {
     };
     return t;
 }
+#endif
 
 ColoToolOutput *colo_tool_output_new(const char *kind, const char *body) {
     ColoToolOutput *ev = g_new0(ColoToolOutput, 1);
@@ -125,7 +127,7 @@ void colo_tool_output_free(gpointer data) {
     g_free(ev);
 }
 
-void colo_tool_ctx_attach_image(ColoToolExecCtx *ctx, const char *url, const char *detail) {
+void colo_core_tool_ctx_attach_image(ColoToolExecCtx *ctx, const char *url, const char *detail) {
     if (!ctx || !url || !*url) {
         return;
     }

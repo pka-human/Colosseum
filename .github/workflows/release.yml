@@ -209,9 +209,10 @@ jobs:
               return deps
 
           queue = [exe]
-          opentui = os.path.join(lib_dir, "libopentui.so")
-          if os.path.exists(opentui):
-              queue.append(opentui)
+          for bundled in ("libopentui.so", "libcolo-core.so", "libcolo-core.so.1"):
+              bp = os.path.join(lib_dir, bundled)
+              if os.path.exists(bp):
+                  queue.append(bp)
           seen = set()
 
           while queue:
@@ -288,6 +289,10 @@ jobs:
               return deps
 
           queue = [exe]
+          for bundled in ("libcolo-core.so", "libcolo-core.so.1"):
+              bp = os.path.join(lib_dir, bundled)
+              if os.path.exists(bp):
+                  queue.append(bp)
           seen = set()
           while queue:
               cur = queue.pop(0)
@@ -408,6 +413,11 @@ jobs:
               os.path.join(lib_dir, "libopentui.dylib"): os.path.abspath("build"),
           }
           queue = [exe, os.path.join(lib_dir, "libopentui.dylib")]
+          for fn in sorted(os.listdir(lib_dir)):
+              if fn.startswith("libcolo-core") and fn.endswith(".dylib"):
+                  p = os.path.join(lib_dir, fn)
+                  orig_dir[p] = os.path.abspath("build")
+                  queue.append(p)
           seen = set()
 
           while queue:
@@ -501,6 +511,11 @@ jobs:
 
           orig_dir = {exe: os.path.dirname(exe)}
           queue = [exe]
+          for fn in sorted(os.listdir(lib_dir)):
+              if fn.startswith("libcolo-core") and fn.endswith(".dylib"):
+                  p = os.path.join(lib_dir, fn)
+                  orig_dir[p] = os.path.abspath("build")
+                  queue.append(p)
           seen = set()
           while queue:
               cur = queue.pop(0)
@@ -577,7 +592,13 @@ jobs:
           cmake --install build --component full --prefix "${BIN}"
 
           # Copy all MSYS2 CLANG64 runtime DLLs, GLib spawn helpers, and CA bundle fallback.
-          ldd "${BIN}/colo.exe" "${BIN}/opentui.dll" \
+          LDD_TARGETS=("${BIN}/colo.exe" "${BIN}/opentui.dll")
+          for core_dll in "${BIN}/libcolo-core.dll" "${BIN}/colo-core.dll"; do
+            if [ -f "${core_dll}" ]; then
+              LDD_TARGETS+=("${core_dll}")
+            fi
+          done
+          ldd "${LDD_TARGETS[@]}" \
             | awk '$3 ~ /^\/clang64\// {print $3}' \
             | sort -u \
             | while read -r dll; do
@@ -609,7 +630,13 @@ jobs:
           SRV_STAGE="dist/colosseum-server-${TAG}-${TARGET}"
           mkdir -p "${SRV_STAGE}"
           cmake --install build --component server --prefix "${SRV_STAGE}"
-          ldd "${SRV_STAGE}/colo-server.exe" \
+          SRV_LDD_TARGETS=("${SRV_STAGE}/colo-server.exe")
+          for core_dll in "${SRV_STAGE}/libcolo-core.dll" "${SRV_STAGE}/colo-core.dll"; do
+            if [ -f "${core_dll}" ]; then
+              SRV_LDD_TARGETS+=("${core_dll}")
+            fi
+          done
+          ldd "${SRV_LDD_TARGETS[@]}" \
             | awk '$3 ~ /^\/clang64\// {print $3}' \
             | sort -u \
             | while read -r dll; do

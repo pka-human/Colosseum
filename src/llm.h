@@ -1,5 +1,13 @@
 #pragma once
+#ifndef COLO_CORE_WITH_LLM
+#define COLO_CORE_WITH_LLM 1
+#endif
+#if COLO_CORE_WITH_LLM
 #include "config.h"
+#else
+struct ColoConfig;
+typedef struct ColoConfig ColoConfig;
+#endif
 #include "protocol.h"
 #include <glib.h>
 #include <stdbool.h>
@@ -98,6 +106,9 @@ void llm_message_free(gpointer data);
 void llm_response_free(LlmResponse *resp);
 void llm_model_info_free(gpointer data);
 
+int llm_estimate_tokens(const char *text);
+
+#if COLO_CORE_WITH_LLM
 // Extract human-readable error message from a JSON/HTML/text provider error body (caller frees).
 char *llm_extract_error_message(const char *body);
 
@@ -116,9 +127,6 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out);
 
 // Automatic context window detection & caching (provider /models + family heuristics + overflow learning).
-// Rough provider-agnostic token estimate for prompt budgeting. ASCII bytes are ~4 per token;
-// non-ASCII code points are counted conservatively as one token each. Never treat this as exact.
-int llm_estimate_tokens(const char *text);
 int llm_infer_context_window(const char *model_id);
 int llm_lookup_model_context(const char *base_url, const char *model_id);
 void llm_remember_model_context(const char *base_url, const char *model_id, int context_window);
@@ -135,6 +143,10 @@ const char *llm_effort_description(const char *level);
 // any cached per-(url, model) lowered cap learned from HTTP 400/422 fallbacks).
 int llm_effective_max_tokens(const ColoConfig *cfg, const char *url);
 
+// Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
+void llm_configure_curl_ssl(void *curl_handle);
+#endif
+
 // Register an optional custom provider backend (e.g. "gladius") outside colo-core.
 typedef LlmResponse *(*LlmProviderChatFn)(const ColoConfig *cfg, GPtrArray *messages,
                                           const char *prompt_cache_key, const LlmCallbacks *cb,
@@ -144,6 +156,3 @@ typedef bool (*LlmProviderFetchModelsFn)(const ColoConfig *cfg, GPtrArray **mode
 void llm_register_provider_backend(const char *provider_kind, LlmProviderChatFn chat_fn,
                                    LlmProviderFetchModelsFn fetch_models_fn, void *userdata);
 bool llm_has_provider_backend(const char *provider_kind);
-
-// Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
-void llm_configure_curl_ssl(void *curl_handle);
