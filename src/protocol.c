@@ -159,73 +159,6 @@ static void diagnostic(Batch *b, const char *kind, int line, const char *message
         g_ptr_array_set_size(b->blocks, 0);
     }
 }
-static bool valid_todo(GString *body, bool lenient) {
-    g_auto(GStrv) lines = g_strsplit(body->str, "\n", -1);
-    GString *cleaned = lenient ? g_string_new(NULL) : NULL;
-    int active = 0;
-    for (char **p = lines; *p; p++) {
-        char *line = *p;
-        if (!*line) {
-            if (cleaned) {
-                g_string_append_c(cleaned, '\n');
-            }
-            continue;
-        }
-        if (lenient && (g_str_has_prefix(line, "- [") || g_str_has_prefix(line, "* ["))) {
-            line += 2;
-        }
-        if (g_str_has_prefix(line, "[~] ")) {
-            active++;
-        } else if (!g_str_has_prefix(line, "[x] ") && !g_str_has_prefix(line, "[ ] ")) {
-            if (cleaned) {
-                g_string_free(cleaned, true);
-            }
-            return false;
-        }
-        if (!line[4]) {
-            if (cleaned) {
-                g_string_free(cleaned, true);
-            }
-            return false;
-        }
-        if (cleaned) {
-            if (cleaned->len) {
-                g_string_append_c(cleaned, '\n');
-            }
-            g_string_append(cleaned, line);
-        }
-    }
-    if (cleaned) {
-        g_string_assign(body, cleaned->str);
-        g_string_free(cleaned, true);
-    }
-    return active <= 1;
-}
-static const char *unquote_single_path(char **arg_ptr, bool allow_unquoted_spaces) {
-    char *arg = *arg_ptr;
-    if (*arg == '"') {
-        GString *path = g_string_new(NULL);
-        for (arg++; *arg && *arg != '"'; arg++) {
-            if (*arg == '\\' && (arg[1] == '\\' || arg[1] == '"')) {
-                arg++;
-            }
-            g_string_append_c(path, *arg);
-        }
-        bool valid = *arg && !arg[1] && path->len;
-        g_free(*arg_ptr);
-        *arg_ptr = g_string_free(path, false);
-        if (!valid) {
-            return "invalid quoted path";
-        }
-    } else if (allow_unquoted_spaces) {
-        if (strchr(arg, '"') || strchr(arg, '\t')) {
-            return "enclose paths containing quotes or tabs in double quotes";
-        }
-    } else if (strpbrk(arg, " \t\"")) {
-        return "enclose paths containing spaces in double quotes";
-    }
-    return NULL;
-}
 static const char *validate(const ProtocolProfile *profile, Block *b, int *order) {
     const CommandSpec *spec = profile_find_command(profile, b->name, strlen(b->name));
     if (!spec || !spec->enabled) {
@@ -234,9 +167,8 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
     int grp = (int)spec->group;
     bool lenient = profile->parse_mode == PARSE_LENIENT;
     // Multiple action commands (and multiple statuses/asks) may repeat within their group.
-    // In lenient mode, &status and &todo may appear flexibly before &end.
-    if (grp < *order && !(lenient && (g_str_equal(spec->name, "status") ||
-                                      g_str_equal(spec->name, "todo")))) {
+    // In lenient mode, commands with allow_order_flex may appear flexibly before &end.
+    if (grp < *order && !(lenient && spec->allow_order_flex)) {
         return "blocks out of order";
     }
     if (grp > *order) {
@@ -245,48 +177,8 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
     while (b->body->len && b->body->str[b->body->len - 1] == '\n') {
         g_string_truncate(b->body, b->body->len - 1);
     }
-    if (g_str_equal(spec->name, "status") && (!*b->argument || b->body->len)) {
-        return "&status takes one line of text";
-    }
-    if (g_str_equal(spec->name, "todo") && !valid_todo(b->body, lenient)) {
-        return "expected [ ], [~], or [x]; only one item may be active";
-    }
-    if (g_str_equal(spec->name, "read")) {
-        if (b->body->len || !*b->argument) {
-            return "&read takes one path";
-        }
-        const char *qerr = unquote_single_path(&b->argument, false);
-        if (qerr) {
-            return qerr;
-        }
-    }
-    if (g_str_equal(spec->name, "write")) {
-        if (!*b->argument) {
-            return "&write takes one path";
-        }
-        const char *qerr = unquote_single_path(&b->argument, lenient);
-        if (qerr) {
-            return qerr;
-        }
-    }
-    if (g_str_equal(spec->name, "look")) {
-        if (!*b->argument) {
-            return "&look requires 1 to 4 image paths or URLs";
-        }
-        // In native vision mode, body is optional (one-line command).
-    }
-    if (g_str_equal(spec->name, "ask")) {
-        g_auto(GStrv) options = g_strsplit(b->body->str, "\n", -1);
-        guint count = g_strv_length(options);
-        if (!*b->argument || count < 2 || count > 5) {
-            return "&ask needs a question and 2–5 options";
-        }
-        for (guint i = 0; i < count; i++) {
-            options[i][strcspn(options[i], "|")] = 0;
-            if (!*g_strstrip(options[i])) {
-                return "empty &ask option";
-            }
-        }
+    if (spec->validate_fn) {
+        return spec->validate_fn(&b->argument, b->body, lenient);
     }
     return NULL;
 }
@@ -322,6 +214,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     size_t saved_kept_before_post_end = b->kept_bytes;
     g_autofree char *post_end_preview = NULL;
     Block *current = NULL;
+    const CommandSpec *current_spec = NULL;
     int line = 0;
     while (pos < size) {
         line++;
@@ -358,12 +251,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         }
         g_autofree char *text = g_strndup(start, len);
         const CommandSpec *spec = keyword(profile, text);
-        bool in_code_body =
-            lenient && current &&
-            (g_str_equal(current->name, "write") || g_str_equal(current->name, "edit") ||
-             g_str_equal(current->name, "patch") || g_str_equal(current->name, "bash") ||
-             g_str_equal(current->name, "bg") || g_str_equal(current->name, "lua") ||
-             g_str_equal(current->name, "sub") || g_str_equal(current->name, "submsg"));
+        bool in_code_body = lenient && current_spec && current_spec->raw_body;
         if (in_code_body && spec && !spec->enabled) {
             spec = NULL;
         }
@@ -440,15 +328,14 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             current->line = line;
             current->body = g_string_new(NULL);
             current->argument = g_strdup(spec->takes_header ? g_strstrip(tail) : "");
+            current_spec = spec;
             if (*tail && !spec->takes_header) {
                 g_string_append_printf(current->body, "%s\n", tail);
             }
             g_ptr_array_add(b->blocks, current);
         } else {
-            bool in_edit_marker =
-                current && g_str_equal(current->name, "edit") &&
-                (g_str_equal(text, "&search") || g_str_equal(text, "&replace"));
-            if (!in_edit_marker && !in_code_body && close_spelling(profile, text) && !partial_line) {
+            bool in_raw_body = current_spec && current_spec->raw_body;
+            if (!in_raw_body && close_spelling(profile, text) && !partial_line) {
                 if (post_end_active) {
                     while (b->blocks->len > post_end_start) {
                         g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
@@ -530,8 +417,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             diagnostic(b, "truncated", line, "message did not finish");
         }
         if (current) {
-            if (g_str_equal(last, "say") || g_str_equal(last, "final") ||
-                g_str_equal(last, "status")) {
+            if (current_spec && current_spec->partial_preview) {
                 const char *fragment = *current->argument ? current->argument : current->body->str;
                 b->partial = g_strdup_printf("&%s %s", last, fragment);
                 g_strchomp(b->partial);
@@ -552,13 +438,22 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                 break;
             }
         }
-        diagnostic(b, "parse", 1,
-                   has_nonws ? "no &command block found (start with &command at column 0, or "
-                               "&final for a reply, ending with &end)"
-                             : "empty message");
+        if (has_nonws) {
+            const CommandSpec *term = profile_first_terminal_command(profile);
+            g_autofree char *msg =
+                term ? g_strdup_printf(
+                           "no &command block found (start with &command at column 0, or "
+                           "&%s for a reply, ending with &end)",
+                           term->name)
+                     : g_strdup("no &command block found (start with &command at column 0, "
+                                "ending with &end)");
+            diagnostic(b, "parse", 1, msg);
+        } else {
+            diagnostic(b, "parse", 1, "empty message");
+        }
         return b;
     }
-    // In lenient mode, hoist &say before first action if placed after actions.
+    // In lenient mode, hoist blocks marked hoist_before_action before the first action.
     if (lenient && b->blocks->len > 1) {
         guint hoist_limit = post_end_active ? post_end_start : b->blocks->len;
         int first_action = -1;
@@ -573,7 +468,9 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
         if (first_action >= 0) {
             for (guint i = (guint)first_action + 1; i < hoist_limit; i++) {
                 Block *blk = b->blocks->pdata[i];
-                if (g_str_equal(blk->name, "say") || g_str_equal(blk->name, "final")) {
+                const CommandSpec *sp =
+                    profile_find_command(profile, blk->name, strlen(blk->name));
+                if (sp && sp->hoist_before_action) {
                     gpointer moved = g_ptr_array_steal_index(b->blocks, i);
                     g_ptr_array_insert(b->blocks, first_action, moved);
                     first_action++;
@@ -581,27 +478,19 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
             }
         }
     }
-    // Singleton user-facing/meta blocks: emitting the same one twice in a single message is a
-    // protocol violation (e.g. a model spamming &status repeatedly). Reject the whole batch and
-    // let the agent loop report a parse error; repeated violations stop the turn.
+    // Singleton blocks: emitting the same one twice in a single message is a protocol violation.
+    // Reject the whole batch and let the agent loop report a parse error; repeated violations stop
+    // the turn.
     int order = 0;
     GHashTable *seen_singleton = g_hash_table_new(g_str_hash, g_str_equal);
     for (guint i = 0; i < b->blocks->len; i++) {
         Block *block = b->blocks->pdata[i];
         const char *err = validate(profile, block, &order);
-        // &say and &ask are intentionally repeatable: &ask powers the multi-question dock
-        // ("Question 1 of 2", max 4) and &say can interleave mid-batch notes.
-        bool singleton = g_str_equal(block->name, "thoughts") ||
-                         g_str_equal(block->name, "status") ||
-                         g_str_equal(block->name, "plan") || g_str_equal(block->name, "todo") ||
-                         g_str_equal(block->name, "final") || g_str_equal(block->name, "report");
+        const CommandSpec *sp = profile_find_command(profile, block->name, strlen(block->name));
+        bool singleton = sp && sp->singleton;
         g_autofree char *dup = NULL;
         if (!err && singleton && g_hash_table_contains(seen_singleton, block->name)) {
-            if (g_str_equal(block->name, "status")) {
-                dup = g_strdup("duplicate &status: use at most one status block per message");
-            } else {
-                dup = g_strdup_printf("duplicate &%s: at most one per message", block->name);
-            }
+            dup = g_strdup_printf("duplicate &%s: at most one per message", block->name);
             err = dup;
         }
         if (singleton) {

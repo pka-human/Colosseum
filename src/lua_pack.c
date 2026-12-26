@@ -2304,6 +2304,23 @@ static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *c
     if (timeout < 0) {
         timeout = 30; // 0 disables the timeout (trusted addons)
     }
+    bool ends_turn = lua_field_bool(L, cmd_idx, "ends_turn", false);
+    bool is_terminal = lua_field_bool(L, cmd_idx, "terminal", false);
+    bool pauses_turn = lua_field_bool(L, cmd_idx, "pauses_turn", false);
+    bool is_passive = lua_field_bool(L, cmd_idx, "passive", false);
+    bool is_singleton = lua_field_bool(L, cmd_idx, "singleton", false);
+    bool is_raw_body = lua_field_bool(L, cmd_idx, "raw_body", false);
+    g_autofree char *effects_csv = lua_field_csv_or_str(L, cmd_idx, "effects");
+
+    CmdTurnRole role = CMD_ROLE_ACTION;
+    if (is_terminal) {
+        role = CMD_ROLE_TERMINAL;
+    } else if (pauses_turn) {
+        role = CMD_ROLE_PAUSE;
+    } else if (is_passive) {
+        role = CMD_ROLE_PASSIVE;
+    }
+    unsigned eff_flags = profile_parse_effect_flags(effects_csv);
 
     lua_getfield(L, cmd_idx, "run");
     bool has_run = lua_isfunction(L, -1);
@@ -2334,6 +2351,7 @@ static void register_lua_cmd_from_table(lua_State *L, int cmd_idx, const char *c
         target = g_strdup_printf("file:%s#%s", pack_file, cname);
     }
     profile_add_pack_command(p, pack_name, cname, sig, desc, hdr, body, hkind, target, timeout, en);
+    profile_set_command_control(p, cname, role, ends_turn, is_singleton, is_raw_body, eff_flags);
 }
 
 bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
@@ -2455,6 +2473,15 @@ bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t 
         profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
                                  ppacks, penable, pdisable, wake_iv, wprompt, has_watch, watch_iv);
         profile_set_pack_forced_packs(pk, fen, fdis);
+        g_autofree char *tend_str = lua_field_dup_str(L, root_idx, "turn_end");
+        TurnEndPolicy tend_pol = TURN_END_AUTO;
+        bool has_tend = tend_str && profile_parse_turn_end(tend_str, &tend_pol);
+        bool has_empty_end = lua_field_present(L, root_idx, "allow_empty_end");
+        bool empty_end = has_empty_end ? lua_field_bool(L, root_idx, "allow_empty_end", false) : false;
+        bool has_nowork = lua_field_present(L, root_idx, "no_workspace");
+        bool nowork = has_nowork ? lua_field_bool(L, root_idx, "no_workspace", false) : false;
+        profile_set_pack_turn_control(pk, has_tend, tend_pol, has_empty_end, empty_end, has_nowork,
+                                      nowork);
     }
     profile_clear_pack_commands(p, name);
     profile_clear_pack_skills(p, name);

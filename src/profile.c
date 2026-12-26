@@ -33,6 +33,133 @@ static const BuiltinPackDef builtin_packs[] = {
      PACK_BROWSER},
 };
 
+static bool valid_todo_body(GString *body, bool lenient) {
+    g_auto(GStrv) lines = g_strsplit(body->str, "\n", -1);
+    GString *cleaned = lenient ? g_string_new(NULL) : NULL;
+    int active = 0;
+    for (char **p = lines; *p; p++) {
+        char *line = *p;
+        if (!*line) {
+            if (cleaned) {
+                g_string_append_c(cleaned, '\n');
+            }
+            continue;
+        }
+        if (lenient && (g_str_has_prefix(line, "- [") || g_str_has_prefix(line, "* ["))) {
+            line += 2;
+        }
+        if (g_str_has_prefix(line, "[~] ")) {
+            active++;
+        } else if (!g_str_has_prefix(line, "[x] ") && !g_str_has_prefix(line, "[ ] ")) {
+            if (cleaned) {
+                g_string_free(cleaned, true);
+            }
+            return false;
+        }
+        if (!line[4]) {
+            if (cleaned) {
+                g_string_free(cleaned, true);
+            }
+            return false;
+        }
+        if (cleaned) {
+            if (cleaned->len) {
+                g_string_append_c(cleaned, '\n');
+            }
+            g_string_append(cleaned, line);
+        }
+    }
+    if (cleaned) {
+        g_string_assign(body, cleaned->str);
+        g_string_free(cleaned, true);
+    }
+    return active <= 1;
+}
+
+static const char *unquote_single_path(char **arg_ptr, bool allow_unquoted_spaces) {
+    char *arg = *arg_ptr;
+    if (*arg == '"') {
+        GString *path = g_string_new(NULL);
+        for (arg++; *arg && *arg != '"'; arg++) {
+            if (*arg == '\\' && (arg[1] == '\\' || arg[1] == '"')) {
+                arg++;
+            }
+            g_string_append_c(path, *arg);
+        }
+        bool valid = *arg && !arg[1] && path->len;
+        g_free(*arg_ptr);
+        *arg_ptr = g_string_free(path, false);
+        if (!valid) {
+            return "invalid quoted path";
+        }
+    } else if (allow_unquoted_spaces) {
+        if (strchr(arg, '"') || strchr(arg, '\t')) {
+            return "enclose paths containing quotes or tabs in double quotes";
+        }
+    } else if (strpbrk(arg, " \t\"")) {
+        return "enclose paths containing spaces in double quotes";
+    }
+    return NULL;
+}
+
+static const char *validate_status(char **arg, GString *body, bool lenient) {
+    (void)lenient;
+    if (!**arg || body->len) {
+        return "&status takes one line of text";
+    }
+    return NULL;
+}
+
+static const char *validate_todo(char **arg, GString *body, bool lenient) {
+    (void)arg;
+    if (!valid_todo_body(body, lenient)) {
+        return "expected [ ], [~], or [x]; only one item may be active";
+    }
+    return NULL;
+}
+
+static const char *validate_read(char **arg, GString *body, bool lenient) {
+    (void)lenient;
+    if (body->len || !**arg) {
+        return "&read takes one path";
+    }
+    return unquote_single_path(arg, false);
+}
+
+static const char *validate_write(char **arg, GString *body, bool lenient) {
+    (void)body;
+    if (!**arg) {
+        return "&write takes one path";
+    }
+    return unquote_single_path(arg, lenient);
+}
+
+static const char *validate_look(char **arg, GString *body, bool lenient) {
+    (void)body;
+    (void)lenient;
+    if (!**arg) {
+        return "&look requires 1 to 4 image paths or URLs";
+    }
+    // In native vision mode, body is optional (one-line command).
+    return NULL;
+}
+
+static const char *validate_ask(char **arg, GString *body, bool lenient) {
+    (void)lenient;
+    g_auto(GStrv) options = g_strsplit(body->str, "\n", -1);
+    guint count = g_strv_length(options);
+    if (!**arg || count < 2 || count > 5) {
+        return "&ask needs a question and 2–5 options";
+    }
+    for (guint i = 0; i < count; i++) {
+        options[i][strcspn(options[i], "|")] = 0;
+        if (!*g_strstrip(options[i])) {
+            return "empty &ask option";
+        }
+    }
+    return NULL;
+}
+
 typedef struct {
     const char *name;
     const char *signature;
@@ -42,165 +169,227 @@ typedef struct {
     const char *pack_name;
     bool takes_header;
     bool takes_body;
+    CmdTurnRole turn_role;
+    unsigned effect_flags;
+    bool singleton;
+    bool raw_body;
+    bool allow_order_flex;
+    bool hoist_before_action;
+    bool partial_preview;
+    CmdValidateFn validate_fn;
 } BuiltinCmd;
 
 static const BuiltinCmd builtins[] = {
     {"thoughts", "&thoughts", "Brief private reasoning (English, max 100 words).",
-     CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true},
+     CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
+     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"status", "&status <at most 8 words>",
      "Live progress indicator shown to the user (at most one per message; skip in final report).",
-     CMD_GROUP_STATUS, PACK_CORE, "core", true, false},
+     CMD_GROUP_STATUS, PACK_CORE, "core", true, false,
+     .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
+     .partial_preview = true, .validate_fn = validate_status},
     {"plan", "&plan",
      "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial "
      "tasks and update when scope changes.",
-     CMD_GROUP_PLAN, PACK_CORE, "core", false, true},
+     CMD_GROUP_PLAN, PACK_CORE, "core", false, true,
+     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"todo", "&todo",
      "Body: full replacement task list, one item per line starting with [ ] (pending), [~] "
      "(in progress, max one), or [x] (done) — no - or * bullets.",
-     CMD_GROUP_TODO, PACK_CORE, "core", false, true},
+     CMD_GROUP_TODO, PACK_CORE, "core", false, true,
+     .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
+     .validate_fn = validate_todo},
     {"say", "&say",
      "Mid-task message to the user while continuing work (full GFM Markdown). Does NOT end your "
      "turn — pair with action commands. Never use &say to finish; use &final for the final reply.",
-     CMD_GROUP_SAY, PACK_CORE, "core", false, true},
+     CMD_GROUP_SAY, PACK_CORE, "core", false, true,
+     .turn_role = CMD_ROLE_PASSIVE, .hoist_before_action = true, .partial_preview = true},
     {"final", "&final",
      "Final answer / report to the user (full GFM Markdown) that ENDS your turn. Use only once "
      "the entire user request is complete (with no action commands), followed by &end.",
-     CMD_GROUP_SAY, PACK_CORE, "core", false, true},
+     CMD_GROUP_SAY, PACK_CORE, "core", false, true,
+     .turn_role = CMD_ROLE_TERMINAL, .singleton = true, .hoist_before_action = true,
+     .partial_preview = true},
     {"read", "&read <path>[:<from>-<to>]", "Read a file with line numbers, or list a directory.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ, .validate_fn = validate_read},
     {"find", "&find <glob> [in=<dir>] [n=100] [ignored]",
      "Find workspace paths by glob (matches basename, or relative path if glob contains /), "
      "sorted. Respects ignored dirs by default; pass ignored to include them.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, false},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"grep", "&grep <path> [n=100] [ctx=0] [mode=lines|files|count] [glob=<g>] [ci] [lit]",
      "Body (next line, required): regex pattern (or literal with lit). Search <path> (use . for "
      "root). ci=case-insensitive, ctx=context lines, mode=files lists paths (start here), "
      "mode=count prints path:count.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"write", "&write <path>",
      "Body: full file (auto-creates parent dirs). For new files, or existing files already "
      "read/written in this session.",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true,
+     .validate_fn = validate_write},
     {"edit", "&edit <path> [all]",
      "Body: one or more &search / &replace pairs (exact verbatim match; each &search must be "
      "unique unless all is passed to replace every occurrence).",
-     CMD_GROUP_ACTION, PACK_FS, "fs", true, true},
+     CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
     {"patch", "&patch <path>", "Body: unified diff patch for an existing file.", CMD_GROUP_ACTION,
-     PACK_FS, "fs", true, true},
+     PACK_FS, "fs", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
     {"mv", "&mv <src> <dst>", "Move or rename a path.", CMD_GROUP_ACTION, PACK_FS, "fs", true,
-     false},
+     false, .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE},
     {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).", CMD_GROUP_ACTION,
-     PACK_FS, "fs", true, false},
+     PACK_FS, "fs", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE},
     {"bash", "&bash <timeout-sec> [cwd=<dir>] [n=<lines>]",
      "Body: shell script. No TTY/stdin; cd does not persist (use cwd=). n= caps returned lines "
      "(default 200, max 500; overflow spills to an OS temp log path). Timed-out or user-interrupted "
      "non-sleep commands move to background as job<N>; inspect with &bglog, wait with &wait "
      "from=<jobN>, or stop with &bgkill.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BASH, .raw_body = true},
     {"lua", "&lua [file=<path.lua>] [timeout=<sec>] [cwd=<dir>] [n=<lines>]",
      "Run built-in LuaJIT (inline body or file=). Zero-dependency colo.* API covers FS/glob/stat, "
      "PCRE2 regex, JSON, parallel HTTP, SQLite, hashing/base64, time, exec, and vision.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BASH, .raw_body = true},
     {"bg", "&bg <name> [ready=\"<substring>\"] [wait=<sec>]",
      "Body: script. Start background process and return immediately (or wait up to wait=30s until "
      "ready= appears in log). Read output with &bglog, stop with &bgkill.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_BG, .raw_body = true},
     {"bglog", "&bglog <name> [n=50] [new]",
      "Read last n lines (1-200) of a background job log. Pass new to show only output written "
      "since the previous &bglog call.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"bgkill", "&bgkill <name>", "Stop a background process.", CMD_GROUP_ACTION, PACK_EXEC, "exec",
-     true, false},
+     true, false, .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP},
     {"timer", "&timer <sec|ISO8601> [label=<text>|<label>] | off <label|all> | list",
      "Arm a timer (seconds, ISO8601 duration like PT30S, or ISO8601 timestamp with TZ like "
      "2026-12-16T18:00:00Z). Duplicate label updates existing timer. Fires §wake <label> collected "
      "via &wait. Use off <label|all> to cancel or list to inspect active timers.",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP | CMD_EFFECT_NO_SUBAGENT},
     {"wait", "&wait [all | any | from=<name1>,<name2>] [t=<sec>]",
      "Block until the next async event (default: any), all working subagents (all), or specific "
      "subagent(s)/background job(s) (from=a,b,job1), incoming user message (returns active task "
      "summary without killing anything), or timeout t (default 600s; t=0 waits with no deadline).",
-     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false},
+     CMD_GROUP_ACTION, PACK_EXEC, "exec", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT},
     {"web", "&web [n=5] [site=<domain>] [recent=<days>] <query>",
      "Web search results (titles, snippets, and URLs; untrusted data).", CMD_GROUP_ACTION,
-     PACK_WEB, "web", true, false},
+     PACK_WEB, "web", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"fetch", "&fetch <url> [raw]",
      "Fetch an HTTP(S) page (untrusted data). Optional body: extraction question answered by an "
      "auxiliary reader LLM so main context stays compact; pass raw or omit body for raw stripped "
      "text (up to 8KB).",
-     CMD_GROUP_ACTION, PACK_WEB, "web", true, true},
+     CMD_GROUP_ACTION, PACK_WEB, "web", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"look", "&look <path|url> [<path|url> ...] [detail=low|high]",
      "Inspect up to 4 images directly (one-line command, no body).", CMD_GROUP_ACTION, PACK_VISION,
-     "vision", true, false},
+     "vision", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ, .validate_fn = validate_look},
     {"digest", "&digest <path> [n=<lines>]",
      "Body: question about any long log or text file. Reads up to n lines (default 2000, max "
      "10000) via an auxiliary reader LLM with verified L<num> citations (falls back to head/tail 20 "
      "lines).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"skill_save", "&skill_save <name> [scope=global|workspace]",
      "Save a SKILL.md (YAML frontmatter + Markdown); load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"skill_delete", "&skill_delete <name> [scope=global|workspace]",
      "Delete a global or workspace skill.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"pack_save",
      "&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]",
      "Validate and save a custom .ini/.lua pack; load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"pack_enable", "&pack_enable list | <name> [off]",
      "List packs or toggle an installed custom pack live (built-in/personas rejected).",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"persona_save", "&persona_save <name> [scope=global|workspace] [format=ini|lua]",
      "Save a persona manifest only (activated by user via /mode); load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
      "Save and reload an MCP server JSON config; load colosseum-authoring first.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"mcp_enable", "&mcp_enable <name> [off]",
      "Toggle an installed MCP server live in this workspace.",
-     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false},
+     CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"mcp",
      "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
      "prompts <srv> | prompt <srv> <name>",
      "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
-     CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true},
+     CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
     {"browser",
      "&browser <open|shot|wait|snapshot|click|hover|select|type|key|scroll|back|forward|reload|"
      "resize|eval|js|console|status|close> [args]",
      "Built-in zero-dependency headless Edge/Chrome/Chromium CDP browser with JS console "
      "(`eval`/`js`), auto-wait, screenshots (`shot` saves PNG to disk), and auto-cleanup.",
-     CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true},
+     CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
     {"ask", "&ask <question> [multi]",
      "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
      "selecting multiple options. User may pick option(s) or reply with free text. Questions "
      "must come last, right before &end (up to 4 per message, shown one at a time).",
-     CMD_GROUP_ASK, PACK_CORE, "core", true, true},
+     CMD_GROUP_ASK, PACK_CORE, "core", true, true,
+     .turn_role = CMD_ROLE_PAUSE, .effect_flags = CMD_EFFECT_NO_SUBAGENT,
+     .validate_fn = validate_ask},
     {"sub", "&sub <name> [role=explore|work|review] [model=<alias|id>] [owns=<globs>] [fork]",
      "Body: self-contained English brief. Spawns async subagent and returns immediately (returns "
      "§from report asynchronously). fork inherits conversation context; model= accepts a model ID "
      "or role alias (main/explore/work/review); owns= restricts writable globs for role=work.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT, .raw_body = true},
     {"submsg", "&submsg <name>",
      "Body: follow-up/steering message to a live subagent. If it is currently working, the message "
      "is queued and delivered on its very next harness reply (and holds premature &report); if "
      "idle, resumes it asynchronously. Returns reply asynchronously.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true},
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, true,
+     .turn_role = CMD_ROLE_ACTION,
+     .effect_flags = CMD_EFFECT_ASYNC_SPAWN | CMD_EFFECT_NO_SUBAGENT, .raw_body = true},
     {"substatus", "&substatus [<name>]",
      "Inspect live progress, changed files, turns, tokens, and recent trace steps of running or "
      "recent subagents without stopping or waiting on them.",
-     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, false},
+     CMD_GROUP_ACTION, PACK_SUBAGENTS, "subagents", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ | CMD_EFFECT_NO_SUBAGENT},
     {"subfree", "&subfree <name>[,<name>]",
      "Stop any active work and release subagent(s) to free resources.", CMD_GROUP_ACTION,
-     PACK_SUBAGENTS, "subagents", true, false},
+     PACK_SUBAGENTS, "subagents", true, false,
+     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_CLEANUP | CMD_EFFECT_NO_SUBAGENT},
     {"report",
      "&report [status=done|partial|blocked|failed] [verdict=pass|revise] [better=N same=N worse=N]",
      "Last block of a subagent's final message before &end. Body: full findings. For role=review, "
      "set verdict= and optional comparison counts (better/same/worse vs previous round).",
-     CMD_GROUP_REPORT, PACK_SUBAGENTS, "subagents", true, true},
+     CMD_GROUP_REPORT, PACK_SUBAGENTS, "subagents", true, true,
+     .turn_role = CMD_ROLE_TERMINAL, .singleton = true},
     {"end", "&end", "Mandatory last line of every message. No body. Stop immediately after it.",
-     CMD_GROUP_END, PACK_CORE, "core", false, false},
+     CMD_GROUP_END, PACK_CORE, "core", false, false,
+     .turn_role = CMD_ROLE_END},
 };
 
 static void addon_skill_free(gpointer data) {
@@ -366,6 +555,14 @@ static ProtocolProfile *alloc_base(const char *name, const char *role) {
         c->enabled = false;
         c->handler_kind = CMD_HANDLER_NONE;
         c->timeout_sec = 30;
+        c->turn_role = builtins[i].turn_role;
+        c->effect_flags = builtins[i].effect_flags;
+        c->singleton = builtins[i].singleton;
+        c->raw_body = builtins[i].raw_body;
+        c->allow_order_flex = builtins[i].allow_order_flex;
+        c->hoist_before_action = builtins[i].hoist_before_action;
+        c->partial_preview = builtins[i].partial_preview;
+        c->validate_fn = builtins[i].validate_fn;
         g_ptr_array_add(p->commands, c);
     }
     return p;
@@ -507,6 +704,9 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
     p->parse_mode = src->parse_mode;
     p->end_required = src->end_required;
     p->warn_trailing = src->warn_trailing;
+    p->turn_end_policy = src->turn_end_policy;
+    p->allow_empty_end = src->allow_empty_end;
+    p->no_workspace = src->no_workspace;
     p->packs = g_ptr_array_new_with_free_func(pack_info_free);
     for (guint i = 0; src->packs && i < src->packs->len; i++) {
         const PackInfo *sp = src->packs->pdata[i];
@@ -534,6 +734,12 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         dp->wake_prompt = g_strdup(sp->wake_prompt);
         dp->has_watcher = sp->has_watcher;
         dp->watch_interval_sec = sp->watch_interval_sec;
+        dp->has_turn_end_override = sp->has_turn_end_override;
+        dp->turn_end_policy = sp->turn_end_policy;
+        dp->has_allow_empty_end_override = sp->has_allow_empty_end_override;
+        dp->allow_empty_end = sp->allow_empty_end;
+        dp->has_no_workspace_override = sp->has_no_workspace_override;
+        dp->no_workspace = sp->no_workspace;
         g_ptr_array_add(p->packs, dp);
     }
     p->addon_skills = g_ptr_array_new_with_free_func(addon_skill_free);
@@ -563,6 +769,15 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         dc->handler_kind = sc->handler_kind;
         dc->handler_target = g_strdup(sc->handler_target);
         dc->timeout_sec = sc->timeout_sec;
+        dc->turn_role = sc->turn_role;
+        dc->effect_flags = sc->effect_flags;
+        dc->ends_turn_on_ok = sc->ends_turn_on_ok;
+        dc->singleton = sc->singleton;
+        dc->raw_body = sc->raw_body;
+        dc->allow_order_flex = sc->allow_order_flex;
+        dc->hoist_before_action = sc->hoist_before_action;
+        dc->partial_preview = sc->partial_preview;
+        dc->validate_fn = sc->validate_fn;
         g_ptr_array_add(p->commands, dc);
     }
     return p;
@@ -779,6 +994,9 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         p->enable_ask = true;
         p->enable_scratch = true;
         p->vision = VISION_NATIVE;
+        p->turn_end_policy = TURN_END_AUTO;
+        p->allow_empty_end = false;
+        p->no_workspace = false;
         profile_set_packs(p, PACK_ALL);
         profile_set_command_enabled(p, "patch", true);
         profile_set_command_enabled(p, "report", false);
@@ -855,6 +1073,9 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
     p->enable_todo = true;
     p->enable_ask = true;
     p->vision = VISION_NATIVE;
+    p->turn_end_policy = TURN_END_AUTO;
+    p->allow_empty_end = false;
+    p->no_workspace = false;
     profile_set_packs(p, PACK_ALL);
     profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
@@ -875,6 +1096,15 @@ bool profile_set_mode(ProtocolProfile *p, const char *mode_name) {
         p->enable_scratch = target->scratch_enabled;
     } else if (target->is_persona) {
         p->enable_scratch = false;
+    }
+    if (target->has_turn_end_override) {
+        p->turn_end_policy = target->turn_end_policy;
+    }
+    if (target->has_allow_empty_end_override) {
+        p->allow_empty_end = target->allow_empty_end;
+    }
+    if (target->has_no_workspace_override) {
+        p->no_workspace = target->no_workspace;
     }
 
     // Apply legacy `packs` preset if declared (sets built-in mask AND enables listed custom packs).
@@ -1568,12 +1798,191 @@ void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const c
     c->handler_kind = handler_kind;
     c->handler_target = g_strdup(handler_target ? handler_target : "");
     c->timeout_sec = timeout_sec;
+    c->turn_role = CMD_ROLE_ACTION;
+    c->effect_flags = CMD_EFFECT_EXEC_OTHER;
     // Insert right before &end so &end stays last in command listing.
     if (p->commands->len > 0) {
         g_ptr_array_insert(p->commands, (gint)p->commands->len - 1, c);
     } else {
         g_ptr_array_add(p->commands, c);
     }
+}
+
+void profile_set_command_control(ProtocolProfile *p, const char *name, CmdTurnRole turn_role,
+                                 bool ends_turn_on_ok, bool singleton, bool raw_body,
+                                 unsigned effect_flags) {
+    CommandSpec *c = find_mut(p, name);
+    if (!c) {
+        return;
+    }
+    c->turn_role = turn_role;
+    c->ends_turn_on_ok = ends_turn_on_ok;
+    c->singleton = singleton;
+    c->raw_body = raw_body;
+    if (effect_flags != 0) {
+        c->effect_flags = effect_flags;
+    } else if (turn_role == CMD_ROLE_ACTION) {
+        c->effect_flags = CMD_EFFECT_EXEC_OTHER;
+    } else {
+        c->effect_flags = CMD_EFFECT_NONE;
+    }
+    if (c->custom) {
+        switch (turn_role) {
+        case CMD_ROLE_TERMINAL:
+            c->group = CMD_GROUP_REPORT;
+            break;
+        case CMD_ROLE_PAUSE:
+            c->group = CMD_GROUP_ASK;
+            break;
+        case CMD_ROLE_PASSIVE:
+            c->group = CMD_GROUP_SAY;
+            break;
+        case CMD_ROLE_END:
+            c->group = CMD_GROUP_END;
+            break;
+        case CMD_ROLE_ACTION:
+        default:
+            c->group = CMD_GROUP_ACTION;
+            break;
+        }
+    }
+}
+
+void profile_set_turn_control(ProtocolProfile *p, TurnEndPolicy policy, bool allow_empty_end,
+                              bool no_workspace) {
+    if (!p) {
+        return;
+    }
+    p->turn_end_policy = policy;
+    p->allow_empty_end = allow_empty_end;
+    p->no_workspace = no_workspace;
+}
+
+void profile_set_pack_turn_control(PackInfo *pk, bool has_turn_end, TurnEndPolicy policy,
+                                   bool has_allow_empty_end, bool allow_empty_end,
+                                   bool has_no_workspace, bool no_workspace) {
+    if (!pk) {
+        return;
+    }
+    pk->has_turn_end_override = has_turn_end;
+    pk->turn_end_policy = policy;
+    pk->has_allow_empty_end_override = has_allow_empty_end;
+    pk->allow_empty_end = allow_empty_end;
+    pk->has_no_workspace_override = has_no_workspace;
+    pk->no_workspace = no_workspace;
+}
+
+const CommandSpec *profile_first_terminal_command(const ProtocolProfile *p) {
+    if (!p || !p->commands) {
+        return NULL;
+    }
+    for (guint i = 0; i < p->commands->len; i++) {
+        const CommandSpec *c = p->commands->pdata[i];
+        if (c->enabled && c->turn_role == CMD_ROLE_TERMINAL) {
+            return c;
+        }
+    }
+    for (guint i = 0; i < p->commands->len; i++) {
+        const CommandSpec *c = p->commands->pdata[i];
+        if (c->enabled && c->ends_turn_on_ok) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+bool profile_has_terminal_command(const ProtocolProfile *p) {
+    return profile_first_terminal_command(p) != NULL;
+}
+
+bool profile_parse_turn_end(const char *s, TurnEndPolicy *out) {
+    if (!s || !*s) {
+        return false;
+    }
+    TurnEndPolicy val = TURN_END_AUTO;
+    if (g_ascii_strcasecmp(s, "auto") == 0) {
+        val = TURN_END_AUTO;
+    } else if (g_ascii_strcasecmp(s, "terminal") == 0 ||
+               g_ascii_strcasecmp(s, "terminal_cmd") == 0) {
+        val = TURN_END_TERMINAL_CMD;
+    } else if (g_ascii_strcasecmp(s, "no_actions") == 0 ||
+               g_ascii_strcasecmp(s, "no-actions") == 0) {
+        val = TURN_END_NO_ACTIONS;
+    } else if (g_ascii_strcasecmp(s, "single_step") == 0 ||
+               g_ascii_strcasecmp(s, "single-step") == 0) {
+        val = TURN_END_SINGLE_STEP;
+    } else {
+        return false;
+    }
+    if (out) {
+        *out = val;
+    }
+    return true;
+}
+
+const char *profile_turn_end_name(TurnEndPolicy policy) {
+    switch (policy) {
+    case TURN_END_TERMINAL_CMD:
+        return "terminal";
+    case TURN_END_NO_ACTIONS:
+        return "no_actions";
+    case TURN_END_SINGLE_STEP:
+        return "single_step";
+    case TURN_END_AUTO:
+    default:
+        return "auto";
+    }
+}
+
+const char *profile_turn_role_name(CmdTurnRole role) {
+    switch (role) {
+    case CMD_ROLE_PASSIVE:
+        return "passive";
+    case CMD_ROLE_PAUSE:
+        return "pause";
+    case CMD_ROLE_TERMINAL:
+        return "terminal";
+    case CMD_ROLE_END:
+        return "end";
+    case CMD_ROLE_ACTION:
+    default:
+        return "action";
+    }
+}
+
+unsigned profile_parse_effect_flags(const char *csv) {
+    if (!csv || !*csv) {
+        return 0;
+    }
+    unsigned flags = 0;
+    g_auto(GStrv) parts = g_strsplit(csv, ",", -1);
+    for (char **it = parts; *it; it++) {
+        char *s = g_strstrip(*it);
+        if (!*s) {
+            continue;
+        }
+        if (g_ascii_strcasecmp(s, "read") == 0) {
+            flags |= CMD_EFFECT_READ;
+        } else if (g_ascii_strcasecmp(s, "mutate") == 0) {
+            flags |= CMD_EFFECT_MUTATE;
+        } else if (g_ascii_strcasecmp(s, "bash") == 0) {
+            flags |= CMD_EFFECT_BASH;
+        } else if (g_ascii_strcasecmp(s, "bg") == 0) {
+            flags |= CMD_EFFECT_BG;
+        } else if (g_ascii_strcasecmp(s, "async") == 0 ||
+                   g_ascii_strcasecmp(s, "async_spawn") == 0) {
+            flags |= CMD_EFFECT_ASYNC_SPAWN;
+        } else if (g_ascii_strcasecmp(s, "cleanup") == 0) {
+            flags |= CMD_EFFECT_CLEANUP;
+        } else if (g_ascii_strcasecmp(s, "exec") == 0) {
+            flags |= CMD_EFFECT_EXEC_OTHER;
+        } else if (g_ascii_strcasecmp(s, "no_subagent") == 0) {
+            flags |= CMD_EFFECT_NO_SUBAGENT;
+        } else if (g_ascii_strcasecmp(s, "self_author") == 0) {
+            flags |= CMD_EFFECT_SELF_AUTHOR;
+        }
+    }
+    return flags;
 }
 
 void profile_add_custom_command(ProtocolProfile *p, const char *name, const char *signature,
@@ -1681,6 +2090,26 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
         }
     }
 
+    bool ends_turn = g_key_file_has_key(kf, group, "ends_turn", NULL)
+                         ? g_key_file_get_boolean(kf, group, "ends_turn", NULL)
+                         : false;
+    bool is_terminal = g_key_file_has_key(kf, group, "terminal", NULL)
+                           ? g_key_file_get_boolean(kf, group, "terminal", NULL)
+                           : false;
+    bool pauses_turn = g_key_file_has_key(kf, group, "pauses_turn", NULL)
+                           ? g_key_file_get_boolean(kf, group, "pauses_turn", NULL)
+                           : false;
+    bool is_passive = g_key_file_has_key(kf, group, "passive", NULL)
+                          ? g_key_file_get_boolean(kf, group, "passive", NULL)
+                          : false;
+    bool is_singleton = g_key_file_has_key(kf, group, "singleton", NULL)
+                            ? g_key_file_get_boolean(kf, group, "singleton", NULL)
+                            : false;
+    bool is_raw_body = g_key_file_has_key(kf, group, "raw_body", NULL)
+                           ? g_key_file_get_boolean(kf, group, "raw_body", NULL)
+                           : false;
+    g_autofree char *effects_csv = g_key_file_get_string(kf, group, "effects", NULL);
+
     CustomCommandHandler hkind = CMD_HANDLER_EXTERNAL;
     g_autofree char *htarget_owned = NULL;
     const char *htarget = "";
@@ -1708,11 +2137,25 @@ static void parse_command_group(GKeyFile *kf, const char *group, const char *cna
     } else if (reply && *reply) {
         hkind = CMD_HANDLER_EVENT;
         htarget = reply;
+    } else if (is_terminal || is_passive) {
+        hkind = CMD_HANDLER_EVENT;
+        htarget = "";
     }
+
+    CmdTurnRole role = CMD_ROLE_ACTION;
+    if (is_terminal) {
+        role = CMD_ROLE_TERMINAL;
+    } else if (pauses_turn) {
+        role = CMD_ROLE_PAUSE;
+    } else if (is_passive) {
+        role = CMD_ROLE_PASSIVE;
+    }
+    unsigned eff_flags = profile_parse_effect_flags(effects_csv);
 
     const char *pname = (cpack && *cpack) ? cpack : default_pack;
     profile_add_pack_command(p, pname, cname, sig, desc, hdr, body, hkind, htarget, timeout,
                              enabled);
+    profile_set_command_control(p, cname, role, ends_turn, is_singleton, is_raw_body, eff_flags);
 }
 
 static char *normalize_native_path(char *path) {
@@ -2007,6 +2450,17 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
         profile_set_pack_persona(pk, is_persona, aname, arole, sprompt, rprompt, has_scr, scr_en,
                                  ppacks, penable, pdisable, wake_iv, wprompt, false, 0);
         profile_set_pack_forced_packs(pk, fen, fdis);
+        g_autofree char *tend_str = g_key_file_get_string(kf, meta_grp, "turn_end", NULL);
+        TurnEndPolicy tend_pol = TURN_END_AUTO;
+        bool has_tend = tend_str && profile_parse_turn_end(tend_str, &tend_pol);
+        bool has_empty_end = g_key_file_has_key(kf, meta_grp, "allow_empty_end", NULL);
+        bool empty_end =
+            has_empty_end ? g_key_file_get_boolean(kf, meta_grp, "allow_empty_end", NULL) : false;
+        bool has_nowork = g_key_file_has_key(kf, meta_grp, "no_workspace", NULL);
+        bool nowork =
+            has_nowork ? g_key_file_get_boolean(kf, meta_grp, "no_workspace", NULL) : false;
+        profile_set_pack_turn_control(pk, has_tend, tend_pol, has_empty_end, empty_end, has_nowork,
+                                      nowork);
     }
     profile_clear_pack_commands(p, name);
     profile_clear_pack_skills(p, name);
@@ -2123,6 +2577,15 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
     if (pk->wake_prompt && *pk->wake_prompt) {
         g_key_file_set_string(kf, "pack", "wake_prompt", pk->wake_prompt);
     }
+    if (pk->has_turn_end_override) {
+        g_key_file_set_string(kf, "pack", "turn_end", profile_turn_end_name(pk->turn_end_policy));
+    }
+    if (pk->has_allow_empty_end_override) {
+        g_key_file_set_boolean(kf, "pack", "allow_empty_end", pk->allow_empty_end);
+    }
+    if (pk->has_no_workspace_override) {
+        g_key_file_set_boolean(kf, "pack", "no_workspace", pk->no_workspace);
+    }
 
     for (guint i = 0; i < p->commands->len; i++) {
         const CommandSpec *c = p->commands->pdata[i];
@@ -2137,6 +2600,47 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_key_file_set_boolean(kf, grp, "enabled", pk->enabled ? c->enabled : TRUE);
         if (c->timeout_sec >= 0 && c->timeout_sec != 30) {
             g_key_file_set_integer(kf, grp, "timeout", c->timeout_sec);
+        }
+        if (c->ends_turn_on_ok) {
+            g_key_file_set_boolean(kf, grp, "ends_turn", TRUE);
+        }
+        if (c->turn_role == CMD_ROLE_TERMINAL) {
+            g_key_file_set_boolean(kf, grp, "terminal", TRUE);
+        } else if (c->turn_role == CMD_ROLE_PAUSE) {
+            g_key_file_set_boolean(kf, grp, "pauses_turn", TRUE);
+        } else if (c->turn_role == CMD_ROLE_PASSIVE) {
+            g_key_file_set_boolean(kf, grp, "passive", TRUE);
+        }
+        if (c->singleton) {
+            g_key_file_set_boolean(kf, grp, "singleton", TRUE);
+        }
+        if (c->raw_body) {
+            g_key_file_set_boolean(kf, grp, "raw_body", TRUE);
+        }
+        if (c->effect_flags && c->effect_flags != CMD_EFFECT_EXEC_OTHER) {
+            g_autoptr(GString) eff = g_string_new(NULL);
+            static const struct {
+                unsigned bit;
+                const char *name;
+            } eff_map[] = {
+                {CMD_EFFECT_READ, "read"},
+                {CMD_EFFECT_MUTATE, "mutate"},
+                {CMD_EFFECT_BASH, "bash"},
+                {CMD_EFFECT_BG, "bg"},
+                {CMD_EFFECT_ASYNC_SPAWN, "async"},
+                {CMD_EFFECT_CLEANUP, "cleanup"},
+                {CMD_EFFECT_EXEC_OTHER, "exec"},
+                {CMD_EFFECT_NO_SUBAGENT, "no_subagent"},
+                {CMD_EFFECT_SELF_AUTHOR, "self_author"},
+            };
+            for (size_t ei = 0; ei < G_N_ELEMENTS(eff_map); ei++) {
+                if (c->effect_flags & eff_map[ei].bit) {
+                    g_string_append_printf(eff, "%s%s", eff->len ? "," : "", eff_map[ei].name);
+                }
+            }
+            if (eff->len > 0) {
+                g_key_file_set_string(kf, grp, "effects", eff->str);
+            }
         }
         if (c->handler_kind == CMD_HANDLER_LUA && c->handler_target && *c->handler_target) {
             if (g_str_has_prefix(c->handler_target, "script:")) {

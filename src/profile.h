@@ -41,6 +41,36 @@ typedef enum { THOUGHTS_OFF = 0, THOUGHTS_OPTIONAL, THOUGHTS_REQUIRED } Thoughts
 typedef enum { VISION_NATIVE = 0, VISION_PROXY, VISION_NONE } VisionMode;
 typedef enum { PARSE_STRICT = 0, PARSE_LENIENT } ParseMode;
 
+typedef enum {
+    CMD_ROLE_ACTION = 0, // executable command (continues turn unless ends_turn_on_ok)
+    CMD_ROLE_PASSIVE,    // host-observed metadata/note (&thoughts, &status, &plan, &todo, &say)
+    CMD_ROLE_PAUSE,      // pauses turn waiting for host input (&ask or custom pause command)
+    CMD_ROLE_TERMINAL,   // ends turn when not paired with unfinished actions (&final, &report, &done)
+    CMD_ROLE_END         // frame delimiter (&end)
+} CmdTurnRole;
+
+typedef enum {
+    CMD_EFFECT_NONE        = 0,
+    CMD_EFFECT_READ        = 1u << 0,
+    CMD_EFFECT_MUTATE      = 1u << 1,
+    CMD_EFFECT_BASH        = 1u << 2,
+    CMD_EFFECT_BG          = 1u << 3,
+    CMD_EFFECT_ASYNC_SPAWN = 1u << 4,
+    CMD_EFFECT_CLEANUP     = 1u << 5,
+    CMD_EFFECT_EXEC_OTHER  = 1u << 6,
+    CMD_EFFECT_NO_SUBAGENT = 1u << 7,
+    CMD_EFFECT_SELF_AUTHOR = 1u << 8
+} CmdEffectFlags;
+
+typedef enum {
+    TURN_END_AUTO = 0,     // profile default (require terminal if say+require_final_say or terminal cmds exist)
+    TURN_END_TERMINAL_CMD, // turn only ends on CMD_ROLE_TERMINAL or successful ends_turn_on_ok action
+    TURN_END_NO_ACTIONS,   // turn ends when batch has no ACTION commands (allows empty &end if allow_empty_end)
+    TURN_END_SINGLE_STEP   // return AGENT_DONE after a single batch
+} TurnEndPolicy;
+
+typedef const char *(*CmdValidateFn)(char **argument, GString *body, bool lenient);
+
 typedef struct {
     char *name;
     char *summary;
@@ -73,6 +103,12 @@ typedef struct {
     char *wake_prompt;
     bool has_watcher;
     int watch_interval_sec;
+    bool has_turn_end_override;
+    TurnEndPolicy turn_end_policy;
+    bool has_allow_empty_end_override;
+    bool allow_empty_end;
+    bool has_no_workspace_override;
+    bool no_workspace;
 } PackInfo;
 
 typedef struct {
@@ -89,6 +125,15 @@ typedef struct {
     CustomCommandHandler handler_kind;
     char *handler_target; // shell command (exec) or URL (webhook)
     int timeout_sec;      // seconds; 0 = no limit; default 30
+    CmdTurnRole turn_role;
+    unsigned effect_flags;
+    bool ends_turn_on_ok;
+    bool singleton;
+    bool raw_body;
+    bool allow_order_flex;
+    bool hoist_before_action;
+    bool partial_preview;
+    CmdValidateFn validate_fn;
 } CommandSpec;
 
 typedef struct {
@@ -110,6 +155,9 @@ typedef struct {
     ParseMode parse_mode;
     bool end_required;
     bool warn_trailing;
+    TurnEndPolicy turn_end_policy;
+    bool allow_empty_end;
+    bool no_workspace;
     GPtrArray *commands;     // CommandSpec*
     GPtrArray *packs;        // PackInfo* (built-in + custom packs)
     GPtrArray *addon_skills; // AddonSkill* (bundled skills from installed addons)
@@ -145,6 +193,20 @@ void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const c
                               const char *signature, const char *description, bool takes_header,
                               bool takes_body, CustomCommandHandler handler_kind,
                               const char *handler_target, int timeout_sec, bool enabled);
+void profile_set_command_control(ProtocolProfile *p, const char *name, CmdTurnRole turn_role,
+                                 bool ends_turn_on_ok, bool singleton, bool raw_body,
+                                 unsigned effect_flags);
+void profile_set_turn_control(ProtocolProfile *p, TurnEndPolicy policy, bool allow_empty_end,
+                              bool no_workspace);
+void profile_set_pack_turn_control(PackInfo *pk, bool has_turn_end, TurnEndPolicy policy,
+                                   bool has_allow_empty_end, bool allow_empty_end,
+                                   bool has_no_workspace, bool no_workspace);
+const CommandSpec *profile_first_terminal_command(const ProtocolProfile *p);
+bool profile_has_terminal_command(const ProtocolProfile *p);
+bool profile_parse_turn_end(const char *s, TurnEndPolicy *out);
+const char *profile_turn_end_name(TurnEndPolicy policy);
+const char *profile_turn_role_name(CmdTurnRole role);
+unsigned profile_parse_effect_flags(const char *csv);
 
 // Create or update a custom pack metadata entry (creates if missing).
 PackInfo *profile_upsert_custom_pack(ProtocolProfile *p, const char *name, const char *description,

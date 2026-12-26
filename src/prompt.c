@@ -283,12 +283,11 @@ char *prompt_build(const ProtocolProfile *p) {
         "earlier commands in the batch already succeeded (see `§out`) — do not re-check them; "
         "resend only the named dropped command in a smaller batch.\n");
     {
-        static const char *const singleton_cmds[] = {"thoughts", "status", "plan",   "todo",
-                                                     "final",    "report"};
         GString *sing = g_string_new(NULL);
-        for (size_t i = 0; i < G_N_ELEMENTS(singleton_cmds); i++) {
-            if (profile_has_command(p, singleton_cmds[i])) {
-                g_string_append_printf(sing, "%s`&%s`", sing->len ? ", " : "", singleton_cmds[i]);
+        for (guint i = 0; p->commands && i < p->commands->len; i++) {
+            const CommandSpec *c = p->commands->pdata[i];
+            if (c->enabled && c->singleton) {
+                g_string_append_printf(sing, "%s`&%s`", sing->len ? ", " : "", c->name);
             }
         }
         if (sing->len > 0) {
@@ -320,10 +319,31 @@ char *prompt_build(const ProtocolProfile *p) {
                   "marked `[x]` right before `&final`."
                 : "");
     } else if (!p->enable_say) {
-        g_string_append(
-            out,
-            "# Turn completion\n"
-            "Execute the required actions and finish with `&end` once the task is complete.\n\n");
+        g_autoptr(GString) term_list = g_string_new(NULL);
+        for (guint i = 0; p->commands && i < p->commands->len; i++) {
+            const CommandSpec *c = p->commands->pdata[i];
+            if (!c->enabled) {
+                continue;
+            }
+            if (c->turn_role == CMD_ROLE_TERMINAL) {
+                g_string_append_printf(term_list, "%s`&%s`", term_list->len ? ", " : "", c->name);
+            } else if (c->ends_turn_on_ok) {
+                g_string_append_printf(term_list, "%s`&%s` (ends turn on success)",
+                                       term_list->len ? ", " : "", c->name);
+            }
+        }
+        if (term_list->len > 0) {
+            g_string_append_printf(
+                out,
+                "# Turn completion\n"
+                "Finish your turn by calling %s followed by `&end` once the task is complete.\n\n",
+                term_list->str);
+        } else {
+            g_string_append(
+                out,
+                "# Turn completion\n"
+                "Execute the required actions and finish with `&end` once the task is complete.\n\n");
+        }
     }
 
     // # Planning

@@ -387,21 +387,14 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_say(p, false, false);
     profile_set_plan(p, false);
     profile_set_todo(p, false);
-    profile_set_command_enabled(p, "ask", false);
-    profile_set_command_enabled(p, "sub", false);
-    profile_set_command_enabled(p, "submsg", false);
-    profile_set_command_enabled(p, "subfree", false);
-    profile_set_command_enabled(p, "substatus", false);
-    profile_set_command_enabled(p, "timer", false);
-    profile_set_command_enabled(p, "wait", false);
-    // Self-authoring mutates the live main profile; subagents keep only the loaded-skill path.
-    profile_set_command_enabled(p, "skill_save", false);
-    profile_set_command_enabled(p, "skill_delete", false);
-    profile_set_command_enabled(p, "pack_save", false);
-    profile_set_command_enabled(p, "pack_enable", false);
-    profile_set_command_enabled(p, "persona_save", false);
-    profile_set_command_enabled(p, "mcp_save", false);
-    profile_set_command_enabled(p, "mcp_enable", false);
+    // Disable all commands marked CMD_EFFECT_NO_SUBAGENT (self-authoring, recursion, timers, wait,
+    // ask, substatus, subfree) so subagents cannot mutate the main profile or spawn nested agents.
+    for (guint i = 0; p->commands && i < p->commands->len; i++) {
+        CommandSpec *c = p->commands->pdata[i];
+        if (c->effect_flags & CMD_EFFECT_NO_SUBAGENT) {
+            c->enabled = false;
+        }
+    }
     if (profile_has_pack_enabled(p, PACK_FS)) {
         profile_set_command_enabled(p, "patch", true);
     }
@@ -2155,15 +2148,32 @@ static bool arg_starts_with_word(const char *arg, const char *word) {
            (arg[len] == '\0' || arg[len] == ' ' || arg[len] == '\t');
 }
 
-static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) {
+static CmdEffectClass effect_class_from_flags(unsigned flags) {
+    if (flags & CMD_EFFECT_CLEANUP) {
+        return CMD_EFF_CLEANUP;
+    }
+    if (flags & CMD_EFFECT_READ) {
+        return CMD_EFF_READ;
+    }
+    if (flags & CMD_EFFECT_MUTATE) {
+        return CMD_EFF_MUTATE;
+    }
+    if (flags & CMD_EFFECT_BASH) {
+        return CMD_EFF_BASH;
+    }
+    if (flags & CMD_EFFECT_BG) {
+        return CMD_EFF_BG;
+    }
+    if (flags & CMD_EFFECT_ASYNC_SPAWN) {
+        return CMD_EFF_ASYNC_SPAWN;
+    }
+    return CMD_EFF_EXEC_OTHER;
+}
+
+static CmdEffectClass classify_command_effect_for(const ProtocolProfile *prof, const char *cmd,
+                                                  const char *arg) {
     if (!cmd || !*cmd) {
         return CMD_EFF_EXEC_OTHER;
-    }
-    if (g_str_equal(cmd, "read") || g_str_equal(cmd, "find") || g_str_equal(cmd, "grep") ||
-        g_str_equal(cmd, "web") || g_str_equal(cmd, "fetch") || g_str_equal(cmd, "look") ||
-        g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog") ||
-        g_str_equal(cmd, "substatus")) {
-        return CMD_EFF_READ;
     }
     if (g_str_equal(cmd, "browser")) {
         if (arg_starts_with_word(arg, "snapshot") || arg_starts_with_word(arg, "shot") ||
@@ -2182,6 +2192,18 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
             return CMD_EFF_READ;
         }
         return CMD_EFF_EXEC_OTHER;
+    }
+    if (prof) {
+        const CommandSpec *spec = profile_find_command(prof, cmd, strlen(cmd));
+        if (spec && spec->effect_flags != 0) {
+            return effect_class_from_flags(spec->effect_flags);
+        }
+    }
+    if (g_str_equal(cmd, "read") || g_str_equal(cmd, "find") || g_str_equal(cmd, "grep") ||
+        g_str_equal(cmd, "web") || g_str_equal(cmd, "fetch") || g_str_equal(cmd, "look") ||
+        g_str_equal(cmd, "digest") || g_str_equal(cmd, "skill") || g_str_equal(cmd, "bglog") ||
+        g_str_equal(cmd, "substatus")) {
+        return CMD_EFF_READ;
     }
     if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
         g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
@@ -2205,13 +2227,14 @@ static CmdEffectClass classify_command_effect(const char *cmd, const char *arg) 
     return CMD_EFF_EXEC_OTHER;
 }
 
-bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,
-                              const char *next_cmd, const char *next_arg, bool cancelled) {
+static bool batch_should_abort_for(const ProtocolProfile *prof, const char *failed_cmd,
+                                   const char *failed_arg, const char *err_body,
+                                   const char *next_cmd, const char *next_arg, bool cancelled) {
     if (cancelled || (err_body && strstr(err_body, "cancelled"))) {
         return true;
     }
-    CmdEffectClass fcls = classify_command_effect(failed_cmd, failed_arg);
-    CmdEffectClass ncls = classify_command_effect(next_cmd, next_arg);
+    CmdEffectClass fcls = classify_command_effect_for(prof, failed_cmd, failed_arg);
+    CmdEffectClass ncls = classify_command_effect_for(prof, next_cmd, next_arg);
     if (fcls == CMD_EFF_CLEANUP) {
         return false;
     }
@@ -2239,6 +2262,12 @@ bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, co
     return ncls != CMD_EFF_READ && ncls != CMD_EFF_CLEANUP;
 }
 
+bool agent_batch_should_abort(const char *failed_cmd, const char *failed_arg, const char *err_body,
+                              const char *next_cmd, const char *next_arg, bool cancelled) {
+    return batch_should_abort_for(NULL, failed_cmd, failed_arg, err_body, next_cmd, next_arg,
+                                  cancelled);
+}
+
 typedef struct {
     const char *name;
     const char *arg;
@@ -2250,22 +2279,22 @@ static void batch_failure_clear(gpointer data) {
     g_free(f->err_body);
 }
 
-static bool batch_blocked_by_prior_failure(const GArray *failures, const Block *next_blk,
-                                           bool cancelled) {
+static bool batch_blocked_by_prior_failure(const ProtocolProfile *prof, const GArray *failures,
+                                           const Block *next_blk, bool cancelled) {
     if (cancelled && failures->len > 0) {
         return true;
     }
     for (guint i = 0; i < failures->len; i++) {
         const BatchFailure *f = &g_array_index(failures, BatchFailure, i);
-        if (agent_batch_should_abort(f->name, f->arg, f->err_body, next_blk->name,
-                                     next_blk->argument ? next_blk->argument : "", cancelled)) {
+        if (batch_should_abort_for(prof, f->name, f->arg, f->err_body, next_blk->name,
+                                   next_blk->argument ? next_blk->argument : "", cancelled)) {
             return true;
         }
     }
     return false;
 }
 
-static bool is_meta_command(const char *name);
+static bool is_meta_command_in(const ProtocolProfile *prof, const char *name);
 
 static void sub_on_status(const char *status, void *userdata) {
     SubAgent *sub = userdata;
@@ -2572,7 +2601,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     report_blk = blk;
                     continue;
                 }
-                if (is_meta_command(blk->name)) {
+                if (is_meta_command_in(sub->profile, blk->name)) {
                     if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
                         const char *mb = (*blk->argument) ? blk->argument
                                                           : (blk->body ? blk->body->str : "");
@@ -2587,7 +2616,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 had_actions = true;
                 bool is_cancelled = g_atomic_int_get(&sub->cancel) != 0;
                 if (failures->len > 0 &&
-                    batch_blocked_by_prior_failure(failures, blk, is_cancelled)) {
+                    batch_blocked_by_prior_failure(sub->profile, failures, blk, is_cancelled)) {
                     g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "", blk->name);
                     continue;
                 }
@@ -2637,7 +2666,8 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 if (subagent_has_inbox(sub) && !g_atomic_int_get(&sub->cancel)) {
                     for (guint j = i + 1; j < batch->blocks->len; j++) {
                         Block *rem = batch->blocks->pdata[j];
-                        if (!g_str_equal(rem->name, "report") && !is_meta_command(rem->name)) {
+                        if (!g_str_equal(rem->name, "report") &&
+                            !is_meta_command_in(sub->profile, rem->name)) {
                             g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
                                                    rem->name);
                         }
@@ -6238,6 +6268,32 @@ static bool is_meta_command(const char *name) {
            g_str_equal(name, "end");
 }
 
+static bool is_meta_command_in(const ProtocolProfile *prof, const char *name) {
+    if (prof) {
+        const CommandSpec *spec = profile_find_command(prof, name, strlen(name));
+        if (spec) {
+            return spec->turn_role != CMD_ROLE_ACTION;
+        }
+    }
+    return is_meta_command(name);
+}
+
+static TurnEndPolicy effective_turn_end_policy(const ProtocolProfile *prof) {
+    if (!prof) {
+        return TURN_END_NO_ACTIONS;
+    }
+    if (prof->turn_end_policy != TURN_END_AUTO) {
+        return prof->turn_end_policy;
+    }
+    if (prof->enable_say && prof->require_final_say) {
+        return TURN_END_TERMINAL_CMD;
+    }
+    if (profile_has_terminal_command(prof)) {
+        return TURN_END_TERMINAL_CMD;
+    }
+    return TURN_END_NO_ACTIONS;
+}
+
 static bool todo_has_unfinished(const char *todo) {
     if (!todo || !*todo) {
         return false;
@@ -6461,16 +6517,37 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             return AGENT_DONE;
         }
 
+        TurnEndPolicy eff_policy = effective_turn_end_policy(a->profile);
         if (batch->only_end) {
             batch_free(batch);
             llm_response_free(resp);
+            if (eff_policy == TURN_END_SINGLE_STEP ||
+                (eff_policy == TURN_END_NO_ACTIONS && a->profile->allow_empty_end)) {
+                return AGENT_DONE;
+            }
             empty_errors++;
             if (empty_errors >= 3) {
                 return AGENT_DONE;
             }
-            g_autoptr(GString) nudge = g_string_new(
-                "§err empty: message contained only &end. Send &say with your report, "
-                "or continue with commands, then &end.\n");
+            const CommandSpec *term_cmd = profile_first_terminal_command(a->profile);
+            g_autoptr(GString) nudge = g_string_new(NULL);
+            if (term_cmd) {
+                g_string_append_printf(
+                    nudge,
+                    "§err empty: message contained only &end. Send &%s when finished, "
+                    "or continue with commands, then &end.\n",
+                    term_cmd->name);
+            } else if (a->profile->enable_say) {
+                g_string_append(
+                    nudge,
+                    "§err empty: message contained only &end. Send &say with your report, "
+                    "or continue with commands, then &end.\n");
+            } else {
+                g_string_append(
+                    nudge,
+                    "§err empty: message contained only &end. Run the required commands, "
+                    "then &end.\n");
+            }
             if (drain_queued_users(a, nudge) > 0 && cb && cb->on_step_done) {
                 cb->on_step_done(cb->userdata);
             }
@@ -6488,7 +6565,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         g_autoptr(GPtrArray) tool_events = g_ptr_array_new_with_free_func(tool_event_free);
         g_autoptr(GString) reply = g_string_new(NULL);
         bool had_actions = false, had_non_cleanup_actions = false, has_say = false,
-             has_final = false, has_ask = false, has_todo = false, has_status = false;
+             has_final = false, has_terminal = false, ended_by_action = false,
+             had_failure_or_skip = false, has_ask = false, has_todo = false, has_status = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
@@ -6543,33 +6621,90 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     }
                     continue;
                 }
+                const CommandSpec *spec =
+                    profile_find_command(a->profile, blk->name, strlen(blk->name));
                 if (g_str_equal(blk->name, "final")) {
                     if (blk->body->len > 0) {
                         has_final = true;
                         has_say = true;
+                        has_terminal = true;
                     }
                     continue;
                 }
-                if (g_str_equal(blk->name, "ask")) {
+                if (spec && spec->turn_role == CMD_ROLE_TERMINAL &&
+                    !g_str_equal(blk->name, "report")) {
+                    bool is_cancelled = g_atomic_int_get(&a->cancel) != 0;
                     if (failures->len > 0 &&
-                        batch_blocked_by_prior_failure(failures, blk,
+                        batch_blocked_by_prior_failure(a->profile, failures, blk, is_cancelled)) {
+                        g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
+                                               blk->name);
+                        had_failure_or_skip = true;
+                        continue;
+                    }
+                    if (spec->custom && spec->handler_kind != CMD_HANDLER_NONE) {
+                        if (cb && cb->on_tool_start) {
+                            cb->on_tool_start(blk->name, blk->argument ? blk->argument : "",
+                                              blk->body ? blk->body->str : "", cb->userdata);
+                        }
+                        const char *kind = "out";
+                        char *result = agent_exec_runtime_command(a, blk, cb, &kind);
+                        if (cb && cb->on_tool_result) {
+                            cb->on_tool_result(blk->name, blk->argument ? blk->argument : "", kind,
+                                               result, cb->userdata);
+                        }
+                        ToolEvent *te = g_new0(ToolEvent, 1);
+                        te->kind = g_strdup(kind);
+                        te->body = g_strdup(result);
+                        g_ptr_array_add(tool_events, te);
+                        if (a->recent_actions->len >= 32) {
+                            g_ptr_array_remove_index(a->recent_actions, 0);
+                        }
+                        g_ptr_array_add(a->recent_actions,
+                                        g_strdup_printf("step %d: &%s %s -> %s", a->stats.steps,
+                                                        blk->name,
+                                                        blk->argument ? blk->argument : "", kind));
+                        g_autofree char *esc = tools_escape_sigils(result);
+                        g_string_append_printf(reply, "§%s %s\n", kind, esc);
+                        if (g_str_equal(kind, "err")) {
+                            had_actions = true;
+                            had_non_cleanup_actions = true;
+                            had_failure_or_skip = true;
+                            BatchFailure bf = {
+                                .name = blk->name,
+                                .arg = blk->argument ? blk->argument : "",
+                                .err_body = g_strdup(result ? result : ""),
+                            };
+                            g_array_append_val(failures, bf);
+                        } else {
+                            has_terminal = true;
+                        }
+                        g_free(result);
+                    } else {
+                        has_terminal = true;
+                    }
+                    continue;
+                }
+                if (g_str_equal(blk->name, "ask") || (spec && spec->turn_role == CMD_ROLE_PAUSE)) {
+                    if (failures->len > 0 &&
+                        batch_blocked_by_prior_failure(a->profile, failures, blk,
                                                        g_atomic_int_get(&a->cancel) != 0)) {
                         g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
                                                blk->name);
+                        had_failure_or_skip = true;
                         break;
                     }
                     has_ask = true;
                     if (!a->session->interactive) {
                         g_autofree char *first =
                             g_strndup(blk->body->str, strcspn(blk->body->str, "|\n"));
-                        g_string_append_printf(reply, "§out ask\n%s: %s (auto)\n", blk->argument,
-                                               g_strstrip(first));
+                        g_string_append_printf(reply, "§out %s\n%s: %s (auto)\n", blk->name,
+                                               blk->argument, g_strstrip(first));
                         had_actions = true;
                         had_non_cleanup_actions = true;
                     }
                     break;
                 }
-                if (is_meta_command(blk->name)) {
+                if (is_meta_command_in(a->profile, blk->name)) {
                     continue;
                 }
                 had_actions = true;
@@ -6579,8 +6714,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 }
                 bool is_cancelled = g_atomic_int_get(&a->cancel) != 0;
                 if (failures->len > 0 &&
-                    batch_blocked_by_prior_failure(failures, blk, is_cancelled)) {
+                    batch_blocked_by_prior_failure(a->profile, failures, blk, is_cancelled)) {
                     g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "", blk->name);
+                    had_failure_or_skip = true;
                     continue;
                 }
                 if (cb && cb->on_status && !lp.has_explicit_status) {
@@ -6621,25 +6757,27 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 }
                 if (g_str_equal(kind, "err")) {
                     had_non_cleanup_actions = true;
+                    had_failure_or_skip = true;
+                    ended_by_action = false;
                     BatchFailure bf = {
                         .name = blk->name,
                         .arg = blk->argument ? blk->argument : "",
                         .err_body = g_strdup(result ? result : ""),
                     };
                     g_array_append_val(failures, bf);
+                } else if (spec && spec->ends_turn_on_ok) {
+                    ended_by_action = true;
+                } else if (!is_cleanup_cmd) {
+                    ended_by_action = false;
                 }
                 g_free(result);
                 if (agent_queue_len(a) > 0 && !g_atomic_int_get(&a->cancel)) {
                     for (guint j = i + 1; j < batch->blocks->len; j++) {
                         Block *rem = batch->blocks->pdata[j];
-                        if (!g_str_equal(rem->name, "thoughts") &&
-                            !g_str_equal(rem->name, "todo") &&
-                            !g_str_equal(rem->name, "say") &&
-                            !g_str_equal(rem->name, "final") &&
-                            !g_str_equal(rem->name, "ask") &&
-                            !is_meta_command(rem->name)) {
+                        if (!is_meta_command_in(a->profile, rem->name)) {
                             g_string_append_printf(skipped, "%s%s", skipped->len ? ", " : "",
                                                    rem->name);
+                            had_failure_or_skip = true;
                         }
                     }
                     break;
@@ -6700,10 +6838,12 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         batch_free(batch);
         llm_response_free(resp);
 
+        bool turn_ended_by_terminal =
+            (has_terminal && !had_non_cleanup_actions) || (ended_by_action && !had_failure_or_skip);
         if (had_actions) {
             cycle_had_actions = true;
             say_only_nudges = 0;
-            if (has_final && had_non_cleanup_actions) {
+            if (has_final && had_non_cleanup_actions && !turn_ended_by_terminal) {
                 g_string_append(
                     reply,
                     "§note: action commands ran alongside &final, so your turn continues. Use &say "
@@ -6711,14 +6851,14 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     "only when finished.\n");
             }
         }
-        if (has_final && !had_non_cleanup_actions) {
+        if (turn_ended_by_terminal) {
             cycle_final = true;
         }
         if (has_todo) {
             action_steps_since_todo = 0;
         } else if (had_non_cleanup_actions) {
             action_steps_since_todo++;
-            if (a->profile->enable_todo && !has_ask && !has_final &&
+            if (a->profile->enable_todo && !has_ask && !has_final && !turn_ended_by_terminal &&
                 (action_steps_since_todo == 3 ||
                  (action_steps_since_todo > 3 && (action_steps_since_todo - 3) % 4 == 0))) {
                 g_autofree char *cur_todo = session_latest(a->session, "todo");
@@ -6802,10 +6942,15 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             g_ptr_array_unref(images);
         }
 
-        bool turn_needs_continue = had_non_cleanup_actions || (had_actions && !has_final);
+        bool turn_needs_continue =
+            (eff_policy == TURN_END_SINGLE_STEP)
+                ? false
+                : (turn_ended_by_terminal
+                       ? false
+                       : (had_non_cleanup_actions || (had_actions && !has_terminal)));
         if (!turn_needs_continue && !had_issue && !had_trailing && !had_queued_user) {
-            // Spec §2.5 & §7.7: implicit &wait at depth 0 if subagents are still working and no &final!
-            if (!has_final && has_working_subagents(a)) {
+            // Spec §2.5 & §7.7: implicit &wait at depth 0 if subagents are still working and no terminal cmd!
+            if (!turn_ended_by_terminal && has_working_subagents(a)) {
                 const char *wk = "out";
                 g_autofree char *wres = do_wait(a, "t=300", cb, &wk);
                 if (g_atomic_int_get(&a->cancel)) {
@@ -6820,31 +6965,42 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 append_message(a, "user", wbuf->str, NULL);
                 continue;
             }
-            if (a->profile->enable_say && a->profile->require_final_say) {
-                // Separate mid-task &say from turn-ending &final: an intermediate &say without
-                // action commands does NOT end the task — keep the agent working!
-                if (has_say && !has_final && say_only_nudges < 2) {
-                    say_only_nudges++;
-                    append_message(
-                        a, "user",
-                        "§out say: message shown to the user. Your turn is NOT finished (&say is "
-                        "for mid-task updates only) — run your next action commands now, or send "
-                        "&final followed by &end once the entire request is complete.",
-                        NULL);
-                    continue;
-                }
-                if (!has_final && !has_say && !cycle_final && nosay_errors < 1) {
-                    nosay_errors++;
-                    append_message(
-                        a, "user",
-                        "§err nofinal: end your turn with &final containing your final report for "
-                        "the user, then &end.",
-                        NULL);
-                    continue;
+            if (eff_policy == TURN_END_TERMINAL_CMD) {
+                if (a->profile->enable_say && a->profile->require_final_say) {
+                    // Separate mid-task &say from turn-ending &final: an intermediate &say without
+                    // action commands does NOT end the task — keep the agent working!
+                    if (has_say && !turn_ended_by_terminal && say_only_nudges < 2) {
+                        say_only_nudges++;
+                        append_message(
+                            a, "user",
+                            "§out say: message shown to the user. Your turn is NOT finished (&say "
+                            "is for mid-task updates only) — run your next action commands now, or "
+                            "send &final followed by &end once the entire request is complete.",
+                            NULL);
+                        continue;
+                    }
+                    if (!turn_ended_by_terminal && !has_say && !cycle_final && nosay_errors < 1) {
+                        nosay_errors++;
+                        append_message(
+                            a, "user",
+                            "§err nofinal: end your turn with &final containing your final report "
+                            "for the user, then &end.",
+                            NULL);
+                        continue;
+                    }
+                } else if (!turn_ended_by_terminal && !cycle_final && nosay_errors < 1) {
+                    const CommandSpec *term_cmd = profile_first_terminal_command(a->profile);
+                    if (term_cmd) {
+                        nosay_errors++;
+                        g_autofree char *nudge = g_strdup_printf(
+                            "§err noterminal: end your turn with &%s, then &end.", term_cmd->name);
+                        append_message(a, "user", nudge, NULL);
+                        continue;
+                    }
                 }
             }
-            if (a->profile->enable_todo && cycle_had_actions && (has_final || cycle_final) &&
-                !todo_nudged) {
+            if (a->profile->enable_todo && cycle_had_actions &&
+                (turn_ended_by_terminal || cycle_final) && !todo_nudged) {
                 g_autofree char *cur_todo = session_latest(a->session, "todo");
                 if (todo_has_unfinished(cur_todo)) {
                     todo_nudged = true;

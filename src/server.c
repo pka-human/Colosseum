@@ -510,6 +510,14 @@ static void json_add_pack_skills_and_cmds(JsonBuilder *b, const ProtocolProfile 
         json_builder_add_string_value(b, c->handler_target ? c->handler_target : "");
         json_builder_set_member_name(b, "timeout");
         json_builder_add_int_value(b, c->timeout_sec >= 0 ? c->timeout_sec : 30);
+        json_builder_set_member_name(b, "turn_role");
+        json_builder_add_string_value(b, profile_turn_role_name(c->turn_role));
+        json_builder_set_member_name(b, "ends_turn");
+        json_builder_add_boolean_value(b, c->ends_turn_on_ok);
+        json_builder_set_member_name(b, "singleton");
+        json_builder_add_boolean_value(b, c->singleton);
+        json_builder_set_member_name(b, "raw_body");
+        json_builder_add_boolean_value(b, c->raw_body);
         json_builder_end_object(b);
     }
     json_builder_end_array(b);
@@ -3889,6 +3897,13 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
                 int timeout = (int)jint(co, "timeout", 30);
                 const char *hstr = jstr(co, "handler");
                 const char *target = jstr(co, "target");
+                bool ends_turn = jbool(co, "ends_turn", false);
+                bool is_terminal = jbool(co, "terminal", false);
+                bool pauses_turn = jbool(co, "pauses_turn", false);
+                bool is_passive = jbool(co, "passive", false);
+                bool is_singleton = jbool(co, "singleton", false);
+                bool is_raw_body = jbool(co, "raw_body", false);
+                const char *effects_csv = jstr(co, "effects");
                 CustomCommandHandler hkind = CMD_HANDLER_EXTERNAL;
                 if (hstr && g_ascii_strcasecmp(hstr, "lua") == 0) {
                     hkind = CMD_HANDLER_LUA;
@@ -3900,9 +3915,22 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
                                     g_ascii_strcasecmp(hstr, "log") == 0 ||
                                     g_ascii_strcasecmp(hstr, "none") == 0)) {
                     hkind = CMD_HANDLER_EVENT;
+                } else if (!hstr && (is_terminal || is_passive)) {
+                    hkind = CMD_HANDLER_EVENT;
                 }
+                CmdTurnRole role = CMD_ROLE_ACTION;
+                if (is_terminal) {
+                    role = CMD_ROLE_TERMINAL;
+                } else if (pauses_turn) {
+                    role = CMD_ROLE_PAUSE;
+                } else if (is_passive) {
+                    role = CMD_ROLE_PASSIVE;
+                }
+                unsigned eff_flags = profile_parse_effect_flags(effects_csv);
                 profile_add_pack_command(srv->prof, name, cname, sig, cdesc, hdr, body, hkind,
                                          target ? target : "", timeout, cen);
+                profile_set_command_control(srv->prof, cname, role, ends_turn, is_singleton,
+                                            is_raw_body, eff_flags);
             }
         }
     }

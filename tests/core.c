@@ -7317,6 +7317,277 @@ static void leak_and_safety_regressions_test(void) {
     session_close(&s);
 }
 
+typedef struct {
+    int search_calls;
+    int reply_calls;
+    bool fail_first_reply;
+} SupportBotState;
+
+static char *support_bot_external_tool(const CommandSpec *spec, const char *argument,
+                                       const char *body, const char **kind, void *userdata) {
+    (void)body;
+    SupportBotState *st = userdata;
+    if (g_str_equal(spec->name, "search_docs")) {
+        st->search_calls++;
+        *kind = "out";
+        return g_strdup_printf("docs match for '%s': refunds take 3 days", argument ? argument : "");
+    }
+    if (g_str_equal(spec->name, "reply_user")) {
+        st->reply_calls++;
+        if (st->fail_first_reply && st->reply_calls == 1) {
+            *kind = "err";
+            return g_strdup("gateway timeout: retry");
+        }
+        *kind = "out";
+        return g_strdup("reply_user sent");
+    }
+    if (g_str_equal(spec->name, "ping")) {
+        *kind = "out";
+        return g_strdup("pong");
+    }
+    *kind = "err";
+    return g_strdup("unknown tool");
+}
+
+static void declarative_turn_control_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-turnctl-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    // 1. Support-bot flow: ends_turn_on_ok finishes immediately without a 3rd LLM call.
+    MockLlm m1;
+    mock_llm_start(&m1, "&search_docs billing\\n&end\\n");
+    m1.second_content = "&reply_user\\nYour refund is processed.\\n&end\\n";
+    ColoConfig *cfg = mock_llm_config(&m1);
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ProtocolProfile *prof = profile_new_minimal("SupportBot", "customer support");
+    profile_set_turn_control(prof, TURN_END_TERMINAL_CMD, false, true);
+    profile_add_pack_command(prof, "support", "search_docs", "&search_docs <q>", "Search docs",
+                             true, false, CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_set_command_control(prof, "search_docs", CMD_ROLE_ACTION, false, false, false,
+                                CMD_EFFECT_READ);
+    profile_add_pack_command(prof, "support", "reply_user", "&reply_user", "Send reply to user",
+                             false, true, CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_set_command_control(prof, "reply_user", CMD_ROLE_ACTION, true, false, false,
+                                CMD_EFFECT_EXEC_OTHER);
+
+    // Verify prompt documents ends_turn_on_ok without forcing &say/&final.
+    g_autofree char *sysp = prompt_build(prof);
+    g_assert_nonnull(strstr(sysp, "&reply_user"));
+    g_assert_nonnull(strstr(sysp, "ends turn on success"));
+
+    SupportBotState st1 = {0};
+    Agent *a = agent_new(&s, cfg, prof);
+    agent_set_external_tool_hook(a, support_bot_external_tool, &st1);
+    AgentOutcome out = agent_run_user(a, "refund status?", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&m1.reqs), ==, 2);
+    g_assert_cmpint(st1.search_calls, ==, 1);
+    g_assert_cmpint(st1.reply_calls, ==, 1);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&m1);
+
+    // 2. Error recovery on ends_turn_on_ok: §err does NOT stop the turn; retry §out does.
+    MockLlm m2;
+    mock_llm_start(&m2, "&reply_user\\nFirst try\\n&end\\n");
+    m2.second_content = "&reply_user\\nSecond try\\n&end\\n";
+    cfg = mock_llm_config(&m2);
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = profile_new_minimal("SupportBot", "customer support");
+    profile_set_turn_control(prof, TURN_END_TERMINAL_CMD, false, true);
+    profile_add_pack_command(prof, "support", "reply_user", "&reply_user", "Send reply to user",
+                             false, true, CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_set_command_control(prof, "reply_user", CMD_ROLE_ACTION, true, false, false,
+                                CMD_EFFECT_EXEC_OTHER);
+    SupportBotState st2 = {.fail_first_reply = true};
+    a = agent_new(&s, cfg, prof);
+    agent_set_external_tool_hook(a, support_bot_external_tool, &st2);
+    out = agent_run_user(a, "refund status?", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&m2.reqs), ==, 2);
+    g_assert_cmpint(st2.reply_calls, ==, 2);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&m2);
+
+    // 3. Standalone custom CMD_ROLE_TERMINAL command (&done) ends turn in 1 call.
+    MockLlm m3;
+    mock_llm_start(&m3, "&done\\n&end\\n");
+    cfg = mock_llm_config(&m3);
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = profile_new_minimal("Worker", "silent worker");
+    profile_set_turn_control(prof, TURN_END_TERMINAL_CMD, false, true);
+    profile_add_pack_command(prof, "worker", "done", "&done", "Finish task", false, false,
+                             CMD_HANDLER_EVENT, "finished", 10, true);
+    profile_set_command_control(prof, "done", CMD_ROLE_TERMINAL, false, true, false,
+                                CMD_EFFECT_NONE);
+    a = agent_new(&s, cfg, prof);
+    out = agent_run_user(a, "close ticket", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&m3.reqs), ==, 1);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&m3);
+
+    // 4. TURN_END_NO_ACTIONS + allow_empty_end: bare &end completes turn cleanly (no §err empty).
+    MockLlm m4;
+    mock_llm_start(&m4, "&ping\\n&end\\n");
+    m4.second_content = "&end\\n";
+    cfg = mock_llm_config(&m4);
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    prof = profile_new_minimal("SilentBot", "silent bot");
+    profile_set_turn_control(prof, TURN_END_NO_ACTIONS, true, true);
+    profile_add_pack_command(prof, "silent", "ping", "&ping", "Ping", false, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    SupportBotState st4 = {0};
+    a = agent_new(&s, cfg, prof);
+    agent_set_external_tool_hook(a, support_bot_external_tool, &st4);
+    out = agent_run_user(a, "go", NULL);
+    g_assert_cmpint(out, ==, AGENT_DONE);
+    g_assert_cmpint(g_atomic_int_get(&m4.reqs), ==, 2);
+    agent_free(a);
+    session_close(&s);
+    config_free(cfg);
+    mock_llm_stop(&m4);
+
+    // 5. Declarative parser metadata: raw_body suppresses close_spelling, singleton rejects dups.
+    ProtocolProfile *pp = profile_new_minimal("ParseBot", "test");
+    profile_add_pack_command(pp, "p", "search", "&search <q>", "Search", true, false,
+                             CMD_HANDLER_EVENT, "", 10, true);
+    profile_add_pack_command(pp, "p", "note", "&note", "Raw note", false, true, CMD_HANDLER_EVENT,
+                             "", 10, true);
+    profile_set_command_control(pp, "note", CMD_ROLE_ACTION, false, false, true, CMD_EFFECT_READ);
+    profile_add_pack_command(pp, "p", "once", "&once", "Singleton", false, true, CMD_HANDLER_EVENT,
+                             "", 10, true);
+    profile_set_command_control(pp, "once", CMD_ROLE_ACTION, false, true, false, CMD_EFFECT_NONE);
+
+    const char *raw_ok = "&note\n&srch should not trigger typo error\n&end\n";
+    Batch *b1 = protocol_parse_with_profile(raw_ok, strlen(raw_ok), COMPLETE, pp);
+    g_assert_null(b1->issue);
+    g_assert_cmpuint(b1->blocks->len, ==, 1);
+    batch_free(b1);
+
+    const char *dup_err = "&once\na\n&once\nb\n&end\n";
+    Batch *b2 = protocol_parse_with_profile(dup_err, strlen(dup_err), COMPLETE, pp);
+    g_assert_cmpstr(b2->issue, ==, "parse");
+    g_assert_nonnull(strstr(b2->detail, "duplicate &once"));
+    batch_free(b2);
+    profile_free(pp);
+
+    // 6. INI & Lua pack round-trip for turn control and command metadata.
+    g_autofree char *ini_path = g_build_filename(tmp, "support_pack.ini", NULL);
+    const char *ini_src =
+        "[pack]\n"
+        "name = support_ini\n"
+        "description = Support INI\n"
+        "persona = true\n"
+        "turn_end = terminal\n"
+        "allow_empty_end = true\n"
+        "no_workspace = true\n"
+        "[command.lookup]\n"
+        "signature = &lookup <q>\n"
+        "description = Search docs\n"
+        "handler = event\n"
+        "effects = read\n"
+        "raw_body = true\n"
+        "[command.reply]\n"
+        "signature = &reply\n"
+        "description = Reply and finish\n"
+        "header = false\n"
+        "body = true\n"
+        "handler = event\n"
+        "ends_turn = true\n"
+        "[command.done]\n"
+        "signature = &done\n"
+        "description = End silently\n"
+        "header = false\n"
+        "terminal = true\n"
+        "singleton = true\n";
+    g_assert_true(g_file_set_contents(ini_path, ini_src, -1, NULL));
+
+    ProtocolProfile *lp = profile_new_default();
+    char err[256] = {0};
+    g_assert_true(profile_load_pack_file(lp, ini_path, err, sizeof err));
+    const PackInfo *pk = profile_find_pack(lp, "support_ini");
+    g_assert_nonnull(pk);
+    g_assert_true(pk->has_turn_end_override);
+    g_assert_cmpint(pk->turn_end_policy, ==, TURN_END_TERMINAL_CMD);
+    g_assert_true(pk->has_allow_empty_end_override && pk->allow_empty_end);
+    g_assert_true(pk->has_no_workspace_override && pk->no_workspace);
+    const CommandSpec *cl = profile_find_command(lp, "lookup", 6);
+    g_assert_nonnull(cl);
+    g_assert_true(cl->raw_body);
+    g_assert_true((cl->effect_flags & CMD_EFFECT_READ) != 0);
+    const CommandSpec *cr = profile_find_command(lp, "reply", 5);
+    g_assert_nonnull(cr);
+    g_assert_true(cr->ends_turn_on_ok);
+    const CommandSpec *cd = profile_find_command(lp, "done", 4);
+    g_assert_nonnull(cd);
+    g_assert_cmpint(cd->turn_role, ==, CMD_ROLE_TERMINAL);
+    g_assert_true(cd->singleton);
+
+    // Save & reload INI round-trip.
+    g_autofree char *ini_saved = g_build_filename(tmp, "support_saved.ini", NULL);
+    g_assert_true(profile_save_pack_file(lp, "support_ini", ini_saved, err, sizeof err));
+    ProtocolProfile *lp2 = profile_new_default();
+    g_assert_true(profile_load_pack_file(lp2, ini_saved, err, sizeof err));
+    const PackInfo *pk2 = profile_find_pack(lp2, "support_ini");
+    g_assert_nonnull(pk2);
+    g_assert_cmpint(pk2->turn_end_policy, ==, TURN_END_TERMINAL_CMD);
+    g_assert_true(pk2->allow_empty_end);
+    g_assert_true(pk2->no_workspace);
+    g_assert_true(profile_find_command(lp2, "reply", 5)->ends_turn_on_ok);
+    g_assert_cmpint(profile_find_command(lp2, "done", 4)->turn_role, ==, CMD_ROLE_TERMINAL);
+    g_assert_true(profile_find_command(lp2, "done", 4)->singleton);
+    g_assert_true(profile_find_command(lp2, "lookup", 6)->raw_body);
+    g_assert_true((profile_find_command(lp2, "lookup", 6)->effect_flags & CMD_EFFECT_READ) != 0);
+    profile_free(lp2);
+
+    // Lua pack load check.
+    g_autofree char *lua_path = g_build_filename(tmp, "support_lua.lua", NULL);
+    const char *lua_src =
+        "return {\n"
+        "  name = 'support_lua',\n"
+        "  description = 'Support Lua',\n"
+        "  persona = true,\n"
+        "  turn_end = 'no_actions',\n"
+        "  allow_empty_end = true,\n"
+        "  no_workspace = true,\n"
+        "  commands = {\n"
+        "    send = { signature = '&send', description = 'Send', body = true, ends_turn = true, "
+        "raw_body = true, effects = {'exec'} },\n"
+        "    halt = { signature = '&halt', description = 'Halt', header = false, terminal = true, "
+        "singleton = true },\n"
+        "  }\n"
+        "}\n";
+    g_assert_true(g_file_set_contents(lua_path, lua_src, -1, NULL));
+    g_assert_true(profile_load_pack_file(lp, lua_path, err, sizeof err));
+    const PackInfo *lpk = profile_find_pack(lp, "support_lua");
+    g_assert_nonnull(lpk);
+    g_assert_true(lpk->has_turn_end_override);
+    g_assert_cmpint(lpk->turn_end_policy, ==, TURN_END_NO_ACTIONS);
+    g_assert_true(lpk->allow_empty_end);
+    g_assert_true(lpk->no_workspace);
+    g_assert_true(profile_find_command(lp, "send", 4)->ends_turn_on_ok);
+    g_assert_true(profile_find_command(lp, "send", 4)->raw_body);
+    g_assert_cmpint(profile_find_command(lp, "halt", 4)->turn_role, ==, CMD_ROLE_TERMINAL);
+    g_assert_true(profile_find_command(lp, "halt", 4)->singleton);
+    profile_free(lp);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    test_rm_tree(tmp);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -7325,6 +7596,7 @@ int main(int argc, char **argv) {
     g_setenv("COLOSSEUM_NO_MODELS_DEV", "1", FALSE);
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/protocol/grammar", grammar);
+    g_test_add_func("/protocol/declarative-turn-control", declarative_turn_control_test);
     g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);
     g_test_add_func("/agent/todo-and-status-reminders", todo_and_status_reminders_test);
     g_test_add_func("/agent/critic-and-agents-md", critic_and_agents_md_test);
