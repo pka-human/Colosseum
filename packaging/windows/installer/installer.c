@@ -991,7 +991,8 @@ static bool resolve_latest_release(wchar_t *ver_out, int ver_cap, wchar_t *zip_u
     while ((scan = json_find_str_after(scan, "browser_download_url", cand, sizeof cand)) != NULL) {
         const char *leaf = strrchr(cand, '/');
         leaf = leaf ? leaf + 1 : cand;
-        if (!zip_url[0] && strstr(leaf, "windows-x64.zip") && !strstr(leaf, "setup") &&
+        if (!zip_url[0] && strncmp(leaf, "colosseum-", 10) == 0 &&
+            strstr(leaf, "windows-x64.zip") && !strstr(leaf, "setup") &&
             !strstr(leaf, "server")) {
             snprintf(zip_url, sizeof zip_url, "%s", cand);
             snprintf(zip_name, sizeof zip_name, "%s", leaf);
@@ -2057,7 +2058,7 @@ static void paint_ui(HDC hdc, int w, int h) {
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT i1 = {pad + S(16), S(136), pad + cw - S(16), S(156)};
         draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i1,
-                     L"•  Colosseum binaries, colo-core, OpenTUI & LuaJIT runtime libraries",
+                     L"•  Colosseum binaries, libcolocore, OpenTUI & LuaJIT runtime libraries",
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT i2 = {pad + S(16), S(160), pad + cw - S(16), S(180)};
         draw_text_rc(hdc, g_app.f_body, V_TEXT_SOFT, i2,

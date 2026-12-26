@@ -29,7 +29,7 @@ colo-core         (shared by default; optional static; optional -DCOLO_CORE_WITH
 
 | CMake Option | Default | Effect |
 | --- | --- | --- |
-| `COLO_CORE_SHARED` | `ON` | Build `libcolo-core.{so,dylib,dll}` (`OFF` builds static `libcolo-core.a`). |
+| `COLO_CORE_SHARED` | `ON` | Build `libcolocore.{so,dylib,dll}` (`OFF` builds static `libcolocore.a`). |
 | `COLO_CORE_WITH_LLM` | `ON` | Include built-in OpenAI/Anthropic/Google HTTP/SSE client and `models.dev` cache (`libcurl` + `json-glib`). |
 | `COLO_ONLY_CORE` | `OFF` | Build only `colo-core`, `colo-core.pc`, and core unit/ABI tests (required when `COLO_CORE_WITH_LLM=OFF`). |
 
@@ -54,6 +54,17 @@ After installing with `cmake --install build-core --prefix /usr/local`, consumer
 ```sh
 cc app.c $(pkg-config --cflags --libs colo-core) -o app
 ```
+
+### Prebuilt Release Archives
+
+Each GitHub Release publishes standalone `libcolocore` archives (built with `COLO_CORE_WITH_LLM=ON`, `include/colo-core.h`, relocatable `lib/pkgconfig/colo-core.pc`, and bundled runtime dependencies — no `opentui`, `cmark`, `sqlite3`, or `luajit`):
+
+- `libcolocore-<tag>-linux-x64.tar.gz`
+- `libcolocore-<tag>-linux-arm64.tar.gz`
+- `libcolocore-<tag>-macos-arm64.tar.gz`
+- `libcolocore-<tag>-windows-x64.zip`
+
+The shared `colo-core.pc` is relocatable (`prefix=${pcfiledir}/../..`) and requires no host `glib-2.0`/`libcurl`/`json-glib` `.pc` files for shared consumers.
 
 ---
 

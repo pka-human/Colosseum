@@ -94,6 +94,7 @@ if(WIN32 AND NOT MSVC AND COLO_CORE_SHARED)
   target_link_options(colo-core PRIVATE "-Wl,--export-all-symbols")
 endif()
 set_target_properties(colo-core PROPERTIES
+  OUTPUT_NAME colocore
   VERSION ${PROJECT_VERSION}
   SOVERSION 1)
 if(COLO_CORE_SHARED)
@@ -106,6 +107,18 @@ if(COLO_CORE_SHARED)
       BUILD_RPATH "\$ORIGIN"
       INSTALL_RPATH "\$ORIGIN")
   endif()
+endif()
+
+if(COLO_CORE_WITH_LLM)
+  set(COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_WITH_LLM=1")
+else()
+  set(COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_WITH_LLM=0")
+endif()
+if(COLO_CORE_SHARED)
+  set(COLO_CORE_PC_REQUIRES_LINE "")
+else()
+  set(COLO_CORE_PC_REQUIRES_LINE "Requires.private: ${COLO_CORE_PC_REQUIRES}\n")
+  string(APPEND COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_STATIC=1")
 endif()
 
 configure_file(
@@ -236,7 +249,7 @@ if(NOT COLO_ONLY_CORE)
     elseif(UNIX)
       set_target_properties(colo PROPERTIES
         BUILD_RPATH "\$ORIGIN;\$ORIGIN/lib;${OPENTUI_ROOT}"
-        INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN")
+        INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN")
       target_link_options(colo PRIVATE "LINKER:--disable-new-dtags")
     endif()
 
@@ -272,8 +285,8 @@ if(NOT COLO_ONLY_CORE)
         INSTALL_RPATH "@executable_path;@executable_path/lib")
     elseif(UNIX)
       set_target_properties(colo-server PROPERTIES
-        BUILD_RPATH "\$ORIGIN/lib:\$ORIGIN"
-        INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN")
+        BUILD_RPATH "\$ORIGIN/lib;\$ORIGIN"
+        INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN")
       target_link_options(colo-server PRIVATE "LINKER:--disable-new-dtags")
     endif()
     install(TARGETS colo-server RUNTIME DESTINATION . COMPONENT server)

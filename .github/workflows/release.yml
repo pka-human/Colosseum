@@ -209,7 +209,7 @@ jobs:
               return deps
 
           queue = [exe]
-          for bundled in ("libopentui.so", "libcolo-core.so", "libcolo-core.so.1"):
+          for bundled in ("libopentui.so", "libcolocore.so", "libcolocore.so.1"):
               bp = os.path.join(lib_dir, bundled)
               if os.path.exists(bp):
                   queue.append(bp)
@@ -234,7 +234,7 @@ jobs:
           subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/lib:$ORIGIN", exe])
           for fn in sorted(os.listdir(lib_dir)):
               full = os.path.join(lib_dir, fn)
-              if os.path.isfile(full):
+              if os.path.isfile(full) and not os.path.islink(full):
                   subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", full])
 
           # Verify every dependency of colo resolves either to our bundled lib/ or host glibc allowlist.
@@ -289,7 +289,7 @@ jobs:
               return deps
 
           queue = [exe]
-          for bundled in ("libcolo-core.so", "libcolo-core.so.1"):
+          for bundled in ("libcolocore.so", "libcolocore.so.1"):
               bp = os.path.join(lib_dir, bundled)
               if os.path.exists(bp):
                   queue.append(bp)
@@ -314,7 +314,7 @@ jobs:
           subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/lib:$ORIGIN", exe])
           for fn in sorted(os.listdir(lib_dir)):
               full = os.path.join(lib_dir, fn)
-              if os.path.isfile(full):
+              if os.path.isfile(full) and not os.path.islink(full):
                   subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", full])
 
           for soname, resolved in ldd_deps(exe):
@@ -331,7 +331,89 @@ jobs:
           chmod +x "${SRV_STAGE}/colo-server"
           "${SRV_STAGE}/colo-server" --version
           tar -C dist -czf "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "colosseum-server-${TAG}-${TARGET}"
-          ls -lh "dist/colosseum-${TAG}-${TARGET}.tar.gz" "dist/colosseum-server-${TAG}-${TARGET}.tar.gz"
+
+          # Standalone libcolocore SDK bundle (GLib-free C ABI header, pkg-config, libcolocore.so, bundled runtime deps)
+          CORE_STAGE="dist/libcolocore-${TAG}-${TARGET}"
+          mkdir -p "${CORE_STAGE}/lib"
+          cmake --install build --component core --prefix "${CORE_STAGE}"
+          python3 - "${CORE_STAGE}" <<'PY'
+          import os, re, shutil, stat, subprocess, sys
+
+          stage = os.path.abspath(sys.argv[1])
+          lib_dir = os.path.join(stage, "lib")
+          core_so = os.path.join(lib_dir, "libcolocore.so.1")
+          if not os.path.exists(core_so):
+              raise RuntimeError(f"Missing expected shared library: {core_so}")
+
+          HOST_EXCLUDES = re.compile(
+              r"^(linux-vdso|linux-gate|ld-linux|ld64|libc|libm|libpthread|libdl|librt|"
+              r"libresolv|libutil|libnsl|libanl|libcrypt|libnss_|libgcc_s|libstdc\+\+)\.so(\.|$)"
+          )
+          FORBIDDEN = ("opentui", "cmark", "sqlite", "luajit")
+
+          def ldd_deps(path):
+              out = subprocess.check_output(["ldd", path], text=True)
+              deps = []
+              for line in out.splitlines():
+                  line = line.strip()
+                  if not line or "=>" not in line:
+                      continue
+                  left, right = line.split("=>", 1)
+                  soname = left.strip()
+                  right = right.strip()
+                  if right.startswith("not found"):
+                      raise RuntimeError(f"Unresolved library in {path}: {soname}")
+                  target = right.split(" (", 1)[0].strip()
+                  if target.startswith("/") and os.path.exists(target):
+                      deps.append((soname, target))
+              return deps
+
+          queue = [os.path.realpath(core_so)]
+          seen = set()
+          while queue:
+              cur = queue.pop(0)
+              if cur in seen:
+                  continue
+              seen.add(cur)
+              for soname, src in ldd_deps(cur):
+                  if HOST_EXCLUDES.match(soname):
+                      continue
+                  low = soname.lower()
+                  if any(tok in low for tok in FORBIDDEN):
+                      raise RuntimeError(f"Unexpected dependency in libcolocore: {soname}")
+                  dst = os.path.join(lib_dir, soname)
+                  if not os.path.exists(dst):
+                      shutil.copy2(os.path.realpath(src), dst)
+                      st = os.stat(dst)
+                      os.chmod(dst, st.st_mode | stat.S_IWUSR)
+                      queue.append(dst)
+
+          for fn in sorted(os.listdir(lib_dir)):
+              full = os.path.join(lib_dir, fn)
+              if os.path.isfile(full) and not os.path.islink(full):
+                  subprocess.check_call(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", full])
+
+          for soname, resolved in ldd_deps(core_so):
+              if HOST_EXCLUDES.match(soname):
+                  continue
+              if not os.path.abspath(resolved).startswith(lib_dir + os.sep):
+                  raise RuntimeError(f"Unbundled Linux dependency left in libcolocore: {soname} => {resolved}")
+          print(f"libcolocore: bundled {len(os.listdir(lib_dir))} entries in {lib_dir}")
+          PY
+          if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+            cp -L /etc/ssl/certs/ca-certificates.crt "${CORE_STAGE}/ca-bundle.crt"
+          fi
+          cp LICENSE "${CORE_STAGE}/"
+          cp docs/colo-core.md "${CORE_STAGE}/README.md"
+          ABS_CORE="$(pwd)/${CORE_STAGE}"
+          cc tests/colo_core_c_api.c \
+            $(PKG_CONFIG_PATH="${ABS_CORE}/lib/pkgconfig" pkg-config --cflags --libs colo-core) \
+            -Wl,-rpath,"${ABS_CORE}/lib" \
+            -o "${CORE_STAGE}/colo_core_smoke"
+          "${CORE_STAGE}/colo_core_smoke"
+          rm -f "${CORE_STAGE}/colo_core_smoke"
+          tar -C dist -czf "dist/libcolocore-${TAG}-${TARGET}.tar.gz" "libcolocore-${TAG}-${TARGET}"
+          ls -lh "dist/colosseum-${TAG}-${TARGET}.tar.gz" "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "dist/libcolocore-${TAG}-${TARGET}.tar.gz"
 
       - name: Build, test, and package (macOS)
         if: runner.os == 'macOS'
@@ -387,6 +469,10 @@ jobs:
                       deps.append(dep)
               return deps
 
+          def otool_id(path):
+              out = subprocess.check_output(["otool", "-D", path], text=True).splitlines()
+              return out[1].strip() if len(out) >= 2 else None
+
           def resolve_dep(dep, ref_orig_dir):
               if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
                   return None
@@ -414,10 +500,11 @@ jobs:
           }
           queue = [exe, os.path.join(lib_dir, "libopentui.dylib")]
           for fn in sorted(os.listdir(lib_dir)):
-              if fn.startswith("libcolo-core") and fn.endswith(".dylib"):
+              if fn.startswith("libcolocore") and fn.endswith(".dylib"):
                   p = os.path.join(lib_dir, fn)
-                  orig_dir[p] = os.path.abspath("build")
-                  queue.append(p)
+                  if not os.path.islink(p):
+                      orig_dir[p] = os.path.abspath("build")
+                      queue.append(p)
           seen = set()
 
           while queue:
@@ -428,13 +515,15 @@ jobs:
               make_writable(cur)
               is_exe = (cur == exe)
               cur_base = os.path.basename(cur)
+              self_id = None if is_exe else otool_id(cur)
               if not is_exe:
-                  subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{cur_base}", cur])
+                  new_id = "@loader_path/libcolocore.1.dylib" if cur_base.startswith("libcolocore.") else f"@loader_path/{cur_base}"
+                  subprocess.check_call(["install_name_tool", "-id", new_id, cur])
               for dep in otool_deps(cur):
                   if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
                       continue
                   name = os.path.basename(dep)
-                  if not is_exe and name == cur_base:
+                  if not is_exe and (name == cur_base or (self_id and dep == self_id)):
                       continue
                   src = resolve_dep(dep, orig_dir.get(cur))
                   dst = os.path.join(lib_dir, name)
@@ -488,6 +577,10 @@ jobs:
                       deps.append(dep)
               return deps
 
+          def otool_id(path):
+              out = subprocess.check_output(["otool", "-D", path], text=True).splitlines()
+              return out[1].strip() if len(out) >= 2 else None
+
           def resolve_dep(dep, ref_orig_dir):
               if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
                   return None
@@ -512,10 +605,11 @@ jobs:
           orig_dir = {exe: os.path.dirname(exe)}
           queue = [exe]
           for fn in sorted(os.listdir(lib_dir)):
-              if fn.startswith("libcolo-core") and fn.endswith(".dylib"):
+              if fn.startswith("libcolocore") and fn.endswith(".dylib"):
                   p = os.path.join(lib_dir, fn)
-                  orig_dir[p] = os.path.abspath("build")
-                  queue.append(p)
+                  if not os.path.islink(p):
+                      orig_dir[p] = os.path.abspath("build")
+                      queue.append(p)
           seen = set()
           while queue:
               cur = queue.pop(0)
@@ -525,13 +619,15 @@ jobs:
               make_writable(cur)
               is_exe = (cur == exe)
               cur_base = os.path.basename(cur)
+              self_id = None if is_exe else otool_id(cur)
               if not is_exe:
-                  subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{cur_base}", cur])
+                  new_id = "@loader_path/libcolocore.1.dylib" if cur_base.startswith("libcolocore.") else f"@loader_path/{cur_base}"
+                  subprocess.check_call(["install_name_tool", "-id", new_id, cur])
               for dep in otool_deps(cur):
                   if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
                       continue
                   name = os.path.basename(dep)
-                  if not is_exe and name == cur_base:
+                  if not is_exe and (name == cur_base or (self_id and dep == self_id)):
                       continue
                   if "opentui" in name.lower() or "cmark" in name.lower():
                       raise RuntimeError(f"Unexpected UI dylib in server-only build: {name}")
@@ -557,7 +653,117 @@ jobs:
           chmod +x "${SRV_STAGE}/colo-server"
           "${SRV_STAGE}/colo-server" --version
           tar -C dist -czf "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "colosseum-server-${TAG}-${TARGET}"
-          ls -lh "dist/colosseum-${TAG}-${TARGET}.tar.gz" "dist/colosseum-server-${TAG}-${TARGET}.tar.gz"
+
+          # Standalone libcolocore SDK bundle (GLib-free C ABI header, pkg-config, libcolocore.dylib, bundled runtime deps)
+          CORE_STAGE="dist/libcolocore-${TAG}-${TARGET}"
+          mkdir -p "${CORE_STAGE}/lib"
+          cmake --install build --component core --prefix "${CORE_STAGE}"
+          python3 - "${CORE_STAGE}" "${BREW_PREFIX}" <<'PY'
+          import glob, os, shutil, stat, subprocess, sys
+
+          stage = os.path.abspath(sys.argv[1])
+          brew_prefix = os.path.abspath(sys.argv[2])
+          lib_dir = os.path.join(stage, "lib")
+          FORBIDDEN = ("opentui", "cmark", "sqlite", "luajit")
+
+          search_dirs = [lib_dir, os.path.abspath("build")]
+          search_dirs.append(os.path.join(brew_prefix, "lib"))
+          search_dirs += glob.glob(os.path.join(brew_prefix, "opt", "*", "lib"))
+
+          def otool_deps(path):
+              out = subprocess.check_output(["otool", "-L", path], text=True)
+              deps = []
+              for line in out.splitlines()[1:]:
+                  dep = line.strip().split(" (", 1)[0]
+                  if dep:
+                      deps.append(dep)
+              return deps
+
+          def otool_id(path):
+              out = subprocess.check_output(["otool", "-D", path], text=True).splitlines()
+              return out[1].strip() if len(out) >= 2 else None
+
+          def resolve_dep(dep, ref_orig_dir):
+              if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
+                  return None
+              if dep.startswith("/") and os.path.exists(dep):
+                  return dep
+              name = os.path.basename(dep)
+              candidates = []
+              if dep.startswith("@loader_path/") and ref_orig_dir:
+                  rel = dep[len("@loader_path/"):]
+                  candidates.append(os.path.join(ref_orig_dir, rel))
+              for d in search_dirs:
+                  candidates.append(os.path.join(d, name))
+              for c in candidates:
+                  if os.path.exists(c):
+                      return c
+              raise RuntimeError(f"Could not resolve dylib dependency: {dep} (from {ref_orig_dir})")
+
+          def make_writable(path):
+              st = os.stat(path)
+              os.chmod(path, st.st_mode | stat.S_IWUSR)
+
+          orig_dir = {}
+          queue = []
+          for fn in sorted(os.listdir(lib_dir)):
+              if fn.startswith("libcolocore") and fn.endswith(".dylib"):
+                  p = os.path.join(lib_dir, fn)
+                  if not os.path.islink(p):
+                      orig_dir[p] = os.path.abspath("build")
+                      queue.append(p)
+          if not queue:
+              raise RuntimeError(f"No real libcolocore dylib found in {lib_dir}")
+
+          seen = set()
+          while queue:
+              cur = queue.pop(0)
+              if cur in seen:
+                  continue
+              seen.add(cur)
+              make_writable(cur)
+              cur_base = os.path.basename(cur)
+              self_id = otool_id(cur)
+              new_id = "@rpath/libcolocore.1.dylib" if cur_base.startswith("libcolocore.") else f"@loader_path/{cur_base}"
+              subprocess.check_call(["install_name_tool", "-id", new_id, cur])
+              for dep in otool_deps(cur):
+                  if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
+                      continue
+                  name = os.path.basename(dep)
+                  if name == cur_base or (self_id and dep == self_id):
+                      continue
+                  if any(tok in name.lower() for tok in FORBIDDEN):
+                      raise RuntimeError(f"Unexpected dependency in libcolocore: {name}")
+                  src = resolve_dep(dep, orig_dir.get(cur))
+                  dst = os.path.join(lib_dir, name)
+                  if not os.path.exists(dst):
+                      shutil.copy2(os.path.realpath(src), dst)
+                      make_writable(dst)
+                      orig_dir[dst] = os.path.dirname(os.path.realpath(src))
+                      queue.append(dst)
+                  target_ref = f"@loader_path/{name}"
+                  if dep != target_ref:
+                      subprocess.check_call(["install_name_tool", "-change", dep, target_ref, cur])
+
+          for path in sorted(seen):
+              subprocess.check_call(["codesign", "--force", "--sign", "-", path])
+          core_dylib = os.path.join(lib_dir, "libcolocore.1.dylib")
+          for dep in otool_deps(core_dylib):
+              if dep.startswith(brew_prefix) or dep.startswith("/usr/local/"):
+                  raise RuntimeError(f"Unbundled dylib left in libcolocore: {dep}")
+          print(f"libcolocore: bundled {len(os.listdir(lib_dir))} entries in {lib_dir}")
+          PY
+          cp LICENSE "${CORE_STAGE}/"
+          cp docs/colo-core.md "${CORE_STAGE}/README.md"
+          ABS_CORE="$(pwd)/${CORE_STAGE}"
+          cc tests/colo_core_c_api.c \
+            $(PKG_CONFIG_PATH="${ABS_CORE}/lib/pkgconfig" pkg-config --cflags --libs colo-core) \
+            -Wl,-rpath,"${ABS_CORE}/lib" \
+            -o "${CORE_STAGE}/colo_core_smoke"
+          "${CORE_STAGE}/colo_core_smoke"
+          rm -f "${CORE_STAGE}/colo_core_smoke"
+          tar -C dist -czf "dist/libcolocore-${TAG}-${TARGET}.tar.gz" "libcolocore-${TAG}-${TARGET}"
+          ls -lh "dist/colosseum-${TAG}-${TARGET}.tar.gz" "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "dist/libcolocore-${TAG}-${TARGET}.tar.gz"
 
       - name: Build, test, and package (Windows)
         if: runner.os == 'Windows'
@@ -593,7 +799,7 @@ jobs:
 
           # Copy all MSYS2 CLANG64 runtime DLLs, GLib spawn helpers, and CA bundle fallback.
           LDD_TARGETS=("${BIN}/colo.exe" "${BIN}/opentui.dll")
-          for core_dll in "${BIN}/libcolo-core.dll" "${BIN}/colo-core.dll"; do
+          for core_dll in "${BIN}/libcolocore.dll" "${BIN}/colocore.dll"; do
             if [ -f "${core_dll}" ]; then
               LDD_TARGETS+=("${core_dll}")
             fi
@@ -631,7 +837,7 @@ jobs:
           mkdir -p "${SRV_STAGE}"
           cmake --install build --component server --prefix "${SRV_STAGE}"
           SRV_LDD_TARGETS=("${SRV_STAGE}/colo-server.exe")
-          for core_dll in "${SRV_STAGE}/libcolo-core.dll" "${SRV_STAGE}/colo-core.dll"; do
+          for core_dll in "${SRV_STAGE}/libcolocore.dll" "${SRV_STAGE}/colocore.dll"; do
             if [ -f "${core_dll}" ]; then
               SRV_LDD_TARGETS+=("${core_dll}")
             fi
@@ -661,7 +867,37 @@ jobs:
             PATH="/c/Windows/System32:/c/Windows" "${SRV_STAGE}/colo-server.exe" --version
           (cd dist && zip -r "colosseum-server-${TAG}-${TARGET}.zip" "colosseum-server-${TAG}-${TARGET}")
 
-          # 3. Lightweight Version-Agnostic Online Windows Setup Installer (~350 KB, always installs latest release)
+          # 3. Standalone libcolocore SDK ZIP (GLib-free C ABI header, pkg-config, libcolocore.dll + import lib, bundled runtime DLLs)
+          CORE_STAGE="dist/libcolocore-${TAG}-${TARGET}"
+          mkdir -p "${CORE_STAGE}/bin"
+          cmake --install build --component core --prefix "${CORE_STAGE}"
+          ldd "${CORE_STAGE}/bin/libcolocore.dll" \
+            | awk '$3 ~ /^\/clang64\// {print $3}' \
+            | sort -u \
+            | while read -r dll; do
+                cp -L "$dll" "${CORE_STAGE}/bin/"
+              done
+          if [ -f /clang64/etc/ssl/certs/ca-bundle.crt ]; then
+            cp -L /clang64/etc/ssl/certs/ca-bundle.crt "${CORE_STAGE}/bin/ca-bundle.crt"
+          elif [ -f /usr/ssl/certs/ca-bundle.crt ]; then
+            cp -L /usr/ssl/certs/ca-bundle.crt "${CORE_STAGE}/bin/ca-bundle.crt"
+          fi
+          cp LICENSE "${CORE_STAGE}/"
+          cp docs/colo-core.md "${CORE_STAGE}/README.md"
+          if ls "${CORE_STAGE}/bin/"*opentui* "${CORE_STAGE}/bin/"*cmark* "${CORE_STAGE}/bin/"*sqlite* "${CORE_STAGE}/bin/"*luajit* >/dev/null 2>&1; then
+            echo "libcolocore Windows build unexpectedly contains opentui/cmark/sqlite/luajit!"
+            exit 1
+          fi
+          ABS_CORE="$(pwd)/${CORE_STAGE}"
+          clang tests/colo_core_c_api.c \
+            $(PKG_CONFIG_PATH="${ABS_CORE}/lib/pkgconfig" pkg-config --cflags --libs colo-core) \
+            -o "${CORE_STAGE}/bin/colo_core_smoke.exe"
+          env -i SYSTEMROOT="${SYSTEMROOT:-C:/Windows}" WINDIR="${WINDIR:-C:/Windows}" \
+            PATH="/c/Windows/System32:/c/Windows" "${CORE_STAGE}/bin/colo_core_smoke.exe"
+          rm -f "${CORE_STAGE}/bin/colo_core_smoke.exe"
+          (cd dist && zip -r "libcolocore-${TAG}-${TARGET}.zip" "libcolocore-${TAG}-${TARGET}")
+
+          # 4. Lightweight Version-Agnostic Online Windows Setup Installer (~350 KB, always installs latest release)
           mkdir -p build/installer
           windres packaging/windows/installer/installer.rc -O coff -o build/installer/installer.res
           clang -O2 -Wall -Wextra -municode -mwindows \
@@ -675,7 +911,7 @@ jobs:
             ldd "dist/colosseum-${TARGET}-setup.exe"
             exit 1
           fi
-          ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-server-${TAG}-${TARGET}.zip" "dist/colosseum-${TARGET}-setup.exe"
+          ls -lh "dist/colosseum-${TAG}-${TARGET}.zip" "dist/colosseum-server-${TAG}-${TARGET}.zip" "dist/libcolocore-${TAG}-${TARGET}.zip" "dist/colosseum-${TARGET}-setup.exe"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v7
@@ -685,6 +921,8 @@ jobs:
             dist/colosseum-*.tar.gz
             dist/colosseum-*.zip
             dist/colosseum-*-setup.exe
+            dist/libcolocore-*.tar.gz
+            dist/libcolocore-*.zip
           if-no-files-found: error
 
   publish:
@@ -715,7 +953,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          sha256sum colosseum-* > SHA256SUMS.txt
+          sha256sum colosseum-* libcolocore-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -743,4 +981,5 @@ jobs:
           body_path: release-notes.md
           files: |
             artifacts/colosseum-*
+            artifacts/libcolocore-*
             artifacts/SHA256SUMS.txt

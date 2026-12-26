@@ -157,6 +157,19 @@ jobs:
           ./build/colo --version
           ./build/colo-server --version
 
+          if [ "${{ matrix.target }}" = "linux-x64" ]; then
+            cmake -G Ninja -B build-core-nonet -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=OFF -DCOLO_CORE_WITH_LLM=OFF
+            cmake --build build-core-nonet --parallel
+            ctest --test-dir build-core-nonet --output-on-failure
+            cmake --install build-core-nonet --component core --prefix build-core-nonet/stage
+            PC_OUT="$(PKG_CONFIG_PATH="$PWD/build-core-nonet/stage/lib/pkgconfig" pkg-config --cflags --libs colo-core)"
+            echo "colo-core static pkg-config: ${PC_OUT}"
+            echo "${PC_OUT}" | grep -q -- '-lcolocore'
+            echo "${PC_OUT}" | grep -q -- '-DCOLO_CORE_STATIC=1'
+          fi
+
       - name: Configure, build, and test (macOS)
         if: runner.os == 'macOS'
         env:

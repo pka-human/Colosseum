@@ -53,7 +53,7 @@ ctest --test-dir build --output-on-failure
 If an extracted OpenTUI directory is already present, pass `-DOPENTUI_ROOT=/path/to/opentui` for offline configures.
 
 ### Standalone `colo-core` Build Options
-- `-DCOLO_CORE_SHARED=ON|OFF` (default `ON`) — shared library (`libcolo-core.{so,dylib,dll}`) or static archive.
+- `-DCOLO_CORE_SHARED=ON|OFF` (default `ON`) — shared library (`libcolocore.{so,dylib,dll}`) or static archive.
 - `-DCOLO_CORE_WITH_LLM=ON|OFF` (default `ON`) — include built-in OpenAI/Anthropic/Google SSE client + `models.dev` fetcher (`OFF` requires `-DCOLO_ONLY_CORE=ON`).
 - `-DCOLO_ONLY_CORE=ON` — build only `colo-core`, `colo-core.pc`, `colo_core_c_api`, and `core_isolated`.
 
