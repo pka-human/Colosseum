@@ -5,8 +5,8 @@
 #include "lua_pack.h"
 #include "mcp.h"
 #include "server.h"
-#include "themes.h"
 #ifndef COLOSSEUM_SERVER_ONLY
+#include "themes.h"
 #include "ui.h"
 #endif
 #include "updater.h"
@@ -1900,7 +1900,9 @@ int main(int argc, char **argv) {
         config_free(cfg);
         return 1;
     }
+#ifndef COLOSSEUM_SERVER_ONLY
     theme_reload(s.path);
+#endif
     mcp_reload(s.path);
 
     int code = 0;
@@ -1938,6 +1940,7 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
         };
+#ifndef COLOSSEUM_SERVER_ONLY
         // `colo web` / `serve --open` is a single-instance launcher: if a Colosseum server
         // already answers on this host:port, just open it instead of racing for the bind.
         if (open_browser && !api_only) {
@@ -1954,9 +1957,11 @@ int main(int argc, char **argv) {
                 return 0;
             }
         }
+#endif
         char serr[256] = {0};
         ColoServer *srv = colo_server_new(&s, cfg, prof, &sopts, serr, sizeof serr);
         if (!srv) {
+#ifndef COLOSSEUM_SERVER_ONLY
             g_autofree char *pv = NULL;
             g_autofree char *pu = NULL;
             bool already = false;
@@ -1980,6 +1985,11 @@ int main(int argc, char **argv) {
                 profile_free(prof);
                 code = 1;
             }
+#else
+            fprintf(stderr, "colo serve: %s\n", serr);
+            profile_free(prof);
+            code = 1;
+#endif
         } else {
             code = colo_server_run(srv);
             colo_server_free(srv);

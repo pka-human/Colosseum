@@ -3,26 +3,9 @@
 #include "lua_pack.h"
 #include "mcp.h"
 #include "snapshot.h"
-#include "themes.h"
 #include "updater.h"
-#ifdef COLOSSEUM_SERVER_ONLY
-static const unsigned char web_index_html_data[] = {0};
-static const size_t web_index_html_size = 0;
-static const char web_index_html_etag[] = "\"0\"";
-static const unsigned char web_styles_css_data[] = {0};
-static const size_t web_styles_css_size = 0;
-static const char web_styles_css_etag[] = "\"0\"";
-static const unsigned char web_app_js_data[] = {0};
-static const size_t web_app_js_size = 0;
-static const char web_app_js_etag[] = "\"0\"";
-static const unsigned char web_mark_svg_data[] = {0};
-static const size_t web_mark_svg_size = 0;
-static const char web_mark_svg_etag[] = "\"0\"";
-static const unsigned char docs_addons_md_data[] = {0};
-static const size_t docs_addons_md_size = 0;
-static const unsigned char docs_skills_md_data[] = {0};
-static const size_t docs_skills_md_size = 0;
-#else
+#ifndef COLOSSEUM_SERVER_ONLY
+#include "themes.h"
 #include "web_assets.h"
 #endif
 #include <curl/curl.h>
@@ -38,7 +21,9 @@ static const size_t docs_skills_md_size = 0;
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifndef COLOSSEUM_SERVER_ONLY
 #include <shellapi.h>
+#endif
 typedef SOCKET srv_sock_t;
 #define SRV_INVALID_SOCK INVALID_SOCKET
 #define srv_sock_close(s) closesocket(s)
@@ -97,10 +82,14 @@ struct ColoServer {
     char *host;
     int port;
     bool api_only;
+#ifndef COLOSSEUM_SERVER_ONLY
     bool open_browser;
+#endif
     char *auth_token;
     char *cors_origin;
+#ifndef COLOSSEUM_SERVER_ONLY
     char *web_dir;
+#endif
     srv_sock_t listen_fd;
     volatile gint stop_flag;
     gint64 started_us;
@@ -111,7 +100,9 @@ struct ColoServer {
     GThread *turn_thread;
     GThread *accept_thread;
     GThreadPool *http_pool;
+#ifndef COLOSSEUM_SERVER_ONLY
     int active_theme;
+#endif
     int step_seq;
     char *last_turn_error;
     char *live_status;
@@ -302,6 +293,7 @@ static void json_add_stats_obj(JsonBuilder *b, const AgentStats *st) {
     json_builder_end_object(b);
 }
 
+#ifndef COLOSSEUM_SERVER_ONLY
 static void json_add_theme_obj(JsonBuilder *b, int idx) {
     const Theme *t = theme_get(idx);
     bool is_custom = theme_is_custom(idx);
@@ -332,6 +324,7 @@ static void json_add_theme_obj(JsonBuilder *b, int idx) {
     json_builder_end_object(b);
     json_builder_end_object(b);
 }
+#endif
 
 static void json_add_mcp_servers_array(JsonBuilder *b) {
     g_autoptr(GPtrArray) list = mcp_snapshot_servers();
@@ -1704,7 +1697,11 @@ static char *run_git_cmd(const char *cwd, char *const argv[]) {
 // ---------- Endpoint Handlers ----------
 
 static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
+#ifdef COLOSSEUM_SERVER_ONLY
+    (void)req;
+#else
     const char *path = req->path;
+#endif
     if (srv->api_only) {
         g_mutex_lock(&srv->lock);
         const char *amode =
@@ -1746,7 +1743,11 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_set_member_name(b, "endpoints");
         json_builder_begin_array(b);
         const char *eps[] = {"/api/health",   "/api/status",   "/api/config",   "/api/profile",
-                             "/api/providers","/api/models",   "/api/themes",   "/api/packs",
+                             "/api/providers","/api/models",
+#ifndef COLOSSEUM_SERVER_ONLY
+                             "/api/themes",
+#endif
+                             "/api/packs",
                              "/api/personas", "/api/skills",   "/api/subagents","/api/prompt",
                              "/api/sessions", "/api/sessions/reset", "/api/btw",
                              "/api/workspace/files", "/api/attachments", "/api/look-image",
@@ -1763,6 +1764,7 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
 
+#ifndef COLOSSEUM_SERVER_ONLY
     const char *asset_name = NULL;
     const char *ctype = "text/plain; charset=utf-8";
     const unsigned char *embedded = NULL;
@@ -1813,6 +1815,9 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
     send_response_etag(srv, fd, 200, ctype, embedded_etag, embedded, embedded_size);
+#else
+    send_json_error(srv, fd, 404, "Not found");
+#endif
 }
 
 static void handle_sse(ColoServer *srv, srv_sock_t fd, int session_filter) {
@@ -2146,8 +2151,10 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_boolean_value(b, srv->cfg->thoughts_protocol);
     json_builder_set_member_name(b, "auto_title");
     json_builder_add_boolean_value(b, srv->cfg->auto_title);
+#ifndef COLOSSEUM_SERVER_ONLY
     json_builder_set_member_name(b, "theme");
     json_add_theme_obj(b, srv->active_theme);
+#endif
     json_builder_set_member_name(b, "profile");
     json_add_profile_obj(b, srv->prof);
     json_builder_set_member_name(b, "stats");
@@ -2766,6 +2773,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
 }
 
+#ifndef COLOSSEUM_SERVER_ONLY
 typedef struct {
     bool as_persona;
     bool as_skill;
@@ -3783,6 +3791,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
     }
 }
+#endif
 
 static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     JsonParser *parser = NULL;
@@ -4529,10 +4538,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         agent_sync_workspace(srv->agent);
+#ifndef COLOSSEUM_SERVER_ONLY
         theme_reload(srv->session->path);
         if (srv->active_theme >= theme_total_count()) {
             srv->active_theme = theme_load_or(theme_find("vesper"));
         }
+#endif
         detect_pending_ask_locked(srv);
         g_autoptr(JsonBuilder) evb = json_builder_new();
         json_builder_begin_object(evb);
@@ -4547,6 +4558,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
 
+#ifndef COLOSSEUM_SERVER_ONLY
     // ---------- Themes ----------
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/themes")) {
         g_mutex_lock(&srv->lock);
@@ -4753,6 +4765,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         send_json(srv, fd, 200, js);
         return;
     }
+#endif
 
     // ---------- Skills (Global & Workspace, incl. Claude SKILL.md YAML frontmatter) ----------
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/skills")) {
@@ -5227,11 +5240,13 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         send_json(srv, fd, 200, js);
         return;
     }
+#ifndef COLOSSEUM_SERVER_ONLY
     if (g_str_equal(m, "POST") &&
         (g_str_equal(p, "/api/packs/ai-build") || g_str_equal(p, "/api/skills/ai-build"))) {
         handle_api_packs_ai_build(srv, fd, req);
         return;
     }
+#endif
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/validate")) {
         JsonParser *parser = NULL;
         JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
@@ -6918,6 +6933,7 @@ static gpointer conn_thread(gpointer data) {
 
 // ---------- Lifecycle ----------
 
+#ifndef COLOSSEUM_SERVER_ONLY
 void colo_open_browser(const char *url) {
     if (!url || !*url) {
         return;
@@ -7015,6 +7031,7 @@ bool colo_server_probe_http(const char *host, int port, char **version_out, char
     }
     return ok;
 }
+#endif
 
 ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *prof,
                             const ColoServerConfig *opts, char *err, size_t err_size) {
@@ -7124,14 +7141,15 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->port = bound_port;
 #ifdef COLOSSEUM_SERVER_ONLY
     srv->api_only = true;
-    srv->open_browser = false;
 #else
     srv->api_only = opts ? opts->api_only : false;
     srv->open_browser = opts ? opts->open_browser : false;
 #endif
     srv->auth_token = g_strdup(opts && opts->auth_token ? opts->auth_token : "");
     srv->cors_origin = g_strdup(opts && opts->cors_origin ? opts->cors_origin : "*");
+#ifndef COLOSSEUM_SERVER_ONLY
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
+#endif
     srv->wake_interval_sec = opts ? opts->wake_interval_sec : 0;
     srv->wake_prompt = g_strdup(opts && opts->wake_prompt ? opts->wake_prompt : "");
     srv->enable_scheduler = opts ? opts->enable_scheduler : false;
@@ -7141,10 +7159,14 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->watcher_last_us = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     srv->boot_id = g_strdup_printf("%" G_GINT64_FORMAT "-%d", g_get_real_time(), (int)getpid());
     srv->update.current_version = g_strdup(COLOSSEUM_VERSION);
-    /* Load custom themes & MCP configs for this workspace; Web UI defaults to Vesper. */
+    /* Load MCP configs (and custom themes in full build) for this workspace. */
+#ifndef COLOSSEUM_SERVER_ONLY
     theme_reload(session->path);
+#endif
     mcp_reload(session->path);
+#ifndef COLOSSEUM_SERVER_ONLY
     srv->active_theme = theme_load_or(theme_find("vesper"));
+#endif
     g_mutex_init(&srv->lock);
     g_cond_init(&srv->busy_cond);
     srv->sse_clients = g_ptr_array_new();
@@ -7484,9 +7506,13 @@ int colo_server_run(ColoServer *srv) {
     fprintf(stderr, "Press Ctrl+C to stop.\n");
     fflush(stderr);
 
+#ifndef COLOSSEUM_SERVER_ONLY
     if (srv->open_browser && !srv->api_only) {
         colo_open_browser(open_url);
     }
+#else
+    (void)open_url;
+#endif
 
     accept_loop_fn(srv);
     g_signal_server = NULL;
@@ -7563,7 +7589,9 @@ void colo_server_free(ColoServer *srv) {
     g_free(srv->host);
     g_free(srv->auth_token);
     g_free(srv->cors_origin);
+#ifndef COLOSSEUM_SERVER_ONLY
     g_free(srv->web_dir);
+#endif
     g_free(srv->live_status);
     g_free(srv->last_turn_error);
     g_free(srv->stream_say);

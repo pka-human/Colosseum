@@ -54,8 +54,7 @@ add_library(arena_core_base
   src/models_db.c
   src/models_db_live.c
   src/session.c
-  src/agent.c
-  src/themes.c)
+  src/agent.c)
 target_include_directories(arena_core_base PUBLIC src)
 target_link_libraries(arena_core_base PUBLIC
   PkgConfig::GLIB
@@ -64,7 +63,7 @@ target_link_libraries(arena_core_base PUBLIC
   PkgConfig::JSON_GLIB
   PkgConfig::LUAJIT)
 if(WIN32)
-  target_link_libraries(arena_core_base PUBLIC bcrypt ws2_32 shell32)
+  target_link_libraries(arena_core_base PUBLIC bcrypt ws2_32)
 endif()
 
 if(NOT COLOSSEUM_ONLY_SERVER)
@@ -88,11 +87,15 @@ if(NOT COLOSSEUM_ONLY_SERVER)
 
   add_library(arena_core
     src/builder.c
+    src/themes.c
     src/updater.c
     src/server.c
     "${WEB_ASSETS_HEADER}")
   target_include_directories(arena_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
   target_link_libraries(arena_core PUBLIC arena_core_base)
+  if(WIN32)
+    target_link_libraries(arena_core PUBLIC shell32)
+  endif()
 
   include(cmake/OpenTUI.cmake)
   pkg_check_modules(CMARK REQUIRED IMPORTED_TARGET libcmark)
@@ -149,9 +152,6 @@ if(COLOSSEUM_BUILD_SERVER OR COLOSSEUM_ONLY_SERVER)
     src/main.c
     src/server.c
     src/updater.c)
-  if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/colosseum.rc")
-    list(APPEND COLO_SERVER_SOURCES packaging/windows/colosseum.rc)
-  endif()
   add_executable(colo-server ${COLO_SERVER_SOURCES})
   target_compile_definitions(colo-server PRIVATE COLOSSEUM_SERVER_ONLY=1)
   target_link_libraries(colo-server PRIVATE arena_core_base)
