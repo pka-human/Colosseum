@@ -1674,24 +1674,33 @@ static gint lua_cmp_str_ptr(gconstpointer a, gconstpointer b) {
 static int l_colo_glob(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
     const char *raw_pat = luaL_checkstring(L, 1);
-    const char *dir = luaL_optstring(L, 2, ".");
+    const char *dir = ".";
+    int opts_idx = 0;
+    if (lua_istable(L, 2)) {
+        opts_idx = 2;
+    } else {
+        dir = luaL_optstring(L, 2, ".");
+        if (lua_istable(L, 3)) {
+            opts_idx = 3;
+        }
+    }
     bool include_ignored = false;
     bool include_dirs = false;
     int max_results = 2000;
     int max_depth = 32;
-    if (lua_istable(L, 3)) {
-        lua_getfield(L, 3, "include_ignored");
+    if (opts_idx > 0) {
+        lua_getfield(L, opts_idx, "include_ignored");
         include_ignored = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
-        lua_getfield(L, 3, "dirs");
+        lua_getfield(L, opts_idx, "dirs");
         include_dirs = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
-        lua_getfield(L, 3, "max_results");
+        lua_getfield(L, opts_idx, "max_results");
         if (lua_isnumber(L, -1)) {
             max_results = CLAMP((int)lua_tointeger(L, -1), 1, 20000);
         }
         lua_pop(L, 1);
-        lua_getfield(L, 3, "max_depth");
+        lua_getfield(L, opts_idx, "max_depth");
         if (lua_isnumber(L, -1)) {
             max_depth = CLAMP((int)lua_tointeger(L, -1), 0, 64);
         }

@@ -6299,6 +6299,28 @@ static bool has_line_start_command_sigil(const char *raw) {
     return false;
 }
 
+static bool has_line_start_section_sigil(const char *raw) {
+    if (!raw || !*raw) {
+        return false;
+    }
+    const char *p = raw;
+    if ((unsigned char)p[0] == 0xef && (unsigned char)p[1] == 0xbb &&
+        (unsigned char)p[2] == 0xbf) {
+        p += 3;
+    }
+    while (*p) {
+        if (g_str_has_prefix(p, "§")) {
+            return true;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return false;
+}
+
 static bool is_meta_command(const char *name) {
     return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
            g_str_equal(name, "plan") || g_str_equal(name, "todo") ||
@@ -6520,8 +6542,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                              !batch->only_end && protocol_has_leaked_tool_markup(raw);
 
         if (batch->issue && g_str_equal(batch->issue, "parse") && !batch->only_end &&
-            !leaked_markup && a->profile->enable_say && !strstr(raw, "§") &&
-            !has_line_start_command_sigil(raw)) {
+            !leaked_markup && a->profile->enable_say &&
+            !has_line_start_section_sigil(raw) && !has_line_start_section_sigil(trimmed) &&
+            !has_line_start_command_sigil(raw) && !has_line_start_command_sigil(trimmed)) {
             batch_free(batch);
             const char *tag = a->profile->require_final_say ? "final" : "say";
             g_autofree char *wrapped = g_strdup_printf("&%s\n%s\n&end\n", tag, trimmed);

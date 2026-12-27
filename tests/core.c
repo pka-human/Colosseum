@@ -5530,6 +5530,10 @@ static void lua_runtime_tool_test(void) {
         "assert(#files == 2 and files[1] == 'src/a.c' and files[2] == 'src/sub/b.c')\n"
         "local one = colo.glob('src/**/*.c', '.', {max_results=1})\n"
         "assert(#one == 1)\n"
+        "local one2 = colo.glob('src/**/*.c', {max_results=1})\n"
+        "assert(#one2 == 1)\n"
+        "local all2 = colo.glob('**/*.c', {include_ignored=true})\n"
+        "assert(#all2 >= 3)\n"
         "local d0 = colo.glob('*.c', 'src', {max_depth=0})\n"
         "assert(#d0 == 1 and d0[1] == 'a.c')\n"
         "local d1 = colo.glob('*.c', 'src', {max_depth=1})\n"
@@ -5926,6 +5930,7 @@ static void builtin_skills_pack_gating_test(void) {
         g_autofree char *res = tool_execute_with_profile(tc, p, &b, &kind);
         g_assert_cmpstr(kind, ==, "err");
         g_assert_nonnull(strstr(res, "notfound"));
+        g_assert_nonnull(strstr(res, "(available:"));
         g_string_free(b.body, true);
         profile_free(p);
     }
@@ -6523,8 +6528,10 @@ static void dsml_markup_and_recovery_test(void) {
     g_mutex_init(&srv.lock);
     MockReply r1 = {200, (char *)dsml_double};
     MockReply r2 = {200, "&final\nRecovered cleanly.\n&end"};
+    MockReply r3 = {200, "The skill list in `§env` has 5 entries."};
     g_ptr_array_add(srv.replies, &r1);
     g_ptr_array_add(srv.replies, &r2);
+    g_ptr_array_add(srv.replies, &r3);
     GThread *th = g_thread_new("mock-dsml", mock_sse_thread, &srv);
 
     ColoConfig *cfg = config_load();
@@ -6548,6 +6555,13 @@ static void dsml_markup_and_recovery_test(void) {
     g_assert_nonnull(strstr(req2, "plain-text"));
     g_autofree char *latest_say = session_latest(&s, "say");
     g_assert_cmpstr(latest_say, ==, "Recovered cleanly.");
+
+    // Inline §env in plain prose must still wrap cleanly as &final without a parse retry.
+    AgentOutcome out2 = agent_run_user(a, "How many skills?", NULL);
+    g_assert_cmpint(out2, ==, AGENT_DONE);
+    g_assert_cmpuint(srv.requests->len, ==, 3);
+    g_autofree char *latest_say2 = session_latest(&s, "say");
+    g_assert_cmpstr(latest_say2, ==, "The skill list in `§env` has 5 entries.");
 
     agent_free(a);
     session_close(&s);

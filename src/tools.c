@@ -220,7 +220,7 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART1 =
     "- `colo.exists(path)` -> bool\n"
     "- `colo.list_dir(path)` -> array of entry names or `nil, err`\n"
     "- `colo.stat(path)` -> `{exists, is_file, is_dir, size, mtime}`\n"
-    "- `colo.glob(pattern [, dir, opts])` -> sorted array of relative paths (patterns without `/` "
+    "- `colo.glob(pattern [, dir] [, opts])` -> sorted array of relative paths (patterns without `/` "
     "match recursively by basename across subdirs; pass `dir` or a pattern with `/` or `**` to "
     "scope; `opts = {include_ignored=false, dirs=false, max_results=2000, max_depth=32}`; stops "
     "walking immediately once `max_results` is reached, then sorts matches; skips `.git`, "
@@ -4248,6 +4248,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->path = g_strdup("");
         sk->pack_name = g_strdup("subagents");
         sk->size_bytes = strlen(BUILTIN_DESIGN_REVIEW_SKILL);
+        g_hash_table_add(seen, g_strdup("design-review"));
         g_ptr_array_add(out, sk);
     }
 
@@ -4273,6 +4274,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->path = g_strdup("");
         sk->pack_name = g_strdup("skills");
         sk->size_bytes = strlen(authoring);
+        g_hash_table_add(seen, g_strdup("colosseum-authoring"));
         g_ptr_array_add(out, sk);
     }
 
@@ -4296,6 +4298,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->path = g_strdup("");
         sk->pack_name = g_strdup("exec");
         sk->size_bytes = strlen(lua_doc);
+        g_hash_table_add(seen, g_strdup("lua-runtime"));
         g_ptr_array_add(out, sk);
     }
 
@@ -4318,6 +4321,7 @@ GPtrArray *tools_collect_skills(const char *root_path, const ProtocolProfile *pr
         sk->path = g_strdup("");
         sk->pack_name = g_strdup("browser");
         sk->size_bytes = strlen(br_doc);
+        g_hash_table_add(seen, g_strdup("browser"));
         g_ptr_array_add(out, sk);
     }
 
@@ -4429,6 +4433,14 @@ static char *do_skill(ToolContext *tc, const ProtocolProfile *prof, const char *
     }
 
     *kind = "err";
+    if (skills->len > 0) {
+        g_autoptr(GString) avail = g_string_new(NULL);
+        for (guint i = 0; i < skills->len; i++) {
+            const SkillInfo *sk = skills->pdata[i];
+            g_string_append_printf(avail, "%s%s", avail->len ? ", " : "", sk->name);
+        }
+        return g_strdup_printf("skill notfound: %s (available: %s)", name, avail->str);
+    }
     return g_strdup_printf("skill notfound: %s", name);
 }
 
