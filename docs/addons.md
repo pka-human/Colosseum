@@ -264,7 +264,7 @@ return {
 | `colo.base64_encode(s)` / `colo.base64_decode(s)` | Base64 encode/decode (`decode` returns `nil, err` on invalid input). |
 | `colo.hash(algo, s)` | Lowercase hex digest (`sha256`, `sha512`, `sha384`, `sha1`, `md5`). |
 | `colo.now_ms()` / `colo.sleep_ms(ms)` | Unix epoch ms / cancellable & yieldable sleep (`0..300000` ms). |
-| `colo.exec(cmd)` | Run a shell command; `{ ok, exit_code, output, stdout, stderr }`. |
+| `colo.exec(cmd)` | Run a shell command; `{ ok, exit_code, output, stdout, stderr }`. On Unix it runs via `/bin/sh -c`; on Windows it runs via raw `cmd.exe /d /s /c "..."` (`CreateProcessW`) so quoted arguments reach the child process intact. |
 | `colo.env(name)` | Environment variable or `nil`. Put API keys here, **not** in the addon file. |
 | `colo.state_get(key)` / `colo.state_set(key, value)` | Persistent per-addon storage (any JSON value, `nil` deletes). Survives restarts. |
 | `colo.attach_image(path_or_url, detail)` | Show an image to the model next turn (§8). |

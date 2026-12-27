@@ -5475,6 +5475,24 @@ static void lua_runtime_tool_test(void) {
     g_assert_nonnull(strstr(r9, "read-only"));
     tc->read_only = false;
 
+    // 5b. colo.exec preserves quoted arguments (raw cmd.exe /d /s /c on Windows, sh -c on Unix).
+    g_autofree char *r_quoted = lua_run_tool(
+        tc, "",
+        "local r = colo.exec('echo \"hello world\"')\n"
+        "if not r.ok then return colo.err(r.output) end\n"
+        "return r.output",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r_quoted, "hello world"));
+    g_autofree char *r_quoted2 = lua_run_tool(
+        tc, "",
+        "local r = colo.exec('echo \"a && b\"')\n"
+        "if not r.ok then return colo.err(r.output) end\n"
+        "return r.output",
+        &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(r_quoted2, "a && b"));
+
     // 6. Extended colo.* helpers: regex, json_array/pretty, stat/glob, base64/hash, time/sleep.
     g_autofree char *r10 = lua_run_tool(
         tc, "",

@@ -1,6 +1,7 @@
 #include "lua_pack.h"
 #include "llm.h"
 #include "tools.h"
+#include "win_spawn.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -762,27 +763,7 @@ static int lua_curl_xfer_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow
     return 0;
 }
 
-#ifdef _WIN32
-static void lua_win_kill_tree(HANDLE hproc) {
-    if (!hproc) {
-        return;
-    }
-    DWORD pid = GetProcessId(hproc);
-    if (pid > 0) {
-        wchar_t cmd[64];
-        swprintf(cmd, G_N_ELEMENTS(cmd), L"taskkill /T /F /PID %lu", (unsigned long)pid);
-        STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE};
-        PROCESS_INFORMATION pi = {0};
-        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 3000);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
-    TerminateProcess(hproc, 1);
-    WaitForSingleObject(hproc, 1000);
-}
-#else
+#ifndef _WIN32
 static void lua_posix_setsid_cb(gpointer ud) {
     (void)ud;
     setsid();
@@ -810,9 +791,7 @@ static int l_colo_exec(lua_State *L) {
     }
     const char *cmd = luaL_checkstring(L, 1);
     const char *cwd = (ctx && ctx->root_path && *ctx->root_path) ? ctx->root_path : ".";
-#ifdef _WIN32
-    char *argv[] = {"cmd.exe", "/c", (char *)cmd, NULL};
-#else
+#ifndef _WIN32
     char *argv[] = {"/bin/sh", "-c", (char *)cmd, NULL};
 #endif
     g_autofree char *out = NULL;
@@ -820,19 +799,21 @@ static int l_colo_exec(lua_State *L) {
     int exit_code = -1;
     bool spawned = false;
     g_autoptr(GError) gerr = NULL;
+#ifdef _WIN32
+    g_autofree char *werr = NULL;
+#endif
 
     if (ctx && ctx->sandbox_tool) {
         GPid pid = 0;
         gint fd_in = -1, fd_out = -1, fd_err = -1;
         g_auto(GStrv) envp = lua_build_scrubbed_envp();
-        spawned = g_spawn_async_with_pipes(
-            cwd, argv, envp, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
 #ifdef _WIN32
-            NULL,
+        spawned = win_spawn_cmd_pipes(cwd, cmd, envp, &pid, &fd_in, &fd_out, &fd_err, &werr);
 #else
-            lua_posix_setsid_cb,
-#endif
+        spawned = g_spawn_async_with_pipes(
+            cwd, argv, envp, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, lua_posix_setsid_cb,
             NULL, &pid, &fd_in, &fd_out, &fd_err, &gerr);
+#endif
         if (spawned) {
             if (fd_in >= 0) {
                 close(fd_in);
@@ -844,7 +825,7 @@ static int l_colo_exec(lua_State *L) {
                 if (lua_ctx_cancelled(ctx)) {
                     ctx->cancelled = true;
 #ifdef _WIN32
-                    lua_win_kill_tree((HANDLE)pid);
+                    win_terminate_process_tree((HANDLE)pid);
 #else
                     kill(-pid, SIGKILL);
 #endif
@@ -853,7 +834,7 @@ static int l_colo_exec(lua_State *L) {
                 if (lua_ctx_yielded(ctx)) {
                     ctx->yielded = true;
 #ifdef _WIN32
-                    lua_win_kill_tree((HANDLE)pid);
+                    win_terminate_process_tree((HANDLE)pid);
 #else
                     kill(-pid, SIGKILL);
 #endif
@@ -862,58 +843,24 @@ static int l_colo_exec(lua_State *L) {
                 if (ctx->deadline_us > 0 && g_get_monotonic_time() >= ctx->deadline_us) {
                     ctx->timed_out = true;
 #ifdef _WIN32
-                    lua_win_kill_tree((HANDLE)pid);
+                    win_terminate_process_tree((HANDLE)pid);
 #else
                     kill(-pid, SIGKILL);
 #endif
                     break;
                 }
 #ifdef _WIN32
-                DWORD avail = 0;
-                char tmp[4096];
-                if (fd_out >= 0) {
-                    HANDLE ho = (HANDLE)_get_osfhandle(fd_out);
-                    while (ho != INVALID_HANDLE_VALUE && PeekNamedPipe(ho, NULL, 0, NULL, &avail, NULL) && avail > 0) {
-                        DWORD got = 0;
-                        if (ReadFile(ho, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
-                            if (obuf->len < 512 * 1024) g_string_append_len(obuf, tmp, got);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if (fd_err >= 0) {
-                    HANDLE he = (HANDLE)_get_osfhandle(fd_err);
-                    while (he != INVALID_HANDLE_VALUE && PeekNamedPipe(he, NULL, 0, NULL, &avail, NULL) && avail > 0) {
-                        DWORD got = 0;
-                        if (ReadFile(he, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
-                            if (ebuf->len < 512 * 1024) g_string_append_len(ebuf, tmp, got);
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                HANDLE ho = fd_out >= 0 ? (HANDLE)_get_osfhandle(fd_out) : INVALID_HANDLE_VALUE;
+                HANDLE he = fd_err >= 0 ? (HANDLE)_get_osfhandle(fd_err) : INVALID_HANDLE_VALUE;
+                win_drain_pipe(ho, obuf);
+                win_drain_pipe(he, ebuf);
                 if (WaitForSingleObject((HANDLE)pid, 20) == WAIT_OBJECT_0) {
                     DWORD wcode = 0;
                     GetExitCodeProcess((HANDLE)pid, &wcode);
                     exit_code = (int)wcode;
                     done = true;
-                    while (fd_out >= 0) {
-                        HANDLE ho = (HANDLE)_get_osfhandle(fd_out);
-                        if (ho == INVALID_HANDLE_VALUE || !PeekNamedPipe(ho, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
-                        DWORD got = 0;
-                        if (ReadFile(ho, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
-                            if (obuf->len < 512 * 1024) g_string_append_len(obuf, tmp, got);
-                        } else break;
-                    }
-                    while (fd_err >= 0) {
-                        HANDLE he = (HANDLE)_get_osfhandle(fd_err);
-                        if (he == INVALID_HANDLE_VALUE || !PeekNamedPipe(he, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
-                        DWORD got = 0;
-                        if (ReadFile(he, tmp, (DWORD)MIN(avail, sizeof tmp), &got, NULL) && got > 0) {
-                            if (ebuf->len < 512 * 1024) g_string_append_len(ebuf, tmp, got);
-                        } else break;
-                    }
+                    win_drain_pipe(ho, obuf);
+                    win_drain_pipe(he, ebuf);
                 }
 #else
                 struct pollfd pfds[2] = {
@@ -1008,6 +955,14 @@ static int l_colo_exec(lua_State *L) {
             err = g_string_free(ebuf, false);
         }
     } else {
+#ifdef _WIN32
+        spawned = win_spawn_cmd_capture(cwd, cmd, NULL, &out, &err, &exit_code, &werr);
+        if (!spawned) {
+            g_clear_pointer(&out, g_free);
+            g_clear_pointer(&err, g_free);
+            err = g_steal_pointer(&werr);
+        }
+#else
         gint status = 0;
         spawned = g_spawn_sync(cwd, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, &err,
                                &status, &gerr);
@@ -1019,6 +974,7 @@ static int l_colo_exec(lua_State *L) {
                 exit_code = werr ? werr->code : 1;
             }
         }
+#endif
     }
     g_autoptr(GString) combined = g_string_new(NULL);
     if (out && *out) {
@@ -1033,6 +989,11 @@ static int l_colo_exec(lua_State *L) {
     if (!spawned && gerr) {
         g_string_append(combined, gerr->message);
     }
+#ifdef _WIN32
+    if (!spawned && werr) {
+        g_string_append(combined, werr);
+    }
+#endif
 
     lua_createtable(L, 0, 4);
     lua_pushinteger(L, exit_code);

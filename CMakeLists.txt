@@ -151,6 +151,7 @@ if(NOT COLO_ONLY_CORE)
   # Built-in 9 C packs + tool implementations, LuaJIT addon loader, MCP, browser, workspace, snapshot.
   add_library(colo-packs STATIC
     src/tools.c
+    src/win_spawn.c
     src/lua_pack.c
     src/mcp.c
     src/browser.c

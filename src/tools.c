@@ -6,6 +6,7 @@
 #include "mcp.h"
 #include "packs/packs.h"
 #include "tools_internal.h"
+#include "win_spawn.h"
 #include "workspace.h"
 #include <curl/curl.h>
 #include <dirent.h>
@@ -76,28 +77,6 @@ static void unlink_with_retry(const char *path) {
     }
 #endif
 }
-
-#ifdef _WIN32
-static void win_terminate_process_tree(HANDLE hproc) {
-    if (!hproc) {
-        return;
-    }
-    DWORD pid = GetProcessId(hproc);
-    if (pid > 0) {
-        char cmd[96];
-        snprintf(cmd, sizeof cmd, "taskkill /F /T /PID %lu", (unsigned long)pid);
-        STARTUPINFOA si = {.cb = sizeof si};
-        PROCESS_INFORMATION pi = {0};
-        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 1500);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
-    TerminateProcess(hproc, 1);
-    WaitForSingleObject(hproc, 2000);
-}
-#endif
 
 static int stat_nofollow(const char *path, struct stat *st, bool *is_link) {
     if (is_link) {
@@ -265,7 +244,7 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
     "- `colo.http_batch(reqs)` -> parallel requests (max 32) via `curl_multi`; each item is "
     "`{method?, url, body?, headers?, timeout?}` (`timeout` in seconds, default 25); returns "
     "ordered array of `{ok, status, body, error?}`\n"
-    "- `colo.exec(cmd)` -> `{ok, exit_code, output, stdout, stderr}` (blocked in `read_only`)\n"
+    "- `colo.exec(cmd)` -> `{ok, exit_code, output, stdout, stderr}` (blocked in `read_only`; runs bash/sh on Unix and raw `cmd.exe /d /s /c` on Windows so quoted arguments survive)\n"
     "- `colo.env(name)` -> string or `nil`\n"
     "- `colo.wait{timeout=600, all=false, from=...}` -> `{ok, timed_out, interrupted, text, events}`\n"
     "\n"
@@ -2498,86 +2477,12 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
 }
 
 #ifdef _WIN32
-static char **build_scrubbed_win_env(void) {
-    static const char *const secrets[] = {"OPENAI_API_KEY", "COLOSSEUM_API_KEY",
-                                          "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                          "GOOGLE_API_KEY"};
-    char **envp = g_get_environ();
-    for (size_t i = 0; i < G_N_ELEMENTS(secrets); i++) {
-        envp = g_environ_unsetenv(envp, secrets[i]);
-    }
-    envp = g_environ_setenv(envp, "CI", "1", TRUE);
-    envp = g_environ_setenv(envp, "TERM", "dumb", TRUE);
-    envp = g_environ_setenv(envp, "PAGER", "cat", TRUE);
-    envp = g_environ_setenv(envp, "GIT_TERMINAL_PROMPT", "0", TRUE);
-    return envp;
-}
-
-static char *find_win_bash(void) {
-    g_autofree char *found = g_find_program_in_path("bash");
-    if (found) {
-        g_autofree char *low = g_ascii_strdown(found, -1);
-        // Never pick the WSL stub at C:\Windows\System32\bash.exe.
-        if (!strstr(low, "\\system32\\") && !strstr(low, "/system32/")) {
-            return g_steal_pointer(&found);
-        }
-    }
-    const char *cands[] = {
-        "C:/Program Files/Git/bin/bash.exe",
-        "C:/Program Files/Git/usr/bin/bash.exe",
-        "C:/Program Files (x86)/Git/bin/bash.exe",
-        "C:/msys64/usr/bin/bash.exe",
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(cands); i++) {
-        if (g_file_test(cands[i], G_FILE_TEST_IS_REGULAR)) {
-            return g_strdup(cands[i]);
-        }
-    }
-    const char *la = g_getenv("LOCALAPPDATA");
-    if (la && *la) {
-        g_autofree char *user_git = g_build_filename(la, "Programs", "Git", "bin", "bash.exe", NULL);
-        if (g_file_test(user_git, G_FILE_TEST_IS_REGULAR)) {
-            return g_steal_pointer(&user_git);
-        }
-    }
-    return NULL;
-}
-
-static char *find_win_powershell(void) {
-    g_autofree char *pwsh = g_find_program_in_path("pwsh");
-    if (pwsh) {
-        return g_steal_pointer(&pwsh);
-    }
-    g_autofree char *ps = g_find_program_in_path("powershell");
-    if (ps) {
-        return g_steal_pointer(&ps);
-    }
-    const char *sys_ps = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
-    if (g_file_test(sys_ps, G_FILE_TEST_IS_REGULAR)) {
-        return g_strdup(sys_ps);
-    }
-    return NULL;
-}
-
-static char *encode_ps_utf16le_b64(const char *script) {
-    g_autofree char *full = g_strdup_printf(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-        "$OutputEncoding=[System.Text.Encoding]::UTF8;\n%s",
-        script ? script : "");
-    glong n16 = 0;
-    g_autofree gunichar2 *u16 = g_utf8_to_utf16(full, -1, NULL, &n16, NULL);
-    if (!u16 || n16 <= 0) {
-        return NULL;
-    }
-    return g_base64_encode((const guchar *)u16, (gsize)n16 * sizeof(gunichar2));
-}
-
 const char *tools_active_shell_desc(void) {
-    g_autofree char *bash = find_win_bash();
+    g_autofree char *bash = win_find_bash();
     if (bash) {
         return "bash (Windows)";
     }
-    g_autofree char *ps = find_win_powershell();
+    g_autofree char *ps = win_find_powershell();
     if (ps) {
         return "powershell (Windows — bash not installed; write PowerShell commands in &bash body)";
     }
@@ -2599,11 +2504,11 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     }
     int errfd = dup(logfd);
     int devnull = open("NUL", O_RDONLY);
-    g_autofree char *bash = find_win_bash();
-    g_autofree char *ps = bash ? NULL : find_win_powershell();
+    g_autofree char *bash = win_find_bash();
+    g_autofree char *ps = bash ? NULL : win_find_powershell();
     g_autofree char *ps_b64 = NULL;
     g_autofree char *ps_file = NULL;
-    g_auto(GStrv) envp = build_scrubbed_win_env();
+    g_auto(GStrv) envp = win_build_scrubbed_env();
 
     char *bash_argv[] = {bash ? bash : (char *)"bash", "-c", (char *)(body ? body : ""), NULL};
     char *ps_enc_argv[] = {ps ? ps : (char *)"powershell.exe",
@@ -2632,7 +2537,7 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     } else if (ps) {
         size_t blen = body ? strlen(body) : 0;
         if (blen <= 6000) {
-            ps_b64 = encode_ps_utf16le_b64(body);
+            ps_b64 = win_encode_ps_utf16le_b64(body);
         }
         if (ps_b64) {
             ps_enc_argv[6] = ps_b64;
@@ -2656,8 +2561,15 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
     }
 
     g_autoptr(GError) gerr = NULL;
-    bool ok = g_spawn_async_with_fds(cwd, argv, envp, flags, NULL, NULL, pid_out, devnull, logfd,
-                                     errfd >= 0 ? errfd : logfd, &gerr);
+    g_autofree char *werr = NULL;
+    bool ok;
+    if (!bash && !ps) {
+        ok = win_spawn_cmd_fds(cwd, body ? body : "", envp, devnull, logfd,
+                               errfd >= 0 ? errfd : logfd, pid_out, &werr);
+    } else {
+        ok = g_spawn_async_with_fds(cwd, argv, envp, flags, NULL, NULL, pid_out, devnull, logfd,
+                                    errfd >= 0 ? errfd : logfd, &gerr);
+    }
     if (devnull >= 0) {
         close(devnull);
     }
@@ -2670,7 +2582,7 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
             unlink_with_retry(ps_file);
         }
         if (err_out) {
-            *err_out = g_strdup(gerr ? gerr->message : "spawn failed");
+            *err_out = g_strdup(werr ? werr : (gerr ? gerr->message : "spawn failed"));
         }
     } else if (ps_file && ps_file_out) {
         *ps_file_out = g_steal_pointer(&ps_file);
@@ -4910,10 +4822,10 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
         return g_strdup_printf("%s io: %s", spec->name, g_strerror(errno));
     }
     int errfd = dup(logfd);
-    g_autofree char *bash = find_win_bash();
-    g_autofree char *ps = bash ? NULL : find_win_powershell();
+    g_autofree char *bash = win_find_bash();
+    g_autofree char *ps = bash ? NULL : win_find_powershell();
     g_autofree char *ps_b64 = NULL;
-    char **envp = build_scrubbed_win_env();
+    char **envp = win_build_scrubbed_env();
     envp = g_environ_setenv(envp, "COLO_CMD", spec->name, TRUE);
     envp = g_environ_setenv(envp, "COLO_PACK", spec->pack_name ? spec->pack_name : "custom", TRUE);
     envp = g_environ_setenv(envp, "COLO_ARG", arg ? arg : "", TRUE);
@@ -4934,15 +4846,22 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
     if (bash) {
         argv = bash_argv;
         flags = G_SPAWN_DO_NOT_REAP_CHILD;
-    } else if (ps && (ps_b64 = encode_ps_utf16le_b64(spec->handler_target)) != NULL) {
+    } else if (ps && (ps_b64 = win_encode_ps_utf16le_b64(spec->handler_target)) != NULL) {
         ps_argv[6] = ps_b64;
         argv = ps_argv;
         flags = G_SPAWN_DO_NOT_REAP_CHILD;
     }
     GPid child_pid = (GPid)0;
     g_autoptr(GError) gerr = NULL;
-    bool ok = g_spawn_async_with_fds(tc->root_path, argv, envp, flags, NULL, NULL, &child_pid,
-                                     infd, logfd, errfd >= 0 ? errfd : logfd, &gerr);
+    g_autofree char *werr = NULL;
+    bool ok;
+    if (!bash && !ps) {
+        ok = win_spawn_cmd_fds(tc->root_path, spec->handler_target, envp, infd, logfd,
+                               errfd >= 0 ? errfd : logfd, &child_pid, &werr);
+    } else {
+        ok = g_spawn_async_with_fds(tc->root_path, argv, envp, flags, NULL, NULL, &child_pid,
+                                    infd, logfd, errfd >= 0 ? errfd : logfd, &gerr);
+    }
     g_strfreev(envp);
     close(infd);
     if (errfd >= 0) {
@@ -4953,7 +4872,8 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
         unlink(in_path);
         unlink(log_path);
         *kind = "err";
-        return g_strdup_printf("%s io: %s", spec->name, gerr ? gerr->message : "spawn failed");
+        return g_strdup_printf("%s io: %s", spec->name,
+                               werr ? werr : (gerr ? gerr->message : "spawn failed"));
     }
     while (!child_done) {
         if (WaitForSingleObject((HANDLE)child_pid, 0) == WAIT_OBJECT_0) {
