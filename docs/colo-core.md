@@ -1,26 +1,27 @@
 # `colo-core` — Standalone Protocol & Agent-Loop Library
 
-`colo-core` is Colosseum's minimal, embeddable C23 library implementing:
+`colo-core` is Colosseum's minimal, embeddable, **network-free** C23 library implementing:
 
 - The plain-text `&` / `§` Colosseum protocol parser, completion gate, and sigil escaper (`tools_escape_sigils`)
 - Declarative command metadata (`turn_role`, `ends_turn_on_ok`, `singleton`, `raw_body`, `effect_flags`) and turn-end policies (`TURN_END_AUTO`, `TERMINAL_CMD`, `NO_ACTIONS`, `SINGLE_STEP`, `allow_empty_end`, `no_workspace`)
 - Composable blank-slate profiles (`&end` only by default) and dynamic system prompt composition
 - The multi-step agent loop with KV-cache epoch stability, cooperative cancellation/yield hooks, grouped mid-turn steering queue, and smart batch abort
-- **Optional** built-in OpenAI / Anthropic / Google Gemini SSE streaming client and live ETag-cached `models.dev` metadata fetcher (enabled by default; disable with `-DCOLO_CORE_WITH_LLM=OFF`)
+- Pluggable `ColoTransport` / `ColoLlmTransport` vtable so host applications supply their own LLM transport (Colosseum's own HTTP/SSE client lives in the separate `colo-llm` layer)
 
-It contains **zero** built-in tool packs, **zero** SQLite, **zero** LuaJIT, **zero** MCP, **zero** browser CDP, **zero** Gladius, and **zero** workspace/snapshot dependencies.
+It contains **zero** networking (`libcurl`, `json-glib`, TLS), **zero** built-in tool packs, **zero** SQLite, **zero** LuaJIT, **zero** MCP, **zero** browser CDP, **zero** Gladius, and **zero** workspace/snapshot dependencies.
 
 ---
 
 ## Architecture Layering
 
 ```text
-colo-core         (shared by default; optional static; optional -DCOLO_CORE_WITH_LLM=OFF)
-  ├── colo-packs       (9 built-in C packs, tools, LuaJIT addons, MCP, browser, workspace, snapshot)
-  │     └── colo-runtime     (SQLite session store, Gladius backend, full Agent orchestrator)
-  │           ├── colo-server      (headless HTTP/SSE/stdio/daemon API server)
-  │           └── colo-runtime-ui  (AI Builder, 30 themes, updater, embedded Web UI assets)
-  │                 └── colo       (full CLI + OpenTUI terminal UI + Web UI)
+colo-core         (shared by default; optional static; GLib only, zero networking)
+  └── colo-llm         (OpenAI/Anthropic/Google HTTP/SSE client, config.ini, models.dev cache)
+        └── colo-packs       (9 built-in C packs, tools, LuaJIT addons, MCP, browser, workspace, snapshot)
+              └── colo-runtime     (SQLite session store, Gladius backend, full Agent orchestrator)
+                    ├── colo-server      (headless HTTP/SSE/stdio/daemon API server)
+                    └── colo-runtime-ui  (AI Builder, 30 themes, updater, embedded Web UI assets)
+                          └── colo       (full CLI + OpenTUI terminal UI + Web UI)
 ```
 
 ---
@@ -30,23 +31,22 @@ colo-core         (shared by default; optional static; optional -DCOLO_CORE_WITH
 | CMake Option | Default | Effect |
 | --- | --- | --- |
 | `COLO_CORE_SHARED` | `ON` | Build `libcolocore.{so,dylib,dll}` (`OFF` builds static `libcolocore.a`). |
-| `COLO_CORE_WITH_LLM` | `ON` | Include built-in OpenAI/Anthropic/Google HTTP/SSE client and `models.dev` cache (`libcurl` + `json-glib`). |
-| `COLO_ONLY_CORE` | `OFF` | Build only `colo-core`, `colo-core.pc`, and core unit/ABI tests (required when `COLO_CORE_WITH_LLM=OFF`). |
+| `COLO_ONLY_CORE` | `OFF` | Build only `colo-core`, `colo-core.pc`, and core unit/ABI tests (GLib only). |
 
 ### Build Standalone `colo-core`
 
 ```sh
-# Shared library WITH built-in LLM HTTP client (default releases)
+# Shared library (GLib only, zero networking)
 cmake -S . -B build-core -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=ON -DCOLO_CORE_WITH_LLM=ON
+  -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=ON
 cmake --build build-core --parallel
 ctest --test-dir build-core --output-on-failure
 
-# Static bare-protocol core WITHOUT networking (only GLib required)
-cmake -S . -B build-core-nonet -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=OFF -DCOLO_CORE_WITH_LLM=OFF
-cmake --build build-core-nonet --parallel
-ctest --test-dir build-core-nonet --output-on-failure
+# Static library (GLib only, zero networking)
+cmake -S . -B build-core-static -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=OFF
+cmake --build build-core-static --parallel
+ctest --test-dir build-core-static --output-on-failure
 ```
 
 After installing with `cmake --install build-core --prefix /usr/local`, consumers can compile with `pkg-config`:
@@ -57,14 +57,14 @@ cc app.c $(pkg-config --cflags --libs colo-core) -o app
 
 ### Prebuilt Release Archives
 
-Each GitHub Release publishes standalone `libcolocore` archives (built with `COLO_CORE_WITH_LLM=ON`, `include/colo-core.h`, relocatable `lib/pkgconfig/colo-core.pc`, and bundled runtime dependencies — no `opentui`, `cmark`, `sqlite3`, or `luajit`):
+Each GitHub Release publishes standalone network-free `libcolocore` archives (`include/colo-core.h`, relocatable `lib/pkgconfig/colo-core.pc`, and bundled GLib runtime dependencies — no `curl`, `json-glib`, TLS/`ca-bundle.crt`, `opentui`, `cmark`, `sqlite3`, or `luajit`):
 
 - `libcolocore-<tag>-linux-x64.tar.gz`
 - `libcolocore-<tag>-linux-arm64.tar.gz`
 - `libcolocore-<tag>-macos-arm64.tar.gz`
 - `libcolocore-<tag>-windows-x64.zip`
 
-The shared `colo-core.pc` is relocatable (`prefix=${pcfiledir}/../..`) and requires no host `glib-2.0`/`libcurl`/`json-glib` `.pc` files for shared consumers.
+The shared `colo-core.pc` is relocatable (`prefix=${pcfiledir}/../..`) and requires no host `glib-2.0` `.pc` files for shared consumers.
 
 ---
 
@@ -78,6 +78,20 @@ The shared `colo-core.pc` is relocatable (`prefix=${pcfiledir}/../..`) and requi
 #include <colo-core.h>
 #include <stdio.h>
 #include <string.h>
+
+static bool my_llm_chat(const ColoMessageView *messages, size_t message_count,
+                        const char *prompt_cache_key, const ColoStreamCallbacks *cb,
+                        ColoLlmResult *out_result, void *userdata) {
+    (void)messages;
+    (void)message_count;
+    (void)prompt_cache_key;
+    (void)cb;
+    (void)userdata;
+    // Call your preferred HTTP/gRPC/local LLM SDK and return protocol blocks.
+    out_result->content = colo_strdup("&reply_user 42\nYour order has shipped!\n&end\n");
+    out_result->finish = COLO_FINISH_COMPLETE;
+    return true;
+}
 
 static char *on_tool(const ColoBlockView *blk, ColoToolContext *ctx,
                      bool *is_error_out, void *userdata) {
@@ -111,17 +125,10 @@ int main(void) {
                                      true /* ends_turn_on_ok */, false, false,
                                      COLO_EFFECT_EXEC_OTHER);
 
-    ColoHttpLlmConfig llm_cfg = {
-        .base_url = "https://api.openai.com/v1",
-        .api_key = "sk-...",
-        .model = "gpt-4.1-mini",
+    ColoTransport tr = {
+        .chat_stream = my_llm_chat,
+        .userdata = NULL,
     };
-    ColoTransport tr;
-    if (!colo_transport_http_init(&llm_cfg, &tr)) {
-        fprintf(stderr, "HTTP LLM support not compiled in or invalid config\n");
-        colo_profile_free(prof);
-        return 1;
-    }
 
     ColoEngine *eng = colo_engine_new(prof, &tr, on_tool, NULL);
     colo_engine_set_env_header(eng, "§env\nchannel: webchat");

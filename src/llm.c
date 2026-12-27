@@ -1,4 +1,6 @@
 #include "llm.h"
+#include "config.h"
+#include "core_loop.h"
 #include "models_db.h"
 #include <curl/curl.h>
 
@@ -1479,7 +1481,28 @@ static void parse_usage_obj(JsonObject *u, LlmUsage *out) {
         JsonObject *d = json_object_get_object_member(u, "completion_tokens_details");
         if (d && json_object_has_member(d, "reasoning_tokens") &&
             !json_object_get_null_member(d, "reasoning_tokens")) {
-            out->reasoning_tokens = (int)json_object_get_int_member(d, "reasoning_tokens");
+            int v = (int)json_object_get_int_member(d, "reasoning_tokens");
+            if (v > out->reasoning_tokens) {
+                out->reasoning_tokens = v;
+            }
+        }
+    }
+    if (json_object_has_member(u, "output_tokens_details") &&
+        !json_object_get_null_member(u, "output_tokens_details")) {
+        JsonObject *d = json_object_get_object_member(u, "output_tokens_details");
+        if (d && json_object_has_member(d, "reasoning_tokens") &&
+            !json_object_get_null_member(d, "reasoning_tokens")) {
+            int v = (int)json_object_get_int_member(d, "reasoning_tokens");
+            if (v > out->reasoning_tokens) {
+                out->reasoning_tokens = v;
+            }
+        }
+    }
+    if (json_object_has_member(u, "reasoning_tokens") &&
+        !json_object_get_null_member(u, "reasoning_tokens")) {
+        int v = (int)json_object_get_int_member(u, "reasoning_tokens");
+        if (v > out->reasoning_tokens) {
+            out->reasoning_tokens = v;
         }
     }
 }
@@ -3654,4 +3677,18 @@ bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_
     g_ptr_array_sort(list, cmp_model_info);
     *models_out = list;
     return true;
+}
+
+static LlmResponse *http_transport_chat(GPtrArray *messages, const char *prompt_cache_key,
+                                        const LlmCallbacks *cb, void *userdata) {
+    const ColoConfig *cfg = userdata;
+    return llm_chat_stream(cfg, messages, prompt_cache_key, cb);
+}
+
+ColoLlmTransport colo_llm_transport_http(const ColoConfig *cfg) {
+    ColoLlmTransport t = {
+        .chat_stream = http_transport_chat,
+        .userdata = (void *)cfg,
+    };
+    return t;
 }

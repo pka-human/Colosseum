@@ -464,8 +464,8 @@
         </div>
         <div class="think think-live editor-ai-think" data-sk-live-think hidden>
           <button type="button" class="think-head" data-sk-think-toggle>
-            <span class="spinner accent" aria-hidden="true"></span>
-            <span class="think-title shimmer">Thoughts</span>
+            <span class="step-dot run" data-sk-think-dot aria-hidden="true"></span>
+            <span class="think-title shimmer" data-sk-think-title>Thoughts</span>
             <span class="think-meta" data-sk-think-meta></span>
             <span class="think-mode-hint" data-sk-think-hint></span>
             <span class="chev" aria-hidden="true"></span>
@@ -508,7 +508,17 @@
     if (thinkBox) {
       thinkBox.hidden = !hasThink;
       if (hasThink) {
+        const thinkDone = !!(
+          (live.say && live.say.trim()) ||
+          (live.tools && live.tools.length > 0) ||
+          (live.status && !/^(Thinking|Connecting)/i.test(live.status))
+        );
         thinkBox.classList.toggle("open", !!state.skillAiThinkOpen);
+        thinkBox.classList.toggle("done", thinkDone);
+        const tDot = qsel(card, "[data-sk-think-dot]");
+        const tTitle = qsel(card, "[data-sk-think-title]");
+        if (tDot) tDot.className = thinkDone ? "step-dot ok" : "step-dot run";
+        if (tTitle) tTitle.classList.toggle("shimmer", !thinkDone);
         const tMeta = qsel(card, "[data-sk-think-meta]");
         const tHint = qsel(card, "[data-sk-think-hint]");
         const tWin = qsel(card, "[data-sk-think-win]");
@@ -541,7 +551,7 @@
                 ? "✓"
                 : t.state === "err"
                 ? "✗"
-                : `<span class="spinner accent" aria-hidden="true"></span>`;
+                : `<span class="step-dot run" aria-hidden="true"></span>`;
             return `<div class="editor-ai-tool ${cls}">${icon} <code>&amp;${esc(t.name)}${t.arg ? ` ${esc(t.arg)}` : ""}</code>${t.note ? ` <span class="muted-text">${esc(t.note)}</span>` : ""}</div>`;
           })
           .join("");

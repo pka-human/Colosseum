@@ -25,7 +25,6 @@ extern "C" {
 
 COLO_CORE_API const char *colo_core_version(void);
 COLO_CORE_API int colo_core_abi_version(void);
-COLO_CORE_API bool colo_core_has_builtin_llm(void);
 COLO_CORE_API char *colo_strdup(const char *s);
 COLO_CORE_API void colo_free(void *ptr);
 
@@ -120,7 +119,7 @@ COLO_CORE_API int colo_batch_block_line(const ColoBatch *b, size_t index);
 // Escapes column-0 '&<cmd>' and '§' sigils in untrusted tool text; release with colo_free().
 COLO_CORE_API char *colo_escape_sigils(const char *text);
 
-// ---------- LLM transport & built-in HTTP client ----------
+// ---------- Pluggable LLM transport ----------
 
 typedef struct {
     const char *url;
@@ -173,23 +172,6 @@ typedef struct {
     void (*free_userdata)(void *userdata);
     void *userdata;
 } ColoTransport;
-
-typedef struct {
-    const char *provider_kind; // "openai", "anthropic", "google", or NULL to auto-detect from base_url
-    const char *base_url;
-    const char *api_key;
-    const char *model;
-    const char *effort; // optional: "off", "minimal", "low", "medium", "high", "xhigh", "max"
-    int max_tokens;     // 0 = auto
-    int context_window; // 0 = auto
-    const char *user_agent;
-} ColoHttpLlmConfig;
-
-// Initialize a ColoTransport backed by colo-core's built-in OpenAI/Anthropic/Google SSE client.
-// Returns false when built with COLO_CORE_WITH_LLM=OFF or when base_url/model are missing.
-// On success, out_transport->free_userdata releases the owned config during colo_engine_free().
-COLO_CORE_API bool colo_transport_http_init(const ColoHttpLlmConfig *cfg,
-                                            ColoTransport *out_transport);
 
 // ---------- Tool context & core agent engine ----------
 

@@ -8608,10 +8608,18 @@ bool colo_server_trigger_event(ColoServer *srv, const char *source, const char *
 
 static gpointer srv_scheduler_thread(gpointer data) {
     ColoServer *srv = data;
+    gint64 last_tmp_gc_us = g_get_monotonic_time();
     while (!g_atomic_int_get(&srv->stop_flag)) {
         g_usleep(200000);
         if (g_atomic_int_get(&srv->stop_flag)) {
             break;
+        }
+
+        // Periodically prune stale Colosseum temp files (every 6 hours).
+        gint64 gc_now = g_get_monotonic_time();
+        if (gc_now - last_tmp_gc_us >= 6LL * 3600 * G_USEC_PER_SEC) {
+            last_tmp_gc_us = gc_now;
+            tools_cleanup_stale_temp();
         }
 
         // 0. Broadcast live subagent telemetry whenever swarm_seq advances.

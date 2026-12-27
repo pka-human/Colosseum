@@ -2775,7 +2775,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .editor-hdr-actions .chip-btn:hover { background: var(--surface-1); color: var(--text); }
 .editor-hdr-actions .chip-btn.active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 .editor-hdr-actions .icon-btn { width: 30px; height: 30px; }
-.editor-modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+.editor-modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
 .editor-meta-row { display: grid; grid-template-columns: 1fr auto auto 140px; gap: 10px; align-items: end; flex-shrink: 0; }
 .editor-meta-row.skill-meta-row { grid-template-columns: minmax(0, 1fr) 270px; }
 .editor-meta-row label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
@@ -2892,6 +2892,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   display: flex;
   flex-direction: column;
   background: var(--surface-sunken);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-md);
   overflow: hidden;
   transition: width 0.22s var(--ease), margin-left 0.22s var(--ease), opacity 0.16s ease;
@@ -2900,19 +2901,43 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   width: 0 !important;
   margin-left: -12px;
   opacity: 0;
+  border-color: transparent;
   pointer-events: none;
 }
 .modal.modal-editor.fullscreen .editor-ai-pane { width: 440px; }
 .editor-ai-hdr {
   padding: 12px 14px;
   background: var(--surface-1);
+  border-bottom: 1px solid var(--hairline);
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
-.editor-ai-title-row, .editor-ai-model-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.editor-ai-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.editor-ai-title-row .pack-kind { flex-shrink: 0; }
+.editor-ai-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.editor-ai-model-row .mono-tiny { flex: 1; min-width: 0; }
+.editor-ai-model-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.editor-ai-model-actions .chip-btn {
+  height: 26px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .mono-tiny { font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.editor-ai-log { flex: 1; min-height: 0; overflow-y: auto; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px; }
+.editor-ai-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  scroll-padding-top: 12px;
+  scroll-padding-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 .editor-ai-empty { font-size: 12px; color: var(--text-quiet); line-height: 1.5; display: flex; flex-direction: column; gap: 10px; }
 .editor-ai-empty p { margin: 0; }
 .editor-ai-ideas { display: flex; flex-direction: column; gap: 6px; }
@@ -2924,7 +2949,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   padding: 7px 10px;
   border-radius: var(--radius-sm);
 }
-.editor-ai-msg { padding: 9px 11px; border-radius: var(--radius-sm); font-size: 12px; line-height: 1.5; background: var(--surface-1); }
+.editor-ai-msg { padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.5; background: var(--surface-1); }
 .editor-ai-msg .msg-body { font-size: 12px; line-height: 1.5; }
 .editor-ai-msg .msg-body p { margin: 0 0 6px; }
 .editor-ai-msg .msg-body p:last-child { margin-bottom: 0; }
@@ -2964,9 +2989,11 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .editor-ai-input-wrap {
   padding: 12px 14px;
   background: var(--surface-1);
+  border-top: 1px solid var(--hairline);
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 .editor-ai-input-wrap textarea { resize: none; font-size: 12.5px; line-height: 1.4; }
 .editor-ai-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -2983,6 +3010,7 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
 .editor-ai-live-head .sb-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
 .editor-ai-live-meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-quiet); white-space: nowrap; }
 .editor-ai-think { margin: 0; }
+.editor-ai-think .think-head { align-items: center; gap: 7px; }
 .editor-ai-think .think-window { max-height: 96px; font-size: 11px; line-height: 1.45; }
 .editor-ai-think.open .think-window { max-height: 280px; }
 .editor-ai-tools { display: flex; flex-direction: column; gap: 4px; }

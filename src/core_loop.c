@@ -94,22 +94,6 @@ TurnEndPolicy core_effective_turn_end_policy(const ProtocolProfile *prof) {
     return TURN_END_NO_ACTIONS;
 }
 
-#if COLO_CORE_WITH_LLM
-static LlmResponse *http_transport_chat(GPtrArray *messages, const char *prompt_cache_key,
-                                        const LlmCallbacks *cb, void *userdata) {
-    const ColoConfig *cfg = userdata;
-    return llm_chat_stream(cfg, messages, prompt_cache_key, cb);
-}
-
-ColoLlmTransport colo_llm_transport_http(const ColoConfig *cfg) {
-    ColoLlmTransport t = {
-        .chat_stream = http_transport_chat,
-        .userdata = (void *)cfg,
-    };
-    return t;
-}
-#endif
-
 ColoToolOutput *colo_tool_output_new(const char *kind, const char *body) {
     ColoToolOutput *ev = g_new0(ColoToolOutput, 1);
     ev->kind = g_strdup(kind ? kind : "out");

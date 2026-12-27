@@ -1,10 +1,4 @@
 #pragma once
-#ifndef COLO_CORE_WITH_LLM
-#define COLO_CORE_WITH_LLM 1
-#endif
-#if COLO_CORE_WITH_LLM
-#include "config.h"
-#endif
 #include "llm.h"
 #include "profile.h"
 #include "protocol.h"
@@ -41,9 +35,8 @@ typedef struct {
     void *userdata;
 } ColoLlmTransport;
 
-#if COLO_CORE_WITH_LLM
+// Default HTTP/SSE transport wrapper (implemented in colo-llm).
 ColoLlmTransport colo_llm_transport_http(const ColoConfig *cfg);
-#endif
 
 // Tool output entry passed to ColoHistoryStore::commit_turn.
 typedef struct {

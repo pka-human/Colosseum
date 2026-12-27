@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <io.h>
@@ -5214,4 +5215,252 @@ char *tools_exec_digest(ToolContext *tc, const char *arg, const char *body, cons
 char *tools_exec_skill(ToolContext *tc, const ProtocolProfile *prof, const char *arg,
                        const char **kind) {
     return do_skill(tc, prof, arg, kind);
+}
+
+static bool tmp_is_symlink_or_reparse(const char *path) {
+#ifdef _WIN32
+    g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (!wpath) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW((LPCWSTR)wpath);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
+static bool tmp_path_mtime_sec(const char *path, gint64 *mtime_out, bool *is_dir_out,
+                               bool *is_link_out) {
+    if (is_link_out) {
+        *is_link_out = false;
+    }
+    if (is_dir_out) {
+        *is_dir_out = false;
+    }
+#ifdef _WIN32
+    bool link = tmp_is_symlink_or_reparse(path);
+    if (is_link_out) {
+        *is_link_out = link;
+    }
+    GStatBuf st;
+    if (g_stat(path, &st) != 0) {
+        return false;
+    }
+    if (mtime_out) {
+        *mtime_out = (gint64)st.st_mtime;
+    }
+    if (is_dir_out) {
+        *is_dir_out = !link && S_ISDIR(st.st_mode);
+    }
+    return true;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return false;
+    }
+    bool link = S_ISLNK(st.st_mode);
+    if (is_link_out) {
+        *is_link_out = link;
+    }
+    if (mtime_out) {
+        *mtime_out = (gint64)st.st_mtime;
+    }
+    if (is_dir_out) {
+        *is_dir_out = !link && S_ISDIR(st.st_mode);
+    }
+    return true;
+#endif
+}
+
+static gint64 tmp_dir_newest_mtime_sec(const char *path, int depth) {
+    gint64 newest = 0;
+    bool is_dir = false;
+    bool is_link = false;
+    if (!tmp_path_mtime_sec(path, &newest, &is_dir, &is_link)) {
+        return 0;
+    }
+    if (!is_dir || is_link || depth >= 8) {
+        return newest;
+    }
+    GDir *d = g_dir_open(path, 0, NULL);
+    if (!d) {
+        return newest;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *child = g_build_filename(path, name, NULL);
+        gint64 cm = tmp_dir_newest_mtime_sec(child, depth + 1);
+        if (cm > newest) {
+            newest = cm;
+        }
+    }
+    g_dir_close(d);
+    return newest;
+}
+
+static bool tmp_rm_tree_nofollow(const char *path, int depth) {
+    bool is_dir = false;
+    bool is_link = false;
+    if (!tmp_path_mtime_sec(path, NULL, &is_dir, &is_link)) {
+        return false;
+    }
+    if (is_link) {
+#ifdef _WIN32
+        g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+        if (wpath) {
+            DWORD attr = GetFileAttributesW((LPCWSTR)wpath);
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return g_rmdir(path) == 0;
+            }
+        }
+#endif
+        return g_unlink(path) == 0;
+    }
+    if (!is_dir) {
+        return g_unlink(path) == 0;
+    }
+    if (depth >= 12) {
+        return g_rmdir(path) == 0;
+    }
+    GDir *d = g_dir_open(path, 0, NULL);
+    if (!d) {
+        return false;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *child = g_build_filename(path, name, NULL);
+        tmp_rm_tree_nofollow(child, depth + 1);
+    }
+    g_dir_close(d);
+    return g_rmdir(path) == 0;
+}
+
+static bool tmp_pid_is_alive(int pid) {
+    if (pid <= 0) {
+        return false;
+    }
+#ifdef _WIN32
+    if (pid == (int)GetCurrentProcessId()) {
+        return true;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    if (pid == (int)getpid()) {
+        return true;
+    }
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
+int tools_cleanup_stale_temp_in_dir(const char *tmp_dir, gint64 max_age_sec) {
+    if (!tmp_dir || !*tmp_dir || max_age_sec <= 0) {
+        return 0;
+    }
+    gint64 now = (gint64)time(NULL);
+    gint64 cutoff = now - max_age_sec;
+    int removed = 0;
+
+    static const char *const shared_dirs[] = {
+        "colosseum-run",
+        "colosseum-out",
+        "colosseum-trash",
+        "colosseum-scratch",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(shared_dirs); i++) {
+        g_autofree char *sdir = g_build_filename(tmp_dir, shared_dirs[i], NULL);
+        bool is_dir = false;
+        bool is_link = false;
+        if (!tmp_path_mtime_sec(sdir, NULL, &is_dir, &is_link) || !is_dir || is_link) {
+            continue;
+        }
+        GDir *d = g_dir_open(sdir, 0, NULL);
+        if (!d) {
+            continue;
+        }
+        g_autoptr(GPtrArray) victims = g_ptr_array_new_with_free_func(g_free);
+        const char *name;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            g_autofree char *child = g_build_filename(sdir, name, NULL);
+            gint64 m = tmp_dir_newest_mtime_sec(child, 0);
+            if (m > 0 && m <= cutoff) {
+                g_ptr_array_add(victims, g_steal_pointer(&child));
+            }
+        }
+        g_dir_close(d);
+        for (guint k = 0; k < victims->len; k++) {
+            if (tmp_rm_tree_nofollow(victims->pdata[k], 0)) {
+                removed++;
+            }
+        }
+    }
+
+    static const char *const run_prefixes[] = {
+        "colosseum-browser-",
+        "colo-studio-check-",
+        "colo-tui-builder-",
+        "colo-pack-check-",
+    };
+    GDir *root = g_dir_open(tmp_dir, 0, NULL);
+    if (!root) {
+        return removed;
+    }
+    g_autoptr(GPtrArray) top_victims = g_ptr_array_new_with_free_func(g_free);
+    const char *name;
+    while ((name = g_dir_read_name(root)) != NULL) {
+        bool match = false;
+        for (size_t i = 0; i < G_N_ELEMENTS(run_prefixes); i++) {
+            if (g_str_has_prefix(name, run_prefixes[i])) {
+                match = true;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        if (g_str_has_prefix(name, "colosseum-browser-")) {
+            const char *p = name + strlen("colosseum-browser-");
+            char *end = NULL;
+            long pid = strtol(p, &end, 10);
+            if (end != p && pid > 0 && tmp_pid_is_alive((int)pid)) {
+                continue;
+            }
+        }
+        g_autofree char *entry = g_build_filename(tmp_dir, name, NULL);
+        gint64 m = tmp_dir_newest_mtime_sec(entry, 0);
+        if (m > 0 && m <= cutoff) {
+            g_ptr_array_add(top_victims, g_steal_pointer(&entry));
+        }
+    }
+    g_dir_close(root);
+    for (guint k = 0; k < top_victims->len; k++) {
+        if (tmp_rm_tree_nofollow(top_victims->pdata[k], 0)) {
+            removed++;
+        }
+    }
+    return removed;
+}
+
+void tools_cleanup_stale_temp(void) {
+    gint64 hours = 24;
+    const char *env = g_getenv("COLOSSEUM_TMP_MAX_AGE_HOURS");
+    if (env && *env) {
+        char *end = NULL;
+        gint64 parsed = g_ascii_strtoll(env, &end, 10);
+        if (end != env && *end == '\0') {
+            hours = parsed;
+        }
+    }
+    if (hours <= 0) {
+        return;
+    }
+    (void)tools_cleanup_stale_temp_in_dir(g_get_tmp_dir(), hours * 3600);
 }

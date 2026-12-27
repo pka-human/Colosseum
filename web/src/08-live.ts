@@ -526,32 +526,43 @@
     if (isWorking && (data.live_status || data.live_reasoning || data.live_tool)) {
       liveEl.hidden = false;
       const parts: string[] = [];
+      const hasTool = !!(data.live_tool && data.live_tool.name);
+      const thinkOnly = !!(
+        data.live_reasoning &&
+        !hasTool &&
+        (!data.live_status || /^Thinking/i.test(data.live_status))
+      );
       if (data.live_reasoning) {
         parts.push(`
           <div class="work-rail live live-think-rail">
-            <div class="think think-live open">
+            <div class="think think-live open${thinkOnly ? "" : " done"}">
               <div class="think-head">
-                <span class="spinner accent" aria-hidden="true"></span>
-                <span class="think-title shimmer">Thinking</span>
+                ${
+                  thinkOnly
+                    ? `<span class="spinner accent" aria-hidden="true"></span>`
+                    : `<span class="step-dot ok" aria-hidden="true"></span>`
+                }
+                <span class="think-title${thinkOnly ? " shimmer" : ""}">${thinkOnly ? "Thinking" : "Thought"}</span>
                 <span class="think-meta">${fmtChars(String(data.live_reasoning).length)} chars</span>
               </div>
               <div class="think-window">${esc(data.live_reasoning)}</div>
             </div>
           </div>`);
       }
-      const stTxt =
-        data.live_tool && data.live_tool.name
+      if (!thinkOnly) {
+        const stTxt = hasTool
           ? `&${data.live_tool.name}${data.live_tool.argument ? " " + data.live_tool.argument : ""}`
           : data.live_status || "Working...";
-      parts.push(`
-        <div class="work-rail live">
-          <div class="live-step">
-            <div class="live-step-toggle">
-              <span class="spinner accent" aria-hidden="true"></span>
-              <span class="sb-label shimmer">${esc(stTxt)}</span>
+        parts.push(`
+          <div class="work-rail live">
+            <div class="live-step">
+              <div class="live-step-toggle">
+                <span class="spinner accent" aria-hidden="true"></span>
+                <span class="sb-label shimmer">${esc(stTxt)}</span>
+              </div>
             </div>
-          </div>
-        </div>`);
+          </div>`);
+      }
       liveEl.innerHTML = parts.join("");
     } else {
       liveEl.hidden = true;

@@ -20,7 +20,9 @@
 #include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 static GPtrArray *g_test_tmp_dirs = NULL;
 
@@ -8409,6 +8411,101 @@ static void stream_premature_eof_retry_and_ai_builder_reply_test(void) {
     }
 }
 
+static void test_set_mtime_sec(const char *path, gint64 sec) {
+#ifdef _WIN32
+    g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    g_assert_nonnull(wpath);
+    HANDLE h = CreateFileW((LPCWSTR)wpath, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    g_assert_true(h != INVALID_HANDLE_VALUE);
+    // Unix epoch (1970-01-01) to Windows FILETIME epoch (1601-01-01) in 100ns units.
+    ULARGE_INTEGER ui;
+    ui.QuadPart = ((ULONGLONG)sec + 11644473600ULL) * 10000000ULL;
+    FILETIME ft = {.dwLowDateTime = ui.LowPart, .dwHighDateTime = ui.HighPart};
+    BOOL ok = SetFileTime(h, NULL, &ft, &ft);
+    CloseHandle(h);
+    g_assert_true(ok);
+#else
+    GStatBuf st;
+    g_assert_cmpint(g_stat(path, &st), ==, 0);
+    struct utimbuf tb = {.actime = (time_t)sec, .modtime = (time_t)sec};
+    g_assert_cmpint(g_utime(path, &tb), ==, 0);
+#endif
+}
+
+static void temp_cleanup_test(void) {
+    g_autofree char *root = g_dir_make_tmp("colosseum-tmpgc-test-XXXXXX", NULL);
+    g_assert_nonnull(root);
+    gint64 old_t = (gint64)time(NULL) - 7200;
+    gint64 fresh_t = (gint64)time(NULL);
+
+    const char *shared[] = {
+        "colosseum-run",
+        "colosseum-out",
+        "colosseum-trash",
+        "colosseum-scratch",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(shared); i++) {
+        g_autofree char *sd = g_build_filename(root, shared[i], NULL);
+        g_assert_cmpint(g_mkdir_with_parents(sd, 0700), ==, 0);
+        g_autofree char *old_f = g_build_filename(sd, "old.tmp", NULL);
+        g_autofree char *new_f = g_build_filename(sd, "new.tmp", NULL);
+        g_assert_true(g_file_set_contents(old_f, "old", -1, NULL));
+        g_assert_true(g_file_set_contents(new_f, "new", -1, NULL));
+        test_set_mtime_sec(old_f, old_t);
+        test_set_mtime_sec(new_f, fresh_t);
+    }
+
+    // Dead PID browser profile (old) should be removed.
+    g_autofree char *dead_br = g_build_filename(root, "colosseum-browser-999999-1", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(dead_br, 0700), ==, 0);
+    g_autofree char *dead_br_f = g_build_filename(dead_br, "cache", NULL);
+    g_assert_true(g_file_set_contents(dead_br_f, "x", -1, NULL));
+    test_set_mtime_sec(dead_br_f, old_t);
+    test_set_mtime_sec(dead_br, old_t);
+
+    // Alive PID (current process) browser profile must be preserved even if old.
+    int my_pid = (int)getpid();
+    g_autofree char *alive_name = g_strdup_printf("colosseum-browser-%d-1", my_pid);
+    g_autofree char *alive_br = g_build_filename(root, alive_name, NULL);
+    g_assert_cmpint(g_mkdir_with_parents(alive_br, 0700), ==, 0);
+    g_autofree char *alive_br_f = g_build_filename(alive_br, "lock", NULL);
+    g_assert_true(g_file_set_contents(alive_br_f, "x", -1, NULL));
+    test_set_mtime_sec(alive_br_f, old_t);
+    test_set_mtime_sec(alive_br, old_t);
+
+    // Old colo-pack-check-* dir should be removed.
+    g_autofree char *old_pack = g_build_filename(root, "colo-pack-check-old", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(old_pack, 0700), ==, 0);
+    g_autofree char *old_pack_f = g_build_filename(old_pack, "a.lua", NULL);
+    g_assert_true(g_file_set_contents(old_pack_f, "return {}", -1, NULL));
+    test_set_mtime_sec(old_pack_f, old_t);
+    test_set_mtime_sec(old_pack, old_t);
+
+    // Unrelated file must never be touched.
+    g_autofree char *other = g_build_filename(root, "unrelated-app.txt", NULL);
+    g_assert_true(g_file_set_contents(other, "keep", -1, NULL));
+    test_set_mtime_sec(other, old_t);
+
+    int removed = tools_cleanup_stale_temp_in_dir(root, 3600);
+    g_assert_cmpint(removed, ==, 6);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(shared); i++) {
+        g_autofree char *sd = g_build_filename(root, shared[i], NULL);
+        g_autofree char *old_f = g_build_filename(sd, "old.tmp", NULL);
+        g_autofree char *new_f = g_build_filename(sd, "new.tmp", NULL);
+        g_assert_false(g_file_test(old_f, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_test(new_f, G_FILE_TEST_EXISTS));
+    }
+    g_assert_false(g_file_test(dead_br, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(alive_br, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(old_pack, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
+
+    test_rm_tree(root);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -8476,6 +8573,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/llm/reasoning-protocol-fallbacks", reasoning_protocol_fallbacks_test);
     g_test_add_func("/agent/queue-grouping-and-interrupts", queue_grouping_and_interrupts_test);
     g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
+    g_test_add_func("/tools/temp-cleanup", temp_cleanup_test);
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);
     g_test_add_func("/tools/browser-readiness", browser_readiness_test);
     g_test_add_func("/skills/builtin-pack-gating", builtin_skills_pack_gating_test);

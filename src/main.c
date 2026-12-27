@@ -1930,6 +1930,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    tools_cleanup_stale_temp();
     ColoConfig *cfg = config_load();
     if (cli_gladius) {
         ProviderConfig *gp = config_find_provider(cfg, "gladius");

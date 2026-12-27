@@ -157,19 +157,6 @@ jobs:
           ./build/colo --version
           ./build/colo-server --version
 
-          if [ "${{ matrix.target }}" = "linux-x64" ]; then
-            cmake -G Ninja -B build-core-nonet -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-              -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=OFF -DCOLO_CORE_WITH_LLM=OFF
-            cmake --build build-core-nonet --parallel
-            ctest --test-dir build-core-nonet --output-on-failure
-            cmake --install build-core-nonet --component core --prefix build-core-nonet/stage
-            PC_OUT="$(PKG_CONFIG_PATH="$PWD/build-core-nonet/stage/lib/pkgconfig" pkg-config --cflags --libs colo-core)"
-            echo "colo-core static pkg-config: ${PC_OUT}"
-            echo "${PC_OUT}" | grep -q -- '-lcolocore'
-            echo "${PC_OUT}" | grep -q -- '-DCOLO_CORE_STATIC=1'
-          fi
-
       - name: Configure, build, and test (macOS)
         if: runner.os == 'macOS'
         env:
@@ -258,3 +245,56 @@ jobs:
 
       - name: Verify committed app.js matches sources
         run: git diff --exit-code -- web/app.js
+
+  colo-core:
+    name: Standalone colo-core (network-free)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install minimal dependencies (GLib only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libglib2.0-dev
+
+      - name: Build, test, and verify shared colo-core has zero network deps
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -B build-core-shared -DCMAKE_BUILD_TYPE=Release \
+            -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=ON
+          cmake --build build-core-shared --parallel
+          ctest --test-dir build-core-shared --output-on-failure
+          cmake --install build-core-shared --component core --prefix build-core-shared/stage
+          CORE_SO="build-core-shared/stage/lib/libcolocore.so.1"
+          ldd "${CORE_SO}"
+          if ldd "${CORE_SO}" | grep -Eqi '(curl|ssl|crypto|json-glib|sqlite|luajit|opentui|cmark)'; then
+            echo "::error::libcolocore.so unexpectedly depends on networking or runtime libraries!"
+            exit 1
+          fi
+          ABS_STAGE="$PWD/build-core-shared/stage"
+          cc tests/colo_core_c_api.c \
+            $(PKG_CONFIG_PATH="${ABS_STAGE}/lib/pkgconfig" pkg-config --cflags --libs colo-core) \
+            -Wl,-rpath,"${ABS_STAGE}/lib" \
+            -o build-core-shared/colo_core_smoke
+          ./build-core-shared/colo_core_smoke
+
+      - name: Build, test, and verify static colo-core
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -B build-core-static -DCMAKE_BUILD_TYPE=Release \
+            -DCOLO_ONLY_CORE=ON -DCOLO_CORE_SHARED=OFF
+          cmake --build build-core-static --parallel
+          ctest --test-dir build-core-static --output-on-failure
+          cmake --install build-core-static --component core --prefix build-core-static/stage
+          ABS_STAGE="$PWD/build-core-static/stage"
+          PC_OUT="$(PKG_CONFIG_PATH="${ABS_STAGE}/lib/pkgconfig" pkg-config --cflags --libs colo-core)"
+          echo "colo-core static pkg-config: ${PC_OUT}"
+          echo "${PC_OUT}" | grep -q -- '-lcolocore'
+          echo "${PC_OUT}" | grep -q -- '-DCOLO_CORE_STATIC=1'
+          cc tests/colo_core_c_api.c \
+            $(PKG_CONFIG_PATH="${ABS_STAGE}/lib/pkgconfig" pkg-config --static --cflags --libs colo-core) \
+            -o build-core-static/colo_core_smoke
+          ./build-core-static/colo_core_smoke

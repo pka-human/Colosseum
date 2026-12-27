@@ -37,14 +37,6 @@ int colo_core_abi_version(void) {
     return COLO_CORE_ABI_VERSION;
 }
 
-bool colo_core_has_builtin_llm(void) {
-#if COLO_CORE_WITH_LLM
-    return true;
-#else
-    return false;
-#endif
-}
-
 char *colo_strdup(const char *s) {
     return g_strdup(s);
 }
@@ -254,62 +246,6 @@ char *colo_escape_sigils(const char *text) {
 }
 
 // ---------- Transport ----------
-
-#if COLO_CORE_WITH_LLM
-static void free_owned_config(void *userdata) {
-    config_free((ColoConfig *)userdata);
-}
-
-static bool http_abi_chat_marker(const ColoMessageView *messages, size_t message_count,
-                                 const char *prompt_cache_key, const ColoStreamCallbacks *cb,
-                                 ColoLlmResult *out_result, void *userdata) {
-    (void)messages;
-    (void)message_count;
-    (void)prompt_cache_key;
-    (void)cb;
-    (void)out_result;
-    (void)userdata;
-    return false;
-}
-#endif
-
-bool colo_transport_http_init(const ColoHttpLlmConfig *cfg, ColoTransport *out_transport) {
-    if (!out_transport) {
-        return false;
-    }
-    memset(out_transport, 0, sizeof(*out_transport));
-#if COLO_CORE_WITH_LLM
-    if (!cfg || !cfg->base_url || !*cfg->base_url || !cfg->model || !*cfg->model) {
-        return false;
-    }
-    ColoConfig *owned = g_new0(ColoConfig, 1);
-    owned->base_url = g_strdup(cfg->base_url);
-    owned->api_key = g_strdup(cfg->api_key ? cfg->api_key : "");
-    owned->model = g_strdup(cfg->model);
-    owned->provider_kind = g_strdup((cfg->provider_kind && *cfg->provider_kind)
-                                        ? cfg->provider_kind
-                                        : config_detect_provider_kind(cfg->base_url));
-    owned->effort = g_strdup((cfg->effort && *cfg->effort) ? cfg->effort : "medium");
-    if (cfg->max_tokens > 0) {
-        owned->max_tokens = cfg->max_tokens;
-        owned->max_tokens_manual = true;
-    }
-    if (cfg->context_window > 0) {
-        owned->context_window = cfg->context_window;
-        owned->context_window_manual = true;
-    }
-    if (cfg->user_agent && *cfg->user_agent) {
-        owned->user_agent = g_strdup(cfg->user_agent);
-    }
-    out_transport->chat_stream = http_abi_chat_marker;
-    out_transport->free_userdata = free_owned_config;
-    out_transport->userdata = owned;
-    return true;
-#else
-    (void)cfg;
-    return false;
-#endif
-}
 
 typedef struct {
     const LlmCallbacks *inner;
@@ -565,20 +501,12 @@ ColoEngine *colo_engine_new(ColoProfile *profile, const ColoTransport *transport
     st->tool_dispatch = tool_dispatch;
     st->tool_userdata = tool_userdata;
 
-    ColoLlmTransport tr = {0};
-#if COLO_CORE_WITH_LLM
-    if (transport->chat_stream == http_abi_chat_marker) {
-        tr = colo_llm_transport_http((const ColoConfig *)transport->userdata);
-        // Ownership of the ColoConfig stays in st->transport.userdata, freed by abi_transport_free().
-        tr.free_userdata = NULL;
-    } else
-#endif
-    {
-        tr.chat_stream = abi_transport_chat;
-        tr.on_reset = abi_transport_reset;
-        tr.free_userdata = NULL;
-        tr.userdata = st;
-    }
+    ColoLlmTransport tr = {
+        .chat_stream = abi_transport_chat,
+        .on_reset = abi_transport_reset,
+        .free_userdata = NULL,
+        .userdata = st,
+    };
 
     ColoEngine *eng = g_new0(ColoEngine, 1);
     eng->state = st;

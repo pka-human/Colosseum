@@ -1,13 +1,6 @@
 #pragma once
-#ifndef COLO_CORE_WITH_LLM
-#define COLO_CORE_WITH_LLM 1
-#endif
-#if COLO_CORE_WITH_LLM
-#include "config.h"
-#else
 struct ColoConfig;
 typedef struct ColoConfig ColoConfig;
-#endif
 #include "protocol.h"
 #include <glib.h>
 #include <stdbool.h>
@@ -108,7 +101,7 @@ void llm_model_info_free(gpointer data);
 
 int llm_estimate_tokens(const char *text);
 
-#if COLO_CORE_WITH_LLM
+// HTTP/SSE client helpers (implemented in colo-llm, outside network-free colo-core).
 // Thread-safe one-time libcurl initialization (safe to call from any thread).
 void llm_ensure_curl_init(void);
 
@@ -148,7 +141,6 @@ int llm_effective_max_tokens(const ColoConfig *cfg, const char *url);
 
 // Configure portable TLS/CA verification (uses Windows native cert store + bundled CA fallback).
 void llm_configure_curl_ssl(void *curl_handle);
-#endif
 
 // Register an optional custom provider backend (e.g. "gladius") outside colo-core.
 typedef LlmResponse *(*LlmProviderChatFn)(const ColoConfig *cfg, GPtrArray *messages,

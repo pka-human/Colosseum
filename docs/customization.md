@@ -175,7 +175,7 @@ How multi-week autonomy works under the hood:
 
 ## Next Guides
 
-- **[Standalone `colo-core` Library](colo-core.md)** — Embedding Colosseum's bare protocol & agent-loop C library (shared/static, GLib-free C ABI, optional `-DCOLO_CORE_WITH_LLM=OFF`).
+- **[Standalone `colo-core` Library](colo-core.md)** — Embedding Colosseum's bare, network-free protocol & agent-loop C library (shared/static, GLib-free C ABI).
 - **[Addons, Packs & Agents Reference](addons.md)** — Exact file paths, installation commands, INI/Lua schemas, declarative turn control, `exec`/`webhook`/`lua`/`event` handlers, stateful `watch(ctx)`, and custom vision commands.
 - **[Skills Guide](skills.md)** — Where `.md` and addon-bundled skills live and how the model loads them on demand via `&skill`.
 - **[Custom Themes Guide](themes.md)** — Exact directories, 19 color tokens, JSON/INI formats, and Vesper default setup across TUI and Web UI.

@@ -69,21 +69,10 @@ static char *mock_tool(const ColoBlockView *block, ColoToolContext *ctx, bool *i
 }
 
 int main(void) {
-    // 1. Version, ABI, and build-time LLM flag check.
+    // 1. Version and ABI check.
     CHECK(colo_core_abi_version() == COLO_CORE_ABI_VERSION);
     const char *ver = colo_core_version();
     CHECK(ver && ver[0] != '\0');
-#if COLO_CORE_WITH_LLM
-    CHECK(colo_core_has_builtin_llm() == true);
-#else
-    CHECK(colo_core_has_builtin_llm() == false);
-    ColoHttpLlmConfig hcfg = {
-        .base_url = "https://example.invalid/v1",
-        .model = "demo",
-    };
-    ColoTransport dummy = {0};
-    CHECK(colo_transport_http_init(&hcfg, &dummy) == false);
-#endif
 
     // 2. Minimal profile contains only &end and no coding-pack prompt noise.
     ColoProfile *prof = colo_profile_new("SupportDesk", "a customer support bot");

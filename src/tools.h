@@ -131,3 +131,9 @@ bool tools_read_skill_source_for_profile(const char *root_path, const ProtocolPr
 // Delete an installed global or workspace skill (flat .md file or <slug>/SKILL.md folder).
 bool tools_delete_skill(const char *root_path, const char *name, const char *scope_or_null,
                         char *err, size_t err_size);
+
+// Remove stale Colosseum-owned temporary files/directories older than max_age_sec inside
+// tmp_dir (defaults to g_get_tmp_dir() / 24h when called via tools_cleanup_stale_temp()).
+// Returns the number of top-level/child entries removed.
+int tools_cleanup_stale_temp_in_dir(const char *tmp_dir, gint64 max_age_sec);
+void tools_cleanup_stale_temp(void);

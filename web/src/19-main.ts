@@ -585,9 +585,9 @@
     }
     if ($("sk-ai-prompt")) {
       $("sk-ai-prompt").addEventListener("keydown", (e: any) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          runSkillAiBuilder();
+          if (!state.skillAiBusy) runSkillAiBuilder();
         }
       });
     }
@@ -796,9 +796,9 @@
     }
     if ($("pi-ai-prompt")) {
       $("pi-ai-prompt").addEventListener("keydown", (e: any) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          runAiPackBuilder();
+          if (!state.aiBuilderBusy) runAiPackBuilder();
         }
       });
     }

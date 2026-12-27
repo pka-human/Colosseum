@@ -5,14 +5,9 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(COLO_CORE_SHARED "Build colo-core as a shared library (OFF for static)" ON)
-option(COLO_CORE_WITH_LLM "Include built-in OpenAI/Anthropic/Gemini HTTP/SSE client and models DB in colo-core" ON)
 option(COLO_ONLY_CORE "Build ONLY standalone colo-core library and its tests" OFF)
 option(COLOSSEUM_BUILD_SERVER "Build lightweight headless colo-server binary (no WebUI, no TUI)" ON)
 option(COLOSSEUM_ONLY_SERVER "Build ONLY colo-server without OpenTUI, libcmark, or embedded WebUI" OFF)
-
-if(NOT COLO_CORE_WITH_LLM AND NOT COLO_ONLY_CORE)
-  message(FATAL_ERROR "COLO_CORE_WITH_LLM=OFF requires COLO_ONLY_CORE=ON (colo and colo-server require built-in LLM networking).")
-endif()
 
 # Scope COLOSSEUM_VERSION only to translation units that reference it so version bumps
 # preserve ccache hits across the rest of the codebase.
@@ -41,17 +36,14 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0>=2.72)
-if(COLO_CORE_WITH_LLM OR NOT COLO_ONLY_CORE)
+if(NOT COLO_ONLY_CORE)
   pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
   pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
-endif()
-if(NOT COLO_ONLY_CORE)
   pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
   pkg_check_modules(LUAJIT REQUIRED IMPORTED_TARGET luajit)
 endif()
 
-# Bare protocol + profile + prompt + core agent loop (+ optional LLM/models HTTP client).
-# Zero dependencies on SQLite, LuaJIT, C packs, MCP, browser, Gladius, snapshot, or workspace.
+# Bare protocol + profile + prompt + core agent loop (zero networking, zero SQLite/LuaJIT/packs).
 set(COLO_CORE_SOURCES
   src/protocol.c
   src/profile.c
@@ -60,13 +52,6 @@ set(COLO_CORE_SOURCES
   src/core_loop.c
   src/colo_core_api.c)
 set(COLO_CORE_PC_REQUIRES "glib-2.0 >= 2.72")
-if(COLO_CORE_WITH_LLM)
-  list(APPEND COLO_CORE_SOURCES
-    src/config.c
-    src/llm.c
-    src/models_db_live.c)
-  string(APPEND COLO_CORE_PC_REQUIRES ", libcurl, json-glib-1.0")
-endif()
 
 if(COLO_CORE_SHARED)
   add_library(colo-core SHARED ${COLO_CORE_SOURCES})
@@ -81,15 +66,8 @@ target_include_directories(colo-core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<INSTALL_INTERFACE:include>)
 target_compile_definitions(colo-core
-  PRIVATE COLO_CORE_BUILDING=1
-  PUBLIC COLO_CORE_WITH_LLM=$<IF:$<BOOL:${COLO_CORE_WITH_LLM}>,1,0>)
+  PRIVATE COLO_CORE_BUILDING=1)
 target_link_libraries(colo-core PUBLIC PkgConfig::GLIB)
-if(COLO_CORE_WITH_LLM)
-  target_link_libraries(colo-core PUBLIC PkgConfig::CURL PkgConfig::JSON_GLIB)
-  if(WIN32)
-    target_link_libraries(colo-core PUBLIC bcrypt ws2_32)
-  endif()
-endif()
 if(WIN32 AND NOT MSVC AND COLO_CORE_SHARED)
   target_link_options(colo-core PRIVATE "-Wl,--export-all-symbols")
 endif()
@@ -109,16 +87,12 @@ if(COLO_CORE_SHARED)
   endif()
 endif()
 
-if(COLO_CORE_WITH_LLM)
-  set(COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_WITH_LLM=1")
-else()
-  set(COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_WITH_LLM=0")
-endif()
+set(COLO_CORE_PC_EXTRA_CFLAGS "")
 if(COLO_CORE_SHARED)
   set(COLO_CORE_PC_REQUIRES_LINE "")
 else()
   set(COLO_CORE_PC_REQUIRES_LINE "Requires.private: ${COLO_CORE_PC_REQUIRES}\n")
-  string(APPEND COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_STATIC=1")
+  set(COLO_CORE_PC_EXTRA_CFLAGS " -DCOLO_CORE_STATIC=1")
 endif()
 
 configure_file(
@@ -148,6 +122,20 @@ if(COLO_CORE_SHARED)
 endif()
 
 if(NOT COLO_ONLY_CORE)
+  # HTTP/SSE LLM client, multi-provider config persistence, and models.dev live catalog.
+  add_library(colo-llm STATIC
+    src/config.c
+    src/llm.c
+    src/models_db_live.c)
+  target_include_directories(colo-llm PUBLIC src)
+  target_link_libraries(colo-llm PUBLIC
+    colo-core
+    PkgConfig::CURL
+    PkgConfig::JSON_GLIB)
+  if(WIN32)
+    target_link_libraries(colo-llm PUBLIC bcrypt ws2_32)
+  endif()
+
   # Built-in 9 C packs + tool implementations, LuaJIT addon loader, MCP, browser, workspace, snapshot.
   add_library(colo-packs STATIC
     src/tools.c
@@ -170,7 +158,7 @@ if(NOT COLO_ONLY_CORE)
     src/packs/pack_install.c)
   target_include_directories(colo-packs PUBLIC src src/packs)
   target_link_libraries(colo-packs PUBLIC
-    colo-core
+    colo-llm
     PkgConfig::LUAJIT)
   if(NOT MSVC)
     target_link_libraries(colo-packs PUBLIC m)

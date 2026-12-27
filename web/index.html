@@ -826,8 +826,10 @@
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="pi-ai-model-badge">Active model</span>
-                <button type="button" class="chip-btn" id="btn-pi-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
-                <button type="button" class="chip-btn" id="btn-pi-ai-reset" title="Clear AI conversation">Reset</button>
+                <div class="editor-ai-model-actions">
+                  <button type="button" class="chip-btn" id="btn-pi-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
+                  <button type="button" class="chip-btn" id="btn-pi-ai-reset" title="Clear AI conversation">Reset</button>
+                </div>
               </div>
             </div>
             <div class="editor-ai-log" id="pi-ai-log">
@@ -841,7 +843,7 @@
               </div>
             </div>
             <div class="editor-ai-input-wrap">
-              <textarea class="field-input" id="pi-ai-prompt" rows="3" placeholder="Describe the pack/agent to generate or refine (Ctrl+Enter to build)..."></textarea>
+              <textarea class="field-input" id="pi-ai-prompt" rows="3" placeholder="Describe the pack/agent to generate or refine (Enter to send, Shift+Enter for newline)..."></textarea>
               <div class="editor-ai-foot">
                 <span class="muted-text" id="pi-ai-status" style="font-size:11px"></span>
                 <button type="button" class="btn-primary btn-sm" id="btn-pi-ai-send">Build with AI</button>
@@ -1147,8 +1149,10 @@
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="sk-ai-model-badge">Active model</span>
-                <button type="button" class="chip-btn" id="btn-sk-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
-                <button type="button" class="chip-btn" id="btn-sk-ai-reset" title="Clear AI conversation">Reset</button>
+                <div class="editor-ai-model-actions">
+                  <button type="button" class="chip-btn" id="btn-sk-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
+                  <button type="button" class="chip-btn" id="btn-sk-ai-reset" title="Clear AI conversation">Reset</button>
+                </div>
               </div>
             </div>
             <div class="editor-ai-log" id="sk-ai-log">
@@ -1162,7 +1166,7 @@
               </div>
             </div>
             <div class="editor-ai-input-wrap">
-              <textarea class="field-input" id="sk-ai-prompt" rows="3" placeholder="Describe the skill to generate or refine (Ctrl+Enter to build)..."></textarea>
+              <textarea class="field-input" id="sk-ai-prompt" rows="3" placeholder="Describe the skill to generate or refine (Enter to send, Shift+Enter for newline)..."></textarea>
               <div class="editor-ai-foot">
                 <span class="muted-text" id="sk-ai-status" style="font-size:11px"></span>
                 <button type="button" class="btn-primary btn-sm" id="btn-sk-ai-send">Build with AI</button>

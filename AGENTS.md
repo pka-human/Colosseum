@@ -6,15 +6,16 @@ Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-ser
 
 - `include/colo-core.h` — GLib-free public C ABI header for standalone `colo-core` (`COLO_CORE_ABI_VERSION`, opaque handles, `colo_strdup`/`colo_free`).
 - `cmake/colo-core.pc.in` — `pkg-config` template for `colo-core`.
-- `src/` — Layered C23 libraries (`colo-core` → `colo-packs` → `colo-runtime` → `colo-runtime-ui`) and CLI entrypoint:
-  - **Bare core (`colo-core`, shared by default, optional static, optional `-DCOLO_CORE_WITH_LLM=OFF`):**
+- `src/` — Layered C23 libraries (`colo-core` → `colo-llm` → `colo-packs` → `colo-runtime` → `colo-runtime-ui`) and CLI entrypoint:
+  - **Bare core (`colo-core`, shared by default, optional static, network-free / GLib only):**
     - `protocol.{h,c}` — Colosseum `&` / `§` grammar parser, completion gate, `tools_escape_sigils()`, `tools_tokenize()`, `ToolImage`.
     - `profile.{h,c}` — Composable protocol profiles, dynamic built-in pack/prompt-hook/Lua-loader registries, custom INI/Lua packs & `Agent` manifests (`agents/`), skills helpers.
     - `prompt.c` — Minimal pack-agnostic system prompt composer driven by active profile and registered pack prompt hooks.
     - `llm_types.c` — Pure GLib LLM message/response/usage types, token estimator, and provider backend registry.
     - `core_loop.{h,c}` — Bare `ColoCoreEngine`, `ColoLlmTransport`, `ColoHistoryStore`, `ColoToolExecCtx`, declarative turn control, cooperative yield/cancel, grouped steering queue.
     - `colo_core_api.c` — Public `include/colo-core.h` C ABI implementation.
-    - `config.{h,c}`, `llm.{h,c}`, `models_db.h`, `models_db_live.c` (included when `COLO_CORE_WITH_LLM=ON`) — Multi-provider config persistence (`config.ini`, `0600`), OpenAI/Anthropic/Google SSE streaming client (`libcurl` + `json-glib`), 24h ETag-cached `models.dev/api.json` fetcher (`--models-file` / `--no-models-db` / `[model.<id>]` overrides).
+  - **HTTP/SSE LLM wrapper (`colo-llm`):**
+    - `config.{h,c}`, `llm.{h,c}`, `models_db.h`, `models_db_live.c` — Multi-provider config persistence (`config.ini`, `0600`), OpenAI/Anthropic/Google SSE streaming client (`libcurl` + `json-glib`), `colo_llm_transport_http()` wrapper, 24h ETag-cached `models.dev/api.json` fetcher (`--models-file` / `--no-models-db` / `[model.<id>]` overrides).
   - **Built-in C packs & tools (`colo-packs`):**
     - `packs/packs.h`, `packs/packs_registry.c`, `packs/pack_install.c`, and 9 independent C packs: `pack_dialog.c` (`core`), `pack_fs.c` (`fs`), `pack_exec.c` (`exec`), `pack_web.c` (`web`), `pack_vision.c` (`vision`), `pack_swarm.c` (`subagents`), `pack_skills.c` (`skills`), `pack_mcp.c` (`mcp`), `pack_browser.c` (`browser`).
     - `tools.{h,c}`, `tools_internal.h` — Built-in tool executors, `ToolContext` with generic `pack_states`, cooperative `cancel_flag` & `should_yield` hooks, vision image attachment.
@@ -54,8 +55,7 @@ If an extracted OpenTUI directory is already present, pass `-DOPENTUI_ROOT=/path
 
 ### Standalone `colo-core` Build Options
 - `-DCOLO_CORE_SHARED=ON|OFF` (default `ON`) — shared library (`libcolocore.{so,dylib,dll}`) or static archive.
-- `-DCOLO_CORE_WITH_LLM=ON|OFF` (default `ON`) — include built-in OpenAI/Anthropic/Google SSE client + `models.dev` fetcher (`OFF` requires `-DCOLO_ONLY_CORE=ON`).
-- `-DCOLO_ONLY_CORE=ON` — build only `colo-core`, `colo-core.pc`, `colo_core_c_api`, and `core_isolated`.
+- `-DCOLO_ONLY_CORE=ON` — build only network-free `colo-core` (GLib only), `colo-core.pc`, `colo_core_c_api`, and `core_isolated`.
 
 ### Web UI
 Whenever you edit anything under `web/src/*.ts`, rebuild and commit `web/app.js`:
