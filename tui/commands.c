@@ -32,7 +32,6 @@ const Command commands[] = {
     {"/redo", "Redo the last undone turn (conversation + files)", false},
     {"/compact", "Compact conversation context into a new epoch (/compact [new | fast])", false},
     {"/subagents", "Inspect active and completed subagents", false},
-    {"/agents", "Inspect active and completed subagents", false},
     {"/copy", "Copy the last assistant reply to clipboard", false},
     {"/export", "Export session transcript to Markdown", false},
     {"/rename", "Rename the current session", true},
@@ -2293,6 +2292,11 @@ void submit(UI *u) {
         }
         if (!strcmp(copy, "/providers") || !strcmp(copy, "/provider")) {
             if (arg && *arg) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before switching providers.");
+                    close_command_input(u);
+                    return;
+                }
                 ProviderConfig *found = NULL;
                 for (guint i = 0; u->config->providers && i < u->config->providers->len; i++) {
                     ProviderConfig *p = u->config->providers->pdata[i];
@@ -2329,6 +2333,11 @@ void submit(UI *u) {
                 open_page(u, GLADIUS);
             } else {
                 if (g_ascii_strcasecmp(sub, "connect") == 0) {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before changing Gladius settings.");
+                        close_command_input(u);
+                        return;
+                    }
                     const char *url = toks->len >= 2 ? toks->pdata[1] : "";
                     const char *tok = toks->len >= 3 ? toks->pdata[2] : "";
                     bool auto_start = (*url == '\0');
@@ -2638,6 +2647,11 @@ void submit(UI *u) {
             }
         } else if (!strcmp(copy, "/connect")) {
             if (arg && *arg) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before connecting a provider.");
+                    close_command_input(u);
+                    return;
+                }
                 g_autoptr(GPtrArray) toks = tools_tokenize(arg);
                 const char *url = toks->len >= 1 ? toks->pdata[0] : "";
                 const char *key = toks->len >= 2 ? toks->pdata[1] : "";
@@ -2698,6 +2712,11 @@ void submit(UI *u) {
                     u->model_slot = slot;
                     open_page(u, MODELS);
                 } else if (toks->len >= 2 && config_parse_model_slot(toks->pdata[0], &slot)) {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before changing models.");
+                        close_command_input(u);
+                        return;
+                    }
                     g_autofree char *merr = NULL;
                     if (!config_set_slot_model(u->config, slot, toks->pdata[1], &merr)) {
                         notice(u, merr ? merr : "Invalid model for role.");
@@ -2715,6 +2734,11 @@ void submit(UI *u) {
                         save_config_with_notice(u, ok);
                     }
                 } else {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before changing models.");
+                        close_command_input(u);
+                        return;
+                    }
                     config_set_model(u->config, arg);
                     agent_clear_gladius_session(u->agent);
                     agent_sync_profile(u->agent);
@@ -2728,31 +2752,12 @@ void submit(UI *u) {
         } else if (!strcmp(copy, "/effort")) {
             if (config_is_gladius(u->config)) {
                 notice(u, "Reasoning effort is not configurable on Gladius (Arena.ai controls model reasoning).");
-            } else if (!strcmp(copy, "/theme") && arg && *arg) {
-            if (g_ascii_strcasecmp(arg, "reload") == 0) {
-                int custom_n = theme_reload(u->session ? u->session->path : NULL);
-                g_autofree char *m =
-                    g_strdup_printf("Reloaded themes (%d custom theme(s)).", custom_n);
-                notice(u, m);
-            } else {
-                int idx = theme_find(arg);
-                if (idx < 0) {
-                    notice(u, "Theme not found. Use /theme to browse or /theme reload.");
-                } else {
-                    g_autoptr(GError) terr = NULL;
-                    u->canvas.theme = idx;
-                    if (theme_save(idx, &terr)) {
-                        u->saved_theme = idx;
-                        g_autofree char *m =
-                            g_strdup_printf("Theme set to %s", theme_get(idx)->name);
-                        notice(u, m);
-                    } else if (terr) {
-                        notice(u, terr->message);
-                    }
-                    u->dirty = true;
+            } else if (arg && *arg) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing reasoning effort.");
+                    close_command_input(u);
+                    return;
                 }
-            }
-        } else if (arg && *arg) {
                 if (config_set_effort(u->config, arg)) {
                     g_autofree char *ok = g_strdup_printf("Reasoning effort: %s", u->config->effort);
                     save_config_with_notice(u, ok);
@@ -2872,7 +2877,7 @@ void submit(UI *u) {
                 open_page(u, CHAT);
                 start_agent_turn(u, WORK_COMPACT, mode, NULL);
             }
-        } else if (!strcmp(copy, "/subagents") || !strcmp(copy, "/agents")) {
+        } else if (!strcmp(copy, "/subagents")) {
             open_page(u, SUBAGENTS);
         } else if (!strcmp(copy, "/copy")) {
             g_autofree char *last = session_latest(u->session, "say");
@@ -2924,6 +2929,11 @@ void submit(UI *u) {
                     (ap && ap->user_agent && *ap->user_agent) ? ap->user_agent : "(inherit)");
                 notice(u, m);
             } else if (g_str_has_prefix(arg, "provider ") || g_str_equal(arg, "provider")) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing User-Agent.");
+                    close_command_input(u);
+                    return;
+                }
                 const char *val = g_str_has_prefix(arg, "provider ") ? arg + 9 : "";
                 while (*val == ' ' || *val == '\t') {
                     val++;
@@ -2945,9 +2955,19 @@ void submit(UI *u) {
             } else if (g_ascii_strcasecmp(arg, "clear") == 0 ||
                        g_ascii_strcasecmp(arg, "default") == 0 ||
                        g_ascii_strcasecmp(arg, "off") == 0) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing User-Agent.");
+                    close_command_input(u);
+                    return;
+                }
                 config_set_user_agent(u->config, "");
                 save_config_with_notice(u, "Reset global User-Agent to default");
             } else {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing User-Agent.");
+                    close_command_input(u);
+                    return;
+                }
                 config_set_user_agent(u->config, arg);
                 g_autofree char *m =
                     g_strdup_printf("Global User-Agent set to: %s", u->config->user_agent);
@@ -2965,6 +2985,11 @@ void submit(UI *u) {
                     eff_cw, cw_auto ? "auto-detected" : "manual override", trigger);
                 notice(u, m);
             } else if (g_ascii_strcasecmp(arg, "auto") == 0 || g_str_equal(arg, "0")) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing context window.");
+                    close_command_input(u);
+                    return;
+                }
                 config_set_context_window(u->config, 0);
                 int eff_cw = llm_effective_context_window(u->config, NULL);
                 g_autofree char *m = g_strdup_printf(
@@ -2972,6 +2997,11 @@ void submit(UI *u) {
                     *u->config->model ? u->config->model : "current model");
                 save_config_with_notice(u, m);
             } else {
+                if (u->work) {
+                    notice(u, "Stop the current turn before changing context window.");
+                    close_command_input(u);
+                    return;
+                }
                 int cw = atoi(arg);
                 if (cw < 4096 || cw > 20000000) {
                     notice(u, "Invalid context window. Expected 'auto' or 4096..20000000.");
@@ -3071,6 +3101,11 @@ void submit(UI *u) {
                 }
                 notice(u, msg->str);
             } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
+                if (u->work) {
+                    notice(u, "Stop the current turn before reloading MCP servers.");
+                    close_command_input(u);
+                    return;
+                }
                 int n = mcp_reload(u->session ? u->session->path : NULL);
                 agent_refresh_system_prompt(u->agent);
                 g_autofree char *m = g_strdup_printf("Reloaded %d MCP server(s).", n);
@@ -3088,6 +3123,11 @@ void submit(UI *u) {
                 } else if ((g_ascii_strcasecmp(verb, "enable") == 0 ||
                             g_ascii_strcasecmp(verb, "disable") == 0) &&
                            sname) {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before modifying MCP servers.");
+                        close_command_input(u);
+                        return;
+                    }
                     bool en = g_ascii_strcasecmp(verb, "enable") == 0;
                     char merr[256] = {0};
                     if (mcp_set_enabled(sname, en, merr, sizeof merr)) {
@@ -3102,6 +3142,11 @@ void submit(UI *u) {
                             g_ascii_strcasecmp(verb, "rm") == 0 ||
                             g_ascii_strcasecmp(verb, "delete") == 0) &&
                            sname) {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before removing MCP servers.");
+                        close_command_input(u);
+                        return;
+                    }
                     char merr[256] = {0};
                     if (mcp_delete_server(sname, merr, sizeof merr)) {
                         agent_refresh_system_prompt(u->agent);
@@ -3111,6 +3156,11 @@ void submit(UI *u) {
                         notice(u, merr[0] ? merr : "Failed to remove MCP server");
                     }
                 } else if (g_ascii_strcasecmp(verb, "add") == 0 && toks && toks->len >= 4) {
+                    if (u->work) {
+                        notice(u, "Stop the current turn before adding MCP servers.");
+                        close_command_input(u);
+                        return;
+                    }
                     const char *tr = toks->pdata[2];
                     McpServerInfo info = {0};
                     info.name = g_strdup(sname);
@@ -3162,6 +3212,11 @@ void submit(UI *u) {
             } else if (!arg || !*arg) {
                 studio_open(u, 1);
             } else {
+                if (u->work) {
+                    notice(u, "Stop the current turn before switching agents.");
+                    close_command_input(u);
+                    return;
+                }
                 bool prev_plain = prof->plain_chat;
                 if (!profile_set_agent(prof, arg)) {
                     g_autofree char *e = g_strdup_printf(
@@ -3200,15 +3255,27 @@ void submit(UI *u) {
                 notice(u, "No active profile.");
             } else if (!arg || !*arg) {
                 if (prof->custom_system_prompt && *prof->custom_system_prompt) {
+                    const char *sp = prof->custom_system_prompt;
+                    size_t splen = strlen(sp);
+                    size_t show_len = splen;
+                    if (show_len > 120) {
+                        show_len = 120;
+                        while (show_len > 0 && ((unsigned char)sp[show_len] & 0xc0) == 0x80) {
+                            show_len--;
+                        }
+                    }
+                    g_autofree char *snip = g_strndup(sp, show_len);
                     g_autofree char *msg = g_strdup_printf(
-                        "Custom prompt (%s, %zu chars): %.120s",
+                        "Custom prompt (%s, %zu chars): %s",
                         prof->plain_chat ? "chat"
                                          : (prof->replace_system_prompt ? "replace" : "append"),
-                        strlen(prof->custom_system_prompt), prof->custom_system_prompt);
+                        splen, snip);
                     notice(u, msg);
                 } else {
                     notice(u, "No custom prompt set. Usage: /prompt <text> or /prompt clear");
                 }
+            } else if (u->work) {
+                notice(u, "Stop the current turn before editing the custom system prompt.");
             } else if (g_ascii_strcasecmp(arg, "clear") == 0 ||
                        g_ascii_strcasecmp(arg, "off") == 0) {
                 profile_set_system_prompt(prof, "", false);
@@ -3234,6 +3301,8 @@ void submit(UI *u) {
                 notice(u, "No active profile.");
             } else if (!arg || !*arg) {
                 studio_open(u, 0);
+            } else if (u->work) {
+                notice(u, "Stop the current turn before modifying packs.");
             } else if (g_ascii_strcasecmp(arg, "reload") == 0) {
                 profile_load_default_packs(prof, u->session ? u->session->path : ".");
                 agent_refresh_system_prompt(u->agent);
@@ -3364,27 +3433,6 @@ void submit(UI *u) {
                     u->dirty = true;
                 }
             }
-        } else if (arg && *arg) {
-            notice(u, "Unexpected argument. Type / to browse commands.");
-        } else if (!strcmp(copy, "/todo")) {
-            open_page(u, TODO);
-        } else if (!strcmp(copy, "/plan")) {
-            open_page(u, PLAN);
-        } else if (!strcmp(copy, "/activity")) {
-            if (!toggle_activity(u, 0, -1)) {
-                notice(u, "No recorded activity yet.");
-            }
-        } else if (!strcmp(copy, "/diff")) {
-            open_page(u, DIFF);
-        } else if (!strcmp(copy, "/log")) {
-            open_page(u, CHAT);
-        } else if (!strcmp(copy, "/theme")) {
-            open_page(u, THEMES);
-        } else if (!strcmp(copy, "/motion")) {
-            u->motion = !u->motion;
-            notice(u, u->motion ? "Motion enabled" : "Motion reduced");
-        } else if (!strcmp(copy, "/sessions")) {
-            open_page(u, SESSIONS);
         } else if (!strcmp(copy, "/reset")) {
             if (!arg || (g_ascii_strcasecmp(arg, "confirm") != 0 &&
                          g_ascii_strcasecmp(arg, "yes") != 0)) {
@@ -3408,6 +3456,27 @@ void submit(UI *u) {
                     notice(u, "All sessions reset. SQLite session files were removed.");
                 }
             }
+        } else if (arg && *arg) {
+            notice(u, "Unexpected argument. Type / to browse commands.");
+        } else if (!strcmp(copy, "/todo")) {
+            open_page(u, TODO);
+        } else if (!strcmp(copy, "/plan")) {
+            open_page(u, PLAN);
+        } else if (!strcmp(copy, "/activity")) {
+            if (!toggle_activity(u, 0, -1)) {
+                notice(u, "No recorded activity yet.");
+            }
+        } else if (!strcmp(copy, "/diff")) {
+            open_page(u, DIFF);
+        } else if (!strcmp(copy, "/log")) {
+            open_page(u, CHAT);
+        } else if (!strcmp(copy, "/theme")) {
+            open_page(u, THEMES);
+        } else if (!strcmp(copy, "/motion")) {
+            u->motion = !u->motion;
+            notice(u, u->motion ? "Motion enabled" : "Motion reduced");
+        } else if (!strcmp(copy, "/sessions")) {
+            open_page(u, SESSIONS);
         } else if (!strcmp(copy, "/new") || !strcmp(copy, "/clear")) {
             if (u->work) {
                 notice(u, "Stop the current turn before starting a new session.");
@@ -3528,6 +3597,10 @@ static CommandSpec *pack_command_at(const ProtocolProfile *prof, const char *pac
 }
 
 static void toggle_pack_item(UI *u) {
+    if (u->work) {
+        notice(u, "Stop the current turn before modifying packs.");
+        return;
+    }
     ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
     if (!prof) {
         return;
@@ -3763,10 +3836,9 @@ void paste_deliver(UI *u, const char *raw, size_t len) {
             }
         }
         PastedChunk *chunk = g_new0(PastedChunk, 1);
-        chunk->token = u->pasted_chunks->len
-                           ? g_strdup_printf("[Pasted #%u ~%d lines]", u->pasted_chunks->len + 1,
-                                             lines)
-                           : g_strdup_printf("[Pasted ~%d lines]", lines);
+        guint seq = ++u->paste_seq;
+        chunk->token = seq > 1 ? g_strdup_printf("[Pasted #%u ~%d lines]", seq, lines)
+                               : g_strdup_printf("[Pasted ~%d lines]", lines);
         chunk->text = g_strdup(clean);
         g_ptr_array_add(u->pasted_chunks, chunk);
         insert(u, u->input, &u->cursor, chunk->token, strlen(chunk->token));
@@ -4027,6 +4099,10 @@ static void connect_apply_preset(UI *u, int idx) {
 }
 
 static void connect_save_form(UI *u) {
+    if (u->work) {
+        notice(u, "Stop the current turn before saving provider settings.");
+        return;
+    }
     g_autofree char *name = g_strstrip(g_strdup(u->connect_fields[0]->str));
     g_autofree char *url = g_strstrip(g_strdup(u->connect_fields[1]->str));
     g_autofree char *key = g_strstrip(g_strdup(u->connect_fields[2]->str));
@@ -4096,6 +4172,11 @@ static void connect_modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
 }
 
 static void activate_model_pick(UI *u) {
+    if (u->work) {
+        open_page(u, CHAT);
+        notice(u, "Stop the current turn before changing models.");
+        return;
+    }
     const char *chosen = NULL;
     if (u->filtered_models && u->filtered_models->len > 0 &&
         u->picked < (int)u->filtered_models->len) {
@@ -4198,6 +4279,10 @@ static void activate_provider_pick(UI *u, bool open_models_after) {
         open_page(u, CONNECT);
         return;
     }
+    if (u->work) {
+        notice(u, "Stop the current turn before switching providers.");
+        return;
+    }
     ProviderConfig *p = u->config->providers->pdata[u->picked];
     config_select_provider(u->config, p->id);
     agent_clear_gladius_session(u->agent);
@@ -4214,6 +4299,11 @@ static void activate_provider_pick(UI *u, bool open_models_after) {
 
 static void activate_picker_item(UI *u) {
     if (u->page == EFFORT) {
+        if (u->work) {
+            open_page(u, CHAT);
+            notice(u, "Stop the current turn before changing reasoning effort.");
+            return;
+        }
         g_autoptr(GPtrArray) levels = llm_supported_effort_levels(u->config);
         if (levels && levels->len > 0) {
             int idx = CLAMP(u->picked, 0, (int)levels->len - 1);
@@ -4251,6 +4341,10 @@ static void activate_picker_item(UI *u) {
             u->dirty = true;
         }
     } else if (u->page == SESSIONS && u->sessions && u->sessions->len) {
+        if (u->work) {
+            notice(u, "Stop the current turn before switching sessions.");
+            return;
+        }
         SessionInfo *s = u->sessions->pdata[u->picked];
         bool switching = s->id != u->session->id;
         bool ok = session_resume(u->session, s->id);
@@ -4278,6 +4372,42 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         models_modal_key(u, e, payload);
         return;
     }
+    if (u->page == PROVIDERS && u->prov_inline_edit) {
+        if (code == OT_INPUT_KEY_ESCAPE) {
+            u->prov_inline_edit = 0;
+            return;
+        }
+        if (code == OT_INPUT_KEY_ENTER) {
+            if (u->work) {
+                notice(u, "Stop the current turn before changing provider settings.");
+                u->prov_inline_edit = 0;
+                return;
+            }
+            g_autofree char *val = g_strstrip(g_strdup(u->prov_edit_buf->str));
+            if (u->prov_inline_edit == 1) {
+                config_set_user_agent(u->config, val);
+                save_config_with_notice(u, *val ? "Updated global User-Agent."
+                                                : "Reset global User-Agent to default.");
+            } else if (u->prov_inline_edit == 2) {
+                if (!*val || g_ascii_strcasecmp(val, "auto") == 0 || strcmp(val, "0") == 0) {
+                    config_set_context_window(u->config, 0);
+                    save_config_with_notice(u, "Context window set to auto-detect.");
+                } else {
+                    int cw = atoi(val);
+                    if (cw >= 4096 && cw <= 20000000) {
+                        config_set_context_window(u->config, cw);
+                        save_config_with_notice(u, "Updated context window.");
+                    } else {
+                        notice(u, "Expected 'auto' or 4096..20000000.");
+                    }
+                }
+            }
+            u->prov_inline_edit = 0;
+            return;
+        }
+        edit_key(u, u->prov_edit_buf, &u->prov_edit_cursor, e, payload);
+        return;
+    }
     if (e.modifiers & OT_INPUT_MOD_CTRL) {
         return;
     }
@@ -4294,6 +4424,11 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         if (code == OT_INPUT_KEY_ESCAPE || lkey == 'n') {
             g_clear_pointer(&u->pending_delete_provider, g_free);
         } else if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
+            if (u->work) {
+                g_clear_pointer(&u->pending_delete_provider, g_free);
+                notice(u, "Stop the current turn before deleting a provider.");
+                return;
+            }
             g_autofree char *id = g_steal_pointer(&u->pending_delete_provider);
             config_delete_provider(u->config, id);
             save_config_with_notice(u, "Deleted provider.");
@@ -4305,6 +4440,11 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
         if (code == OT_INPUT_KEY_ESCAPE || lkey == 'n') {
             u->pending_delete = 0;
         } else if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
+            if (u->work) {
+                u->pending_delete = 0;
+                notice(u, "Stop the current turn before deleting a session.");
+                return;
+            }
             bool deleting_open = u->pending_delete == u->session->id;
             bool ok = session_delete(u->session, u->pending_delete);
             open_page(u, ok ? SESSIONS : CHAT);
@@ -4379,6 +4519,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             return;
         }
         if (lkey == 'f') {
+            if (u->work) {
+                notice(u, "Stop the current turn before changing Gladius mode.");
+                return;
+            }
             ensure_gladius_provider_selected(u, NULL);
             config_set_model(u->config, "frontier");
             agent_clear_gladius_session(u->agent);
@@ -4388,6 +4532,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             return;
         }
         if (lkey == 'b') {
+            if (u->work) {
+                notice(u, "Stop the current turn before changing Gladius mode.");
+                return;
+            }
             ensure_gladius_provider_selected(u, NULL);
             config_set_model(u->config, "battle:a");
             agent_clear_gladius_session(u->agent);
@@ -4455,37 +4603,6 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (delta) {
         pick(u, u->picked + delta);
-        return;
-    }
-    if (u->page == PROVIDERS && u->prov_inline_edit) {
-        if (code == OT_INPUT_KEY_ESCAPE) {
-            u->prov_inline_edit = 0;
-            return;
-        }
-        if (code == OT_INPUT_KEY_ENTER) {
-            g_autofree char *val = g_strstrip(g_strdup(u->prov_edit_buf->str));
-            if (u->prov_inline_edit == 1) {
-                config_set_user_agent(u->config, val);
-                save_config_with_notice(u, *val ? "Updated global User-Agent."
-                                                : "Reset global User-Agent to default.");
-            } else if (u->prov_inline_edit == 2) {
-                if (!*val || g_ascii_strcasecmp(val, "auto") == 0 || strcmp(val, "0") == 0) {
-                    config_set_context_window(u->config, 0);
-                    save_config_with_notice(u, "Context window set to auto-detect.");
-                } else {
-                    int cw = atoi(val);
-                    if (cw >= 4096 && cw <= 20000000) {
-                        config_set_context_window(u->config, cw);
-                        save_config_with_notice(u, "Updated context window.");
-                    } else {
-                        notice(u, "Expected 'auto' or 4096..20000000.");
-                    }
-                }
-            }
-            u->prov_inline_edit = 0;
-            return;
-        }
-        edit_key(u, u->prov_edit_buf, &u->prov_edit_cursor, e, payload);
         return;
     }
     if (u->page == PROVIDERS) {
@@ -4576,6 +4693,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             return;
         }
         if (lkey == 'r' && u->agent && u->agent->profile) {
+            if (u->work) {
+                notice(u, "Stop the current turn before reloading packs.");
+                return;
+            }
             profile_load_default_packs(u->agent->profile, u->session ? u->session->path : ".");
             agent_refresh_system_prompt(u->agent);
             g_clear_pointer(&u->pack_detail_name, g_free);
@@ -4646,6 +4767,11 @@ static void position_cursor_in_line_at(const GString *gs, size_t *cursor, size_t
 
 static void confirm_pending_delete(UI *u) {
     if (u->pending_delete_provider) {
+        if (u->work) {
+            g_clear_pointer(&u->pending_delete_provider, g_free);
+            notice(u, "Stop the current turn before deleting a provider.");
+            return;
+        }
         g_autofree char *del_id = g_steal_pointer(&u->pending_delete_provider);
         if (config_delete_provider(u->config, del_id)) {
             save_config_with_notice(u, "Provider removed.");
@@ -4653,6 +4779,11 @@ static void confirm_pending_delete(UI *u) {
         }
         open_page(u, PROVIDERS);
     } else if (u->pending_delete) {
+        if (u->work) {
+            u->pending_delete = 0;
+            notice(u, "Stop the current turn before deleting a session.");
+            return;
+        }
         int del_sid = u->pending_delete;
         u->pending_delete = 0;
         bool deleting_open = del_sid == u->session->id;

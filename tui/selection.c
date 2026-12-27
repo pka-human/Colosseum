@@ -443,13 +443,19 @@ void selection_paint(UI *u) {
         return;
     }
     uint16_t *bg = (uint16_t *)(uintptr_t)snap.bg_ptr;
+    if (!bg || !snap.width || !snap.height) {
+        ot_buffer_lease_release(c->ctx, &snap.lease);
+        return;
+    }
     const Theme *th = theme_get(c->theme);
     int color = blend(th->rgb[INK], th->rgb[ACCENT], .38);
-    for (int y = 0; y < c->h; y++) {
+    int sh = (int)snap.height;
+    int sw = (int)snap.width;
+    for (int y = 0; y < sh; y++) {
         int left, right;
         if (span(u, &u->selected, y, &left, &right)) {
-            for (int x = MAX(0, left); x <= MIN(right, c->w - 1); x++) {
-                uint16_t *cell = bg + 4 * (y * c->w + x);
+            for (int x = MAX(0, left); x <= MIN(right, sw - 1); x++) {
+                uint16_t *cell = bg + 4 * (y * sw + x);
                 cell[0] = (color >> 16) & 255;
                 cell[1] = (color >> 8) & 255;
                 cell[2] = color & 255;

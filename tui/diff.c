@@ -60,7 +60,7 @@ GPtrArray *diff_parse_files(const char *text) {
     if (!text || !*text) {
         return out;
     }
-    GString *patch = g_string_new(NULL);
+    GString *patch = NULL;
     char *path = NULL;
     int added = 0, removed = 0;
     g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
@@ -253,6 +253,22 @@ bool diff_tick(DiffJob *d, gint64 now) {
     DWORD wait_res = WaitForSingleObject((HANDLE)d->pid, 0);
     if (wait_res != WAIT_OBJECT_0) {
         return false;
+    }
+    HANDLE hpipe_tail = (HANDLE)_get_osfhandle(d->fd);
+    if (hpipe_tail != INVALID_HANDLE_VALUE) {
+        for (int tries = 0; tries < 64 && d->bytes->len < 2 * 1024 * 1024; tries++) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hpipe_tail, NULL, 0, NULL, &avail, NULL) || avail == 0) {
+                break;
+            }
+            char tail[4096];
+            int want = (int)MIN((size_t)avail, sizeof tail);
+            int rn = read(d->fd, tail, (unsigned)want);
+            if (rn <= 0) {
+                break;
+            }
+            g_string_append_len(d->bytes, tail, rn);
+        }
     }
     DWORD exit_code = 1;
     GetExitCodeProcess((HANDLE)d->pid, &exit_code);

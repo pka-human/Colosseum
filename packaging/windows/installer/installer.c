@@ -284,6 +284,8 @@ typedef struct {
     HFONT f_mono;
     HFONT f_mono_sm;
 
+    HANDLE probe_thread;
+
     // Launch animation state
     bool intro_active;
     ULONGLONG intro_start_ms;
@@ -296,12 +298,43 @@ static int S(int dip) {
     return MulDiv(dip, g_app.dpi, 96);
 }
 
-static void utf8_to_wide(const char *s, wchar_t *out, int cap) {
-    if (!s || !*s) {
-        out[0] = L'\0';
-        return;
+static bool utf8_to_wide(const char *s, wchar_t *out, int cap) {
+    if (!out || cap <= 0) {
+        return false;
     }
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap);
+    out[0] = L'\0';
+    if (!s || !*s) {
+        return true;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap);
+    out[cap - 1] = L'\0';
+    return n > 0;
+}
+
+static bool wfmt(wchar_t *out, size_t cap, const wchar_t *fmt, ...) {
+    if (!out || cap == 0) {
+        return false;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnwprintf(out, cap, fmt, ap);
+    va_end(ap);
+    out[cap - 1] = L'\0';
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool app_get_ver_snapshot(wchar_t *out, size_t cap, bool *remote_checked_out) {
+    EnterCriticalSection(&g_app.cs);
+    bool rc = g_app.remote_checked;
+    if (out && cap > 0) {
+        wcsncpy(out, g_app.app_ver, cap - 1);
+        out[cap - 1] = L'\0';
+    }
+    LeaveCriticalSection(&g_app.cs);
+    if (remote_checked_out) {
+        *remote_checked_out = rc;
+    }
+    return out && out[0] != L'\0';
 }
 
 // ---------- Filesystem & System Helpers ----------
@@ -425,6 +458,9 @@ static void trim_trailing_slash(wchar_t *s) {
 }
 
 static bool user_path_modify(const wchar_t *target_dir, bool add) {
+    if (!target_dir || !*target_dir) {
+        return false;
+    }
     HKEY hk = NULL;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Environment", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL,
                         &hk, NULL) != ERROR_SUCCESS) {
@@ -432,13 +468,42 @@ static bool user_path_modify(const wchar_t *target_dir, bool add) {
     }
     DWORD type = REG_EXPAND_SZ, bytes = 0;
     wchar_t *existing = NULL;
-    if (RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &bytes) == ERROR_SUCCESS && bytes > 0) {
-        existing = (wchar_t *)calloc(bytes / sizeof(wchar_t) + 4, sizeof(wchar_t));
-        if (existing) {
-            RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)existing, &bytes);
-        }
-    } else {
+    LONG qrc = RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &bytes);
+    if (qrc == ERROR_FILE_NOT_FOUND) {
         type = REG_EXPAND_SZ;
+    } else if (qrc == ERROR_SUCCESS && bytes > 0) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            size_t wcap = (size_t)bytes / sizeof(wchar_t) + 4;
+            wchar_t *buf = (wchar_t *)calloc(wcap, sizeof(wchar_t));
+            if (!buf) {
+                free(existing);
+                RegCloseKey(hk);
+                return false;
+            }
+            DWORD qbytes = (DWORD)((wcap - 1) * sizeof(wchar_t));
+            qrc = RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)buf, &qbytes);
+            if (qrc == ERROR_SUCCESS) {
+                buf[wcap - 1] = L'\0';
+                free(existing);
+                existing = buf;
+                break;
+            }
+            free(buf);
+            if (qrc == ERROR_MORE_DATA && qbytes > bytes) {
+                bytes = qbytes;
+                continue;
+            }
+            free(existing);
+            RegCloseKey(hk);
+            return false;
+        }
+        if (!existing) {
+            RegCloseKey(hk);
+            return false;
+        }
+    } else if (qrc != ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        return false;
     }
 
     wchar_t norm_target[MAX_PATH];
@@ -448,6 +513,11 @@ static bool user_path_modify(const wchar_t *target_dir, bool add) {
 
     size_t out_cap = (existing ? wcslen(existing) : 0) + wcslen(norm_target) + 64;
     wchar_t *out = (wchar_t *)calloc(out_cap, sizeof(wchar_t));
+    if (!out) {
+        free(existing);
+        RegCloseKey(hk);
+        return false;
+    }
     bool already = false;
     if (existing) {
         wchar_t *ctx = NULL;
@@ -516,15 +586,23 @@ static bool create_shortcut(const wchar_t *lnk_path, const wchar_t *target_exe,
 }
 
 static void get_startmenu_dir(wchar_t *out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = L'\0';
     wchar_t programs[MAX_PATH] = {0};
-    SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, programs);
-    _snwprintf(out, cap, L"%ls\\Colosseum", programs);
+    if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, programs)) || !programs[0]) {
+        return;
+    }
+    wfmt(out, (size_t)cap, L"%ls\\Colosseum", programs);
 }
 
 static void get_desktop_shortcut_path(wchar_t *out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = L'\0';
     wchar_t desktop[MAX_PATH] = {0};
-    SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop);
-    _snwprintf(out, cap, L"%ls\\Colosseum Web UI.lnk", desktop);
+    if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop)) || !desktop[0]) {
+        return;
+    }
+    wfmt(out, (size_t)cap, L"%ls\\Colosseum Web UI.lnk", desktop);
 }
 
 // ---------- SFX Payload Detection & ZIP Extraction ----------
@@ -1006,10 +1084,12 @@ static bool resolve_latest_release(wchar_t *ver_out, int ver_cap, wchar_t *zip_u
         wcsncpy(err, L"No Windows x64 archive found in latest GitHub release.", err_cap);
         return false;
     }
-    utf8_to_wide(ver_s, ver_out, ver_cap);
-    utf8_to_wide(zip_url, zip_url_out, zip_url_cap);
-    utf8_to_wide(zip_name, zip_name_out, zip_name_cap);
-    utf8_to_wide(sums_url, sums_url_out, sums_url_cap);
+    if (!utf8_to_wide(ver_s, ver_out, ver_cap) || !utf8_to_wide(zip_url, zip_url_out, zip_url_cap) ||
+        !utf8_to_wide(zip_name, zip_name_out, zip_name_cap) ||
+        !utf8_to_wide(sums_url, sums_url_out, sums_url_cap)) {
+        wcsncpy(err, L"Invalid UTF-8 metadata in GitHub release response.", err_cap);
+        return false;
+    }
     return true;
 }
 
@@ -1133,6 +1213,13 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
     memcpy(&eocd, tail + eocd_pos, sizeof eocd);
     free(tail);
 
+    if (eocd.cd_size == 0 || (uint64_t)eocd.cd_offset > zsize ||
+        (uint64_t)eocd.cd_size > zsize - (uint64_t)eocd.cd_offset ||
+        eocd.cd_size > 64u * 1024u * 1024u) {
+        CloseHandle(hf);
+        wcsncpy(err, L"Corrupt ZIP central directory bounds.", err_cap);
+        return false;
+    }
     uint8_t *cd = (uint8_t *)malloc(eocd.cd_size);
     if (!cd) {
         CloseHandle(hf);
@@ -1157,6 +1244,11 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
         ZipCentralHdr ch;
         memcpy(&ch, cd + pos, sizeof ch);
         if (ch.sig != 0x02014b50u) break;
+        size_t rem = eocd.cd_size - (pos + sizeof ch);
+        if ((size_t)ch.name_len + ch.extra_len + ch.comment_len > rem) {
+            has_common = false;
+            break;
+        }
         const char *name = (const char *)(cd + pos + sizeof ch);
         const char *slash = memchr(name, '/', ch.name_len);
         if (!slash) {
@@ -1196,6 +1288,12 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
         ZipCentralHdr ch;
         memcpy(&ch, cd + pos, sizeof ch);
         if (ch.sig != 0x02014b50u) break;
+        size_t rem = eocd.cd_size - (pos + sizeof ch);
+        if ((size_t)ch.name_len + ch.extra_len + ch.comment_len > rem) {
+            wcsncpy(err, L"Corrupt ZIP entry length.", err_cap);
+            ok = false;
+            break;
+        }
 
         char rel_utf8[512] = {0};
         size_t nlen = ch.name_len < sizeof(rel_utf8) - 1 ? ch.name_len : sizeof(rel_utf8) - 1;
@@ -1212,7 +1310,7 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
         if (strstr(rel, "..")) continue;
 
         wchar_t wrel[MAX_PATH];
-        utf8_to_wide(rel, wrel, MAX_PATH);
+        if (!utf8_to_wide(rel, wrel, MAX_PATH)) continue;
         for (wchar_t *p = wrel; *p; p++) {
             if (*p == L'/') *p = L'\\';
         }
@@ -1220,13 +1318,17 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
         size_t wlen = wcslen(wrel);
         bool is_dir = (wlen > 0 && wrel[wlen - 1] == L'\\');
         wchar_t out_path[MAX_PATH];
-        _snwprintf(out_path, MAX_PATH, L"%ls\\%ls", dest_dir, wrel);
+        if (!wfmt(out_path, MAX_PATH, L"%ls\\%ls", dest_dir, wrel)) {
+            wcsncpy(err, L"Output path exceeds MAX_PATH.", err_cap);
+            ok = false;
+            break;
+        }
 
         int span = pct_hi > pct_lo ? (pct_hi - pct_lo) : 1;
         int pct = pct_lo + (int)(((uint64_t)(i + 1) * (uint64_t)span) /
                                  (eocd.total_entries ? eocd.total_entries : 1));
         wchar_t msg[256];
-        _snwprintf(msg, 256, L"Extracting %ls...", wrel);
+        wfmt(msg, 256, L"Extracting %ls...", wrel);
         set_progress(pct, msg);
 
         if (is_dir) {
@@ -1245,6 +1347,12 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
         }
 
         // Read local file header to find exact data start
+        if ((uint64_t)ch.local_offset > zsize ||
+            sizeof(ZipLocalHdr) > zsize - (uint64_t)ch.local_offset) {
+            wcsncpy(err, L"Corrupt ZIP entry offset.", err_cap);
+            ok = false;
+            break;
+        }
         LARGE_INTEGER lpos = {.QuadPart = (LONGLONG)(base + ch.local_offset)};
         SetFilePointerEx(hf, lpos, NULL, FILE_BEGIN);
         ZipLocalHdr lh;
@@ -1254,8 +1362,13 @@ static bool extract_zip_range(const wchar_t *zip_file, uint64_t base, uint64_t z
             ok = false;
             break;
         }
-        LARGE_INTEGER dpos = {.QuadPart = (LONGLONG)(base + ch.local_offset + sizeof lh +
-                                                     lh.name_len + lh.extra_len)};
+        uint64_t data_rel = (uint64_t)ch.local_offset + sizeof lh + lh.name_len + lh.extra_len;
+        if (data_rel > zsize || (uint64_t)ch.comp_size > zsize - data_rel) {
+            wcsncpy(err, L"Corrupt ZIP entry data bounds.", err_cap);
+            ok = false;
+            break;
+        }
+        LARGE_INTEGER dpos = {.QuadPart = (LONGLONG)(base + data_rel)};
         SetFilePointerEx(hf, dpos, NULL, FILE_BEGIN);
 
         uint8_t *comp = ch.comp_size ? (uint8_t *)malloc(ch.comp_size) : NULL;
@@ -1375,21 +1488,23 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
     }
     wchar_t disp_name[128], disp_icon[MAX_PATH], uninst_cmd[MAX_PATH + 32],
         quiet_cmd[MAX_PATH + 48];
-    if (g_app.app_ver[0]) {
-        _snwprintf(disp_name, 128, L"Colosseum %ls", g_app.app_ver);
+    wchar_t cur_ver[64] = {0};
+    app_get_ver_snapshot(cur_ver, 64, NULL);
+    if (cur_ver[0]) {
+        wfmt(disp_name, 128, L"Colosseum %ls", cur_ver);
     } else {
         wcsncpy(disp_name, L"Colosseum", 127);
         disp_name[127] = L'\0';
     }
-    _snwprintf(disp_icon, MAX_PATH, L"%ls\\bin\\colo.exe,0", dest_dir);
-    _snwprintf(uninst_cmd, MAX_PATH + 32, L"\"%ls\\Uninstall.exe\" --uninstall", dest_dir);
-    _snwprintf(quiet_cmd, MAX_PATH + 48, L"\"%ls\\Uninstall.exe\" --uninstall --silent", dest_dir);
+    wfmt(disp_icon, MAX_PATH, L"%ls\\bin\\colo.exe,0", dest_dir);
+    wfmt(uninst_cmd, MAX_PATH + 32, L"\"%ls\\Uninstall.exe\" --uninstall", dest_dir);
+    wfmt(quiet_cmd, MAX_PATH + 48, L"\"%ls\\Uninstall.exe\" --uninstall --silent", dest_dir);
 
     RegSetValueExW(hk, L"DisplayName", 0, REG_SZ, (const BYTE *)disp_name,
                    (DWORD)((wcslen(disp_name) + 1) * sizeof(wchar_t)));
-    if (g_app.app_ver[0]) {
-        RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)g_app.app_ver,
-                       (DWORD)((wcslen(g_app.app_ver) + 1) * sizeof(wchar_t)));
+    if (cur_ver[0]) {
+        RegSetValueExW(hk, L"DisplayVersion", 0, REG_SZ, (const BYTE *)cur_ver,
+                       (DWORD)((wcslen(cur_ver) + 1) * sizeof(wchar_t)));
     }
     const wchar_t *pub = L"Colosseum";
     RegSetValueExW(hk, L"Publisher", 0, REG_SZ, (const BYTE *)pub,
@@ -1590,11 +1705,15 @@ static DWORD WINAPI worker_thread_fn(LPVOID param) {
 
 static void detect_existing_install(AppState *st, const wchar_t *override_dir) {
     wchar_t local_app[MAX_PATH] = {0}, roaming_app[MAX_PATH] = {0};
-    SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app);
-    SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, roaming_app);
-    _snwprintf(st->settings_dir, MAX_PATH, L"%ls\\colosseum", local_app);
-    _snwprintf(st->roaming_settings_dir, MAX_PATH, L"%ls\\colosseum", roaming_app);
-    _snwprintf(st->install_dir, MAX_PATH, L"%ls\\Programs\\Colosseum", local_app);
+    if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app)) || !local_app[0]) {
+        GetTempPathW(MAX_PATH, local_app);
+    }
+    if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, roaming_app)) || !roaming_app[0]) {
+        wcsncpy(roaming_app, local_app, MAX_PATH - 1);
+    }
+    wfmt(st->settings_dir, MAX_PATH, L"%ls\\colosseum", local_app);
+    wfmt(st->roaming_settings_dir, MAX_PATH, L"%ls\\colosseum", roaming_app);
+    wfmt(st->install_dir, MAX_PATH, L"%ls\\Programs\\Colosseum", local_app);
 
     HKEY hk = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, UNINST_REG_KEY, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
@@ -1911,10 +2030,13 @@ static void paint_ui(HDC hdc, int w, int h) {
     int cw = w - pad * 2;
 
     if (g_app.screen == SCREEN_INSTALL) {
+        wchar_t cur_ver[64] = {0};
+        bool rchecked = false;
+        app_get_ver_snapshot(cur_ver, 64, &rchecked);
         wchar_t ver_badge[48];
-        if (g_app.app_ver[0]) {
-            _snwprintf(ver_badge, 48, L"v%ls", g_app.app_ver);
-        } else if (!g_app.has_payload && !g_app.override_zip[0] && !g_app.remote_checked) {
+        if (cur_ver[0]) {
+            wfmt(ver_badge, 48, L"v%ls", cur_ver);
+        } else if (!g_app.has_payload && !g_app.override_zip[0] && !rchecked) {
             wcsncpy(ver_badge, L"Checking...", 47);
             ver_badge[47] = L'\0';
         } else {
@@ -1970,16 +2092,17 @@ static void paint_ui(HDC hdc, int w, int h) {
         draw_button(hdc, g, HIT_BTN_CANCEL, b_can, BTN_GHOST, L"Cancel");
         draw_button(hdc, g, HIT_BTN_PRIMARY, b_pri, BTN_PRIMARY, L"Install Colosseum");
     } else if (g_app.screen == SCREEN_MANAGE) {
-        bool has_target = g_app.app_ver[0] != L'\0';
+        wchar_t cur_ver[64] = {0};
+        bool has_target = app_get_ver_snapshot(cur_ver, 64, NULL);
         bool same_ver = has_target && g_app.installed_ver[0] &&
-                        (_wcsicmp(g_app.installed_ver, g_app.app_ver) == 0);
+                        (_wcsicmp(g_app.installed_ver, cur_ver) == 0);
         wchar_t badge[96];
         if (same_ver) {
-            _snwprintf(badge, 96, L"v%ls installed", g_app.app_ver);
+            wfmt(badge, 96, L"v%ls installed", cur_ver);
         } else if (has_target && g_app.installed_ver[0]) {
-            _snwprintf(badge, 96, L"v%ls -> v%ls", g_app.installed_ver, g_app.app_ver);
+            wfmt(badge, 96, L"v%ls -> v%ls", g_app.installed_ver, cur_ver);
         } else if (g_app.installed_ver[0]) {
-            _snwprintf(badge, 96, L"v%ls installed", g_app.installed_ver);
+            wfmt(badge, 96, L"v%ls installed", g_app.installed_ver);
         } else {
             wcsncpy(badge, L"Installed", 95);
             badge[95] = L'\0';
@@ -2027,9 +2150,9 @@ static void paint_ui(HDC hdc, int w, int h) {
         RECT b_un = {pad, btn_y, pad + S(116), btn_y + btn_h};
         wchar_t pri_lbl[64];
         if (same_ver) {
-            _snwprintf(pri_lbl, 64, L"Reinstall v%ls", g_app.app_ver);
+            wfmt(pri_lbl, 64, L"Reinstall v%ls", cur_ver);
         } else if (has_target) {
-            _snwprintf(pri_lbl, 64, L"Update to v%ls", g_app.app_ver);
+            wfmt(pri_lbl, 64, L"Update to v%ls", cur_ver);
         } else {
             wcsncpy(pri_lbl, L"Update to latest", 63);
             pri_lbl[63] = L'\0';
@@ -2145,9 +2268,11 @@ static void paint_ui(HDC hdc, int w, int h) {
                        argb(255, ok ? V_HAIRLINE : V_DANGER_BD), 1.0f);
 
         if (ok && g_app.active_op != OP_UNINSTALL) {
+            wchar_t cur_ver[64] = {0};
+            app_get_ver_snapshot(cur_ver, 64, NULL);
             wchar_t s1[128];
-            if (g_app.app_ver[0]) {
-                _snwprintf(s1, 128, L"Colosseum v%ls is ready to use.", g_app.app_ver);
+            if (cur_ver[0]) {
+                wfmt(s1, 128, L"Colosseum v%ls is ready to use.", cur_ver);
             } else {
                 wcsncpy(s1, L"Colosseum is ready to use.", 127);
                 s1[127] = L'\0';
@@ -2343,7 +2468,16 @@ static void start_operation(OperationKind op) {
     wcsncpy(g_app.progress_text, L"Starting...", 255);
     InvalidateRect(g_app.hwnd, NULL, FALSE);
     HANDLE th = CreateThread(NULL, 0, worker_thread_fn, NULL, 0, NULL);
-    if (th) CloseHandle(th);
+    if (!th) {
+        EnterCriticalSection(&g_app.cs);
+        g_app.op_ok = false;
+        wcsncpy(g_app.op_error, L"Failed to start worker thread.", 511);
+        LeaveCriticalSection(&g_app.cs);
+        g_app.screen = SCREEN_DONE;
+        InvalidateRect(g_app.hwnd, NULL, FALSE);
+        return;
+    }
+    CloseHandle(th);
 }
 
 static HitId hit_test_pt(int x, int y) {
@@ -2402,6 +2536,18 @@ static void handle_click(HitId id) {
         break;
     default:
         break;
+    }
+}
+
+static void destroy_fonts(void) {
+    HFONT *all[] = {&g_app.f_title, &g_app.f_intro_title, &g_app.f_sub,
+                    &g_app.f_h2,    &g_app.f_body,        &g_app.f_body_bold,
+                    &g_app.f_small, &g_app.f_mono,        &g_app.f_mono_sm};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (*all[i]) {
+            DeleteObject(*all[i]);
+            *all[i] = NULL;
+        }
     }
 }
 
@@ -2562,6 +2708,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        destroy_fonts();
         PostQuitMessage(0);
         return 0;
     }
@@ -2570,13 +2717,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void schedule_delete_path(const wchar_t *path, bool is_dir) {
     if (!path || !*path) return;
+    size_t len = wcslen(path);
+    if (len < 4 || len >= MAX_PATH || wcschr(path, L'"') != NULL || wcschr(path, L'%') != NULL ||
+        wcschr(path, L'&') != NULL || wcschr(path, L'|') != NULL || wcschr(path, L'^') != NULL) {
+        return;
+    }
     wchar_t cmd[MAX_PATH * 2];
     if (is_dir) {
-        _snwprintf(cmd, MAX_PATH * 2,
-                   L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"%ls\"", path);
+        if (!wfmt(cmd, MAX_PATH * 2,
+                  L"cmd.exe /d /c ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"%ls\"", path)) {
+            return;
+        }
     } else {
-        _snwprintf(cmd, MAX_PATH * 2,
-                   L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%ls\"", path);
+        if (!wfmt(cmd, MAX_PATH * 2,
+                  L"cmd.exe /d /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%ls\"", path)) {
+            return;
+        }
     }
     STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE};
     PROCESS_INFORMATION pi = {0};
@@ -2646,6 +2802,10 @@ static bool relaunch_from_temp_if_inside_instdir(const wchar_t *inst_dir, bool c
         CloseHandle(pi.hProcess);
         return true;
     }
+    if (moved_parent) {
+        MoveFileExW(parent_tmp, g_app.exe_path, MOVEFILE_REPLACE_EXISTING);
+    }
+    DeleteFileW(tmp_exe);
     return false;
 }
 
@@ -2947,8 +3107,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
 
     // For online setup, probe GitHub Releases in the background to display the live latest version.
     if (!cli_uninstall && !g_app.has_payload && !g_app.override_zip[0] && !g_app.override_url[0]) {
-        HANDLE pth = CreateThread(NULL, 0, version_probe_thread, NULL, 0, NULL);
-        if (pth) CloseHandle(pth);
+        g_app.probe_thread = CreateThread(NULL, 0, version_probe_thread, NULL, 0, NULL);
     }
 
     MSG msg;
@@ -2957,6 +3116,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         DispatchMessageW(&msg);
     }
 
+    if (g_app.probe_thread) {
+        WaitForSingleObject(g_app.probe_thread, INFINITE);
+        CloseHandle(g_app.probe_thread);
+        g_app.probe_thread = NULL;
+    }
+    destroy_fonts();
     if (g_app.self_delete) schedule_self_delete();
     GdiplusShutdown(gdiplus_tok);
     CoUninitialize();

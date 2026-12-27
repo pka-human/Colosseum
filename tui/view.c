@@ -2640,7 +2640,7 @@ static void stats_modal_rows(UI *u, GPtrArray *rows, int width) {
     g_autofree char *output_line = g_strdup_printf("%s output · %s reasoning", o, r);
     help_item(rows, "Completion", output_line, width);
 
-    if (config_is_gladius(u->config) && u->agent && u->agent->gladius_session_id &&
+    if (!u->work && config_is_gladius(u->config) && u->agent && u->agent->gladius_session_id &&
         *u->agent->gladius_session_id) {
         help_section(rows, "Gladius / Arena", width);
         help_item(rows, "Arena session", u->agent->gladius_session_id, width);
@@ -3455,8 +3455,19 @@ static void modal(UI *u, gint64 now) {
             int rx = x + 3;
             for (int sl = 0; sl < MODEL_SLOT_COUNT; sl++) {
                 const char *sval = config_get_slot_model(u->config, (ModelSlot)sl);
-                g_autofree char *short_v =
-                    (sval && *sval) ? g_strndup(sval, 12) : g_strdup("inherit");
+                g_autofree char *short_v = NULL;
+                if (sval && *sval) {
+                    size_t slen = strlen(sval);
+                    if (slen > 12) {
+                        slen = 12;
+                        while (slen > 0 && ((unsigned char)sval[slen] & 0xc0) == 0x80) {
+                            slen--;
+                        }
+                    }
+                    short_v = g_strndup(sval, slen);
+                } else {
+                    short_v = g_strdup("inherit");
+                }
                 g_autofree char *chip =
                     (sl == MODEL_SLOT_MAIN && (!sval || !*sval))
                         ? g_strdup_printf(" %s:none ", slot_lbls[sl])
@@ -3486,7 +3497,14 @@ static void modal(UI *u, gint64 now) {
                 int sx = x + 3;
                 const char *eff = (u->config->effort && *u->config->effort) ? u->config->effort : "medium";
                 const char *gua = (u->config->user_agent && *u->config->user_agent) ? u->config->user_agent : "default";
-                g_autofree char *ua_short = g_strndup(gua, 14);
+                size_t ualen = strlen(gua);
+                if (ualen > 14) {
+                    ualen = 14;
+                    while (ualen > 0 && ((unsigned char)gua[ualen] & 0xc0) == 0x80) {
+                        ualen--;
+                    }
+                }
+                g_autofree char *ua_short = g_strndup(gua, ualen);
                 bool cw_auto = !u->config->context_window_manual || u->config->context_window <= 0;
                 g_autofree char *cw_txt = cw_auto ? g_strdup("auto")
                                                   : compact_token_count(u->config->context_window);
@@ -4025,11 +4043,11 @@ void view(UI *u, gint64 now) {
     g_autofree char *mod_lbl = NULL;
     if (config_is_gladius(u->config)) {
         g_autofree char *short_m =
-            (u->agent && u->agent->gladius_session_id && u->agent->gladius_model_label &&
-             *u->agent->gladius_model_label)
+            (!u->work && u->agent && u->agent->gladius_session_id &&
+             u->agent->gladius_model_label && *u->agent->gladius_model_label)
                 ? g_strdup(u->agent->gladius_model_label)
                 : short_gladius_model(u->config->model);
-        if (u->agent && u->agent->gladius_zebench_score >= 0.0) {
+        if (!u->work && u->agent && u->agent->gladius_zebench_score >= 0.0) {
             mod_lbl = g_strdup_printf("%s/%s (ZB %.1f)", prov ? prov->name : "Gladius", short_m,
                                       u->agent->gladius_zebench_score);
         } else {
@@ -4103,15 +4121,13 @@ void view(UI *u, gint64 now) {
         }
     }
     if (width >= 54 && config_is_gladius(u->config)) {
-        const char *gl_lbl =
-            (u->agent && u->agent->gladius_session_id && *u->agent->gladius_session_id)
-                ? "Gladius●"
-                : "Gladius";
+        bool has_gsess = !u->work && u->agent && u->agent->gladius_session_id &&
+                         *u->agent->gladius_session_id;
+        const char *gl_lbl = has_gsess ? "Gladius●" : "Gladius";
         int gw = (int)g_utf8_strlen(gl_lbl, -1);
         right_x -= gw;
         add_hit(u, right_x, 0, gw, HIT_OPEN_PAGE, GLADIUS, NULL, true, false);
-        label(c, right_x, 0, gw,
-              (u->agent && u->agent->gladius_session_id) ? ADDED : ACCENT, false, gl_lbl);
+        label(c, right_x, 0, gw, has_gsess ? ADDED : ACCENT, false, gl_lbl);
         right_x -= 2;
     } else if (width >= 54 && config_is_connected(u->config)) {
         int ew = (int)g_utf8_strlen(eff_lbl, -1);

@@ -110,6 +110,7 @@ typedef enum {
     HIT_EDITOR_AI_STOP,
     HIT_EDITOR_AI_FOCUS,
     HIT_EDITOR_DISCARD_CONFIRM,
+    HIT_EDITOR_CLOSE,
     HIT_UPDATE_APPLY,
     HIT_UPDATE_DISMISS,
     HIT_UPDATE_CHECK
@@ -205,6 +206,7 @@ typedef struct {
     GString *input, *custom;
     GByteArray *paste;
     GPtrArray *pasted_chunks; // PastedChunk*
+    guint paste_seq;
     size_t cursor, draft_cursor, custom_cursor;
     GPtrArray *events, *rows, *chat_rows, *sessions, *sidebar_rows;
     GArray *hits, *entries, *select_lines;

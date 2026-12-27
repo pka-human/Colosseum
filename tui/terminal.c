@@ -70,8 +70,17 @@ void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char 
     color16(r.foreground, color);
     // Paths, replies and patch lines can contain terminal controls; draw them as text.
     g_autoptr(GString) safe = NULL;
-    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
-        gunichar ch = g_utf8_get_char(p);
+    const char *end = text + strlen(text);
+    for (const char *p = text; p < end;) {
+        gunichar ch = g_utf8_get_char_validated(p, end - p);
+        if (ch == (gunichar)-1 || ch == (gunichar)-2) {
+            if (!safe) {
+                safe = g_string_new_len(text, p - text);
+            }
+            g_string_append(safe, "�");
+            p++;
+            continue;
+        }
         if (g_unichar_iscntrl(ch)) {
             if (!safe) {
                 safe = g_string_new_len(text, p - text);
@@ -80,6 +89,10 @@ void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char 
         } else if (safe) {
             g_string_append_unichar(safe, ch);
         }
+        p = g_utf8_next_char(p);
+        if (p > end) {
+            p = end;
+        }
     }
     if (safe) {
         text = safe->str;
@@ -87,9 +100,12 @@ void label_rgb(Canvas *c, int x, int y, int w, int color, bool bold, const char 
     size_t len = strlen(text);
     if (len > OT_BUFFER_TEXT_BYTES_MAX) {
         len = OT_BUFFER_TEXT_BYTES_MAX;
-        while (((unsigned char)text[len] & 0xc0) == 0x80) {
+        while (len > 0 && ((unsigned char)text[len] & 0xc0) == 0x80) {
             len--;
         }
+    }
+    if (len == 0) {
+        return;
     }
     c->error = ot_buffer_draw(c->ctx, &c->buffer, NULL, &r.header, NULL, (const uint8_t *)text,
                               (uint32_t)len, NULL, 0);
@@ -187,6 +203,7 @@ static void stop(Canvas *c) {
         }
     }
     ot_context_destroy(c->ctx);
+    c->ctx = NULL;
 }
 static ot_status feed(UI *u, const uint8_t *bytes, size_t len, uint64_t *deadline) {
     Canvas *c = &u->canvas;
@@ -567,6 +584,7 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
         }
         err = loop(&u);
     }
+    u.quit = true;
     clipboard_close(&u);
     image_cache_clear(&u);
     stop(&u.canvas);

@@ -85,7 +85,14 @@ static char *derive_single_label(const Event *e) {
         if (g_str_has_prefix(b, "wait cancelled")) {
             return g_strdup("Wait cancelled");
         }
-        g_autofree char *snip = g_strndup(b, 48);
+        size_t slen = strlen(b);
+        if (slen > 48) {
+            slen = 48;
+            while (slen > 0 && ((unsigned char)b[slen] & 0xc0) == 0x80) {
+                slen--;
+            }
+        }
+        g_autofree char *snip = g_strndup(b, slen);
         snip[strcspn(snip, "\r\n")] = '\0';
         return g_strdup_printf("Error: %s", snip);
     }
