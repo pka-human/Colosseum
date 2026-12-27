@@ -435,6 +435,8 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
     g_assert_nonnull(strstr(prompt, "concise, actionable execution blueprint"));
+    g_assert_nonnull(strstr(prompt, "Languages (strict):"));
+    g_assert_nonnull(strstr(prompt, "MUST ALWAYS be written in English"));
 
     const char *look_msg = "&status Inspecting UI\n&look .colosseum/tmp/shot.png detail=high\n&end\n";
     Batch *b = protocol_parse_with_profile(look_msg, strlen(look_msg), COMPLETE, def);

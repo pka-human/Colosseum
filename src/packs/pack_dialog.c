@@ -84,7 +84,8 @@ static const ColoBuiltinPackDef dialog_pack = {
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
     {"thoughts", "&thoughts",
-     "Persistent working notes visible across turns (English, up to ~250 words when designing/"
+     "Persistent working notes visible across turns (ALWAYS English regardless of user language; "
+     "up to ~250 words when designing/"
      "debugging; concise on trivial steps). Record findings (symbols/files/constraints), "
      "decisions & why alternatives were rejected, and the next step — never just repeat &status.",
      CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
@@ -95,7 +96,8 @@ static const ColoBuiltinCmdDef dialog_cmds[] = {
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
      .partial_preview = true, .validate_fn = validate_status},
     {"plan", "&plan",
-     "Detailed technical execution plan for the agent (English). Send at kickoff of non-trivial "
+     "Detailed technical execution plan for the agent (ALWAYS English). Send at kickoff of "
+     "non-trivial "
      "tasks and update when scope changes.",
      CMD_GROUP_PLAN, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},

@@ -85,7 +85,8 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append(
             out,
             "- **First line (`&thoughts`):** Every message with action commands MUST start with "
-            "`&thoughts` at column 0 (English; tight on trivial steps, up to ~250 words during "
+            "`&thoughts` at column 0 (ALWAYS English regardless of the user's language; tight on "
+            "trivial steps, up to ~250 words during "
             "multi-step design/debugging). Hidden provider reasoning is NOT kept across turns, so "
             "`&thoughts` is your persistent working memory: record concrete findings (exact "
             "symbols, line/file constraints, invariants), design decisions (chosen approach and "
@@ -136,7 +137,7 @@ char *prompt_build(const ProtocolProfile *p) {
 
     // Languages line (adaptive)
     if (p->enable_say || p->enable_status || p->enable_todo || p->enable_ask) {
-        g_string_append(out, "- **Languages:** Internal blocks (");
+        g_string_append(out, "- **Languages (strict):** Internal blocks (");
         bool first_en = true;
         const char *en_cmds[] = {"thoughts", "plan", "report", "sub", "submsg"};
         for (size_t i = 0; i < G_N_ELEMENTS(en_cmds); i++) {
@@ -148,7 +149,8 @@ char *prompt_build(const ProtocolProfile *p) {
         if (first_en) {
             g_string_append(out, "internal notes");
         }
-        g_string_append(out, ") are English; user-facing blocks (");
+        g_string_append(out, ") MUST ALWAYS be written in English — even when the user writes in "
+                             "another language. User-facing blocks (");
         bool first_u = true;
         const char *u_cmds[] = {"say", "final", "todo", "ask", "status"};
         for (size_t i = 0; i < G_N_ELEMENTS(u_cmds); i++) {
@@ -157,7 +159,7 @@ char *prompt_build(const ProtocolProfile *p) {
                 first_u = false;
             }
         }
-        g_string_append(out, ") use the user's language.\n");
+        g_string_append(out, ") MUST match the user's language.\n");
     }
     g_string_append(out, "\n");
 
