@@ -47,7 +47,7 @@ typedef int srv_sock_t;
 #endif
 
 #ifndef COLOSSEUM_VERSION
-#define COLOSSEUM_VERSION "1.10.7"
+#define COLOSSEUM_VERSION "2.0.0"
 #endif
 
 #define MAX_HTTP_HEADER (64 * 1024)

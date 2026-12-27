@@ -2,6 +2,50 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [2.0.0] - 2026-12-27
+
+Colosseum 2.0.0 is a major architectural release introducing the standalone, network-free `libcolocore` C23 library, a unified `Agent` model replacing legacy modes and personas, declarative protocol turn control, multi-session `--no-workspace` `colo-server` hosting, persistent subagent transcripts, cross-turn `&thoughts` working memory, automatic temp/snapshot GC, and a comprehensive security, concurrency, and memory-safety hardening pass across every layer.
+
+### Breaking Changes
+- **Unified `Agent` model (replaces `mode` & `persona`):** Built-in modes and custom personas are unified into `Agent` (`coding`, `chat`, `custom`, plus custom agents in `agents/` with `agent = true`, `agent.lua` / `agent.ini`). Legacy `mode`/`persona` flags, slash commands, API fields, and Studio labels are replaced by `--agent`, `/agent`, `/agents`, `&agent_save`, and the Agents tab.
+- **Removed compiled `models_db.c` table:** Model context windows and capability metadata are now loaded dynamically from the 24h ETag-cached `models.dev` catalog (with cold-start `models_db_wait_ready()`), local `--models-file` files, `--no-models-db`, or explicit CLI / `config.ini` `[model.<id>]` overrides.
+- **Standalone network-free `libcolocore` layering:** Core protocol, profile, prompt, and engine loop live in `libcolocore` (GLib-only, zero networking/SQLite/LuaJIT) with a GLib-free public C ABI (`include/colo-core.h`); HTTP/SSE LLM transport, config persistence, and live `models.dev` caching now live in `colo-llm`.
+
+### Added
+- **Standalone `libcolocore` library & SDK release packages (`include/colo-core.h`, `src/colo_core_api.c`, `src/core_loop.{h,c}`):**
+  - Extracted bare `ColoCoreEngine`, `ColoLlmTransport`, `ColoHistoryStore`, `ColoToolExecCtx`, dynamic pack/prompt-hook/Lua-loader registries, and explicit `colo_runtime_init()` initialization.
+  - Added GLib-free public C ABI (`COLO_CORE_ABI_VERSION`, opaque handles, `colo_strdup`/`colo_free`), `colo-core.pc` (`pkg-config`), `-DCOLO_CORE_SHARED=ON|OFF`, `-DCOLO_ONLY_CORE=ON`, dedicated network-free CI verification, and prebuilt `libcolocore-v2.0.0-<target>` SDK archives for Linux x64/arm64, macOS arm64, and Windows x64.
+- **Declarative protocol command metadata & turn-completion control (`src/protocol.{h,c}`, `src/profile.{h,c}`, `src/core_loop.c`):**
+  - Replaced hardcoded tool names in the parser and loop with declarative command metadata (`turn_role`, `ends_turn_on_ok`, `singleton`, `raw_body`, `effect_flags`) and profile policies (`turn_end_policy`, `allow_empty_end`, `no_workspace`), allowing custom agents to define their own delivery and terminal commands.
+- **Multi-session agent pool & `--no-workspace` mode in `colo-server` (`src/server.{h,c}`, `src/agent.c`, `src/main.c`):**
+  - Added concurrent multi-session pooling (`--max-sessions`, `POST /api/event` with `session_id`, `/api/pool/sessions`) for serving parallel independent conversations from one `colo-server` instance.
+  - Added `--no-workspace` (and per-agent `no_workspace = true`) to run workspace-free custom agents: omits `cwd:`/`project-root:`/`temp:`/`git:`/`paths:` from `§env`, suppresses `§ctx`, and enforces HTTP `403` on workspace filesystem REST endpoints.
+- **Persistent subagent transcripts & read-only subagent chat viewer (`src/session.c`, `src/agent.c`, `src/server.c`, `tui/`, `web/`):**
+  - Persisted full subagent message, tool, and thought transcripts in SQLite and added an interactive read-only subagent chat viewer in both Web UI and TUI for inspecting live and historical/freed subagent runs across session resumes.
+- **Offline model catalog & capability override flags (`src/models_db_live.c`, `src/config.{h,c}`, `src/main.c`):**
+  - Added `--models-file <path.{json,tsv}>` (`COLOSSEUM_MODELS_FILE`), `--no-models-db` (`COLOSSEUM_NO_MODELS_DEV=1`), `--model-reasoning`, `--model-efforts`, `--model-vision`, `--max-tokens`, and persistent `[model.<id>]` overrides in `config.ini`.
+  - Added `output_tokens_details.reasoning_tokens` and top-level `usage.reasoning_tokens` parsing in `src/llm.c`.
+- **Automatic temp file & undo snapshot garbage collection (`src/tools.{h,c}`, `src/snapshot.{h,c}`, `src/server.c`, `tui/terminal.c`):**
+  - Added stale cleanup across OS temp (`colosseum-run/`, `colosseum-out/`), workspace `.colosseum/tmp/`, undo/redo snapshot archives, updater backups, startup runs, and periodic 6-hour server GC (configurable via `COLOSSEUM_TMP_MAX_AGE_HOURS`).
+
+### Changed
+- **Protocol `&thoughts` enabled by default for structured cross-turn working memory:** Enabled `&thoughts` by default across agents, upgraded its system prompt and primer guidance for concise structured working memory, and strengthened language rules separating internal English protocol/thought blocks from user-facing replies in the user's language.
+- **Leaner headless `colo-server` & footprint benchmarks:** Stripped themes, Web UI static/studio handlers, browser launcher, and GUI resources from `colo-server`, and documented binary size and idle RAM footprint benchmarks against OpenCode and Pi in `README.md`.
+- **KV-cache-preserving stream retries:** Preferred clean KV-cache-preserving retries over synthetic stream continuations on interrupted provider streams so provider prompt caches stay warm.
+- **AI Builder, token stats & Windows cache polish:** Polished AI Builder replies, layout, borders/padding, button grouping, Undo/Copy controls, and `Enter`-to-submit (`Shift+Enter` for newline) across Web UI and TUI; removed duplicate loading spinners in AI Builder and subagent live views; clarified KV cache vs cumulative token labels (eliminating `1.4M / 1.4M` rounding collisions); and moved the Windows models cache to `%LOCALAPPDATA%\colosseum\cache`.
+- **Documentation & authoring guides:** Updated `docs/colo-core.md`, `docs/addons.md`, `docs/server.md`, `docs/architecture.md`, embedded Studio authoring docs, and `AGENTS.md` for `libcolocore`, the unified `Agent` model, and multi-session `colo-server`.
+
+### Fixed
+- **Full-stack security, concurrency & memory-safety audit:**
+  - **`colo-core`:** Fixed memory safety, concurrency, protocol parser, profile, config, and LLM streaming edge cases.
+  - **`colo-packs`:** Hardened LuaJIT and tool sandboxing, workspace path/secret policies, MCP client concurrency, headless browser cleanup, and snapshot/resource lifecycles; linked `libm` and resolved GCC `-Warray-bounds` warnings.
+  - **`colo-runtime`:** Fixed concurrency, lifecycle, Gladius, and SQLite transaction bugs in `agent.c`, `gladius.c`, and `session.c`.
+  - **Server, CLI, updater & themes:** Fixed server pool/SSE deadlocks, shutdown use-after-free, HTTP security gaps, self-updater edge cases, theme resource leaks, and CLI bugs.
+  - **TUI & Windows installer:** Fixed memory leaks, concurrency races, and UI/input bugs across `tui/` and `packaging/windows/installer/installer.c`.
+  - **Web UI security & reliability:** Fixed XSS vectors, SSE session isolation and streaming races, logo rendering, first-message error display, live thinking freeze, connection indicator, merged Stop/Send button, and turn layout, backed by expanded regression tests in `tests/core.c`, `tests/colo_core_c_api.c`, and `tests/terminal.py`.
+- **Windows shell argument quoting (`src/win_spawn.{c,h}`, `src/lua_pack.c`, `src/tools.c`):** Spawned `cmd.exe` directly via `CreateProcessW` with a raw `cmd.exe /d /s /c "..."` command line in `colo.exec` and `cmd.exe` fallback paths, fixing broken MSVCRT `\"` escaping on quoted arguments (e.g., `python -c "..."` and quoted script paths).
+- **Session resume, protocol & Lua/skill fixes:** Fixed session resume context restoration, historical subagent state display, auto-title triggering, lenient mid-batch `&end` handling, plain-prose `§env` fallback, 2-argument `colo.glob(pattern, opts)`, and `&skill` not-found diagnostics.
+
 ## [1.10.7] - 2026-12-25
 
 ### Fixed
@@ -485,6 +529,9 @@ All notable changes to Colosseum (`colo`) are documented in this file.
 
 - Initial release of Colosseum (`colo`): C23 + OpenTUI v0.9.9 coding agent harness, OpenAI-compatible streaming client, SQLite workspace sessions, tools, subagents, compaction, and interactive setup.
 
+[2.0.0]: https://github.com/pka-human/Colosseum/compare/v1.10.7...v2.0.0
+[1.10.7]: https://github.com/pka-human/Colosseum/compare/v1.10.6...v1.10.7
+[1.10.6]: https://github.com/pka-human/Colosseum/compare/v1.10.5...v1.10.6
 [1.10.5]: https://github.com/pka-human/Colosseum/compare/v1.10.4...v1.10.5
 [1.10.4]: https://github.com/pka-human/Colosseum/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/pka-human/Colosseum/compare/v1.10.2...v1.10.3
