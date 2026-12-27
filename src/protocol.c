@@ -78,9 +78,15 @@ char *tools_escape_sigils(const char *text) {
 
 static const char *const finishes[] = {"complete", "length", "error", "filter", "unknown"};
 const char *finish_name(Finish f) {
+    if ((size_t)f >= G_N_ELEMENTS(finishes)) {
+        return "unknown";
+    }
     return finishes[f];
 }
 bool finish_parse(const char *s, Finish *f) {
+    if (!s || !f) {
+        return false;
+    }
     for (size_t i = 0; i < G_N_ELEMENTS(finishes); i++) {
         if (g_str_equal(s, finishes[i])) {
             *f = (Finish)i;
@@ -96,6 +102,9 @@ static void block_free(gpointer data) {
     g_free(b);
 }
 void batch_free(Batch *b) {
+    if (!b) {
+        return;
+    }
     g_ptr_array_unref(b->blocks);
     g_free(b->issue);
     g_free(b->detail);
@@ -285,7 +294,9 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     size = b->kept_bytes;
     bool ended = false;
     bool post_end_active = false;
+    bool rolled_back_to_end = false;
     guint post_end_start = 0;
+    size_t end_offset = b->kept_bytes;
     size_t saved_kept_before_post_end = b->kept_bytes;
     g_autofree char *post_end_preview = NULL;
     Block *current = NULL;
@@ -309,6 +320,10 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     while (b->blocks->len > post_end_start) {
                         g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
                     }
+                    current = b->blocks->len > 0 ? b->blocks->pdata[b->blocks->len - 1] : NULL;
+                    current_spec = current ? profile_find_command(profile, current->name,
+                                                                  strlen(current->name))
+                                           : NULL;
                     b->kept_bytes = saved_kept_before_post_end;
                     ended = true;
                     b->trailing_after_end = true;
@@ -317,6 +332,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     }
                     cut = false;
                     post_end_active = false;
+                    rolled_back_to_end = true;
                     break;
                 }
                 diagnostic(b, "parse", line, "expected UTF-8 text");
@@ -351,7 +367,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     current != NULL) {
                     post_end_active = true;
                     post_end_start = b->blocks->len;
-                    saved_kept_before_post_end = b->kept_bytes;
+                    saved_kept_before_post_end = end_offset;
                     g_free(post_end_preview);
                     post_end_preview = g_strndup(text, 80);
                     ended = false;
@@ -382,6 +398,10 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                         while (b->blocks->len > post_end_start) {
                             g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
                         }
+                        current = b->blocks->len > 0 ? b->blocks->pdata[b->blocks->len - 1] : NULL;
+                        current_spec = current ? profile_find_command(profile, current->name,
+                                                                      strlen(current->name))
+                                               : NULL;
                         b->kept_bytes = saved_kept_before_post_end;
                         ended = true;
                         b->trailing_after_end = true;
@@ -390,12 +410,14 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                         }
                         cut = false;
                         post_end_active = false;
+                        rolled_back_to_end = true;
                         break;
                     }
                     diagnostic(b, "parse", line, "&end takes no arguments");
                     return b;
                 }
                 ended = true;
+                end_offset = pos;
                 continue;
             }
             current = g_new0(Block, 1);
@@ -415,6 +437,10 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     while (b->blocks->len > post_end_start) {
                         g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
                     }
+                    current = b->blocks->len > 0 ? b->blocks->pdata[b->blocks->len - 1] : NULL;
+                    current_spec = current ? profile_find_command(profile, current->name,
+                                                                  strlen(current->name))
+                                           : NULL;
                     b->kept_bytes = saved_kept_before_post_end;
                     ended = true;
                     b->trailing_after_end = true;
@@ -423,6 +449,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     }
                     cut = false;
                     post_end_active = false;
+                    rolled_back_to_end = true;
                     break;
                 }
                 diagnostic(b, "parse", line, "possible misspelled command");
@@ -433,6 +460,10 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     while (b->blocks->len > post_end_start) {
                         g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
                     }
+                    current = b->blocks->len > 0 ? b->blocks->pdata[b->blocks->len - 1] : NULL;
+                    current_spec = current ? profile_find_command(profile, current->name,
+                                                                  strlen(current->name))
+                                           : NULL;
                     b->kept_bytes = saved_kept_before_post_end;
                     ended = true;
                     b->trailing_after_end = true;
@@ -441,6 +472,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     }
                     cut = false;
                     post_end_active = false;
+                    rolled_back_to_end = true;
                     break;
                 }
                 diagnostic(b, "parse", line,
@@ -467,12 +499,20 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
     if (ended && !current) {
         b->only_end = true;
     }
-    bool incomplete = cut || (finish != COMPLETE && !(finish == UNKNOWN && ended));
+    bool incomplete =
+        !rolled_back_to_end && (cut || (finish != COMPLETE && !(finish == UNKNOWN && ended)));
+    if (rolled_back_to_end) {
+        b->ended = true;
+        cut = false;
+    }
     if (post_end_active && incomplete) {
         // Continuation after early &end was cut/truncated — safely keep the complete pre-&end batch.
         while (b->blocks->len > post_end_start) {
             g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
         }
+        current = b->blocks->len > 0 ? b->blocks->pdata[b->blocks->len - 1] : NULL;
+        current_spec =
+            current ? profile_find_command(profile, current->name, strlen(current->name)) : NULL;
         b->kept_bytes = saved_kept_before_post_end;
         b->trailing_after_end = true;
         if (!b->trailing_preview && post_end_preview) {

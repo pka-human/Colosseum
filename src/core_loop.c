@@ -150,6 +150,8 @@ struct ColoCoreEngine {
     char *env_header;
     char *cache_key;
     char *last_error;
+    char *pending_pause_reply;
+    GPtrArray *pending_pause_images; // optional ToolImage*
     GPtrArray *history; // LlmMessage*
     GMutex queue_lock;
     GPtrArray *queued_users; // char*
@@ -196,6 +198,10 @@ void colo_core_engine_free(ColoCoreEngine *eng) {
     g_free(eng->env_header);
     g_free(eng->cache_key);
     g_free(eng->last_error);
+    g_free(eng->pending_pause_reply);
+    if (eng->pending_pause_images) {
+        g_ptr_array_unref(eng->pending_pause_images);
+    }
     g_free(eng);
 }
 
@@ -212,6 +218,8 @@ void colo_core_engine_reset(ColoCoreEngine *eng) {
     g_free(eng->cache_key);
     eng->cache_key = g_strdup_printf("colo-core-e%d", eng->stats.epoch);
     g_clear_pointer(&eng->last_error, g_free);
+    g_clear_pointer(&eng->pending_pause_reply, g_free);
+    g_clear_pointer(&eng->pending_pause_images, g_ptr_array_unref);
     if (eng->transport.on_reset) {
         eng->transport.on_reset(eng->transport.userdata);
     }
@@ -288,6 +296,32 @@ static int drain_queued_users(ColoCoreEngine *eng, GString *dst) {
 
 static void append_message(ColoCoreEngine *eng, const char *role, const char *content,
                            GPtrArray *images) {
+    if (role && g_str_equal(role, "user") && eng->history->len > 0) {
+        LlmMessage *last = eng->history->pdata[eng->history->len - 1];
+        if (last && last->role && g_str_equal(last->role, "user")) {
+            const char *add = content ? content : "";
+            if (*add) {
+                char *merged = (last->content && *last->content)
+                                   ? g_strdup_printf("%s\n%s", last->content, add)
+                                   : g_strdup(add);
+                g_free(last->content);
+                last->content = merged;
+            }
+            if (images && images->len > 0) {
+                if (!last->images) {
+                    last->images = g_ptr_array_new_with_free_func(tool_image_free);
+                }
+                for (guint i = 0; i < images->len; i++) {
+                    const ToolImage *src = images->pdata[i];
+                    ToolImage *cp = g_new0(ToolImage, 1);
+                    cp->url = g_strdup(src->url);
+                    cp->detail = g_strdup(src->detail);
+                    g_ptr_array_add(last->images, cp);
+                }
+            }
+            return;
+        }
+    }
     LlmMessage *m = llm_message_new(role, content);
     if (images && images->len > 0) {
         m->images = g_ptr_array_new_with_free_func(tool_image_free);
@@ -832,7 +866,16 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
         }
 
         if (has_pause && queued_n == 0) {
-            g_clear_pointer(&tctx.pending_images, g_ptr_array_unref);
+            g_clear_pointer(&eng->pending_pause_reply, g_free);
+            g_clear_pointer(&eng->pending_pause_images, g_ptr_array_unref);
+            if (reply->len > 0) {
+                eng->pending_pause_reply = g_strdup(reply->str);
+            }
+            if (tctx.pending_images && tctx.pending_images->len > 0) {
+                eng->pending_pause_images = g_steal_pointer(&tctx.pending_images);
+            } else {
+                g_clear_pointer(&tctx.pending_images, g_ptr_array_unref);
+            }
             batch_free(batch);
             llm_response_free(resp);
             return COLO_OUTCOME_PAUSED;
@@ -888,6 +931,8 @@ ColoCoreOutcome colo_core_engine_run_user(ColoCoreEngine *eng, const char *user_
     }
     g_atomic_int_set(&eng->cancel, 0);
     g_clear_pointer(&eng->last_error, g_free);
+    g_clear_pointer(&eng->pending_pause_reply, g_free);
+    g_clear_pointer(&eng->pending_pause_images, g_ptr_array_unref);
     bool first = !eng->epoch_started;
     ensure_epoch_prefix(eng);
     const char *ut = user_text ? user_text : "";
@@ -926,10 +971,20 @@ ColoCoreOutcome colo_core_engine_resume_pause(ColoCoreEngine *eng, const char *p
     }
     g_atomic_int_set(&eng->cancel, 0);
     g_clear_pointer(&eng->last_error, g_free);
+    g_clear_pointer(&eng->pending_pause_reply, g_free);
+    g_clear_pointer(&eng->pending_pause_images, g_ptr_array_unref);
     ensure_epoch_prefix(eng);
     g_autofree char *esc_q = tools_escape_sigils(prompt_title ? prompt_title : "");
     g_autofree char *esc_a = tools_escape_sigils(answer ? answer : "");
-    g_autofree char *msg = g_strdup_printf("§answer %s\n%s", esc_q, esc_a);
-    append_message(eng, "user", msg, NULL);
+    g_autofree char *ans = g_strdup_printf("§answer %s\n%s", esc_q, esc_a);
+    g_autofree char *msg = NULL;
+    if (eng->pending_pause_reply && *eng->pending_pause_reply) {
+        msg = g_strdup_printf("%s\n%s", eng->pending_pause_reply, ans);
+    } else {
+        msg = g_steal_pointer(&ans);
+    }
+    g_autoptr(GPtrArray) imgs = g_steal_pointer(&eng->pending_pause_images);
+    g_clear_pointer(&eng->pending_pause_reply, g_free);
+    append_message(eng, "user", msg, imgs);
     return run_core_loop(eng, cb);
 }

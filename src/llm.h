@@ -109,6 +109,9 @@ void llm_model_info_free(gpointer data);
 int llm_estimate_tokens(const char *text);
 
 #if COLO_CORE_WITH_LLM
+// Thread-safe one-time libcurl initialization (safe to call from any thread).
+void llm_ensure_curl_init(void);
+
 // Extract human-readable error message from a JSON/HTML/text provider error body (caller frees).
 char *llm_extract_error_message(const char *body);
 

@@ -1147,6 +1147,7 @@ bool models_db_refresh_sync_url(const char *url, char **err_out) {
     const char *target =
         (url && *url) ? url : ((env_url && *env_url) ? env_url : MODELS_DEV_DEFAULT_URL);
 
+    llm_ensure_curl_init();
     CURL *curl = curl_easy_init();
     if (!curl) {
         if (err_out) {
@@ -1281,6 +1282,7 @@ void models_db_refresh_async(const char *missing_model_id) {
     g_last_attempt_sec = now_sec;
     g_mutex_unlock(&g_refresh_lock);
 
+    llm_ensure_curl_init();
     GThread *th = g_thread_new("colo-models-dev", refresh_thread_fn, NULL);
     if (th) {
         g_thread_unref(th);

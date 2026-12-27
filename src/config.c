@@ -368,6 +368,17 @@ bool config_delete_provider(ColoConfig *cfg, const char *id) {
     return false;
 }
 
+static void model_override_free(gpointer data) {
+    ModelOverrideConfig *ov = data;
+    if (!ov) {
+        return;
+    }
+    g_free(ov->id);
+    g_free(ov->reasoning);
+    g_free(ov->efforts);
+    g_free(ov);
+}
+
 ColoConfig *config_load(void) {
     ColoConfig *cfg = g_new0(ColoConfig, 1);
     cfg->provider_kind = g_strdup("openai");
@@ -389,7 +400,7 @@ ColoConfig *config_load(void) {
     cfg->context_window_manual = false;
     cfg->models_file = g_strdup("");
     cfg->no_models_db = false;
-    cfg->model_overrides = g_ptr_array_new_with_free_func(NULL);
+    cfg->model_overrides = g_ptr_array_new_with_free_func(model_override_free);
     cfg->show_thoughts = false;
     cfg->thoughts_protocol = false;
     cfg->use_primer = true;
@@ -917,31 +928,10 @@ bool config_save(const ColoConfig *cfg, GError **err) {
         return false;
     }
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0600);
-    if (fd < 0) {
-        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno),
-                    "Could not write config: %s", g_strerror(errno));
+    if (!g_file_set_contents_full(path, data, (gssize)len, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  err)) {
         return false;
     }
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w < 0 && errno == EINTR) {
-            continue;
-        }
-        if (w <= 0) {
-            int saved = errno;
-            close(fd);
-            g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(saved),
-                        "Could not save config: %s", g_strerror(saved));
-            return false;
-        }
-        off += (size_t)w;
-    }
-#ifndef _WIN32
-    fchmod(fd, 0600);
-#endif
-    close(fd);
     return true;
 }
 
@@ -971,16 +961,6 @@ void config_free(ColoConfig *cfg) {
     g_free(cfg->models_file);
     g_free(cfg->active_provider);
     if (cfg->model_overrides) {
-        for (guint i = 0; i < cfg->model_overrides->len; i++) {
-            ModelOverrideConfig *ov = cfg->model_overrides->pdata[i];
-            if (!ov) {
-                continue;
-            }
-            g_free(ov->id);
-            g_free(ov->reasoning);
-            g_free(ov->efforts);
-            g_free(ov);
-        }
         g_ptr_array_unref(cfg->model_overrides);
     }
     if (cfg->recent_models) {
@@ -1362,7 +1342,7 @@ ModelOverrideConfig *config_upsert_model_override(ColoConfig *cfg, const char *i
         return NULL;
     }
     if (!cfg->model_overrides) {
-        cfg->model_overrides = g_ptr_array_new_with_free_func(NULL);
+        cfg->model_overrides = g_ptr_array_new_with_free_func(model_override_free);
     }
     g_autofree char *norm =
         (id && *id) ? g_ascii_strdown(id, -1) : g_strdup("*");

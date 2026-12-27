@@ -182,7 +182,8 @@ ColoBatch *colo_protocol_parse(const ColoProfile *p, const char *data, size_t si
         return NULL;
     }
     ColoBatch *b = g_new0(ColoBatch, 1);
-    b->inner = protocol_parse_with_profile(data ? data : "", size, to_internal_finish(finish),
+    b->inner = protocol_parse_with_profile(data ? data : "", data ? size : 0,
+                                           to_internal_finish(finish),
                                            p->inner);
     return b;
 }

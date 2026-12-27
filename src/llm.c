@@ -112,7 +112,7 @@ static void curl_share_unlock_cb(CURL *handle, curl_lock_data data, void *userpt
     }
 }
 
-static void ensure_curl_init(void) {
+void llm_ensure_curl_init(void) {
     static gsize inited = 0;
     if (g_once_init_enter(&inited)) {
         curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -133,7 +133,7 @@ static void ensure_curl_init(void) {
 }
 
 static CURLSH *get_llm_curl_share(void) {
-    ensure_curl_init();
+    llm_ensure_curl_init();
     return g_llm_curl_share;
 }
 
@@ -1835,7 +1835,13 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         st->cancelled = true;
         return 0;
     }
-    if (st->raw_error->len < 4096) {
+    if (!st->got_sse) {
+        // Buffer non-streaming JSON responses up to 4 MiB; truncate only for error diagnostics.
+        const size_t cap = 4u * 1024u * 1024u;
+        if (st->raw_error->len < cap) {
+            g_string_append_len(st->raw_error, ptr, (gssize)MIN(n, cap - st->raw_error->len));
+        }
+    } else if (st->raw_error->len < 4096) {
         g_string_append_len(st->raw_error, ptr, (gssize)MIN(n, 4096 - st->raw_error->len));
     }
     g_string_append_len(st->line_buf, ptr, (gssize)n);
@@ -1995,7 +2001,7 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (st.line_buf->len > 0) {
+    if (!st.cancelled && st.line_buf->len > 0) {
         process_sse_line(&st, st.line_buf->str);
     }
 
@@ -2016,6 +2022,9 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
         resp->error = g_strdup_printf("Network error: %s", curl_easy_strerror(rc));
     } else if (resp->http_status >= 400) {
         resp->finish = STREAM_ERROR;
+        if (st.raw_error->len > 4096) {
+            g_string_truncate(st.raw_error, 4096);
+        }
         resp->raw_error = g_strdup(st.raw_error->str);
         g_autofree char *msg = llm_extract_error_message(st.raw_error->str);
         resp->error_kind = llm_classify_error(resp->http_status, msg, st.raw_error->str,
@@ -2060,13 +2069,28 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
                         for (guint i = 0; i < json_array_get_length(arr); i++) {
                             JsonObject *blk = json_array_get_object_element(arr, i);
                             const char *bt = json_nonempty_str(blk, "type");
-                            if (bt && g_str_equal(bt, "text") && json_object_has_member(blk, "text") &&
-                                !json_object_get_null_member(blk, "text")) {
-                                g_string_append(txt, json_object_get_string_member(blk, "text"));
-                            } else if (bt && g_str_equal(bt, "thinking") &&
-                                       json_object_has_member(blk, "thinking") &&
-                                       !json_object_get_null_member(blk, "thinking")) {
-                                g_string_append(th, json_object_get_string_member(blk, "thinking"));
+                            if (bt && g_str_equal(bt, "text")) {
+                                JsonNode *tn = json_object_has_member(blk, "text")
+                                                   ? json_object_get_member(blk, "text")
+                                                   : NULL;
+                                if (tn && JSON_NODE_HOLDS_VALUE(tn) &&
+                                    json_node_get_value_type(tn) == G_TYPE_STRING) {
+                                    const char *ts = json_node_get_string(tn);
+                                    if (ts) {
+                                        g_string_append(txt, ts);
+                                    }
+                                }
+                            } else if (bt && g_str_equal(bt, "thinking")) {
+                                JsonNode *tn = json_object_has_member(blk, "thinking")
+                                                   ? json_object_get_member(blk, "thinking")
+                                                   : NULL;
+                                if (tn && JSON_NODE_HOLDS_VALUE(tn) &&
+                                    json_node_get_value_type(tn) == G_TYPE_STRING) {
+                                    const char *ts = json_node_get_string(tn);
+                                    if (ts) {
+                                        g_string_append(th, ts);
+                                    }
+                                }
                             }
                         }
                         g_free(resp->content);
@@ -2113,21 +2137,31 @@ static LlmResponse *run_stream_attempt(LlmProto proto, const ColoConfig *cfg, co
                             if (ch && json_object_has_member(ch, "message") &&
                                 !json_object_get_null_member(ch, "message")) {
                                 JsonObject *msg = json_object_get_object_member(ch, "message");
-                                if (msg && json_object_has_member(msg, "content") &&
-                                    !json_object_get_null_member(msg, "content")) {
-                                    g_free(resp->content);
-                                    resp->content =
-                                        g_strdup(json_object_get_string_member(msg, "content"));
-                                    if (cb && cb->on_content && *resp->content) {
-                                        cb->on_content(resp->content, strlen(resp->content),
-                                                       cb->userdata);
+                                if (msg && json_object_has_member(msg, "content")) {
+                                    JsonNode *cn = json_object_get_member(msg, "content");
+                                    if (cn && JSON_NODE_HOLDS_VALUE(cn) &&
+                                        json_node_get_value_type(cn) == G_TYPE_STRING) {
+                                        const char *cs = json_node_get_string(cn);
+                                        if (cs) {
+                                            g_free(resp->content);
+                                            resp->content = g_strdup(cs);
+                                            if (cb && cb->on_content && *resp->content) {
+                                                cb->on_content(resp->content, strlen(resp->content),
+                                                               cb->userdata);
+                                            }
+                                        }
                                     }
                                 }
-                                if (msg && json_object_has_member(msg, "reasoning_content") &&
-                                    !json_object_get_null_member(msg, "reasoning_content")) {
-                                    g_free(resp->reasoning);
-                                    resp->reasoning = g_strdup(
-                                        json_object_get_string_member(msg, "reasoning_content"));
+                                if (msg && json_object_has_member(msg, "reasoning_content")) {
+                                    JsonNode *rn = json_object_get_member(msg, "reasoning_content");
+                                    if (rn && JSON_NODE_HOLDS_VALUE(rn) &&
+                                        json_node_get_value_type(rn) == G_TYPE_STRING) {
+                                        const char *rs = json_node_get_string(rn);
+                                        if (rs) {
+                                            g_free(resp->reasoning);
+                                            resp->reasoning = g_strdup(rs);
+                                        }
+                                    }
                                 }
                             }
                             if (ch && json_object_has_member(ch, "finish_reason") &&
@@ -2257,15 +2291,27 @@ int llm_effective_max_tokens(const ColoConfig *cfg, const char *url) {
     return target;
 }
 
-static bool proto_cache_has(GHashTable *tbl, const char *url, const char *model) {
-    if (!url || !model) {
+static bool proto_cache_has(GHashTable **tbl_p, const char *url, const char *model) {
+    if (!tbl_p || !url || !model) {
         return false;
     }
     g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
     g_mutex_lock(&g_no_effort_lock);
-    bool found = tbl && g_hash_table_contains(tbl, key);
+    bool found = *tbl_p && g_hash_table_contains(*tbl_p, key);
     g_mutex_unlock(&g_no_effort_lock);
     return found;
+}
+
+static void proto_cache_remove(GHashTable **tbl_p, const char *url, const char *model) {
+    if (!tbl_p || !url || !model) {
+        return;
+    }
+    g_autofree char *key = g_strdup_printf("%s\n%s", url, model);
+    g_mutex_lock(&g_no_effort_lock);
+    if (*tbl_p) {
+        g_hash_table_remove(*tbl_p, key);
+    }
+    g_mutex_unlock(&g_no_effort_lock);
 }
 
 static void proto_cache_add(GHashTable **tbl_p, const char *url, const char *model) {
@@ -2283,7 +2329,7 @@ static void proto_cache_add(GHashTable **tbl_p, const char *url, const char *mod
 }
 
 static bool is_no_effort_model(const char *url, const char *model) {
-    return proto_cache_has(g_no_effort_models, url, model);
+    return proto_cache_has(&g_no_effort_models, url, model);
 }
 
 static void remember_no_effort_model(const char *url, const char *model) {
@@ -2299,10 +2345,10 @@ static bool is_official_openai_url(const char *url) {
 }
 
 static bool initial_anthropic_adaptive(const char *url, const char *model) {
-    if (proto_cache_has(g_anthropic_adaptive_thinking_models, url, model)) {
+    if (proto_cache_has(&g_anthropic_adaptive_thinking_models, url, model)) {
         return true;
     }
-    if (proto_cache_has(g_anthropic_legacy_thinking_models, url, model)) {
+    if (proto_cache_has(&g_anthropic_legacy_thinking_models, url, model)) {
         return false;
     }
     ModelDbEntry db = {0};
@@ -2324,10 +2370,10 @@ static bool initial_anthropic_adaptive(const char *url, const char *model) {
 }
 
 static bool initial_google_thinking_level(const char *url, const char *model) {
-    if (proto_cache_has(g_google_level_thinking_models, url, model)) {
+    if (proto_cache_has(&g_google_level_thinking_models, url, model)) {
         return true;
     }
-    if (proto_cache_has(g_google_budget_thinking_models, url, model)) {
+    if (proto_cache_has(&g_google_budget_thinking_models, url, model)) {
         return false;
     }
     ModelDbEntry db = {0};
@@ -2347,10 +2393,10 @@ static bool initial_google_thinking_level(const char *url, const char *model) {
 }
 
 static bool initial_openai_max_completion(const char *url, const char *model) {
-    if (proto_cache_has(g_openai_max_completion_models, url, model)) {
+    if (proto_cache_has(&g_openai_max_completion_models, url, model)) {
         return true;
     }
-    if (proto_cache_has(g_openai_legacy_max_tokens_models, url, model)) {
+    if (proto_cache_has(&g_openai_legacy_max_tokens_models, url, model)) {
         return false;
     }
     if (!is_official_openai_url(url)) {
@@ -2516,7 +2562,7 @@ static char *format_retry_reason(const LlmResponse *resp) {
 
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb) {
-    ensure_curl_init();
+    llm_ensure_curl_init();
     if (cfg && cfg->provider_kind) {
         LlmProviderChatFn custom_chat = NULL;
         void *ud = NULL;
@@ -2539,6 +2585,15 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     // Wait briefly for initial/missing models.dev metadata before resolving model capabilities.
     models_db_wait_ready_cb(cfg->model, cb ? cb->should_cancel : NULL,
                             cb ? cb->userdata : NULL, 10000);
+    if (cb && cb->should_cancel && cb->should_cancel(cb->userdata)) {
+        LlmResponse *r = g_new0(LlmResponse, 1);
+        r->finish = STREAM_ERROR;
+        r->error_kind = LLM_ERR_CANCELLED;
+        r->cancelled = true;
+        r->retry_after_ms = -1;
+        r->error = g_strdup("Cancelled");
+        return r;
+    }
     bool send_stream_opts = (proto == LLM_PROTO_OPENAI);
     bool send_cache_key = (proto == LLM_PROTO_ANTHROPIC) ||
                           (proto == LLM_PROTO_OPENAI && prompt_cache_key && *prompt_cache_key);
@@ -2551,18 +2606,21 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     bool send_effort_none = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) && cfg->effort &&
                             g_str_equal(cfg->effort, "off") && has_db &&
                             (db.flags & MODEL_FLAG_EFFORT_NONE) &&
-                            !proto_cache_has(g_no_effort_none_models, url, cfg->model);
+                            !proto_cache_has(&g_no_effort_none_models, url, cfg->model);
     bool send_disable_reasoning = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) &&
                                   !is_official_openai_url(url) && cfg->effort &&
                                   g_str_equal(cfg->effort, "off") && !send_effort_none && has_db &&
                                   (db.flags & MODEL_FLAG_TOGGLE) &&
-                                  !proto_cache_has(g_no_disable_reasoning_models, url, cfg->model);
+                                  !proto_cache_has(&g_no_disable_reasoning_models, url, cfg->model);
     bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
     bool use_thinking_level =
         (proto == LLM_PROTO_GOOGLE) && initial_google_thinking_level(url, cfg->model);
     bool use_max_completion_tokens =
         (proto == LLM_PROTO_OPENAI) && initial_openai_max_completion(url, cfg->model);
     int max_tokens = llm_effective_max_tokens(cfg, url);
+    bool tried_adaptive_flip = false;
+    bool tried_google_flip = false;
+    bool tried_max_comp_flip = false;
 
     int max_retries = 6;
     if (cb && cb->max_retries < 0) {
@@ -2616,10 +2674,12 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
             (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             // Anthropic adaptive thinking <-> legacy budget_tokens fallback.
-            if (proto == LLM_PROTO_ANTHROPIC && send_effort) {
+            if (proto == LLM_PROTO_ANTHROPIC && send_effort && !tried_adaptive_flip) {
                 if (use_adaptive && (err_mentions_ci(resp, "adaptive") ||
                                      err_mentions_ci(resp, "output_config"))) {
                     use_adaptive = false;
+                    tried_adaptive_flip = true;
+                    proto_cache_remove(&g_anthropic_adaptive_thinking_models, url, cfg->model);
                     proto_cache_add(&g_anthropic_legacy_thinking_models, url, cfg->model);
                     param_fallbacks++;
                     continue;
@@ -2627,33 +2687,47 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                 if (!use_adaptive && (err_mentions_ci(resp, "budget_tokens") ||
                                       err_mentions_ci(resp, "thinking.type"))) {
                     use_adaptive = true;
+                    tried_adaptive_flip = true;
+                    proto_cache_remove(&g_anthropic_legacy_thinking_models, url, cfg->model);
                     proto_cache_add(&g_anthropic_adaptive_thinking_models, url, cfg->model);
                     param_fallbacks++;
                     continue;
                 }
             }
             // Google Gemini thinkingLevel <-> thinkingBudget fallback.
-            if (proto == LLM_PROTO_GOOGLE && send_effort) {
+            if (proto == LLM_PROTO_GOOGLE && send_effort && !tried_google_flip) {
                 if (use_thinking_level && err_mentions_ci(resp, "thinkingLevel")) {
                     use_thinking_level = false;
+                    tried_google_flip = true;
+                    proto_cache_remove(&g_google_level_thinking_models, url, cfg->model);
                     proto_cache_add(&g_google_budget_thinking_models, url, cfg->model);
                     param_fallbacks++;
                     continue;
                 }
                 if (!use_thinking_level && err_mentions_ci(resp, "thinkingBudget")) {
                     use_thinking_level = true;
+                    tried_google_flip = true;
+                    proto_cache_remove(&g_google_budget_thinking_models, url, cfg->model);
                     proto_cache_add(&g_google_level_thinking_models, url, cfg->model);
                     param_fallbacks++;
                     continue;
                 }
             }
-            // OpenAI max_completion_tokens <-> max_tokens fallback (before shrinking budget).
-            if (proto == LLM_PROTO_OPENAI && err_mentions_ci(resp, "max_completion_tokens")) {
+            bool looks_like_max_tokens_limit =
+                err_mentions_ci(resp, "expected <=") || err_mentions_ci(resp, "less than or equal") ||
+                err_mentions_ci(resp, "at most") || err_mentions_ci(resp, "exceeds maximum") ||
+                err_mentions_ci(resp, "max_output") || err_mentions_ci(resp, "too large");
+            // OpenAI max_completion_tokens <-> max_tokens fallback (only when not a value cap).
+            if (proto == LLM_PROTO_OPENAI && !tried_max_comp_flip && !looks_like_max_tokens_limit &&
+                err_mentions_ci(resp, "max_completion_tokens")) {
+                tried_max_comp_flip = true;
                 if (!use_max_completion_tokens) {
                     use_max_completion_tokens = true;
+                    proto_cache_remove(&g_openai_legacy_max_tokens_models, url, cfg->model);
                     proto_cache_add(&g_openai_max_completion_models, url, cfg->model);
                 } else {
                     use_max_completion_tokens = false;
+                    proto_cache_remove(&g_openai_max_completion_models, url, cfg->model);
                     proto_cache_add(&g_openai_legacy_max_tokens_models, url, cfg->model);
                 }
                 param_fallbacks++;
@@ -2750,6 +2824,10 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             g_free(resp->error);
             resp->error = g_strdup("Cancelled");
             return resp;
+        }
+        if (cb && cb->on_reset &&
+            ((resp->content && *resp->content) || (resp->reasoning && *resp->reasoning))) {
+            cb->on_reset(reason, cb->userdata);
         }
     }
     return resp;
@@ -3377,7 +3455,7 @@ static int cmp_model_info(gconstpointer a, gconstpointer b) {
 }
 
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out) {
-    ensure_curl_init();
+    llm_ensure_curl_init();
     *models_out = NULL;
     if (cfg && cfg->provider_kind) {
         LlmProviderFetchModelsFn custom_fetch = NULL;

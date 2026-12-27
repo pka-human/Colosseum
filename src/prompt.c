@@ -42,7 +42,10 @@ static const CommandSpec *first_enabled_action(const ProtocolProfile *p) {
 }
 
 char *prompt_build(const ProtocolProfile *p) {
-    if (p && p->plain_chat) {
+    if (!p) {
+        return g_strdup("");
+    }
+    if (p->plain_chat) {
         return g_strdup((p->custom_system_prompt && *p->custom_system_prompt)
                             ? p->custom_system_prompt
                             : "");

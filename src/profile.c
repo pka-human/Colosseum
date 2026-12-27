@@ -171,15 +171,22 @@ bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot s
         g_mutex_unlock(&g_registry_lock);
         return false;
     }
-    GPtrArray *snapshot = g_ptr_array_new();
+    typedef struct {
+        char *pack_name;
+        PackPromptHookFn fn;
+        void *userdata;
+    } HookSnap;
+    g_autoptr(GArray) snapshot = g_array_new(FALSE, FALSE, sizeof(HookSnap));
     for (guint i = 0; i < g_prompt_hooks->len; i++) {
-        g_ptr_array_add(snapshot, g_prompt_hooks->pdata[i]);
+        const RegisteredPromptHook *h = g_prompt_hooks->pdata[i];
+        HookSnap s = {.pack_name = g_strdup(h->pack_name), .fn = h->fn, .userdata = h->userdata};
+        g_array_append_val(snapshot, s);
     }
     g_mutex_unlock(&g_registry_lock);
 
     bool added = false;
     for (guint i = 0; i < snapshot->len; i++) {
-        const RegisteredPromptHook *h = snapshot->pdata[i];
+        const HookSnap *h = &g_array_index(snapshot, HookSnap, i);
         const PackInfo *pk = profile_find_pack(p, h->pack_name);
         if (!pk || !pk->enabled) {
             continue;
@@ -190,7 +197,9 @@ bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot s
             added = true;
         }
     }
-    g_ptr_array_free(snapshot, true);
+    for (guint i = 0; i < snapshot->len; i++) {
+        g_free(g_array_index(snapshot, HookSnap, i).pack_name);
+    }
     return added;
 }
 
@@ -973,6 +982,14 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
         p->enable_plan = false;
         p->enable_todo = false;
         p->enable_ask = false;
+    } else if (!p->enable_status && !p->enable_say && !p->enable_plan && !p->enable_todo &&
+               !p->enable_ask) {
+        p->enable_status = true;
+        p->enable_say = true;
+        p->require_final_say = true;
+        p->enable_plan = true;
+        p->enable_todo = true;
+        p->enable_ask = true;
     }
     if (!(pack_mask & PACK_VISION)) {
         p->vision = VISION_NONE;
@@ -1534,12 +1551,23 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
             }
             if (delete_file && pk->source_path && *pk->source_path) {
                 g_autofree char *bname = g_path_get_basename(pk->source_path);
-                if (g_ascii_strcasecmp(bname, "pack.lua") == 0 ||
+                g_autofree char *adir = g_path_get_dirname(pk->source_path);
+                g_autofree char *adir_base = g_path_get_basename(adir);
+                g_autofree char *parent_dir = g_path_get_dirname(adir);
+                g_autofree char *parent_base = g_path_get_basename(parent_dir);
+                bool is_manifest_name =
+                    g_ascii_strcasecmp(bname, "pack.lua") == 0 ||
                     g_ascii_strcasecmp(bname, "pack.ini") == 0 ||
                     g_ascii_strcasecmp(bname, "agent.lua") == 0 ||
-                    g_ascii_strcasecmp(bname, "agent.ini") == 0) {
+                    g_ascii_strcasecmp(bname, "agent.ini") == 0;
+                bool is_addon_subdir =
+                    is_manifest_name &&
+                    g_ascii_strcasecmp(adir_base, "packs") != 0 &&
+                    g_ascii_strcasecmp(adir_base, "agents") != 0 &&
+                    (g_ascii_strcasecmp(parent_base, "packs") == 0 ||
+                     g_ascii_strcasecmp(parent_base, "agents") == 0);
+                if (is_addon_subdir) {
                     // Folder-based addon: remove all files inside the addon folder and the folder itself.
-                    g_autofree char *adir = g_path_get_dirname(pk->source_path);
                     GDir *gd = g_dir_open(adir, 0, NULL);
                     if (gd) {
                         const char *fn;
@@ -1595,6 +1623,9 @@ void profile_add_pack_command(ProtocolProfile *p, const char *pack_name, const c
 
     CommandSpec *existing = find_mut(p, name);
     if (existing) {
+        if (!existing->custom) {
+            return;
+        }
         g_free(existing->signature);
         g_free(existing->description);
         g_free(existing->pack_name);
@@ -2370,8 +2401,12 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
         g_mutex_lock(&g_registry_lock);
         fn = g_lua_set_enabled_fn;
         g_mutex_unlock(&g_registry_lock);
-        if (fn) {
-            fn(target, pk->enabled);
+        if (!fn || !fn(target, pk->enabled)) {
+            if (err && err_size) {
+                snprintf(err, err_size, "could not persist enabled state for Lua pack '%s'",
+                         pk->name);
+            }
+            return false;
         }
         return true;
     }
