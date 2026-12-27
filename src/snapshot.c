@@ -3,9 +3,14 @@
 #include <fcntl.h>
 #include <glib/gstdio.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -320,4 +325,251 @@ bool undo_restore_entries(const char *root_path, GPtrArray *entries, GPtrArray *
         *files_changed = changed;
     }
     return true;
+}
+
+typedef struct {
+    char *path;
+    gint64 mtime;
+    gint64 size;
+    bool deleted;
+} SnapFile;
+
+static void snap_file_free(gpointer data) {
+    SnapFile *sf = data;
+    if (!sf) {
+        return;
+    }
+    g_free(sf->path);
+    g_free(sf);
+}
+
+static int cmp_snap_file_oldest(gconstpointer a, gconstpointer b) {
+    const SnapFile *sa = *(const SnapFile *const *)a;
+    const SnapFile *sb = *(const SnapFile *const *)b;
+    if (sa->mtime != sb->mtime) {
+        return sa->mtime < sb->mtime ? -1 : 1;
+    }
+    return strcmp(sa->path ? sa->path : "", sb->path ? sb->path : "");
+}
+
+static bool snap_stat_nofollow(const char *path, gint64 *mtime_out, gint64 *size_out,
+                               bool *is_dir_out, bool *is_reg_out, bool *is_link_out) {
+    if (mtime_out) {
+        *mtime_out = 0;
+    }
+    if (size_out) {
+        *size_out = 0;
+    }
+    if (is_dir_out) {
+        *is_dir_out = false;
+    }
+    if (is_reg_out) {
+        *is_reg_out = false;
+    }
+    if (is_link_out) {
+        *is_link_out = false;
+    }
+#ifdef _WIN32
+    bool link = false;
+    g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (wpath) {
+        DWORD attr = GetFileAttributesW((LPCWSTR)wpath);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            return false;
+        }
+        link = (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    if (is_link_out) {
+        *is_link_out = link;
+    }
+    GStatBuf st;
+    if (g_stat(path, &st) != 0) {
+        return false;
+    }
+    if (mtime_out) {
+        *mtime_out = (gint64)st.st_mtime;
+    }
+    if (size_out) {
+        *size_out = (gint64)st.st_size;
+    }
+    if (is_dir_out) {
+        *is_dir_out = !link && S_ISDIR(st.st_mode);
+    }
+    if (is_reg_out) {
+        *is_reg_out = !link && S_ISREG(st.st_mode);
+    }
+    return true;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return false;
+    }
+    bool link = S_ISLNK(st.st_mode);
+    if (is_link_out) {
+        *is_link_out = link;
+    }
+    if (mtime_out) {
+        *mtime_out = (gint64)st.st_mtime;
+    }
+    if (size_out) {
+        *size_out = (gint64)st.st_size;
+    }
+    if (is_dir_out) {
+        *is_dir_out = !link && S_ISDIR(st.st_mode);
+    }
+    if (is_reg_out) {
+        *is_reg_out = !link && S_ISREG(st.st_mode);
+    }
+    return true;
+#endif
+}
+
+static void snap_collect_bak_files(const char *dir, GPtrArray *out, int depth) {
+    bool is_dir = false;
+    bool is_link = false;
+    if (!snap_stat_nofollow(dir, NULL, NULL, &is_dir, NULL, &is_link) || !is_dir || is_link ||
+        depth >= 6) {
+        return;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *child = g_build_filename(dir, name, NULL);
+        gint64 mtime = 0;
+        gint64 size = 0;
+        bool cis_dir = false;
+        bool cis_reg = false;
+        bool cis_link = false;
+        if (!snap_stat_nofollow(child, &mtime, &size, &cis_dir, &cis_reg, &cis_link)) {
+            continue;
+        }
+        if (cis_link) {
+            continue;
+        }
+        if (cis_dir) {
+            snap_collect_bak_files(child, out, depth + 1);
+        } else if (cis_reg && g_str_has_suffix(name, ".bak")) {
+            SnapFile *sf = g_new0(SnapFile, 1);
+            sf->path = g_steal_pointer(&child);
+            sf->mtime = mtime;
+            sf->size = size > 0 ? size : 0;
+            g_ptr_array_add(out, sf);
+        }
+    }
+    g_dir_close(d);
+}
+
+static void snap_prune_empty_dirs(const char *dir, int depth, bool remove_self) {
+    bool is_dir = false;
+    bool is_link = false;
+    if (!snap_stat_nofollow(dir, NULL, NULL, &is_dir, NULL, &is_link) || !is_dir || is_link ||
+        depth >= 6) {
+        return;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return;
+    }
+    g_autoptr(GPtrArray) subdirs = g_ptr_array_new_with_free_func(g_free);
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *child = g_build_filename(dir, name, NULL);
+        bool cis_dir = false;
+        bool cis_link = false;
+        if (snap_stat_nofollow(child, NULL, NULL, &cis_dir, NULL, &cis_link) && cis_dir &&
+            !cis_link) {
+            g_ptr_array_add(subdirs, g_steal_pointer(&child));
+        }
+    }
+    g_dir_close(d);
+
+    for (guint i = 0; i < subdirs->len; i++) {
+        snap_prune_empty_dirs(subdirs->pdata[i], depth + 1, true);
+    }
+    if (remove_self) {
+        (void)g_rmdir(dir);
+    }
+}
+
+int undo_cleanup_stale_in_dir(const char *colosseum_state_dir, gint64 max_age_sec,
+                              gint64 max_bytes) {
+    if (!colosseum_state_dir || !*colosseum_state_dir || (max_age_sec <= 0 && max_bytes <= 0)) {
+        return 0;
+    }
+    static const char *const subdirs[] = {"undo", "redo"};
+    g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(snap_file_free);
+    for (size_t i = 0; i < G_N_ELEMENTS(subdirs); i++) {
+        g_autofree char *sub = g_build_filename(colosseum_state_dir, subdirs[i], NULL);
+        snap_collect_bak_files(sub, files, 0);
+    }
+
+    int removed = 0;
+    gint64 now = (gint64)time(NULL);
+    if (max_age_sec > 0) {
+        gint64 cutoff = now - max_age_sec;
+        for (guint i = 0; i < files->len; i++) {
+            SnapFile *sf = files->pdata[i];
+            if (sf->mtime > 0 && sf->mtime <= cutoff && g_unlink(sf->path) == 0) {
+                sf->deleted = true;
+                removed++;
+            }
+        }
+    }
+
+    if (max_bytes > 0) {
+        gint64 total_bytes = 0;
+        for (guint i = 0; i < files->len; i++) {
+            SnapFile *sf = files->pdata[i];
+            if (!sf->deleted) {
+                total_bytes += sf->size;
+            }
+        }
+        if (total_bytes > max_bytes) {
+            g_ptr_array_sort(files, cmp_snap_file_oldest);
+            for (guint i = 0; i < files->len && total_bytes > max_bytes; i++) {
+                SnapFile *sf = files->pdata[i];
+                if (sf->deleted) {
+                    continue;
+                }
+                if (g_unlink(sf->path) == 0) {
+                    sf->deleted = true;
+                    total_bytes -= sf->size;
+                    removed++;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < G_N_ELEMENTS(subdirs); i++) {
+        g_autofree char *sub = g_build_filename(colosseum_state_dir, subdirs[i], NULL);
+        snap_prune_empty_dirs(sub, 0, false);
+    }
+    return removed;
+}
+
+static gint64 snap_env_int64(const char *name, gint64 default_val) {
+    const char *env = g_getenv(name);
+    if (env && *env) {
+        char *end = NULL;
+        gint64 parsed = g_ascii_strtoll(env, &end, 10);
+        if (end != env && *end == '\0') {
+            return parsed;
+        }
+    }
+    return default_val;
+}
+
+void undo_cleanup_stale(void) {
+    gint64 days = snap_env_int64("COLOSSEUM_UNDO_MAX_AGE_DAYS", 30);
+    gint64 mb = snap_env_int64("COLOSSEUM_UNDO_MAX_MB", 512);
+    gint64 max_age_sec = days > 0 ? days * 86400 : 0;
+    gint64 max_bytes = mb > 0 ? mb * 1024 * 1024 : 0;
+    if (max_age_sec <= 0 && max_bytes <= 0) {
+        return;
+    }
+    g_autofree char *state_dir = g_build_filename(g_get_user_state_dir(), "colosseum", NULL);
+    (void)undo_cleanup_stale_in_dir(state_dir, max_age_sec, max_bytes);
 }

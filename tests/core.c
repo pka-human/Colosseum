@@ -8488,13 +8488,37 @@ static void temp_cleanup_test(void) {
     test_set_mtime_sec(old_pack_f, old_t);
     test_set_mtime_sec(old_pack, old_t);
 
+    // Additional Colosseum temp prefixes (update, AI builder, validate).
+    const char *extra_old[] = {
+        "colosseum-update-old",
+        "colo-aibuild-check-old",
+        "colo-aibuild-ws-old",
+        "colo-validate-old",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(extra_old); i++) {
+        g_autofree char *ed = g_build_filename(root, extra_old[i], NULL);
+        g_assert_cmpint(g_mkdir_with_parents(ed, 0700), ==, 0);
+        g_autofree char *ef = g_build_filename(ed, "tmp.bin", NULL);
+        g_assert_true(g_file_set_contents(ef, "x", -1, NULL));
+        test_set_mtime_sec(ef, old_t);
+        test_set_mtime_sec(ed, old_t);
+    }
+
+    // Fresh update dir must be preserved.
+    g_autofree char *fresh_upd = g_build_filename(root, "colosseum-update-fresh", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(fresh_upd, 0700), ==, 0);
+    g_autofree char *fresh_upd_f = g_build_filename(fresh_upd, "stage.bin", NULL);
+    g_assert_true(g_file_set_contents(fresh_upd_f, "new", -1, NULL));
+    test_set_mtime_sec(fresh_upd_f, fresh_t);
+    test_set_mtime_sec(fresh_upd, fresh_t);
+
     // Unrelated file must never be touched.
     g_autofree char *other = g_build_filename(root, "unrelated-app.txt", NULL);
     g_assert_true(g_file_set_contents(other, "keep", -1, NULL));
     test_set_mtime_sec(other, old_t);
 
     int removed = tools_cleanup_stale_temp_in_dir(root, 3600);
-    g_assert_cmpint(removed, ==, 6);
+    g_assert_cmpint(removed, ==, 10);
 
     for (size_t i = 0; i < G_N_ELEMENTS(shared); i++) {
         g_autofree char *sd = g_build_filename(root, shared[i], NULL);
@@ -8506,9 +8530,131 @@ static void temp_cleanup_test(void) {
     g_assert_false(g_file_test(dead_br, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(alive_br, G_FILE_TEST_EXISTS));
     g_assert_false(g_file_test(old_pack, G_FILE_TEST_EXISTS));
+    for (size_t i = 0; i < G_N_ELEMENTS(extra_old); i++) {
+        g_autofree char *ed = g_build_filename(root, extra_old[i], NULL);
+        g_assert_false(g_file_test(ed, G_FILE_TEST_EXISTS));
+    }
+    g_assert_true(g_file_test(fresh_upd, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
 
     test_rm_tree(root);
+}
+
+static void workspace_tmp_cleanup_test(void) {
+    g_autofree char *ws = g_dir_make_tmp("colosseum-wstmp-test-XXXXXX", NULL);
+    g_assert_nonnull(ws);
+    gint64 old_t = (gint64)time(NULL) - 7200;
+    gint64 fresh_t = (gint64)time(NULL);
+
+    g_autofree char *tmp_dir = g_build_filename(ws, ".colosseum", "tmp", NULL);
+    g_autofree char *att_dir = g_build_filename(tmp_dir, "attachments", NULL);
+    g_autofree char *stale_sub = g_build_filename(tmp_dir, "stale-sub", NULL);
+    g_autofree char *sketch_dir = g_build_filename(ws, ".colosseum", "sketchpad", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(att_dir, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(stale_sub, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(sketch_dir, 0700), ==, 0);
+
+    g_autofree char *old_sh = g_build_filename(tmp_dir, "old.sh", NULL);
+    g_autofree char *fresh_sh = g_build_filename(tmp_dir, "fresh.sh", NULL);
+    g_autofree char *old_png = g_build_filename(att_dir, "old.png", NULL);
+    g_autofree char *fresh_png = g_build_filename(att_dir, "fresh.png", NULL);
+    g_autofree char *nested_log = g_build_filename(stale_sub, "nested.log", NULL);
+    g_autofree char *note_md = g_build_filename(sketch_dir, "note.md", NULL);
+    g_autofree char *proj_txt = g_build_filename(ws, "project.txt", NULL);
+
+    g_assert_true(g_file_set_contents(old_sh, "old", -1, NULL));
+    g_assert_true(g_file_set_contents(fresh_sh, "fresh", -1, NULL));
+    g_assert_true(g_file_set_contents(old_png, "old", -1, NULL));
+    g_assert_true(g_file_set_contents(fresh_png, "fresh", -1, NULL));
+    g_assert_true(g_file_set_contents(nested_log, "old", -1, NULL));
+    g_assert_true(g_file_set_contents(note_md, "keep", -1, NULL));
+    g_assert_true(g_file_set_contents(proj_txt, "keep", -1, NULL));
+
+    test_set_mtime_sec(old_sh, old_t);
+    test_set_mtime_sec(fresh_sh, fresh_t);
+    test_set_mtime_sec(old_png, old_t);
+    test_set_mtime_sec(fresh_png, fresh_t);
+    test_set_mtime_sec(nested_log, old_t);
+    test_set_mtime_sec(stale_sub, old_t);
+    test_set_mtime_sec(note_md, old_t);
+    test_set_mtime_sec(proj_txt, old_t);
+
+    int removed = tools_cleanup_stale_workspace_tmp_in_dir(ws, 3600);
+    g_assert_cmpint(removed, ==, 3);
+
+    g_assert_false(g_file_test(old_sh, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(fresh_sh, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(old_png, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(fresh_png, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(att_dir, G_FILE_TEST_IS_DIR));
+    g_assert_false(g_file_test(nested_log, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(stale_sub, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(tmp_dir, G_FILE_TEST_IS_DIR));
+    g_assert_true(g_file_test(note_md, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(proj_txt, G_FILE_TEST_EXISTS));
+
+    test_rm_tree(ws);
+}
+
+static void undo_snapshot_cleanup_test(void) {
+    g_autofree char *state = g_dir_make_tmp("colosseum-undogc-test-XXXXXX", NULL);
+    g_assert_nonnull(state);
+    gint64 now = (gint64)time(NULL);
+    gint64 old_t = now - 7200;
+    gint64 mid_t = now - 60;
+    gint64 new_t = now - 10;
+
+    g_autofree char *u_t1 = g_build_filename(state, "undo", "ws1", "turn-1", NULL);
+    g_autofree char *u_t2 = g_build_filename(state, "undo", "ws1", "turn-2", NULL);
+    g_autofree char *u_t3 = g_build_filename(state, "undo", "ws1", "turn-3", NULL);
+    g_autofree char *r_b1 = g_build_filename(state, "redo", "ws1", "batch-1", NULL);
+    g_autofree char *r_ws1 = g_build_filename(state, "redo", "ws1", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(u_t1, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(u_t2, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(u_t3, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(r_b1, 0700), ==, 0);
+
+    char buf64[64];
+    char buf100[100];
+    memset(buf64, 'a', sizeof buf64);
+    memset(buf100, 'b', sizeof buf100);
+
+    g_autofree char *f_u1 = g_build_filename(u_t1, "1.bak", NULL);
+    g_autofree char *f_u2 = g_build_filename(u_t2, "1.bak", NULL);
+    g_autofree char *f_u3 = g_build_filename(u_t3, "1.bak", NULL);
+    g_autofree char *f_r1 = g_build_filename(r_b1, "1.bak", NULL);
+    g_autofree char *f_keep = g_build_filename(state, "undo", "ws1", "keep.txt", NULL);
+
+    g_assert_true(g_file_set_contents(f_u1, buf64, sizeof buf64, NULL));
+    g_assert_true(g_file_set_contents(f_r1, buf64, sizeof buf64, NULL));
+    g_assert_true(g_file_set_contents(f_u2, buf100, sizeof buf100, NULL));
+    g_assert_true(g_file_set_contents(f_u3, buf100, sizeof buf100, NULL));
+    g_assert_true(g_file_set_contents(f_keep, "keep", -1, NULL));
+
+    test_set_mtime_sec(f_u1, old_t);
+    test_set_mtime_sec(f_r1, old_t);
+    test_set_mtime_sec(f_u2, mid_t);
+    test_set_mtime_sec(f_u3, new_t);
+    test_set_mtime_sec(f_keep, old_t);
+
+    // Phase A: age TTL removes f_u1 and f_r1, prunes empty dirs, keeps recent .bak and non-.bak.
+    int removed_age = undo_cleanup_stale_in_dir(state, 3600, 0);
+    g_assert_cmpint(removed_age, ==, 2);
+    g_assert_false(g_file_test(u_t1, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(r_ws1, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(f_u2, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(f_u3, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(f_keep, G_FILE_TEST_EXISTS));
+
+    // Phase B: size cap evicts oldest remaining .bak (f_u2) until total <= 120 bytes.
+    int removed_cap = undo_cleanup_stale_in_dir(state, 0, 120);
+    g_assert_cmpint(removed_cap, ==, 1);
+    g_assert_false(g_file_test(f_u2, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(u_t2, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(f_u3, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(f_keep, G_FILE_TEST_EXISTS));
+
+    test_rm_tree(state);
 }
 
 int main(int argc, char **argv) {
@@ -8579,6 +8725,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/agent/queue-grouping-and-interrupts", queue_grouping_and_interrupts_test);
     g_test_add_func("/tools/lua-runtime", lua_runtime_tool_test);
     g_test_add_func("/tools/temp-cleanup", temp_cleanup_test);
+    g_test_add_func("/tools/workspace-tmp-cleanup", workspace_tmp_cleanup_test);
+    g_test_add_func("/snapshot/undo-cleanup", undo_snapshot_cleanup_test);
     g_test_add_func("/tools/browser-cdp", browser_cdp_test);
     g_test_add_func("/tools/browser-readiness", browser_readiness_test);
     g_test_add_func("/skills/builtin-pack-gating", builtin_skills_pack_gating_test);

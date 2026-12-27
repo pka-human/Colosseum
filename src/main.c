@@ -6,6 +6,8 @@
 #include "mcp.h"
 #include "models_db.h"
 #include "server.h"
+#include "snapshot.h"
+#include "tools.h"
 #ifndef COLOSSEUM_SERVER_ONLY
 #include "themes.h"
 #include "ui.h"
@@ -1931,6 +1933,7 @@ int main(int argc, char **argv) {
     }
 
     tools_cleanup_stale_temp();
+    undo_cleanup_stale();
     ColoConfig *cfg = config_load();
     if (cli_gladius) {
         ProviderConfig *gp = config_find_provider(cfg, "gladius");
@@ -2126,6 +2129,9 @@ int main(int argc, char **argv) {
         profile_free(prof);
         config_free(cfg);
         return 1;
+    }
+    if (!prof->no_workspace && s.path && *s.path) {
+        tools_cleanup_stale_workspace_tmp(s.path);
     }
 #ifndef COLOSSEUM_SERVER_ONLY
     theme_reload(s.path);

@@ -5643,7 +5643,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_end_object(evb);
         g_autofree char *evjs = json_build_to_string(evb);
         broadcast_sse_locked(srv, 0, "workspace", evjs);
+        g_autofree char *ws_path =
+            (!server_no_workspace_locked(srv) && srv->session && srv->session->path)
+                ? g_strdup(srv->session->path)
+                : NULL;
         g_mutex_unlock(&srv->lock);
+        if (ws_path && *ws_path) {
+            tools_cleanup_stale_workspace_tmp(ws_path);
+        }
         g_object_unref(parser);
         handle_api_status(srv, fd);
         return;
@@ -8615,11 +8622,21 @@ static gpointer srv_scheduler_thread(gpointer data) {
             break;
         }
 
-        // Periodically prune stale Colosseum temp files (every 6 hours).
+        // Periodically prune stale Colosseum temp files and undo snapshots (every 6 hours).
         gint64 gc_now = g_get_monotonic_time();
         if (gc_now - last_tmp_gc_us >= 6LL * 3600 * G_USEC_PER_SEC) {
             last_tmp_gc_us = gc_now;
             tools_cleanup_stale_temp();
+            undo_cleanup_stale();
+            g_autofree char *ws_path = NULL;
+            g_mutex_lock(&srv->lock);
+            if (!server_no_workspace_locked(srv) && srv->session && srv->session->path) {
+                ws_path = g_strdup(srv->session->path);
+            }
+            g_mutex_unlock(&srv->lock);
+            if (ws_path && *ws_path) {
+                tools_cleanup_stale_workspace_tmp(ws_path);
+            }
         }
 
         // 0. Broadcast live subagent telemetry whenever swarm_seq advances.

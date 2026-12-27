@@ -1,3 +1,5 @@
+#include "snapshot.h"
+#include "tools.h"
 #include "ui.h"
 #include <errno.h>
 #include <signal.h>
@@ -236,11 +238,41 @@ static ot_status feed(UI *u, const uint8_t *bytes, size_t len, uint64_t *deadlin
     } while (len);
     return OT_OK;
 }
+static gint g_tui_gc_running = 0;
+
+static gpointer tui_periodic_gc_thread(gpointer data) {
+    g_autofree char *ws_path = data;
+    tools_cleanup_stale_temp();
+    undo_cleanup_stale();
+    if (ws_path && *ws_path) {
+        tools_cleanup_stale_workspace_tmp(ws_path);
+    }
+    g_atomic_int_set(&g_tui_gc_running, 0);
+    return NULL;
+}
+
 static ot_status loop(UI *u) {
     Canvas *c = &u->canvas;
     uint64_t input_deadline = 0;
+    gint64 last_tmp_gc_us = g_get_monotonic_time();
     while (!stopped) {
         gint64 now = g_get_monotonic_time();
+        if (!u->closing && now - last_tmp_gc_us >= 6LL * 3600 * G_USEC_PER_SEC) {
+            last_tmp_gc_us = now;
+            if (g_atomic_int_compare_and_exchange(&g_tui_gc_running, 0, 1)) {
+                char *ws = (u->session && u->session->path &&
+                            (!u->agent || !u->agent->profile || !u->agent->profile->no_workspace))
+                               ? g_strdup(u->session->path)
+                               : NULL;
+                GThread *t = g_thread_try_new("colo-tmp-gc", tui_periodic_gc_thread, ws, NULL);
+                if (t) {
+                    g_thread_unref(t);
+                } else {
+                    g_free(ws);
+                    g_atomic_int_set(&g_tui_gc_running, 0);
+                }
+            }
+        }
         if (u->quit) {
             if (!u->motion || u->update_restart_now ||
                 (u->closing && now - u->closing >= 480000)) {

@@ -5405,9 +5405,13 @@ int tools_cleanup_stale_temp_in_dir(const char *tmp_dir, gint64 max_age_sec) {
 
     static const char *const run_prefixes[] = {
         "colosseum-browser-",
+        "colosseum-update-",
         "colo-studio-check-",
         "colo-tui-builder-",
         "colo-pack-check-",
+        "colo-aibuild-check-",
+        "colo-aibuild-ws-",
+        "colo-validate-",
     };
     GDir *root = g_dir_open(tmp_dir, 0, NULL);
     if (!root) {
@@ -5449,7 +5453,7 @@ int tools_cleanup_stale_temp_in_dir(const char *tmp_dir, gint64 max_age_sec) {
     return removed;
 }
 
-void tools_cleanup_stale_temp(void) {
+static gint64 tmp_configured_max_age_sec(void) {
     gint64 hours = 24;
     const char *env = g_getenv("COLOSSEUM_TMP_MAX_AGE_HOURS");
     if (env && *env) {
@@ -5459,8 +5463,90 @@ void tools_cleanup_stale_temp(void) {
             hours = parsed;
         }
     }
-    if (hours <= 0) {
+    return hours > 0 ? hours * 3600 : 0;
+}
+
+static int tmp_prune_stale_children_nofollow(const char *dir, gint64 cutoff, int depth,
+                                             bool remove_self_if_empty) {
+    gint64 dir_mtime = 0;
+    bool is_dir = false;
+    bool is_link = false;
+    if (!tmp_path_mtime_sec(dir, &dir_mtime, &is_dir, &is_link) || !is_dir || is_link ||
+        depth >= 12) {
+        return 0;
+    }
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) {
+        return 0;
+    }
+    g_autoptr(GPtrArray) children = g_ptr_array_new_with_free_func(g_free);
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        g_ptr_array_add(children, g_build_filename(dir, name, NULL));
+    }
+    g_dir_close(d);
+
+    int removed = 0;
+    int local_removed = 0;
+    for (guint i = 0; i < children->len; i++) {
+        const char *child = children->pdata[i];
+        gint64 cmtime = 0;
+        bool cis_dir = false;
+        bool cis_link = false;
+        if (!tmp_path_mtime_sec(child, &cmtime, &cis_dir, &cis_link)) {
+            continue;
+        }
+        if (cis_link || !cis_dir) {
+            if (cmtime > 0 && cmtime <= cutoff && tmp_rm_tree_nofollow(child, 0)) {
+                removed++;
+                local_removed++;
+            }
+        } else {
+            int sub = tmp_prune_stale_children_nofollow(child, cutoff, depth + 1, true);
+            removed += sub;
+            local_removed += sub;
+        }
+    }
+    if (remove_self_if_empty && (local_removed > 0 || (dir_mtime > 0 && dir_mtime <= cutoff))) {
+        if (g_rmdir(dir) == 0 && local_removed == 0) {
+            removed++;
+        }
+    }
+    return removed;
+}
+
+int tools_cleanup_stale_workspace_tmp_in_dir(const char *workspace_root, gint64 max_age_sec) {
+    if (!workspace_root || !*workspace_root || max_age_sec <= 0) {
+        return 0;
+    }
+    g_autofree char *col_dir = g_build_filename(workspace_root, ".colosseum", NULL);
+    bool is_dir = false;
+    bool is_link = false;
+    if (!tmp_path_mtime_sec(col_dir, NULL, &is_dir, &is_link) || !is_dir || is_link) {
+        return 0;
+    }
+    g_autofree char *tmp_path = g_build_filename(col_dir, "tmp", NULL);
+    is_dir = false;
+    is_link = false;
+    if (!tmp_path_mtime_sec(tmp_path, NULL, &is_dir, &is_link) || !is_dir || is_link) {
+        return 0;
+    }
+    gint64 cutoff = (gint64)time(NULL) - max_age_sec;
+    return tmp_prune_stale_children_nofollow(tmp_path, cutoff, 0, false);
+}
+
+void tools_cleanup_stale_workspace_tmp(const char *workspace_root) {
+    gint64 max_age = tmp_configured_max_age_sec();
+    if (max_age <= 0) {
         return;
     }
-    (void)tools_cleanup_stale_temp_in_dir(g_get_tmp_dir(), hours * 3600);
+    (void)tools_cleanup_stale_workspace_tmp_in_dir(workspace_root, max_age);
+}
+
+void tools_cleanup_stale_temp(void) {
+    gint64 max_age = tmp_configured_max_age_sec();
+    if (max_age <= 0) {
+        return;
+    }
+    (void)tools_cleanup_stale_temp_in_dir(g_get_tmp_dir(), max_age);
 }

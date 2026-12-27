@@ -137,3 +137,9 @@ bool tools_delete_skill(const char *root_path, const char *name, const char *sco
 // Returns the number of top-level/child entries removed.
 int tools_cleanup_stale_temp_in_dir(const char *tmp_dir, gint64 max_age_sec);
 void tools_cleanup_stale_temp(void);
+
+// Remove stale files and empty subdirectories older than max_age_sec inside
+// <workspace_root>/.colosseum/tmp/ (never touches .colosseum/sketchpad/ or other files).
+// Returns the number of stale entries removed.
+int tools_cleanup_stale_workspace_tmp_in_dir(const char *workspace_root, gint64 max_age_sec);
+void tools_cleanup_stale_workspace_tmp(const char *workspace_root);

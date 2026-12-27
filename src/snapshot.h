@@ -34,3 +34,14 @@ bool undo_restore_entries_ex(const char *root_path, GPtrArray *entries, bool pre
                              int *files_changed);
 // Remove a consumed or invalidated redo batch snapshot directory.
 void undo_redo_cleanup_batch(const char *root_path, int redo_batch);
+
+// Prune stale or over-quota snapshot backups under <colosseum_state_dir>/undo and /redo.
+// Removes .bak files older than max_age_sec (when > 0), then evicts oldest .bak files
+// while total remaining bytes exceed max_bytes (when > 0), and prunes empty subdirectories.
+// Returns the number of .bak files removed.
+int undo_cleanup_stale_in_dir(const char *colosseum_state_dir, gint64 max_age_sec,
+                              gint64 max_bytes);
+// Convenience wrapper using <g_get_user_state_dir()>/colosseum with env-configurable limits:
+// COLOSSEUM_UNDO_MAX_AGE_DAYS (default 30, <= 0 disables) and
+// COLOSSEUM_UNDO_MAX_MB (default 512, <= 0 disables).
+void undo_cleanup_stale(void);

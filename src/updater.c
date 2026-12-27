@@ -1037,6 +1037,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         if (err_out) {
             *err_out = g_strdup("Extracted update archive is missing " COLO_BIN_NAME);
         }
+        rm_tree_local(work_dir);
         return false;
     }
     if (stage_dir_out) {
@@ -1052,6 +1053,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         if (err_out) {
             *err_out = g_strdup("Extracted update archive is missing " COLO_BIN_NAME " binary");
         }
+        rm_tree_local(work_dir);
         return false;
     }
 #ifdef __APPLE__
@@ -1063,6 +1065,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         cb(UPDATE_INSTALLING, 100, "Installing updated binary...", userdata);
     }
     if (!copy_tree_atomic_unix(bin_root, exe_dir, err_out)) {
+        rm_tree_local(work_dir);
         return false;
     }
     g_autofree char *new_colo = g_build_filename(exe_dir, COLO_BIN_NAME, NULL);
