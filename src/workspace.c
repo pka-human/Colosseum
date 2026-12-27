@@ -166,12 +166,14 @@ static char *canonicalize_lexical_path(const char *path) {
         }
     }
     g_autofree char *prefix = g_strdup("");
+    bool is_abs = false;
     const char *rest = norm;
 #ifdef _WIN32
     if (g_ascii_isalpha(rest[0]) && rest[1] == ':') {
         g_free(prefix);
         if (rest[2] == '/') {
             prefix = g_strdup_printf("%c:/", g_ascii_toupper(rest[0]));
+            is_abs = true;
             rest += 3;
         } else {
             prefix = g_strdup_printf("%c:", g_ascii_toupper(rest[0]));
@@ -180,20 +182,22 @@ static char *canonicalize_lexical_path(const char *path) {
     } else if (rest[0] == '/' && rest[1] == '/') {
         g_free(prefix);
         prefix = g_strdup("//");
+        is_abs = true;
         rest += 2;
     } else if (rest[0] == '/') {
         g_free(prefix);
         prefix = g_strdup("/");
+        is_abs = true;
         rest += 1;
     }
 #else
     if (rest[0] == '/') {
         g_free(prefix);
         prefix = g_strdup("/");
+        is_abs = true;
         rest += 1;
     }
 #endif
-    bool is_abs = (prefix[0] == '/' || (strlen(prefix) >= 3 && prefix[2] == '/'));
     g_autoptr(GPtrArray) stack = g_ptr_array_new_with_free_func(g_free);
     g_auto(GStrv) parts = g_strsplit(rest, "/", -1);
     for (int i = 0; parts[i]; i++) {

@@ -171,6 +171,9 @@ if(NOT COLO_ONLY_CORE)
   target_link_libraries(colo-packs PUBLIC
     colo-core
     PkgConfig::LUAJIT)
+  if(NOT MSVC)
+    target_link_libraries(colo-packs PUBLIC m)
+  endif()
 
   # Headless Colosseum runtime (SQLite session store, Gladius backend, full Agent orchestrator).
   add_library(colo-runtime STATIC
