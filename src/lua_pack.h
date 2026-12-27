@@ -8,6 +8,9 @@
 // Load a LuaJIT pack addon file (*.lua returning a manifest table {name, description, instructions, enabled, commands}).
 bool lua_pack_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);
 
+// Validate an untrusted LuaJIT pack/agent draft file in a restricted sandbox (2s timeout, no os/io/ffi/debug/exec/net/write).
+bool lua_pack_validate_file(ProtocolProfile *p, const char *path, char *err, size_t err_size);
+
 // Update the enabled flag persisted inside a .lua pack file (or sidecar/inline comment toggle) —
 // falls back gracefully if the Lua file computes enabled dynamically.
 bool lua_pack_set_file_enabled(const char *path, bool enabled);

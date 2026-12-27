@@ -31,6 +31,7 @@
 
 typedef struct {
     McpServerInfo cfg;
+    volatile gint refcount;
     GMutex io_lock;
     int next_id;
     bool initialized;
@@ -39,6 +40,7 @@ typedef struct {
     int tool_count;
 #ifdef _WIN32
     HANDLE proc;
+    HANDLE job;
     HANDLE h_stdin_w;
     HANDLE h_stdout_r;
 #else
@@ -153,6 +155,10 @@ static void stdio_close_locked(McpServerEntry *ent) {
         CloseHandle(ent->proc);
         ent->proc = NULL;
     }
+    if (ent->job) {
+        CloseHandle(ent->job);
+        ent->job = NULL;
+    }
 #else
     if (ent->fd_stdin_w >= 0) {
         close(ent->fd_stdin_w);
@@ -163,18 +169,20 @@ static void stdio_close_locked(McpServerEntry *ent) {
         ent->fd_stdout_r = -1;
     }
     if (ent->pid > 0) {
-        kill(ent->pid, SIGTERM);
+        kill(-ent->pid, SIGTERM);
         int st = 0;
         for (int i = 0; i < 10; i++) {
-            if (waitpid(ent->pid, &st, WNOHANG) != 0) {
+            pid_t wr = waitpid(ent->pid, &st, WNOHANG);
+            if (wr > 0 || (wr < 0 && errno != EINTR)) {
                 ent->pid = -1;
                 break;
             }
             g_usleep(25000);
         }
         if (ent->pid > 0) {
-            kill(ent->pid, SIGKILL);
-            waitpid(ent->pid, &st, 0);
+            kill(-ent->pid, SIGKILL);
+            while (waitpid(ent->pid, &st, 0) < 0 && errno == EINTR) {
+            }
             ent->pid = -1;
         }
     }
@@ -185,8 +193,7 @@ static void stdio_close_locked(McpServerEntry *ent) {
     }
 }
 
-static void mcp_entry_free(gpointer data) {
-    McpServerEntry *ent = data;
+static void mcp_entry_destroy(McpServerEntry *ent) {
     if (!ent) {
         return;
     }
@@ -203,8 +210,23 @@ static void mcp_entry_free(gpointer data) {
     g_free(ent);
 }
 
+static McpServerEntry *mcp_entry_ref(McpServerEntry *ent) {
+    if (ent) {
+        g_atomic_int_inc(&ent->refcount);
+    }
+    return ent;
+}
+
+static void mcp_entry_unref(gpointer data) {
+    McpServerEntry *ent = data;
+    if (ent && g_atomic_int_dec_and_test(&ent->refcount)) {
+        mcp_entry_destroy(ent);
+    }
+}
+
 static McpServerEntry *mcp_entry_new(const McpServerInfo *cfg) {
     McpServerEntry *ent = g_new0(McpServerEntry, 1);
+    ent->refcount = 1;
     mcp_info_copy(&ent->cfg, cfg);
     g_mutex_init(&ent->io_lock);
     ent->next_id = 1;
@@ -333,7 +355,7 @@ static void upsert_entry_locked(const McpServerInfo *info) {
     for (guint i = 0; i < g_mcp_servers->len; i++) {
         McpServerEntry *cur = g_mcp_servers->pdata[i];
         if (g_ascii_strcasecmp(cur->cfg.name, info->name) == 0) {
-            mcp_entry_free(cur);
+            mcp_entry_unref(cur);
             g_mcp_servers->pdata[i] = mcp_entry_new(info);
             return;
         }
@@ -384,7 +406,7 @@ static void load_mcp_file_locked(const char *path, bool from_workspace) {
 
 static void reload_locked(const char *workspace_root) {
     if (!g_mcp_servers) {
-        g_mcp_servers = g_ptr_array_new_with_free_func(mcp_entry_free);
+        g_mcp_servers = g_ptr_array_new_with_free_func(mcp_entry_unref);
     } else {
         g_ptr_array_set_size(g_mcp_servers, 0);
     }
@@ -561,10 +583,12 @@ GPtrArray *mcp_snapshot_servers(void) {
         McpServerEntry *ent = g_mcp_servers->pdata[i];
         McpServerInfo *copy = g_new0(McpServerInfo, 1);
         mcp_info_copy(copy, &ent->cfg);
+        g_mutex_lock(&ent->io_lock);
         copy->connected = ent->initialized;
         copy->tool_count = ent->tool_count;
         g_free(copy->last_error);
         copy->last_error = g_strdup(ent->last_error ? ent->last_error : "");
+        g_mutex_unlock(&ent->io_lock);
         g_ptr_array_add(out, copy);
     }
     g_mutex_unlock(&g_mcp_lock);
@@ -816,6 +840,23 @@ static void append_win_arg(GString *cmd, const char *arg) {
     g_string_append_c(cmd, '"');
 }
 
+static int cmp_env_pair_ci(gconstpointer a, gconstpointer b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    const char *eqa = strchr(sa, '=');
+    const char *eqb = strchr(sb, '=');
+    size_t la = eqa ? (size_t)(eqa - sa) : strlen(sa);
+    size_t lb = eqb ? (size_t)(eqb - sb) : strlen(sb);
+    size_t lm = MIN(la, lb);
+    int c = g_ascii_strncasecmp(sa, sb, lm);
+    if (c != 0) {
+        return c;
+    }
+    if (la < lb) return -1;
+    if (la > lb) return 1;
+    return 0;
+}
+
 static wchar_t *build_win_env_block(GHashTable *extra_env) {
     if (!extra_env || g_hash_table_size(extra_env) == 0) {
         return NULL;
@@ -825,19 +866,29 @@ static wchar_t *build_win_env_block(GHashTable *extra_env) {
     for (char **e = cur; cur && *e; e++) {
         const char *eq = strchr(*e, '=');
         if (eq && eq > *e) {
-            g_hash_table_replace(merged, g_strndup(*e, (size_t)(eq - *e)), g_strdup(eq + 1));
+            g_autofree char *key = g_strndup(*e, (size_t)(eq - *e));
+            g_autofree char *low = g_ascii_strdown(key, -1);
+            g_autofree char *pair = g_strdup(*e);
+            g_hash_table_replace(merged, g_steal_pointer(&low), g_steal_pointer(&pair));
         }
     }
     GHashTableIter it;
     gpointer k, v;
     g_hash_table_iter_init(&it, extra_env);
     while (g_hash_table_iter_next(&it, &k, &v)) {
-        g_hash_table_replace(merged, g_strdup(k), g_strdup(v));
+        g_autofree char *low = g_ascii_strdown((const char *)k, -1);
+        g_autofree char *pair = g_strdup_printf("%s=%s", (const char *)k, (const char *)v);
+        g_hash_table_replace(merged, g_steal_pointer(&low), g_steal_pointer(&pair));
     }
-    GArray *wbuf = g_array_new(FALSE, FALSE, sizeof(wchar_t));
+    g_autoptr(GPtrArray) pairs = g_ptr_array_new();
     g_hash_table_iter_init(&it, merged);
     while (g_hash_table_iter_next(&it, &k, &v)) {
-        g_autofree char *pair = g_strdup_printf("%s=%s", (const char *)k, (const char *)v);
+        g_ptr_array_add(pairs, v);
+    }
+    g_ptr_array_sort(pairs, cmp_env_pair_ci);
+    GArray *wbuf = g_array_new(FALSE, FALSE, sizeof(wchar_t));
+    for (guint i = 0; i < pairs->len; i++) {
+        const char *pair = pairs->pdata[i];
         int wlen = MultiByteToWideChar(CP_UTF8, 0, pair, -1, NULL, 0);
         if (wlen > 0) {
             guint old_len = wbuf->len;
@@ -885,7 +936,7 @@ static bool stdio_spawn_locked(McpServerEntry *ent, const char *root_path, char 
     g_autofree char *final_cmd = NULL;
     if (resolved && (g_str_has_suffix(resolved, ".cmd") || g_str_has_suffix(resolved, ".bat") ||
                      g_str_has_suffix(resolved, ".CMD") || g_str_has_suffix(resolved, ".BAT"))) {
-        final_cmd = g_strdup_printf("cmd.exe /c %s", cmdline->str);
+        final_cmd = g_strdup_printf("cmd.exe /d /s /c \"%s\"", cmdline->str);
     } else {
         final_cmd = g_strdup(cmdline->str);
     }
@@ -906,14 +957,15 @@ static bool stdio_spawn_locked(McpServerEntry *ent, const char *root_path, char 
                        .dwFlags = STARTF_USESTDHANDLES,
                        .hStdInput = in_r,
                        .hStdOutput = out_w,
-                       .hStdError = err_nul ? err_nul : out_w};
+                       .hStdError = (err_nul != INVALID_HANDLE_VALUE) ? err_nul : out_w};
     PROCESS_INFORMATION pi = {0};
     BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE,
-                             CREATE_NO_WINDOW | (wenv ? CREATE_UNICODE_ENVIRONMENT : 0), wenv,
-                             wcwd, &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED |
+                                 (wenv ? CREATE_UNICODE_ENVIRONMENT : 0),
+                             wenv, wcwd, &si, &pi);
     CloseHandle(in_r);
     CloseHandle(out_w);
-    if (err_nul) CloseHandle(err_nul);
+    if (err_nul != INVALID_HANDLE_VALUE) CloseHandle(err_nul);
     if (!ok) {
         DWORD le = GetLastError();
         CloseHandle(in_w);
@@ -922,8 +974,17 @@ static bool stdio_spawn_locked(McpServerEntry *ent, const char *root_path, char 
                                    ent->cfg.name, ent->cfg.command, (unsigned long)le);
         return false;
     }
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli = {0};
+        jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof jli);
+        AssignProcessToJobObject(job, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     ent->proc = pi.hProcess;
+    ent->job = job;
     ent->h_stdin_w = in_w;
     ent->h_stdout_r = out_r;
     ent->initialized = false;
@@ -945,9 +1006,14 @@ static bool stdio_write_line_locked(McpServerEntry *ent, const char *json) {
     return true;
 }
 
-static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **err_out) {
+static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms,
+                                    volatile gint *cancel_flag, char **err_out) {
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
     for (;;) {
+        if (cancel_flag && g_atomic_int_get(cancel_flag)) {
+            *err_out = g_strdup("cancelled");
+            return NULL;
+        }
         char *nl = strchr(ent->read_buf->str, '\n');
         if (nl) {
             size_t len = (size_t)(nl - ent->read_buf->str);
@@ -955,6 +1021,10 @@ static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **
             g_string_erase(ent->read_buf, 0, (gssize)(len + 1));
             g_strstrip(line);
             return line;
+        }
+        if (ent->read_buf->len > 16u * 1024u * 1024u) {
+            *err_out = g_strdup("MCP server stdout line exceeded 16 MiB limit");
+            return NULL;
         }
         DWORD avail = 0;
         if (!PeekNamedPipe(ent->h_stdout_r, NULL, 0, NULL, &avail, NULL)) {
@@ -1010,6 +1080,7 @@ static bool stdio_spawn_locked(McpServerEntry *ent, const char *root_path, char 
         return false;
     }
     if (pid == 0) {
+        setsid();
         dup2(pin[0], STDIN_FILENO);
         dup2(pout[1], STDOUT_FILENO);
         int devnull = open("/dev/null", O_WRONLY);
@@ -1069,9 +1140,14 @@ static bool stdio_write_line_locked(McpServerEntry *ent, const char *json) {
     return true;
 }
 
-static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **err_out) {
+static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms,
+                                    volatile gint *cancel_flag, char **err_out) {
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
     for (;;) {
+        if (cancel_flag && g_atomic_int_get(cancel_flag)) {
+            *err_out = g_strdup("cancelled");
+            return NULL;
+        }
         char *nl = strchr(ent->read_buf->str, '\n');
         if (nl) {
             size_t len = (size_t)(nl - ent->read_buf->str);
@@ -1080,13 +1156,17 @@ static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **
             g_strstrip(line);
             return line;
         }
+        if (ent->read_buf->len > 16u * 1024u * 1024u) {
+            *err_out = g_strdup("MCP server stdout line exceeded 16 MiB limit");
+            return NULL;
+        }
         gint64 rem = (deadline - g_get_monotonic_time()) / 1000;
         if (rem <= 0) {
             *err_out = g_strdup("MCP server timed out waiting for response");
             return NULL;
         }
         struct pollfd pfd = {.fd = ent->fd_stdout_r, .events = POLLIN};
-        int pr = poll(&pfd, 1, (int)MIN(rem, 500));
+        int pr = poll(&pfd, 1, (int)MIN(rem, 200));
         if (pr < 0 && errno == EINTR) {
             continue;
         }
@@ -1099,6 +1179,9 @@ static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **
         }
         char chunk[4096];
         ssize_t got = read(ent->fd_stdout_r, chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
         if (got <= 0) {
             *err_out = g_strdup("MCP server closed stdout unexpectedly");
             return NULL;
@@ -1109,7 +1192,8 @@ static char *stdio_read_line_locked(McpServerEntry *ent, int timeout_ms, char **
 #endif
 
 static JsonParser *stdio_rpc_locked(McpServerEntry *ent, int id, const char *method,
-                                    const char *params_json, char **err_out) {
+                                    const char *params_json, volatile gint *cancel_flag,
+                                    char **err_out) {
     g_autofree char *req = build_jsonrpc_frame(id, method, params_json, false);
     if (!stdio_write_line_locked(ent, req)) {
         stdio_close_locked(ent);
@@ -1119,7 +1203,7 @@ static JsonParser *stdio_rpc_locked(McpServerEntry *ent, int id, const char *met
     // Read lines until we get the JSON-RPC response matching `id` (skip notifications / noise).
     int timeout_ms = g_str_equal(method, "initialize") ? MCP_INIT_TIMEOUT_MS : MCP_CALL_TIMEOUT_MS;
     for (int guard = 0; guard < 200; guard++) {
-        g_autofree char *line = stdio_read_line_locked(ent, timeout_ms, err_out);
+        g_autofree char *line = stdio_read_line_locked(ent, timeout_ms, cancel_flag, err_out);
         if (!line) {
             stdio_close_locked(ent);
             return NULL;
@@ -1136,9 +1220,11 @@ static JsonParser *stdio_rpc_locked(McpServerEntry *ent, int id, const char *met
             continue;
         }
         JsonObject *obj = json_node_get_object(root);
-        if (json_object_has_member(obj, "id") && !json_object_get_null_member(obj, "id")) {
-            gint64 rid = json_object_get_int_member(obj, "id");
-            if (rid == id) {
+        if (json_object_has_member(obj, "id")) {
+            JsonNode *idn = json_object_get_member(obj, "id");
+            if (idn && JSON_NODE_HOLDS_VALUE(idn) &&
+                json_node_get_value_type(idn) == G_TYPE_INT64 &&
+                json_node_get_int(idn) == id) {
                 return g_steal_pointer(&parser);
             }
         }
@@ -1156,10 +1242,36 @@ typedef struct {
 static size_t mcp_http_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     HttpMcpResp *r = ud;
     size_t n = size * nmemb;
-    if (r->body->len + n <= 4 * 1024 * 1024) {
-        g_string_append_len(r->body, ptr, (gssize)n);
+    if (r->body->len + n > 4u * 1024u * 1024u) {
+        return 0;
     }
+    g_string_append_len(r->body, ptr, (gssize)n);
     return n;
+}
+
+static int mcp_http_xfer_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    volatile gint *cancel_flag = userdata;
+    return (cancel_flag && g_atomic_int_get(cancel_flag)) ? 1 : 0;
+}
+
+static char *mcp_trunc_utf8(const char *s, size_t max_bytes) {
+    if (!s) {
+        return g_strdup("");
+    }
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return g_strdup(s);
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (((unsigned char)s[cut]) & 0xC0) == 0x80) {
+        cut--;
+    }
+    return g_strndup(s, cut);
 }
 
 static size_t mcp_http_header_cb(char *buf, size_t size, size_t nitems, void *ud) {
@@ -1223,10 +1335,14 @@ static JsonParser *extract_http_jsonrpc(const HttpMcpResp *resp, int expected_id
                 JsonNode *rt = json_parser_get_root(p);
                 if (rt && JSON_NODE_HOLDS_OBJECT(rt)) {
                     JsonObject *o = json_node_get_object(rt);
-                    if (json_object_has_member(o, "id") &&
-                        json_object_get_int_member(o, "id") == expected_id) {
-                        g_clear_object(&fallback);
-                        return g_steal_pointer(&p);
+                    if (json_object_has_member(o, "id")) {
+                        JsonNode *idn = json_object_get_member(o, "id");
+                        if (idn && JSON_NODE_HOLDS_VALUE(idn) &&
+                            json_node_get_value_type(idn) == G_TYPE_INT64 &&
+                            json_node_get_int(idn) == expected_id) {
+                            g_clear_object(&fallback);
+                            return g_steal_pointer(&p);
+                        }
                     }
                     g_clear_object(&fallback);
                     fallback = g_steal_pointer(&p);
@@ -1251,7 +1367,8 @@ static JsonParser *extract_http_jsonrpc(const HttpMcpResp *resp, int expected_id
 
 static JsonParser *http_rpc_locked(McpServerEntry *ent, int id, const char *method,
                                    const char *params_json, const char *tool_name,
-                                   bool notification, long *status_out, char **err_out) {
+                                   bool notification, volatile gint *cancel_flag,
+                                   long *status_out, char **err_out) {
     CURL *curl = curl_easy_init();
     if (!curl) {
         *err_out = g_strdup("curl_easy_init failed");
@@ -1293,6 +1410,11 @@ static JsonParser *http_rpc_locked(McpServerEntry *ent, int id, const char *meth
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, mcp_http_header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp);
+    if (cancel_flag) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, mcp_http_xfer_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)cancel_flag);
+    }
 
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
@@ -1314,7 +1436,7 @@ static JsonParser *http_rpc_locked(McpServerEntry *ent, int id, const char *meth
     } else if (notification && (status == 202 || status == 204 || status == 200)) {
         // Notification accepted.
     } else if (status < 200 || status >= 300) {
-        g_autofree char *snip = g_strndup(resp.body->str, 300);
+        g_autofree char *snip = mcp_trunc_utf8(resp.body->str, 300);
         *err_out = g_strdup_printf("MCP HTTP %ld: %s", status, snip);
     } else {
         parsed = extract_http_jsonrpc(&resp, id, err_out);
@@ -1327,7 +1449,7 @@ static JsonParser *http_rpc_locked(McpServerEntry *ent, int id, const char *meth
 }
 
 static bool mcp_ensure_initialized_locked(McpServerEntry *ent, const char *root_path,
-                                          char **err_out) {
+                                          volatile gint *cancel_flag, char **err_out) {
     if (ent->cfg.transport == MCP_TRANSPORT_STDIO) {
         if (!stdio_spawn_locked(ent, root_path, err_out)) {
             return false;
@@ -1340,7 +1462,7 @@ static bool mcp_ensure_initialized_locked(McpServerEntry *ent, const char *root_
             "\"version\":\"%s\"}}",
             MCP_PROTO_VERSION, COLOSSEUM_VERSION);
         g_autoptr(JsonParser) resp =
-            stdio_rpc_locked(ent, ent->next_id++, "initialize", init_params, err_out);
+            stdio_rpc_locked(ent, ent->next_id++, "initialize", init_params, cancel_flag, err_out);
         if (!resp) {
             return false;
         }
@@ -1360,12 +1482,12 @@ static bool mcp_ensure_initialized_locked(McpServerEntry *ent, const char *root_
         MCP_PROTO_VERSION, COLOSSEUM_VERSION);
     long st = 0;
     g_autofree char *ierr = NULL;
-    g_autoptr(JsonParser) resp =
-        http_rpc_locked(ent, ent->next_id++, "initialize", init_params, NULL, false, &st, &ierr);
+    g_autoptr(JsonParser) resp = http_rpc_locked(ent, ent->next_id++, "initialize", init_params,
+                                                 NULL, false, cancel_flag, &st, &ierr);
     if (resp) {
         g_autofree char *nerr = NULL;
-        g_autoptr(JsonParser) nr =
-            http_rpc_locked(ent, 0, "notifications/initialized", "{}", NULL, true, NULL, &nerr);
+        g_autoptr(JsonParser) nr = http_rpc_locked(ent, 0, "notifications/initialized", "{}", NULL,
+                                                   true, cancel_flag, NULL, &nerr);
         (void)nr;
         ent->initialized = true;
         return true;
@@ -1381,26 +1503,37 @@ static bool mcp_ensure_initialized_locked(McpServerEntry *ent, const char *root_
 }
 
 static JsonParser *mcp_rpc_call(McpServerEntry *ent, const char *root_path, const char *method,
-                                const char *params_json, const char *tool_name, char **err_out) {
+                                const char *params_json, const char *tool_name,
+                                volatile gint *cancel_flag, char **err_out) {
     g_mutex_lock(&ent->io_lock);
     JsonParser *res = NULL;
     for (int attempt = 0; attempt < 2; attempt++) {
         g_clear_pointer(err_out, g_free);
-        if (!mcp_ensure_initialized_locked(ent, root_path, err_out)) {
+        if (cancel_flag && g_atomic_int_get(cancel_flag)) {
+            *err_out = g_strdup("cancelled");
+            break;
+        }
+        if (!mcp_ensure_initialized_locked(ent, root_path, cancel_flag, err_out)) {
             break;
         }
         if (ent->cfg.transport == MCP_TRANSPORT_STDIO) {
-            res = stdio_rpc_locked(ent, ent->next_id++, method, params_json, err_out);
+            res = stdio_rpc_locked(ent, ent->next_id++, method, params_json, cancel_flag, err_out);
             if (res) {
+                break;
+            }
+            if (cancel_flag && g_atomic_int_get(cancel_flag)) {
                 break;
             }
             // Retry once on unexpected stdio crash/EOF.
             stdio_close_locked(ent);
         } else {
             long st = 0;
-            res = http_rpc_locked(ent, ent->next_id++, method, params_json, tool_name, false, &st,
-                                  err_out);
+            res = http_rpc_locked(ent, ent->next_id++, method, params_json, tool_name, false,
+                                  cancel_flag, &st, err_out);
             if (res) {
+                break;
+            }
+            if (cancel_flag && g_atomic_int_get(cancel_flag)) {
                 break;
             }
             // HTTP 404 with stale session -> reset session and retry once.
@@ -1432,17 +1565,6 @@ static JsonParser *mcp_rpc_call(McpServerEntry *ent, const char *root_path, cons
     ent->last_error = *err_out ? g_strdup(*err_out) : NULL;
     g_mutex_unlock(&ent->io_lock);
     return res;
-}
-
-static McpServerEntry *find_entry_locked(const char *name) {
-    ensure_loaded_locked();
-    for (guint i = 0; g_mcp_servers && i < g_mcp_servers->len; i++) {
-        McpServerEntry *ent = g_mcp_servers->pdata[i];
-        if (g_ascii_strcasecmp(ent->cfg.name, name) == 0) {
-            return ent;
-        }
-    }
-    return NULL;
 }
 
 static char *format_schema_compact(JsonNode *schema_node) {
@@ -1483,12 +1605,48 @@ static char *format_schema_compact(JsonNode *schema_node) {
 
 // ---------- Test API for WebUI / TUI ----------
 
+static JsonObject *mcp_result_obj(JsonParser *resp) {
+    if (!resp) {
+        return NULL;
+    }
+    JsonNode *root = json_parser_get_root(resp);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        return NULL;
+    }
+    JsonObject *ro = json_node_get_object(root);
+    if (!ro || !json_object_has_member(ro, "result")) {
+        return NULL;
+    }
+    JsonNode *rn = json_object_get_member(ro, "result");
+    return (rn && JSON_NODE_HOLDS_OBJECT(rn)) ? json_node_get_object(rn) : NULL;
+}
+
+static JsonArray *mcp_result_array(JsonParser *resp, const char *key) {
+    JsonObject *result = mcp_result_obj(resp);
+    if (!result || !json_object_has_member(result, key)) {
+        return NULL;
+    }
+    JsonNode *an = json_object_get_member(result, key);
+    return (an && JSON_NODE_HOLDS_ARRAY(an)) ? json_node_get_array(an) : NULL;
+}
+
+static McpServerEntry *find_entry_ref_locked(const char *name) {
+    ensure_loaded_locked();
+    for (guint i = 0; g_mcp_servers && i < g_mcp_servers->len; i++) {
+        McpServerEntry *ent = g_mcp_servers->pdata[i];
+        if (g_ascii_strcasecmp(ent->cfg.name, name) == 0) {
+            return mcp_entry_ref(ent);
+        }
+    }
+    return NULL;
+}
+
 char *mcp_test_server_json(const char *name, const char *root_path, bool *ok_out) {
     if (ok_out) {
         *ok_out = false;
     }
     g_mutex_lock(&g_mcp_lock);
-    McpServerEntry *ent = find_entry_locked(name);
+    McpServerEntry *ent = find_entry_ref_locked(name);
     g_mutex_unlock(&g_mcp_lock);
 
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -1508,8 +1666,9 @@ char *mcp_test_server_json(const char *name, const char *root_path, bool *ok_out
     }
 
     g_autofree char *err = NULL;
-    g_autoptr(JsonParser) resp = mcp_rpc_call(ent, root_path, "tools/list", "{}", NULL, &err);
+    g_autoptr(JsonParser) resp = mcp_rpc_call(ent, root_path, "tools/list", "{}", NULL, NULL, &err);
     if (!resp) {
+        mcp_entry_unref(ent);
         json_builder_set_member_name(b, "ok");
         json_builder_add_boolean_value(b, FALSE);
         json_builder_set_member_name(b, "error");
@@ -1521,19 +1680,12 @@ char *mcp_test_server_json(const char *name, const char *root_path, bool *ok_out
         return json_generator_to_data(gen, NULL);
     }
 
-    JsonNode *root = json_parser_get_root(resp);
-    JsonObject *ro = JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : NULL;
-    JsonObject *result =
-        (ro && json_object_has_member(ro, "result") &&
-         JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "result")))
-            ? json_object_get_object_member(ro, "result")
-            : NULL;
-    JsonArray *tools = (result && json_object_has_member(result, "tools") &&
-                        JSON_NODE_HOLDS_ARRAY(json_object_get_member(result, "tools")))
-                           ? json_object_get_array_member(result, "tools")
-                           : NULL;
+    JsonArray *tools = mcp_result_array(resp, "tools");
     guint ntools = tools ? json_array_get_length(tools) : 0;
+    g_mutex_lock(&ent->io_lock);
     ent->tool_count = (int)ntools;
+    g_mutex_unlock(&ent->io_lock);
+    mcp_entry_unref(ent);
 
     json_builder_set_member_name(b, "ok");
     json_builder_add_boolean_value(b, TRUE);
@@ -1614,37 +1766,40 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
     const char *server_name = toks->pdata[1];
 
     g_mutex_lock(&g_mcp_lock);
-    McpServerEntry *ent = find_entry_locked(server_name);
+    McpServerEntry *ent = find_entry_ref_locked(server_name);
     g_mutex_unlock(&g_mcp_lock);
     if (!ent) {
         return g_strdup_printf("mcp %s: unknown server '%s' (run &mcp list)", sub, server_name);
     }
     if (!ent->cfg.enabled) {
+        mcp_entry_unref(ent);
         return g_strdup_printf("mcp %s: server '%s' is disabled", sub, server_name);
     }
+    volatile gint *cancel_flag = tc ? tc->cancel_flag : NULL;
 
     if (g_ascii_strcasecmp(sub, "tools") == 0) {
         const char *filter = toks->len >= 3 ? toks->pdata[2] : NULL;
         g_autofree char *filter_low = filter ? g_ascii_strdown(filter, -1) : NULL;
         g_autofree char *err = NULL;
-        g_autoptr(JsonParser) resp = mcp_rpc_call(ent, root_path, "tools/list", "{}", NULL, &err);
+        g_autoptr(JsonParser) resp =
+            mcp_rpc_call(ent, root_path, "tools/list", "{}", NULL, cancel_flag, &err);
         if (!resp) {
+            mcp_entry_unref(ent);
             return g_strdup_printf("mcp tools %s: %s", server_name, err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result = json_object_has_member(ro, "result")
-                                 ? json_object_get_object_member(ro, "result")
-                                 : NULL;
-        JsonArray *tools = (result && json_object_has_member(result, "tools"))
-                               ? json_object_get_array_member(result, "tools")
-                               : NULL;
+        JsonArray *tools = mcp_result_array(resp, "tools");
         guint n = tools ? json_array_get_length(tools) : 0;
+        g_mutex_lock(&ent->io_lock);
         ent->tool_count = (int)n;
+        g_mutex_unlock(&ent->io_lock);
+        mcp_entry_unref(ent);
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp tools %s (%u tools)\n", server_name, n);
         guint shown = 0;
         for (guint i = 0; i < n; i++) {
-            JsonObject *to = json_node_get_object(json_array_get_element(tools, i));
+            JsonNode *tn = json_array_get_element(tools, i);
+            if (!tn || !JSON_NODE_HOLDS_OBJECT(tn)) continue;
+            JsonObject *to = json_node_get_object(tn);
             const char *tname = jstr_opt(to, "name");
             const char *tdesc = jstr_opt(to, "description");
             if (filter_low) {
@@ -1659,7 +1814,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
                                                           : NULL);
             g_string_append_printf(out, "- %s %s", tname ? tname : "", sig);
             if (tdesc && *tdesc) {
-                g_autofree char *one = g_strndup(tdesc, 160);
+                g_autofree char *one = mcp_trunc_utf8(tdesc, 160);
                 for (char *c = one; *c; c++) {
                     if (*c == '\n' || *c == '\r') *c = ' ';
                 }
@@ -1678,6 +1833,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
     if (g_ascii_strcasecmp(sub, "call") == 0) {
         if (toks->len < 3) {
+            mcp_entry_unref(ent);
             return g_strdup("mcp call: usage: &mcp call <server> <tool> (JSON object in body)");
         }
         const char *tool_name = toks->pdata[2];
@@ -1691,8 +1847,10 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
         // Validate arguments JSON cleanly before sending
         g_autoptr(JsonParser) ap = json_parser_new();
         g_autoptr(GError) aerr = NULL;
+        JsonNode *aroot = NULL;
         if (!json_parser_load_from_data(ap, args_trim, -1, &aerr) ||
-            !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(ap))) {
+            !(aroot = json_parser_get_root(ap)) || !JSON_NODE_HOLDS_OBJECT(aroot)) {
+            mcp_entry_unref(ent);
             return g_strdup_printf("mcp call %s %s: body must be a JSON object (%s)", server_name,
                                    tool_name, aerr ? aerr->message : "expected {...}");
         }
@@ -1702,7 +1860,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
         json_builder_set_member_name(pb, "name");
         json_builder_add_string_value(pb, tool_name);
         json_builder_set_member_name(pb, "arguments");
-        json_builder_add_value(pb, json_node_copy(json_parser_get_root(ap)));
+        json_builder_add_value(pb, json_node_copy(aroot));
         json_builder_end_object(pb);
         g_autoptr(JsonGenerator) pgen = json_generator_new();
         g_autoptr(JsonNode) proot = json_builder_get_root(pb);
@@ -1711,17 +1869,13 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
         g_autofree char *err = NULL;
         g_autoptr(JsonParser) resp =
-            mcp_rpc_call(ent, root_path, "tools/call", params_js, tool_name, &err);
+            mcp_rpc_call(ent, root_path, "tools/call", params_js, tool_name, cancel_flag, &err);
+        mcp_entry_unref(ent);
         if (!resp) {
             return g_strdup_printf("mcp call %s %s: %s", server_name, tool_name,
                                    err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result =
-            (json_object_has_member(ro, "result") &&
-             JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro, "result")))
-                ? json_object_get_object_member(ro, "result")
-                : NULL;
+        JsonObject *result = mcp_result_obj(resp);
         bool is_err = result ? jbool_opt(result, "isError", false) : false;
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp call %s %s\n", server_name, tool_name);
@@ -1786,21 +1940,18 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
     if (g_ascii_strcasecmp(sub, "resources") == 0) {
         g_autofree char *err = NULL;
         g_autoptr(JsonParser) resp =
-            mcp_rpc_call(ent, root_path, "resources/list", "{}", NULL, &err);
+            mcp_rpc_call(ent, root_path, "resources/list", "{}", NULL, cancel_flag, &err);
+        mcp_entry_unref(ent);
         if (!resp) {
             return g_strdup_printf("mcp resources %s: %s", server_name, err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result = json_object_has_member(ro, "result")
-                                 ? json_object_get_object_member(ro, "result")
-                                 : NULL;
-        JsonArray *arr = (result && json_object_has_member(result, "resources"))
-                             ? json_object_get_array_member(result, "resources")
-                             : NULL;
+        JsonArray *arr = mcp_result_array(resp, "resources");
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp resources %s\n", server_name);
         for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
-            JsonObject *r = json_node_get_object(json_array_get_element(arr, i));
+            JsonNode *rn = json_array_get_element(arr, i);
+            if (!rn || !JSON_NODE_HOLDS_OBJECT(rn)) continue;
+            JsonObject *r = json_node_get_object(rn);
             const char *uri = jstr_opt(r, "uri");
             const char *rname = jstr_opt(r, "name");
             const char *desc = jstr_opt(r, "description");
@@ -1814,6 +1965,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
     if (g_ascii_strcasecmp(sub, "read") == 0) {
         if (toks->len < 3) {
+            mcp_entry_unref(ent);
             return g_strdup("mcp read: usage: &mcp read <server> <uri>");
         }
         const char *uri = toks->pdata[2];
@@ -1829,21 +1981,18 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
         g_autofree char *err = NULL;
         g_autoptr(JsonParser) resp =
-            mcp_rpc_call(ent, root_path, "resources/read", pjs, NULL, &err);
+            mcp_rpc_call(ent, root_path, "resources/read", pjs, NULL, cancel_flag, &err);
+        mcp_entry_unref(ent);
         if (!resp) {
             return g_strdup_printf("mcp read %s %s: %s", server_name, uri, err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result = json_object_has_member(ro, "result")
-                                 ? json_object_get_object_member(ro, "result")
-                                 : NULL;
-        JsonArray *arr = (result && json_object_has_member(result, "contents"))
-                             ? json_object_get_array_member(result, "contents")
-                             : NULL;
+        JsonArray *arr = mcp_result_array(resp, "contents");
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp read %s %s\n", server_name, uri);
         for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
-            JsonObject *c = json_node_get_object(json_array_get_element(arr, i));
+            JsonNode *cn = json_array_get_element(arr, i);
+            if (!cn || !JSON_NODE_HOLDS_OBJECT(cn)) continue;
+            JsonObject *c = json_node_get_object(cn);
             const char *tx = jstr_opt(c, "text");
             if (tx) {
                 g_string_append(out, tx);
@@ -1858,21 +2007,18 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
     if (g_ascii_strcasecmp(sub, "prompts") == 0) {
         g_autofree char *err = NULL;
         g_autoptr(JsonParser) resp =
-            mcp_rpc_call(ent, root_path, "prompts/list", "{}", NULL, &err);
+            mcp_rpc_call(ent, root_path, "prompts/list", "{}", NULL, cancel_flag, &err);
+        mcp_entry_unref(ent);
         if (!resp) {
             return g_strdup_printf("mcp prompts %s: %s", server_name, err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result = json_object_has_member(ro, "result")
-                                 ? json_object_get_object_member(ro, "result")
-                                 : NULL;
-        JsonArray *arr = (result && json_object_has_member(result, "prompts"))
-                             ? json_object_get_array_member(result, "prompts")
-                             : NULL;
+        JsonArray *arr = mcp_result_array(resp, "prompts");
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp prompts %s\n", server_name);
         for (guint i = 0; arr && i < json_array_get_length(arr); i++) {
-            JsonObject *p = json_node_get_object(json_array_get_element(arr, i));
+            JsonNode *pn = json_array_get_element(arr, i);
+            if (!pn || !JSON_NODE_HOLDS_OBJECT(pn)) continue;
+            JsonObject *p = json_node_get_object(pn);
             const char *pname = jstr_opt(p, "name");
             const char *desc = jstr_opt(p, "description");
             g_string_append_printf(out, "- %s%s%s\n", pname ? pname : "",
@@ -1885,6 +2031,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
     if (g_ascii_strcasecmp(sub, "prompt") == 0) {
         if (toks->len < 3) {
+            mcp_entry_unref(ent);
             return g_strdup("mcp prompt: usage: &mcp prompt <server> <name> (optional JSON body)");
         }
         const char *pname = toks->pdata[2];
@@ -1894,10 +2041,11 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
         json_builder_add_string_value(pb, pname);
         if (body && *body) {
             g_autoptr(JsonParser) ap = json_parser_new();
+            JsonNode *aroot = NULL;
             if (json_parser_load_from_data(ap, body, -1, NULL) &&
-                JSON_NODE_HOLDS_OBJECT(json_parser_get_root(ap))) {
+                (aroot = json_parser_get_root(ap)) != NULL && JSON_NODE_HOLDS_OBJECT(aroot)) {
                 json_builder_set_member_name(pb, "arguments");
-                json_builder_add_value(pb, json_node_copy(json_parser_get_root(ap)));
+                json_builder_add_value(pb, json_node_copy(aroot));
             }
         }
         json_builder_end_object(pb);
@@ -1908,22 +2056,19 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
 
         g_autofree char *err = NULL;
         g_autoptr(JsonParser) resp =
-            mcp_rpc_call(ent, root_path, "prompts/get", pjs, NULL, &err);
+            mcp_rpc_call(ent, root_path, "prompts/get", pjs, NULL, cancel_flag, &err);
+        mcp_entry_unref(ent);
         if (!resp) {
             return g_strdup_printf("mcp prompt %s %s: %s", server_name, pname,
                                    err ? err : "failed");
         }
-        JsonObject *ro = json_node_get_object(json_parser_get_root(resp));
-        JsonObject *result = json_object_has_member(ro, "result")
-                                 ? json_object_get_object_member(ro, "result")
-                                 : NULL;
-        JsonArray *msgs = (result && json_object_has_member(result, "messages"))
-                              ? json_object_get_array_member(result, "messages")
-                              : NULL;
+        JsonArray *msgs = mcp_result_array(resp, "messages");
         g_autoptr(GString) out = g_string_new(NULL);
         g_string_append_printf(out, "mcp prompt %s %s\n", server_name, pname);
         for (guint i = 0; msgs && i < json_array_get_length(msgs); i++) {
-            JsonObject *m = json_node_get_object(json_array_get_element(msgs, i));
+            JsonNode *mn = json_array_get_element(msgs, i);
+            if (!mn || !JSON_NODE_HOLDS_OBJECT(mn)) continue;
+            JsonObject *m = json_node_get_object(mn);
             const char *role = jstr_opt(m, "role");
             JsonNode *cn = json_object_has_member(m, "content")
                                ? json_object_get_member(m, "content")
@@ -1937,6 +2082,7 @@ char *mcp_execute_command(ToolContext *tc, const char *argument, const char *bod
         return g_strdup(esc);
     }
 
+    mcp_entry_unref(ent);
     return g_strdup_printf("mcp: unknown subcommand '%s' (use list, tools, call, resources, read, "
                            "prompts, prompt)",
                            sub);

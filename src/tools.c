@@ -22,9 +22,13 @@
 #include <io.h>
 #include <share.h>
 #include <windows.h>
+#include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #endif
 
@@ -42,6 +46,7 @@ typedef struct {
     GPid pid;
     char *log_path;
     char *display_log;
+    char *temp_script_path;
     bool temp_log;
     size_t read_offset;
     bool exited;
@@ -826,9 +831,13 @@ static void bg_job_free(gpointer data) {
     if (j->temp_log && j->log_path) {
         unlink_with_retry(j->log_path);
     }
+    if (j->temp_script_path) {
+        unlink_with_retry(j->temp_script_path);
+    }
     g_free(j->name);
     g_free(j->log_path);
     g_free(j->display_log);
+    g_free(j->temp_script_path);
     g_free(j);
 }
 
@@ -1360,16 +1369,86 @@ static void record_change(ToolContext *tc, const char *op, const char *display_p
 }
 
 static bool hidden_name(const char *part) {
-    return !strcmp(part, ".git") || !strcmp(part, ".env") || g_str_has_prefix(part, ".env.");
+    return g_ascii_strcasecmp(part, ".git") == 0 || g_ascii_strcasecmp(part, ".env") == 0 ||
+           g_ascii_strncasecmp(part, ".env.", 5) == 0;
 }
 
 static bool allowed_colosseum_read(const char *sub) {
-    return !strcmp(sub, "tmp") || !strcmp(sub, "sketchpad") || !strcmp(sub, "out") ||
-           !strcmp(sub, "run") || !strcmp(sub, "skills") || !strcmp(sub, "reports");
+    return g_ascii_strcasecmp(sub, "tmp") == 0 || g_ascii_strcasecmp(sub, "sketchpad") == 0 ||
+           g_ascii_strcasecmp(sub, "out") == 0 || g_ascii_strcasecmp(sub, "run") == 0 ||
+           g_ascii_strcasecmp(sub, "skills") == 0 || g_ascii_strcasecmp(sub, "reports") == 0;
 }
 
 static bool allowed_colosseum_write(const char *sub) {
-    return !strcmp(sub, "tmp") || !strcmp(sub, "sketchpad");
+    return g_ascii_strcasecmp(sub, "tmp") == 0 || g_ascii_strcasecmp(sub, "sketchpad") == 0;
+}
+
+static bool check_tool_segments_policy(const char *path, bool for_write) {
+    g_auto(GStrv) segs = g_strsplit(path, "/", -1);
+    for (int i = 0; segs[i]; i++) {
+        const char *part = segs[i];
+        if (!*part) {
+            continue;
+        }
+#ifdef _WIN32
+        if (g_ascii_isalpha(part[0]) && part[1] == ':' && part[2] != '\0') {
+            part += 2;
+        }
+#endif
+        if (g_ascii_strcasecmp(part, ".colosseum") == 0) {
+            const char *sub = segs[i + 1];
+            if (!sub || !*sub) {
+                return false;
+            }
+            if (for_write ? !allowed_colosseum_write(sub) : !allowed_colosseum_read(sub)) {
+                return false;
+            }
+            continue;
+        }
+        if (hidden_name(part)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static char *normalize_abs_path(const char *abs_in);
+
+static char *resolve_tool_realpath_best_effort(const char *path) {
+    if (!path || !*path) {
+        return NULL;
+    }
+#ifdef _WIN32
+    g_autofree gunichar2 *wp = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (!wp) {
+        return NULL;
+    }
+    HANDLE h = CreateFileW((LPCWSTR)wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFinalPathNameByHandleW(h, buf, (DWORD)G_N_ELEMENTS(buf), FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= G_N_ELEMENTS(buf)) {
+        return NULL;
+    }
+    const wchar_t *p = buf;
+    if (wcsncmp(p, L"\\\\?\\", 4) == 0 && g_ascii_isalpha((char)p[4]) && p[5] == L':') {
+        p += 4;
+    }
+    g_autofree char *u = g_utf16_to_utf8((const gunichar2 *)p, -1, NULL, NULL, NULL);
+    return u ? normalize_abs_path(u) : NULL;
+#else
+    char *rp = realpath(path, NULL);
+    if (!rp) {
+        return NULL;
+    }
+    char *n = normalize_abs_path(rp);
+    free(rp);
+    return n;
+#endif
 }
 
 static bool is_abs_tool_path(const char *p) {
@@ -1451,25 +1530,31 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
                                    : g_build_filename(tc->root_path, expanded, NULL);
     g_autofree char *full = normalize_abs_path(joined);
 
-    // Check internal harness & secret protection on every path segment.
-    g_auto(GStrv) segs = g_strsplit(full, "/", -1);
-    for (int i = 0; segs[i]; i++) {
-        const char *part = segs[i];
-        if (!*part) {
-            continue;
-        }
-        if (!strcmp(part, ".colosseum")) {
-            const char *sub = segs[i + 1];
-            if (!sub || !*sub) {
-                return NULL;
-            }
-            if (for_write ? !allowed_colosseum_write(sub) : !allowed_colosseum_read(sub)) {
-                return NULL;
-            }
-            continue;
-        }
-        if (hidden_name(part)) {
+    // Check internal harness & secret protection on every path segment (including resolved symlinks).
+    if (!check_tool_segments_policy(full, for_write)) {
+        return NULL;
+    }
+    g_autofree char *real = resolve_tool_realpath_best_effort(full);
+    if (real) {
+        if (!check_tool_segments_policy(real, for_write)) {
             return NULL;
+        }
+    } else {
+        g_autofree char *probe = g_strdup(full);
+        for (int depth = 0; depth < 32; depth++) {
+            g_autofree char *parent = g_path_get_dirname(probe);
+            if (!parent || g_str_equal(parent, probe)) {
+                break;
+            }
+            g_autofree char *preal = resolve_tool_realpath_best_effort(parent);
+            if (preal) {
+                if (!check_tool_segments_policy(preal, for_write)) {
+                    return NULL;
+                }
+                break;
+            }
+            g_free(probe);
+            probe = g_steal_pointer(&parent);
         }
     }
 
@@ -2066,7 +2151,10 @@ static char *do_grep_native(ToolContext *tc, const char *abs, const char *key, c
 
     for (guint fi = 0; fi < files->len; fi++) {
         const char *rel = files->pdata[fi];
-        g_autofree char *full = single_file ? g_strdup(abs) : g_build_filename(tc->root_path, rel, NULL);
+        g_autofree char *full =
+            single_file ? g_strdup(abs)
+                        : (is_abs_tool_path(rel) ? g_strdup(rel)
+                                                 : g_build_filename(tc->root_path, rel, NULL));
         struct stat st;
         if (stat(full, &st) != 0 || st.st_size > 4 * 1024 * 1024) {
             continue;
@@ -2136,7 +2224,11 @@ static char *do_grep_native(ToolContext *tc, const char *abs, const char *key, c
     for (guint i = 0; i < hits->len && (int)shown < limit && chars < 8000; i++) {
         g_autofree char *line = g_utf8_make_valid(hits->pdata[i], -1);
         if (strlen(line) > 400) {
-            line[400] = '\0';
+            size_t cut = 400;
+            while (cut > 0 && (((unsigned char)line[cut]) & 0xC0) == 0x80) {
+                cut--;
+            }
+            line[cut] = '\0';
         }
         g_string_append_printf(res, "\n%s", line);
         chars += strlen(line) + 1;
@@ -2202,10 +2294,6 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
         g_ptr_array_add(argv, g_strdup(rg_path));
         g_ptr_array_add(argv, g_strdup("--no-heading"));
         g_ptr_array_add(argv, g_strdup("--color=never"));
-        g_ptr_array_add(argv, g_strdup("-g"));
-        g_ptr_array_add(argv, g_strdup("!.env"));
-        g_ptr_array_add(argv, g_strdup("-g"));
-        g_ptr_array_add(argv, g_strdup("!.env.*"));
         if (g_str_equal(mode, "files")) {
             g_ptr_array_add(argv, g_strdup("--files-with-matches"));
         } else if (g_str_equal(mode, "count")) {
@@ -2226,6 +2314,11 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
             g_ptr_array_add(argv, g_strdup("-g"));
             g_ptr_array_add(argv, g_strdup(glob));
         }
+        // Always place secret exclusions AFTER user-supplied globs so later rules win.
+        g_ptr_array_add(argv, g_strdup("-g"));
+        g_ptr_array_add(argv, g_strdup("!.env"));
+        g_ptr_array_add(argv, g_strdup("-g"));
+        g_ptr_array_add(argv, g_strdup("!.env.*"));
         g_ptr_array_add(argv, g_strdup("--"));
         g_ptr_array_add(argv, g_strdup(pattern));
         g_ptr_array_add(argv, g_strdup(key));
@@ -2292,7 +2385,11 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
         }
         g_autofree char *line = g_utf8_make_valid(*p, -1);
         if (strlen(line) > 400) {
-            line[400] = '\0';
+            size_t cut = 400;
+            while (cut > 0 && (((unsigned char)line[cut]) & 0xC0) == 0x80) {
+                cut--;
+            }
+            line[cut] = '\0';
         }
         g_string_append_printf(res, "\n%s", line);
         chars += strlen(line) + 1;
@@ -2488,7 +2585,10 @@ const char *tools_active_shell_desc(void) {
 }
 
 static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char *log_path,
-                                   GPid *pid_out, char **err_out) {
+                                   GPid *pid_out, char **ps_file_out, char **err_out) {
+    if (ps_file_out) {
+        *ps_file_out = NULL;
+    }
     int logfd = _sopen(log_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _SH_DENYNO,
                        _S_IREAD | _S_IWRITE);
     if (logfd < 0) {
@@ -2565,8 +2665,15 @@ static bool win_spawn_shell_to_log(const char *cwd, const char *body, const char
         close(errfd);
     }
     close(logfd);
-    if (!ok && err_out) {
-        *err_out = g_strdup(gerr ? gerr->message : "spawn failed");
+    if (!ok) {
+        if (ps_file) {
+            unlink_with_retry(ps_file);
+        }
+        if (err_out) {
+            *err_out = g_strdup(gerr ? gerr->message : "spawn failed");
+        }
+    } else if (ps_file && ps_file_out) {
+        *ps_file_out = g_steal_pointer(&ps_file);
     }
     return ok;
 }
@@ -2763,8 +2870,9 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
     GPid child_pid = (GPid)0;
 
 #ifdef _WIN32
+    g_autofree char *ps_file = NULL;
     g_autofree char *spawn_err = NULL;
-    if (!win_spawn_shell_to_log(abs_cwd, body, log_path, &child_pid, &spawn_err)) {
+    if (!win_spawn_shell_to_log(abs_cwd, body, log_path, &child_pid, &ps_file, &spawn_err)) {
         unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bash io: %s", spawn_err ? spawn_err : "spawn failed");
@@ -2890,10 +2998,18 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             return g_strdup_printf("bash: sleep interrupted by incoming message after %.1fs", dt);
         }
         g_autofree char *jname = g_strdup_printf("job%d", tc->bg_seq);
+        while (g_hash_table_contains(tc->bg_jobs, jname)) {
+            tc->bg_seq++;
+            g_free(jname);
+            jname = g_strdup_printf("job%d", tc->bg_seq);
+        }
         BgJob *j = g_new0(BgJob, 1);
         j->name = g_strdup(jname);
         j->pid = child_pid;
         j->log_path = g_strdup(log_path);
+#ifdef _WIN32
+        j->temp_script_path = g_steal_pointer(&ps_file);
+#endif
         j->temp_log = true;
         g_hash_table_insert(tc->bg_jobs, g_strdup(jname), j);
         *kind = "out";
@@ -2921,16 +3037,27 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             }
 #endif
             unlink_with_retry(log_path);
+#ifdef _WIN32
+            if (ps_file) unlink_with_retry(ps_file);
+#endif
             *kind = "err";
             return *formatted
                        ? g_strdup_printf("bash timeout after %ds\n%s", timeout_sec, formatted)
                        : g_strdup_printf("bash timeout after %ds", timeout_sec);
         }
         g_autofree char *jname = g_strdup_printf("job%d", tc->bg_seq);
+        while (g_hash_table_contains(tc->bg_jobs, jname)) {
+            tc->bg_seq++;
+            g_free(jname);
+            jname = g_strdup_printf("job%d", tc->bg_seq);
+        }
         BgJob *j = g_new0(BgJob, 1);
         j->name = g_strdup(jname);
         j->pid = child_pid;
         j->log_path = g_strdup(log_path);
+#ifdef _WIN32
+        j->temp_script_path = g_steal_pointer(&ps_file);
+#endif
         j->temp_log = true;
         g_hash_table_insert(tc->bg_jobs, g_strdup(jname), j);
         *kind = "out";
@@ -2942,6 +3069,11 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
                                      "(inspect with &bglog %s)",
                                      timeout_sec, jname, jname);
     }
+#ifdef _WIN32
+    if (ps_file) {
+        unlink_with_retry(ps_file);
+    }
+#endif
 
     unlink_with_retry(log_path);
     if (exit_code != 0) {
@@ -3006,8 +3138,10 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     GPid child_pid = (GPid)0;
     int display_pid = 0;
 #ifdef _WIN32
+    g_autofree char *bg_ps_file = NULL;
     g_autofree char *spawn_err = NULL;
-    if (!win_spawn_shell_to_log(tc->root_path, body, log_path, &child_pid, &spawn_err)) {
+    if (!win_spawn_shell_to_log(tc->root_path, body, log_path, &child_pid, &bg_ps_file,
+                                &spawn_err)) {
         *kind = "err";
         return g_strdup_printf("bg io: %s", spawn_err ? spawn_err : "spawn failed");
     }
@@ -3051,14 +3185,22 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     j->pid = child_pid;
     j->log_path = g_strdup(log_path);
     j->display_log = g_strdup(log_path);
+#ifdef _WIN32
+    j->temp_script_path = g_steal_pointer(&bg_ps_file);
+#endif
     j->temp_log = true;
     g_hash_table_insert(tc->bg_jobs, g_strdup(name), j);
 
     bool matched_ready = !ready;
     bool yielded_wait = false;
+    bool cancelled_wait = false;
     if (ready && wait_sec > 0) {
         gint64 deadline = g_get_monotonic_time() + (gint64)wait_sec * G_USEC_PER_SEC;
-        while (g_get_monotonic_time() < deadline && !is_cancelled(tc)) {
+        while (g_get_monotonic_time() < deadline) {
+            if (is_cancelled(tc)) {
+                cancelled_wait = true;
+                break;
+            }
             g_autofree char *data = NULL;
             if (g_file_get_contents(j->log_path, &data, NULL, NULL) && strstr(data, ready)) {
                 matched_ready = true;
@@ -3073,6 +3215,11 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
             }
             g_usleep(50000);
         }
+    }
+    if (cancelled_wait) {
+        g_hash_table_remove(tc->bg_jobs, name);
+        *kind = "err";
+        return g_strdup_printf("bg %s: cancelled", name);
     }
     if (yielded_wait) {
         g_autofree char *tail = NULL;
@@ -3181,22 +3328,7 @@ static const char *detect_image_mime(const char *path, const unsigned char *data
     if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
         return "image/webp";
     }
-    if (path && *path) {
-        g_autofree char *low = g_ascii_strdown(path, -1);
-        if (g_str_equal(low, "image/png") || g_str_has_suffix(low, ".png")) {
-            return "image/png";
-        }
-        if (g_str_equal(low, "image/jpeg") || g_str_equal(low, "image/jpg") ||
-            g_str_has_suffix(low, ".jpg") || g_str_has_suffix(low, ".jpeg")) {
-            return "image/jpeg";
-        }
-        if (g_str_equal(low, "image/webp") || g_str_has_suffix(low, ".webp")) {
-            return "image/webp";
-        }
-        if (g_str_equal(low, "image/gif") || g_str_has_suffix(low, ".gif")) {
-            return "image/gif";
-        }
-    }
+    (void)path;
     return NULL;
 }
 
@@ -3246,14 +3378,13 @@ bool tool_context_attach_image(ToolContext *tc, const char *path_or_url, const c
         return true;
     }
     g_autofree char *abs = NULL;
-    if (path_or_url[0] == '~' &&
-        (path_or_url[1] == '\0' || path_or_url[1] == '/' || path_or_url[1] == '\\')) {
-        const char *home = g_get_home_dir();
-        abs = (home && *home) ? g_strconcat(home, path_or_url + 1, NULL) : g_strdup(path_or_url);
-    } else if (g_path_is_absolute(path_or_url)) {
-        abs = g_strdup(path_or_url);
-    } else {
-        abs = g_build_filename(tc->root_path ? tc->root_path : ".", path_or_url, NULL);
+    const char *reason = NULL;
+    g_autofree char *key = resolve_tool_path(tc, path_or_url, false, false, &abs, &reason);
+    if (!key || !abs) {
+        if (err && err_size) {
+            snprintf(err, err_size, "image path %s: %s", reason ? reason : "denied", path_or_url);
+        }
+        return false;
     }
     g_autofree char *bytes = NULL;
     gsize len = 0;
@@ -3281,6 +3412,7 @@ static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
         *kind = "err";
         return g_strdup("look parse: expected 1 to 4 image paths or URLs");
     }
+    guint saved_len = tc->pending_images ? tc->pending_images->len : 0;
     GString *summary = g_string_new("look attached: ");
     for (guint i = 0; i < targets->len; i++) {
         const char *t = targets->pdata[i];
@@ -3299,6 +3431,7 @@ static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
         const char *reason = NULL;
         g_autofree char *key = resolve_tool_path(tc, t, false, false, &abs, &reason);
         if (!key) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
             g_string_free(summary, true);
             *kind = "err";
             return g_strdup_printf("look %s: %s", reason, t);
@@ -3306,17 +3439,20 @@ static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
         g_autofree char *bytes = NULL;
         gsize len = 0;
         if (!g_file_get_contents(abs, &bytes, &len, NULL)) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
             g_string_free(summary, true);
             *kind = "err";
             return g_strdup_printf("look notfound: %s", key);
         }
         if (len > 8 * 1024 * 1024) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
             g_string_free(summary, true);
             *kind = "err";
             return g_strdup_printf("look limit: %s exceeds 8 MiB", key);
         }
         const char *mime = detect_image_mime(key, (const unsigned char *)bytes, len);
         if (!mime) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
             g_string_free(summary, true);
             *kind = "err";
             return g_strdup_printf("look unsupported: %s is not a PNG/JPEG/GIF/WebP image", key);
@@ -3344,22 +3480,104 @@ static size_t fetch_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
 }
 
 static char *extract_url_host(const char *url) {
+    if (!url || !*url) {
+        return NULL;
+    }
+    CURLU *cu = curl_url();
+    if (cu) {
+        if (curl_url_set(cu, CURLUPART_URL, url, 0) == CURLUE_OK) {
+            char *h = NULL;
+            if (curl_url_get(cu, CURLUPART_HOST, &h, 0) == CURLUE_OK && h) {
+                char *out = NULL;
+                if (h[0] == '[') {
+                    const char *end = strchr(h + 1, ']');
+                    out = end ? g_ascii_strdown(h + 1, (gssize)(end - h - 1)) : g_ascii_strdown(h, -1);
+                } else {
+                    out = g_ascii_strdown(h, -1);
+                }
+                curl_free(h);
+                curl_url_cleanup(cu);
+                return out;
+            }
+        }
+        curl_url_cleanup(cu);
+    }
     const char *p = strstr(url, "://");
     if (!p) {
         return NULL;
     }
     p += 3;
-    const char *at = strchr(p, '@');
-    const char *slash = strchr(p, '/');
-    if (at && (!slash || at < slash)) {
+    size_t auth_len = strcspn(p, "/?#");
+    const char *at = memchr(p, '@', auth_len);
+    if (at) {
+        auth_len -= (size_t)(at + 1 - p);
         p = at + 1;
     }
-    if (*p == '[') {
-        const char *end = strchr(p + 1, ']');
-        return end ? g_strndup(p + 1, (size_t)(end - p - 1)) : NULL;
+    if (auth_len == 0) {
+        return NULL;
     }
-    size_t len = strcspn(p, ":/?#");
+    if (*p == '[') {
+        const char *end = memchr(p + 1, ']', auth_len - 1);
+        return end ? g_ascii_strdown(p + 1, (gssize)(end - p - 1)) : NULL;
+    }
+    const char *colon = memchr(p, ':', auth_len);
+    size_t len = colon ? (size_t)(colon - p) : auth_len;
     return len ? g_ascii_strdown(p, (gssize)len) : NULL;
+}
+
+static bool is_private_ipv4_hostorder(uint32_t ip) {
+    unsigned a = (ip >> 24) & 0xff;
+    unsigned b = (ip >> 16) & 0xff;
+    if (a == 0 || a == 10 || a == 127) {
+        return true;
+    }
+    if (a == 100 && b >= 64 && b <= 127) {
+        return true; // CGNAT 100.64.0.0/10
+    }
+    if (a == 169 && b == 254) {
+        return true;
+    }
+    if (a == 172 && b >= 16 && b <= 31) {
+        return true;
+    }
+    if (a == 192 && b == 168) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_private_sockaddr(const struct sockaddr *sa) {
+    if (!sa) {
+        return true;
+    }
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return is_private_ipv4_hostorder(ntohl(sin->sin_addr.s_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        const unsigned char *b = (const unsigned char *)&sin6->sin6_addr;
+        static const unsigned char zero[16] = {0};
+        if (memcmp(b, zero, 16) == 0) {
+            return true; // ::
+        }
+        if (memcmp(b, zero, 15) == 0 && b[15] == 1) {
+            return true; // ::1
+        }
+        if ((b[0] & 0xfe) == 0xfc) {
+            return true; // ULA fc00::/7
+        }
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) {
+            return true; // link-local fe80::/10
+        }
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d
+        if (memcmp(b, zero, 10) == 0 && b[10] == 0xff && b[11] == 0xff) {
+            uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                          ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            return is_private_ipv4_hostorder(v4);
+        }
+    }
+    return false;
 }
 
 static bool is_private_host(const char *host) {
@@ -3368,14 +3586,31 @@ static bool is_private_host(const char *host) {
     }
     if (g_str_equal(host, "localhost") || g_str_has_suffix(host, ".localhost") ||
         g_str_has_suffix(host, ".local") || g_str_equal(host, "::1") ||
-        g_str_equal(host, "0.0.0.0") || g_str_has_prefix(host, "127.") ||
-        g_str_has_prefix(host, "10.") || g_str_has_prefix(host, "192.168.") ||
-        g_str_has_prefix(host, "169.254.")) {
+        g_str_equal(host, "::") || g_str_equal(host, "0.0.0.0") || g_str_equal(host, "0")) {
         return true;
     }
-    if (g_str_has_prefix(host, "172.")) {
-        int second = atoi(host + 4);
-        if (second >= 16 && second <= 31) {
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        return is_private_ipv4_hostorder(ntohl(v4.s_addr));
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        struct sockaddr_in6 sin6 = {.sin6_family = AF_INET6, .sin6_addr = v6};
+        return is_private_sockaddr((const struct sockaddr *)&sin6);
+    }
+    // Check alternate numeric IPv4 encodings (e.g. 2130706433, 0x7f000001, 127.1) via getaddrinfo.
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
+        bool blocked = false;
+        for (struct addrinfo *it = res; it; it = it->ai_next) {
+            if (is_private_sockaddr(it->ai_addr)) {
+                blocked = true;
+                break;
+            }
+        }
+        freeaddrinfo(res);
+        if (blocked) {
             return true;
         }
     }
@@ -4731,15 +4966,13 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
         }
         if (is_cancelled(tc)) {
             cancelled = true;
-            TerminateProcess((HANDLE)child_pid, 1);
-            WaitForSingleObject((HANDLE)child_pid, 2000);
+            win_terminate_process_tree((HANDLE)child_pid);
             g_spawn_close_pid(child_pid);
             break;
         }
         if (deadline && g_get_monotonic_time() >= deadline) {
             timed_out = true;
-            TerminateProcess((HANDLE)child_pid, 1);
-            WaitForSingleObject((HANDLE)child_pid, 2000);
+            win_terminate_process_tree((HANDLE)child_pid);
             g_spawn_close_pid(child_pid);
             break;
         }

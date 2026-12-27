@@ -6,6 +6,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -111,17 +114,19 @@ static char *failure(const char **kind, const char *code, const char *detail) {
     return g_strdup_printf("read %s: %s", code, detail);
 }
 static bool is_secret_name(const char *part) {
-    return !strcmp(part, ".env") || g_str_has_prefix(part, ".env.");
+    return g_ascii_strcasecmp(part, ".env") == 0 || g_ascii_strncasecmp(part, ".env.", 5) == 0;
 }
 static bool is_dir_hidden(const char *part) {
-    return !strcmp(part, ".git") || !strcmp(part, ".colosseum") || is_secret_name(part);
+    return g_ascii_strcasecmp(part, ".git") == 0 ||
+           g_ascii_strcasecmp(part, ".colosseum") == 0 || is_secret_name(part);
 }
 static bool allowed_colosseum_read(const char *part) {
-    return !strcmp(part, "tmp") || !strcmp(part, "sketchpad") || !strcmp(part, "out") ||
-           !strcmp(part, "run") || !strcmp(part, "skills") || !strcmp(part, "reports");
+    return g_ascii_strcasecmp(part, "tmp") == 0 || g_ascii_strcasecmp(part, "sketchpad") == 0 ||
+           g_ascii_strcasecmp(part, "out") == 0 || g_ascii_strcasecmp(part, "run") == 0 ||
+           g_ascii_strcasecmp(part, "skills") == 0 || g_ascii_strcasecmp(part, "reports") == 0;
 }
 static bool allowed_colosseum_write(const char *part) {
-    return !strcmp(part, "tmp") || !strcmp(part, "sketchpad");
+    return g_ascii_strcasecmp(part, "tmp") == 0 || g_ascii_strcasecmp(part, "sketchpad") == 0;
 }
 
 static char *expand_tilde(const char *path) {
@@ -150,24 +155,133 @@ static char *expand_tilde(const char *path) {
     return g_strdup(path);
 }
 
-// Validate path components against internal harness/secret rules while allowing absolute and ../ paths.
-static bool check_path_policy(const char *path, bool for_write) {
+static char *canonicalize_lexical_path(const char *path) {
     if (!path || !*path) {
-        return false;
+        return g_strdup("");
     }
-    g_auto(GStrv) parts = g_strsplit_set(path, "/\\", -1);
+    g_autofree char *norm = g_strdup(path);
+    for (char *q = norm; *q; q++) {
+        if (*q == '\\') {
+            *q = '/';
+        }
+    }
+    g_autofree char *prefix = g_strdup("");
+    const char *rest = norm;
+#ifdef _WIN32
+    if (g_ascii_isalpha(rest[0]) && rest[1] == ':') {
+        g_free(prefix);
+        if (rest[2] == '/') {
+            prefix = g_strdup_printf("%c:/", g_ascii_toupper(rest[0]));
+            rest += 3;
+        } else {
+            prefix = g_strdup_printf("%c:", g_ascii_toupper(rest[0]));
+            rest += 2;
+        }
+    } else if (rest[0] == '/' && rest[1] == '/') {
+        g_free(prefix);
+        prefix = g_strdup("//");
+        rest += 2;
+    } else if (rest[0] == '/') {
+        g_free(prefix);
+        prefix = g_strdup("/");
+        rest += 1;
+    }
+#else
+    if (rest[0] == '/') {
+        g_free(prefix);
+        prefix = g_strdup("/");
+        rest += 1;
+    }
+#endif
+    bool is_abs = (prefix[0] == '/' || (strlen(prefix) >= 3 && prefix[2] == '/'));
+    g_autoptr(GPtrArray) stack = g_ptr_array_new_with_free_func(g_free);
+    g_auto(GStrv) parts = g_strsplit(rest, "/", -1);
     for (int i = 0; parts[i]; i++) {
-        const char *part = parts[i];
-        if (!*part || !strcmp(part, ".")) {
+        const char *pt = parts[i];
+        if (!*pt || g_str_equal(pt, ".")) {
             continue;
         }
+        if (g_str_equal(pt, "..")) {
+            if (stack->len > 0 && !g_str_equal(stack->pdata[stack->len - 1], "..")) {
+                g_ptr_array_remove_index(stack, stack->len - 1);
+            } else if (!is_abs) {
+                g_ptr_array_add(stack, g_strdup(".."));
+            }
+            continue;
+        }
+        g_ptr_array_add(stack, g_strdup(pt));
+    }
+    GString *out = g_string_new(prefix);
+    for (guint i = 0; i < stack->len; i++) {
+        if (i > 0) {
+            g_string_append_c(out, '/');
+        }
+        g_string_append(out, stack->pdata[i]);
+    }
+    if (out->len == 0) {
+        g_string_append_c(out, '.');
+    }
+    return g_string_free(out, false);
+}
+
+static char *resolve_symlink_target_best_effort(const char *path) {
+    if (!path || !*path) {
+        return NULL;
+    }
+#ifdef _WIN32
+    g_autofree gunichar2 *wp = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (!wp) {
+        return NULL;
+    }
+    HANDLE h = CreateFileW((LPCWSTR)wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFinalPathNameByHandleW(h, buf, (DWORD)G_N_ELEMENTS(buf), FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= G_N_ELEMENTS(buf)) {
+        return NULL;
+    }
+    const wchar_t *p = buf;
+    if (wcsncmp(p, L"\\\\?\\", 4) == 0 && g_ascii_isalpha((char)p[4]) && p[5] == L':') {
+        p += 4;
+    }
+    return g_utf16_to_utf8((const gunichar2 *)p, -1, NULL, NULL, NULL);
+#else
+    char *rp = realpath(path, NULL);
+    if (!rp) {
+        return NULL;
+    }
+    char *g = g_strdup(rp);
+    free(rp);
+    return g;
+#endif
+}
+
+static bool check_path_segments_policy(const char *canon, bool for_write) {
+    if (!canon || !*canon) {
+        return false;
+    }
+    g_auto(GStrv) parts = g_strsplit_set(canon, "/\\", -1);
+    for (int i = 0; parts[i]; i++) {
+        const char *part = parts[i];
+        if (!*part || g_str_equal(part, ".")) {
+            continue;
+        }
+#ifdef _WIN32
+        if (g_ascii_isalpha(part[0]) && part[1] == ':' && part[2] != '\0') {
+            part += 2;
+        }
+#endif
         if (is_secret_name(part)) {
             return false;
         }
-        if (!strcmp(part, ".git")) {
+        if (g_ascii_strcasecmp(part, ".git") == 0) {
             return false;
         }
-        if (!strcmp(part, ".colosseum")) {
+        if (g_ascii_strcasecmp(part, ".colosseum") == 0) {
             const char *sub = parts[i + 1];
             if (!sub || !*sub) {
                 return false;
@@ -175,6 +289,44 @@ static bool check_path_policy(const char *path, bool for_write) {
             if (for_write ? !allowed_colosseum_write(sub) : !allowed_colosseum_read(sub)) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+// Validate path components against internal harness/secret rules after normalizing `..` and symlinks.
+static bool check_path_policy(const char *path, bool for_write) {
+    if (!path || !*path) {
+        return false;
+    }
+    g_autofree char *canon = canonicalize_lexical_path(path);
+    if (!check_path_segments_policy(canon, for_write)) {
+        return false;
+    }
+    g_autofree char *real = resolve_symlink_target_best_effort(path);
+    if (real) {
+        g_autofree char *real_canon = canonicalize_lexical_path(real);
+        if (!check_path_segments_policy(real_canon, for_write)) {
+            return false;
+        }
+    } else {
+        // If target doesn't exist yet, resolve deepest existing parent directory.
+        g_autofree char *probe = g_strdup(canon);
+        for (int depth = 0; depth < 32; depth++) {
+            g_autofree char *parent = g_path_get_dirname(probe);
+            if (!parent || g_str_equal(parent, probe)) {
+                break;
+            }
+            g_autofree char *preal = resolve_symlink_target_best_effort(parent);
+            if (preal) {
+                g_autofree char *pcanon = canonicalize_lexical_path(preal);
+                if (!check_path_segments_policy(pcanon, for_write)) {
+                    return false;
+                }
+                break;
+            }
+            g_free(probe);
+            probe = g_steal_pointer(&parent);
         }
     }
     return true;

@@ -8,14 +8,21 @@
 static size_t pack_dl_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     GString *buf = ud;
     size_t n = size * nmemb;
-    if (buf->len + n <= 2 * 1024 * 1024) {
-        g_string_append_len(buf, ptr, (gssize)n);
+    if (buf->len + n > 2 * 1024 * 1024) {
+        return 0;
     }
+    g_string_append_len(buf, ptr, (gssize)n);
     return n;
 }
 
-static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *err,
-                               size_t err_size) {
+static bool copy_dir_recursive_depth(const char *src_dir, const char *dst_dir, int depth, char *err,
+                                     size_t err_size) {
+    if (depth > 32) {
+        if (err && err_size) {
+            snprintf(err, err_size, "addon directory nesting exceeds max depth (32)");
+        }
+        return false;
+    }
     if (g_mkdir_with_parents(dst_dir, 0700) < 0) {
         if (err && err_size) {
             snprintf(err, err_size, "failed to create %s: %s", dst_dir, g_strerror(errno));
@@ -37,9 +44,12 @@ static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *e
             continue;
         }
         g_autofree char *sp = g_build_filename(src_dir, fn, NULL);
+        if (g_file_test(sp, G_FILE_TEST_IS_SYMLINK)) {
+            continue;
+        }
         g_autofree char *dp = g_build_filename(dst_dir, fn, NULL);
         if (g_file_test(sp, G_FILE_TEST_IS_DIR)) {
-            ok = copy_dir_recursive(sp, dp, err, err_size);
+            ok = copy_dir_recursive_depth(sp, dp, depth + 1, err, err_size);
         } else if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
             g_autofree char *data = NULL;
             gsize len = 0;
@@ -56,6 +66,29 @@ static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *e
     }
     g_dir_close(d);
     return ok;
+}
+
+static bool copy_dir_recursive(const char *src_dir, const char *dst_dir, char *err,
+                               size_t err_size) {
+    g_autofree char *csrc = g_canonicalize_filename(src_dir, NULL);
+    g_autofree char *cdst = g_canonicalize_filename(dst_dir, NULL);
+    if (csrc && cdst) {
+        size_t slen = strlen(csrc);
+        bool same_or_inside =
+#ifdef _WIN32
+            g_ascii_strncasecmp(cdst, csrc, slen) == 0 &&
+#else
+            strncmp(cdst, csrc, slen) == 0 &&
+#endif
+            (cdst[slen] == '\0' || cdst[slen] == '/' || cdst[slen] == '\\');
+        if (same_or_inside) {
+            if (err && err_size) {
+                snprintf(err, err_size, "destination directory cannot be inside source directory");
+            }
+            return false;
+        }
+    }
+    return copy_dir_recursive_depth(src_dir, dst_dir, 0, err, err_size);
 }
 
 static bool install_addon_internal(ProtocolProfile *p, const char *source_path_or_url,

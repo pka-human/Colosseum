@@ -58,7 +58,14 @@ static bool copy_file_exact(const char *src, const char *dst) {
     char buf[16384];
     ssize_t n;
     bool ok = true;
-    while ((n = read(in_fd, buf, sizeof buf)) > 0) {
+    for (;;) {
+        n = read(in_fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
         ssize_t off = 0;
         while (off < n) {
             ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
@@ -267,9 +274,28 @@ bool undo_restore_entries(const char *root_path, GPtrArray *entries, GPtrArray *
             if (!e || !e->abs_path || !*e->abs_path) {
                 continue;
             }
-            // Capture current post-turn state for /redo before mutating back!
+            // Capture current post-turn state for /redo under redo/ (never colliding with undo/turn-0/).
             if (redo) {
-                UndoEntry *re = undo_capture_file(root_path, 0, e->abs_path, ++redo_seq);
+                g_autofree char *rdir = redo_batch_dir(root_path, 0);
+                UndoEntry *re = NULL;
+                struct stat rst;
+#ifdef _WIN32
+                int rstat_rc = stat(e->abs_path, &rst);
+#else
+                int rstat_rc = lstat(e->abs_path, &rst);
+#endif
+                if (rstat_rc < 0) {
+                    if (errno == ENOENT) {
+                        re = undo_entry_new(e->abs_path, false, NULL);
+                    }
+                } else if (S_ISREG(rst.st_mode) && rst.st_size <= UNDO_MAX_FILE_BYTES &&
+                           g_mkdir_with_parents(rdir, 0700) >= 0) {
+                    g_autofree char *rbak =
+                        g_strdup_printf("%s%c%d.bak", rdir, G_DIR_SEPARATOR, ++redo_seq);
+                    if (copy_file_exact(e->abs_path, rbak)) {
+                        re = undo_entry_new(e->abs_path, true, rbak);
+                    }
+                }
                 if (re) {
                     g_ptr_array_add(redo, re);
                 }

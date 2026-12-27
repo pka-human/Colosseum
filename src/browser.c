@@ -56,6 +56,8 @@ struct BrowserSession {
     gint64 last_net_activity_us;
     br_sock_t sock;
     GByteArray *ws_rx;
+    GByteArray *ws_frag;
+    bool ws_in_frag;
     GHashTable *inflight_reqs; // char* requestId -> gint64* started_us
     GPtrArray *console_logs;   // char*
     GPtrArray *network_errors; // char*
@@ -125,7 +127,7 @@ static void br_rm_tree(const char *path) {
     if (!path || !*path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
         return;
     }
-    if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+    if (g_file_test(path, G_FILE_TEST_IS_DIR) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
         GDir *d = g_dir_open(path, 0, NULL);
         if (d) {
             const char *name;
@@ -160,6 +162,10 @@ static void br_ws_close(BrowserSession *bs) {
     if (bs->ws_rx) {
         g_byte_array_set_size(bs->ws_rx, 0);
     }
+    if (bs->ws_frag) {
+        g_byte_array_set_size(bs->ws_frag, 0);
+    }
+    bs->ws_in_frag = false;
 }
 
 static void br_kill_process_only(BrowserSession *bs) {
@@ -202,7 +208,8 @@ static void br_kill_process_only(BrowserSession *bs) {
         }
         if (bs->pid > 0) {
             kill(-bs->pid, SIGKILL);
-            waitpid(bs->pid, &st, 0);
+            while (waitpid(bs->pid, &st, 0) < 0 && errno == EINTR) {
+            }
             bs->pid = -1;
         }
     }
@@ -254,6 +261,9 @@ void browser_session_free(BrowserSession *bs) {
     if (bs->ws_rx) {
         g_byte_array_free(bs->ws_rx, TRUE);
     }
+    if (bs->ws_frag) {
+        g_byte_array_free(bs->ws_frag, TRUE);
+    }
     if (bs->console_logs) {
         g_ptr_array_unref(bs->console_logs);
     }
@@ -271,6 +281,7 @@ static BrowserSession *browser_session_new(void) {
     bs->height = 800;
     bs->next_id = 1;
     bs->ws_rx = g_byte_array_new();
+    bs->ws_frag = g_byte_array_new();
     bs->inflight_reqs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     bs->console_logs = g_ptr_array_new_with_free_func(g_free);
     bs->network_errors = g_ptr_array_new_with_free_func(g_free);
@@ -572,12 +583,12 @@ static bool br_ws_send_frame(BrowserSession *bs, unsigned char opcode, const voi
 
 static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 deadline_us,
                             char **msg_out, char **err_out) {
-    GByteArray *frag = g_byte_array_new();
-    bool in_frag = false;
+    if (!bs->ws_frag) {
+        bs->ws_frag = g_byte_array_new();
+    }
     for (;;) {
         while (bs->ws_rx->len < 2) {
             if (br_recv_more(bs, tc, deadline_us, err_out) < 0) {
-                g_byte_array_free(frag, TRUE);
                 return false;
             }
         }
@@ -590,7 +601,6 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
         if (plen == 126) {
             while (bs->ws_rx->len < 4) {
                 if (br_recv_more(bs, tc, deadline_us, err_out) < 0) {
-                    g_byte_array_free(frag, TRUE);
                     return false;
                 }
             }
@@ -600,7 +610,6 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
         } else if (plen == 127) {
             while (bs->ws_rx->len < 10) {
                 if (br_recv_more(bs, tc, deadline_us, err_out) < 0) {
-                    g_byte_array_free(frag, TRUE);
                     return false;
                 }
             }
@@ -612,7 +621,6 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
             hlen = 10;
         }
         if (plen > BR_MAX_WS_PAYLOAD) {
-            g_byte_array_free(frag, TRUE);
             if (err_out) {
                 *err_out = g_strdup("browser WebSocket frame exceeded 32 MiB limit");
             }
@@ -625,7 +633,6 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
         }
         while (bs->ws_rx->len < hlen + plen) {
             if (br_recv_more(bs, tc, deadline_us, err_out) < 0) {
-                g_byte_array_free(frag, TRUE);
                 return false;
             }
         }
@@ -651,7 +658,6 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
             continue;
         }
         if (opcode == 0x8) { // Close
-            g_byte_array_free(frag, TRUE);
             br_ws_close(bs);
             if (err_out) {
                 *err_out = g_strdup("browser CDP connection closed by remote");
@@ -659,20 +665,19 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
             return false;
         }
         if (opcode == 0x1 || opcode == 0x2) {
-            g_byte_array_set_size(frag, 0);
+            g_byte_array_set_size(bs->ws_frag, 0);
             if (plen > 0) {
-                g_byte_array_append(frag, payload, (guint)plen);
+                g_byte_array_append(bs->ws_frag, payload, (guint)plen);
             }
             if (fin) {
-                guint8 nul = 0;
-                g_byte_array_append(frag, &nul, 1);
-                *msg_out = (char *)g_byte_array_free(frag, FALSE);
+                *msg_out = g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len);
+                g_byte_array_set_size(bs->ws_frag, 0);
+                bs->ws_in_frag = false;
                 return true;
             }
-            in_frag = true;
-        } else if (opcode == 0x0 && in_frag) {
-            if (frag->len + plen > BR_MAX_WS_PAYLOAD) {
-                g_byte_array_free(frag, TRUE);
+            bs->ws_in_frag = true;
+        } else if (opcode == 0x0 && bs->ws_in_frag) {
+            if (bs->ws_frag->len + plen > BR_MAX_WS_PAYLOAD) {
                 if (err_out) {
                     *err_out = g_strdup("browser fragmented message exceeded 32 MiB");
                 }
@@ -680,12 +685,12 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
                 return false;
             }
             if (plen > 0) {
-                g_byte_array_append(frag, payload, (guint)plen);
+                g_byte_array_append(bs->ws_frag, payload, (guint)plen);
             }
             if (fin) {
-                guint8 nul = 0;
-                g_byte_array_append(frag, &nul, 1);
-                *msg_out = (char *)g_byte_array_free(frag, FALSE);
+                *msg_out = g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len);
+                g_byte_array_set_size(bs->ws_frag, 0);
+                bs->ws_in_frag = false;
                 return true;
             }
         }
@@ -1295,15 +1300,18 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
     g_autoptr(GString) stderr_buf = g_string_new(NULL);
 
 #ifdef _WIN32
+    g_autofree char *log_path = g_build_filename(bs->profile_dir, "chromium-stderr.log", NULL);
+    g_autofree gunichar2 *wlog = g_utf8_to_utf16(log_path, -1, NULL, NULL, NULL);
     SECURITY_ATTRIBUTES sa = {.nLength = sizeof sa, .bInheritHandle = TRUE};
-    HANDLE h_err_r = NULL, h_err_w = NULL;
-    if (!CreatePipe(&h_err_r, &h_err_w, &sa, 0)) {
+    HANDLE h_log_w = CreateFileW((LPCWSTR)wlog, GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_log_w == INVALID_HANDLE_VALUE) {
         if (err_out) {
-            *err_out = g_strdup("failed to create browser stderr pipe");
+            *err_out = g_strdup("failed to create browser stderr log");
         }
         return false;
     }
-    SetHandleInformation(h_err_r, HANDLE_FLAG_INHERIT, 0);
 
     GString *cmd = g_string_new(NULL);
     g_string_append_printf(
@@ -1320,26 +1328,25 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
     STARTUPINFOW si = {.cb = sizeof si};
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    si.hStdOutput = h_err_w;
-    si.hStdError = h_err_w;
+    si.hStdOutput = h_log_w;
+    si.hStdError = h_log_w;
     si.hStdInput = (h_nul != INVALID_HANDLE_VALUE) ? h_nul : INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi = {0};
     BOOL ok = CreateProcessW(NULL, (LPWSTR)wcmd, NULL, NULL, TRUE,
-                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
-    CloseHandle(h_err_w);
+                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED, NULL,
+                             NULL, &si, &pi);
+    CloseHandle(h_log_w);
     if (h_nul != INVALID_HANDLE_VALUE) {
         CloseHandle(h_nul);
     }
     if (!ok) {
         DWORD le = GetLastError();
-        CloseHandle(h_err_r);
         if (err_out) {
             *err_out = g_strdup_printf("failed to launch browser (Win32 error %lu)",
                                        (unsigned long)le);
         }
         return false;
     }
-    CloseHandle(pi.hThread);
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli = {0};
@@ -1347,23 +1354,18 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof jli);
         AssignProcessToJobObject(job, pi.hProcess);
     }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
     bs->proc = pi.hProcess;
     bs->job = job;
-    bs->stderr_r = h_err_r;
+    bs->stderr_r = NULL;
 
     gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     while (g_get_monotonic_time() < deadline && !br_cancelled(tc)) {
-        DWORD avail = 0;
-        char tmp[2048];
-        while (PeekNamedPipe(bs->stderr_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
-            DWORD got = 0;
-            if (ReadFile(bs->stderr_r, tmp, (DWORD)MIN(avail, sizeof tmp - 1), &got, NULL) &&
-                got > 0) {
-                tmp[got] = '\0';
-                g_string_append(stderr_buf, tmp);
-            } else {
-                break;
-            }
+        g_autofree char *fdata = NULL;
+        gsize flen = 0;
+        if (g_file_get_contents(log_path, &fdata, &flen, NULL) && fdata && flen > 0) {
+            g_string_assign(stderr_buf, fdata);
         }
         const char *marker = strstr(stderr_buf->str, "DevTools listening on ws://127.0.0.1:");
         if (marker) {
@@ -1377,17 +1379,17 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
         }
     }
 #else
-    int ep[2];
-    if (pipe(ep) != 0) {
+    g_autofree char *log_path = g_build_filename(bs->profile_dir, "chromium-stderr.log", NULL);
+    int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (logfd < 0) {
         if (err_out) {
-            *err_out = g_strdup("failed to create browser stderr pipe");
+            *err_out = g_strdup("failed to create browser stderr log");
         }
         return false;
     }
     pid_t pid = fork();
     if (pid < 0) {
-        close(ep[0]);
-        close(ep[1]);
+        close(logfd);
         if (err_out) {
             *err_out = g_strdup("fork failed launching browser");
         }
@@ -1403,10 +1405,9 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
             dup2(dn, STDIN_FILENO);
             close(dn);
         }
-        dup2(ep[1], STDOUT_FILENO);
-        dup2(ep[1], STDERR_FILENO);
-        close(ep[0]);
-        close(ep[1]);
+        dup2(logfd, STDOUT_FILENO);
+        dup2(logfd, STDERR_FILENO);
+        close(logfd);
         const char *argv[14];
         int ac = 0;
         argv[ac++] = bs->exe_path;
@@ -1428,21 +1429,16 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
         execv(bs->exe_path, (char *const *)argv);
         _exit(127);
     }
-    close(ep[1]);
+    close(logfd);
     bs->pid = pid;
-    bs->stderr_r = ep[0];
+    bs->stderr_r = -1;
 
     gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     while (g_get_monotonic_time() < deadline && !br_cancelled(tc)) {
-        struct pollfd pfd = {.fd = bs->stderr_r, .events = POLLIN};
-        int pr = poll(&pfd, 1, 40);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            char tmp[2048];
-            ssize_t r = read(bs->stderr_r, tmp, sizeof tmp - 1);
-            if (r > 0) {
-                tmp[r] = '\0';
-                g_string_append(stderr_buf, tmp);
-            }
+        g_autofree char *fdata = NULL;
+        gsize flen = 0;
+        if (g_file_get_contents(log_path, &fdata, &flen, NULL) && fdata && flen > 0) {
+            g_string_assign(stderr_buf, fdata);
         }
         const char *marker = strstr(stderr_buf->str, "DevTools listening on ws://127.0.0.1:");
         if (marker) {
@@ -1456,6 +1452,7 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
             bs->pid = -1;
             break;
         }
+        g_usleep(30000);
     }
 #endif
 
@@ -2233,15 +2230,19 @@ static char *br_take_snapshot(BrowserSession *bs, const ToolContext *tc, int max
     if (!json_parser_load_from_data(p, json, -1, NULL)) {
         return g_steal_pointer(&json);
     }
-    JsonObject *o = json_node_get_object(json_parser_get_root(p));
+    JsonNode *root = json_parser_get_root(p);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        return g_strdup("snapshot failed: unexpected page payload");
+    }
+    JsonObject *o = json_node_get_object(root);
     GString *out = g_string_new(NULL);
     g_string_append_printf(out, "url: %s\ntitle: %s\nviewport: %dx%d (page %dx%d)",
                            br_jstr(o, "url") ? br_jstr(o, "url") : "",
                            br_jstr(o, "title") ? br_jstr(o, "title") : "",
-                           (int)json_object_get_int_member(o, "vw"),
-                           (int)json_object_get_int_member(o, "vh"),
-                           (int)json_object_get_int_member(o, "sw"),
-                           (int)json_object_get_int_member(o, "sh"));
+                           json_object_has_member(o, "vw") ? (int)json_object_get_int_member(o, "vw") : 0,
+                           json_object_has_member(o, "vh") ? (int)json_object_get_int_member(o, "vh") : 0,
+                           json_object_has_member(o, "sw") ? (int)json_object_get_int_member(o, "sw") : 0,
+                           json_object_has_member(o, "sh") ? (int)json_object_get_int_member(o, "sh") : 0);
     g_string_append_printf(out, "\nconsole/net logs: %u console, %u net-errors",
                            bs->console_logs->len, bs->network_errors->len);
     if (json_object_has_member(o, "elements") &&
@@ -2714,25 +2715,56 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             } else {
                 out_path = g_build_filename(tc->root_path ? tc->root_path : ".", save_path, NULL);
             }
-            g_autofree char *norm = g_strdup(out_path);
+            g_autofree char *canon = g_canonicalize_filename(out_path, NULL);
+            g_autofree char *norm = g_strdup(canon ? canon : out_path);
             for (char *p = norm; *p; p++) {
                 if (*p == '\\') *p = '/';
             }
             g_autofree char *low = g_ascii_strdown(norm, -1);
             g_autofree char *base = g_path_get_basename(low);
             const char *col = strstr(low, "/.colosseum/");
+            bool in_col_tmp = (col && g_str_has_prefix(col, "/.colosseum/tmp/"));
+            bool in_col_sketch = (col && g_str_has_prefix(col, "/.colosseum/sketchpad/"));
             bool blocked = strstr(low, "/.git/") || g_str_has_suffix(low, "/.git") ||
                            g_str_equal(base, ".env") || g_str_has_prefix(base, ".env.") ||
-                           (col && !g_str_has_prefix(col, "/.colosseum/tmp/"));
-            if (!blocked && tc->review_mode) {
-                g_autofree char *tmp_norm = g_strdup(g_get_tmp_dir());
-                for (char *p = tmp_norm; tmp_norm && *p; p++) {
+                           (col && !in_col_tmp && !in_col_sketch) ||
+                           g_str_has_suffix(low, "/.colosseum");
+            g_autofree char *tmp_canon = g_canonicalize_filename(g_get_tmp_dir(), NULL);
+            g_autofree char *tmp_norm = g_strdup(tmp_canon ? tmp_canon : g_get_tmp_dir());
+            for (char *p = tmp_norm; tmp_norm && *p; p++) {
+                if (*p == '\\') *p = '/';
+            }
+            size_t tlen = strlen(tmp_norm);
+            while (tlen > 1 && tmp_norm[tlen - 1] == '/') {
+                tmp_norm[--tlen] = '\0';
+            }
+            g_autofree char *tmp_low = g_ascii_strdown(tmp_norm ? tmp_norm : "", -1);
+            bool in_tmp = (*tmp_low && g_str_has_prefix(low, tmp_low) &&
+                           (low[tlen] == '/' || low[tlen] == '\0'));
+            if (!blocked && tc->review_mode && !in_tmp && !in_col_tmp) {
+                blocked = true;
+            }
+            if (!blocked && tc->owns_globs && tc->owns_globs->len > 0 && !in_tmp && !in_col_tmp) {
+                g_autofree char *root_c =
+                    g_canonicalize_filename(tc->root_path ? tc->root_path : ".", NULL);
+                g_autofree char *root_n = g_strdup(root_c ? root_c : ".");
+                for (char *p = root_n; *p; p++) {
                     if (*p == '\\') *p = '/';
                 }
-                g_autofree char *tmp_low = g_ascii_strdown(tmp_norm ? tmp_norm : "", -1);
-                bool in_tmp = (*tmp_low && g_str_has_prefix(low, tmp_low));
-                bool in_col_tmp = (col && g_str_has_prefix(col, "/.colosseum/tmp/"));
-                if (!in_tmp && !in_col_tmp) {
+                size_t rlen = strlen(root_n);
+                const char *rel = norm;
+                if (rlen > 0 && g_ascii_strncasecmp(norm, root_n, rlen) == 0 &&
+                    norm[rlen] == '/') {
+                    rel = norm + rlen + 1;
+                }
+                bool allowed = false;
+                for (guint gi = 0; gi < tc->owns_globs->len; gi++) {
+                    if (tools_glob_match(tc->owns_globs->pdata[gi], rel)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (!allowed) {
                     blocked = true;
                 }
             }
@@ -2740,6 +2772,11 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                 g_free(png);
                 return g_strdup("browser shot: save= denied by workspace policy");
             }
+            if (tc->on_before_mutate && !col) {
+                tc->on_before_mutate(norm, tc->mutate_userdata);
+            }
+            g_free(out_path);
+            out_path = g_steal_pointer(&norm);
         } else {
             g_autofree char *run_dir = g_build_filename(g_get_tmp_dir(), "colosseum-run", NULL);
             g_mkdir_with_parents(run_dir, 0700);
@@ -2805,10 +2842,15 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             }
         }
         g_autoptr(JsonParser) p = json_parser_new();
-        if (!json_parser_load_from_data(p, pt_js, -1, NULL)) {
+        JsonNode *proot = NULL;
+        if (!json_parser_load_from_data(p, pt_js, -1, NULL) ||
+            !(proot = json_parser_get_root(p)) || !JSON_NODE_HOLDS_OBJECT(proot)) {
             return g_strdup("browser click: failed to compute element bounds");
         }
-        JsonObject *po = json_node_get_object(json_parser_get_root(p));
+        JsonObject *po = json_node_get_object(proot);
+        if (!json_object_has_member(po, "x") || !json_object_has_member(po, "y")) {
+            return g_strdup("browser click: invalid element bounds");
+        }
         double x = json_object_get_double_member(po, "x");
         double y = json_object_get_double_member(po, "y");
         g_autofree char *mv = g_strdup_printf("{\"type\":\"mouseMoved\",\"x\":%.1f,\"y\":%.1f}", x, y);
@@ -2900,10 +2942,15 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             }
         }
         g_autoptr(JsonParser) p = json_parser_new();
-        if (!json_parser_load_from_data(p, pt_js, -1, NULL)) {
+        JsonNode *proot = NULL;
+        if (!json_parser_load_from_data(p, pt_js, -1, NULL) ||
+            !(proot = json_parser_get_root(p)) || !JSON_NODE_HOLDS_OBJECT(proot)) {
             return g_strdup("browser hover: failed to compute element bounds");
         }
-        JsonObject *po = json_node_get_object(json_parser_get_root(p));
+        JsonObject *po = json_node_get_object(proot);
+        if (!json_object_has_member(po, "x") || !json_object_has_member(po, "y")) {
+            return g_strdup("browser hover: invalid element bounds");
+        }
         double x = json_object_get_double_member(po, "x");
         double y = json_object_get_double_member(po, "y");
         g_autofree char *mv = g_strdup_printf("{\"type\":\"mouseMoved\",\"x\":%.1f,\"y\":%.1f}", x, y);
@@ -2949,9 +2996,13 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             return g_strdup_printf("browser select: %s", err ? err : "failed");
         }
         g_autoptr(JsonParser) p = json_parser_new();
-        if (json_parser_load_from_data(p, rjs, -1, NULL)) {
-            JsonObject *ro = json_node_get_object(json_parser_get_root(p));
-            if (json_object_has_member(ro, "ok") && json_object_get_boolean_member(ro, "ok")) {
+        JsonNode *rroot = NULL;
+        if (json_parser_load_from_data(p, rjs, -1, NULL) &&
+            (rroot = json_parser_get_root(p)) != NULL && JSON_NODE_HOLDS_OBJECT(rroot)) {
+            JsonObject *ro = json_node_get_object(rroot);
+            if (json_object_has_member(ro, "ok") &&
+                JSON_NODE_HOLDS_VALUE(json_object_get_member(ro, "ok")) &&
+                json_object_get_boolean_member(ro, "ok")) {
                 *kind = "out";
                 const char *val = br_jstr(ro, "value");
                 const char *lbl = br_jstr(ro, "label");
