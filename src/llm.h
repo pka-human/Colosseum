@@ -126,10 +126,6 @@ int llm_parse_retry_after_ms(const char *header_name, const char *header_val);
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb);
 
-// Compute byte length of overlapping suffix/prefix when stitching a stream continuation.
-size_t llm_continuation_overlap_len(const char *prev, size_t prev_len,
-                                    const char *cont, size_t cont_len);
-
 // Fetch model list from GET <base_url>/models.
 bool llm_fetch_models(const ColoConfig *cfg, GPtrArray **models_out, char **err_out);
 

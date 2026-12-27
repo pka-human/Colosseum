@@ -2567,285 +2567,6 @@ static char *format_retry_reason(const LlmResponse *resp) {
                                  : g_strdup(lbl);
 }
 
-static const char *utf8_tail_slice(const char *s, size_t len, size_t max_bytes) {
-    if (!s || len <= max_bytes) {
-        return s ? s : "";
-    }
-    const char *p = s + (len - max_bytes);
-    const char *end = s + len;
-    while (p < end && (((unsigned char)*p & 0xC0) == 0x80)) {
-        p++;
-    }
-    return p;
-}
-
-static bool is_utf8_lead_or_ascii(unsigned char b) {
-    return (b & 0xC0) != 0x80;
-}
-
-size_t llm_continuation_overlap_len(const char *prev, size_t prev_len,
-                                    const char *cont, size_t cont_len) {
-    if (!prev || !cont || prev_len == 0 || cont_len == 0) {
-        return 0;
-    }
-    const char *tail = utf8_tail_slice(prev, prev_len, 2048);
-    size_t tail_len = (size_t)((prev + prev_len) - tail);
-    if (tail_len == 0) {
-        return 0;
-    }
-
-    size_t max_len = MIN(tail_len, cont_len);
-    size_t best = 0;
-
-    for (size_t len = max_len; len >= 2; len--) {
-        size_t pos = tail_len - len;
-        if (!is_utf8_lead_or_ascii((unsigned char)tail[pos])) {
-            continue;
-        }
-        if (memcmp(tail + pos, cont, len) != 0) {
-            continue;
-        }
-        if (len >= 4) {
-            best = len;
-            break;
-        }
-        bool starts_line = (pos == 0 || tail[pos - 1] == '\n');
-        bool ends_line = (tail[tail_len - 1] == '\n');
-        if (starts_line && ends_line) {
-            best = len;
-            break;
-        }
-    }
-
-    if (cont_len > 1 && cont[0] == '\n' && tail[tail_len - 1] != '\n') {
-        const char *c2 = cont + 1;
-        size_t c2_len = cont_len - 1;
-        size_t m2 = MIN(tail_len, c2_len);
-        for (size_t len = m2; len >= 8; len--) {
-            size_t pos = tail_len - len;
-            if (!is_utf8_lead_or_ascii((unsigned char)tail[pos])) {
-                continue;
-            }
-            if (memcmp(tail + pos, c2, len) == 0) {
-                if (1 + len > best) {
-                    best = 1 + len;
-                }
-                break;
-            }
-        }
-    }
-
-    return best;
-}
-
-typedef struct {
-    GString *acc_content;
-    GString *acc_reasoning;
-    const LlmCallbacks *orig_cb;
-    bool is_content_cont;
-    bool stitch_done;
-    char *prev_tail;
-    size_t prev_tail_len;
-    GString *overlap_buf;
-    bool reasoning_sep_emitted;
-} ContStreamBridge;
-
-static bool overlap_can_extend(const char *tail, size_t tail_len, const char *buf, size_t buf_len) {
-    if (tail_len == 0 || buf_len == 0) {
-        return false;
-    }
-    if (buf_len < tail_len) {
-        for (size_t pos = 0; pos < tail_len - buf_len; pos++) {
-            if (!is_utf8_lead_or_ascii((unsigned char)tail[pos])) {
-                continue;
-            }
-            if (memcmp(tail + pos, buf, buf_len) == 0) {
-                return true;
-            }
-        }
-    }
-    if (buf[0] == '\n' && tail[tail_len - 1] != '\n') {
-        const char *b2 = buf + 1;
-        size_t b2_len = buf_len - 1;
-        if (b2_len == 0) {
-            return true;
-        }
-        if (b2_len < tail_len) {
-            for (size_t pos = 0; pos < tail_len - b2_len; pos++) {
-                if (!is_utf8_lead_or_ascii((unsigned char)tail[pos])) {
-                    continue;
-                }
-                if (memcmp(tail + pos, b2, b2_len) == 0) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-static void bridge_emit_content(ContStreamBridge *br, const char *data, size_t len) {
-    if (!data || len == 0) {
-        return;
-    }
-    g_string_append_len(br->acc_content, data, (gssize)len);
-    if (br->orig_cb && br->orig_cb->on_content) {
-        br->orig_cb->on_content(data, len, br->orig_cb->userdata);
-    }
-}
-
-static void bridge_flush_overlap(ContStreamBridge *br) {
-    if (!br || !br->is_content_cont || br->stitch_done) {
-        return;
-    }
-    if (br->overlap_buf && br->overlap_buf->len > 0) {
-        size_t skip = llm_continuation_overlap_len(br->prev_tail, br->prev_tail_len,
-                                                   br->overlap_buf->str, br->overlap_buf->len);
-        if (skip < br->overlap_buf->len) {
-            bridge_emit_content(br, br->overlap_buf->str + skip, br->overlap_buf->len - skip);
-        }
-        g_string_set_size(br->overlap_buf, 0);
-    }
-    br->stitch_done = true;
-}
-
-static void bridge_on_content(const char *delta, size_t len, void *userdata) {
-    ContStreamBridge *br = userdata;
-    if (!delta || len == 0) {
-        return;
-    }
-    if (!br->is_content_cont || br->stitch_done) {
-        bridge_emit_content(br, delta, len);
-        return;
-    }
-    g_string_append_len(br->overlap_buf, delta, (gssize)len);
-    if (br->overlap_buf->len < 1024 &&
-        overlap_can_extend(br->prev_tail, br->prev_tail_len,
-                           br->overlap_buf->str, br->overlap_buf->len)) {
-        return;
-    }
-    bridge_flush_overlap(br);
-}
-
-static void bridge_on_reasoning(const char *delta, size_t len, void *userdata) {
-    ContStreamBridge *br = userdata;
-    if (!delta || len == 0) {
-        return;
-    }
-    if (br->is_content_cont && !br->reasoning_sep_emitted && br->acc_reasoning->len > 0) {
-        g_string_append_c(br->acc_reasoning, '\n');
-        if (br->orig_cb && br->orig_cb->on_reasoning) {
-            br->orig_cb->on_reasoning("\n", 1, br->orig_cb->userdata);
-        }
-        br->reasoning_sep_emitted = true;
-    }
-    g_string_append_len(br->acc_reasoning, delta, (gssize)len);
-    if (br->orig_cb && br->orig_cb->on_reasoning) {
-        br->orig_cb->on_reasoning(delta, len, br->orig_cb->userdata);
-    }
-}
-
-static void bridge_on_status(const char *status, void *userdata) {
-    ContStreamBridge *br = userdata;
-    if (br->orig_cb && br->orig_cb->on_status) {
-        br->orig_cb->on_status(status, br->orig_cb->userdata);
-    }
-}
-
-static bool bridge_should_cancel(void *userdata) {
-    ContStreamBridge *br = userdata;
-    if (br->orig_cb && br->orig_cb->should_cancel) {
-        return br->orig_cb->should_cancel(br->orig_cb->userdata);
-    }
-    return false;
-}
-
-static GPtrArray *build_continuation_messages(GPtrArray *orig_msgs, const GString *acc_content,
-                                              const GString *acc_reasoning,
-                                              GPtrArray **owned_msgs_out,
-                                              bool *is_content_mode_out) {
-    GPtrArray *cont_msgs = g_ptr_array_new();
-    GPtrArray *owned = g_ptr_array_new_with_free_func(llm_message_free);
-    *owned_msgs_out = owned;
-
-    for (guint i = 0; orig_msgs && i < orig_msgs->len; i++) {
-        g_ptr_array_add(cont_msgs, orig_msgs->pdata[i]);
-    }
-
-    if (acc_content && acc_content->len > 0) {
-        *is_content_mode_out = true;
-        LlmMessage *partial = llm_message_new("assistant", acc_content->str);
-        g_ptr_array_add(owned, partial);
-        g_ptr_array_add(cont_msgs, partial);
-
-        const char *tail = utf8_tail_slice(acc_content->str, acc_content->len, 240);
-        g_autofree char *prompt = g_strdup_printf(
-            "[Stream interrupted mid-response. Continue IMMEDIATELY from the exact character where "
-            "your previous assistant message stopped. Do NOT repeat any already-emitted text, do "
-            "NOT apologize or mention the interruption, and do NOT restart from the beginning. "
-            "Your previous message ended right after:]\n<<<\n%s\n>>>",
-            tail);
-        LlmMessage *cont_user = llm_message_new("user", prompt);
-        g_ptr_array_add(owned, cont_user);
-        g_ptr_array_add(cont_msgs, cont_user);
-        return cont_msgs;
-    }
-
-    *is_content_mode_out = false;
-    const char *rtail = (acc_reasoning && acc_reasoning->len > 0)
-                            ? utf8_tail_slice(acc_reasoning->str, acc_reasoning->len, 12000)
-                            : "";
-    g_autofree char *note = g_strdup_printf(
-        "[The previous stream was interrupted by a network drop while you were reasoning. Below is "
-        "the reasoning you already completed. Continue directly from where you left off without "
-        "re-deriving these points from scratch, and produce your response:]\n"
-        "<prior_reasoning>\n%s\n</prior_reasoning>",
-        rtail);
-
-    if (cont_msgs->len > 0) {
-        const LlmMessage *orig_last = cont_msgs->pdata[cont_msgs->len - 1];
-        if (orig_last && orig_last->role && g_str_equal(orig_last->role, "user")) {
-            g_autofree char *merged = (orig_last->content && *orig_last->content)
-                                          ? g_strdup_printf("%s\n\n%s", orig_last->content, note)
-                                          : g_strdup(note);
-            LlmMessage *cloned = llm_message_new("user", merged);
-            if (orig_last->images && orig_last->images->len > 0) {
-                cloned->images = g_ptr_array_new_with_free_func(tool_image_free);
-                for (guint j = 0; j < orig_last->images->len; j++) {
-                    const ToolImage *src = orig_last->images->pdata[j];
-                    ToolImage *cp = g_new0(ToolImage, 1);
-                    cp->url = g_strdup(src->url);
-                    cp->detail = g_strdup(src->detail);
-                    g_ptr_array_add(cloned->images, cp);
-                }
-            }
-            g_ptr_array_add(owned, cloned);
-            cont_msgs->pdata[cont_msgs->len - 1] = cloned;
-            return cont_msgs;
-        }
-    }
-
-    LlmMessage *user_msg = llm_message_new("user", note);
-    g_ptr_array_add(owned, user_msg);
-    g_ptr_array_add(cont_msgs, user_msg);
-    return cont_msgs;
-}
-
-static void accumulate_usage(LlmUsage *acc, const LlmUsage *u) {
-    if (!acc || !u) {
-        return;
-    }
-    if (acc->prompt_tokens == 0 && u->prompt_tokens > 0) {
-        acc->prompt_tokens = u->prompt_tokens;
-    }
-    if (acc->cached_tokens == 0 && u->cached_tokens > 0) {
-        acc->cached_tokens = u->cached_tokens;
-    }
-    acc->completion_tokens += u->completion_tokens;
-    acc->reasoning_tokens += u->reasoning_tokens;
-    acc->total_tokens = acc->prompt_tokens + acc->completion_tokens;
-}
-
 LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                              const char *prompt_cache_key, const LlmCallbacks *cb) {
     llm_ensure_curl_init();
@@ -2915,101 +2636,22 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         max_retries = cb->max_retries;
     }
 
-    g_autoptr(GString) acc_content = g_string_new(NULL);
-    g_autoptr(GString) acc_reasoning = g_string_new(NULL);
-    LlmUsage acc_usage = {0};
-    bool in_continuation = false;
-    bool cont_disabled = false;
-
     int param_fallbacks = 0;
     int retries = 0;
     int timeouts = 0;
     LlmResponse *resp = NULL;
 
     for (;;) {
-        bool cont_is_content_mode = false;
-        GPtrArray *cont_msgs = NULL;
-        GPtrArray *owned_msgs = NULL;
-        GPtrArray *call_msgs = messages;
-        if (in_continuation) {
-            cont_msgs = build_continuation_messages(messages, acc_content, acc_reasoning,
-                                                    &owned_msgs, &cont_is_content_mode);
-            call_msgs = cont_msgs;
-        }
-
-        bool call_send_effort = send_effort;
-        const char *call_effort = cur_effort;
-        if (in_continuation && cont_is_content_mode) {
-            if (proto == LLM_PROTO_ANTHROPIC) {
-                call_send_effort = false;
-            } else if (proto == LLM_PROTO_GOOGLE && send_effort) {
-                call_effort = (use_thinking_level && !(has_db && (db.flags & MODEL_FLAG_EFFORT_MINIMAL)))
-                                  ? "low"
-                                  : "minimal";
-            } else if (proto == LLM_PROTO_OPENAI && send_effort) {
-                call_effort = (cur_effort && (g_str_equal(cur_effort, "minimal") ||
-                                              g_str_equal(cur_effort, "low")))
-                                  ? cur_effort
-                                  : "low";
-            }
-        }
-
         g_autofree char *payload = build_chat_payload(
-            proto, cfg, call_msgs, prompt_cache_key, send_stream_opts, send_cache_key,
-            call_send_effort, call_effort, send_effort_none, send_disable_reasoning, use_adaptive,
-            use_thinking_level, use_max_completion_tokens, max_tokens);
-        if (cont_msgs) {
-            g_ptr_array_unref(cont_msgs);
-        }
-        if (owned_msgs) {
-            g_ptr_array_unref(owned_msgs);
-        }
+            proto, cfg, messages, prompt_cache_key, send_stream_opts, send_cache_key, send_effort,
+            cur_effort, send_effort_none, send_disable_reasoning, use_adaptive, use_thinking_level,
+            use_max_completion_tokens, max_tokens);
         if (resp) {
             llm_response_free(resp);
         }
-
-        g_autofree char *prev_tail = NULL;
-        size_t prev_tail_len = 0;
-        if (in_continuation && cont_is_content_mode && acc_content->len > 0) {
-            const char *t = utf8_tail_slice(acc_content->str, acc_content->len, 2048);
-            prev_tail_len = (size_t)((acc_content->str + acc_content->len) - t);
-            prev_tail = g_strndup(t, prev_tail_len);
-        }
-        g_autoptr(GString) overlap_buf = g_string_new(NULL);
-        ContStreamBridge bridge = {
-            .acc_content = acc_content,
-            .acc_reasoning = acc_reasoning,
-            .orig_cb = cb,
-            .is_content_cont = in_continuation && cont_is_content_mode,
-            .stitch_done = false,
-            .prev_tail = prev_tail,
-            .prev_tail_len = prev_tail_len,
-            .overlap_buf = overlap_buf,
-            .reasoning_sep_emitted = false,
-        };
-        LlmCallbacks bridge_cb = {
-            .on_reasoning = bridge_on_reasoning,
-            .on_content = bridge_on_content,
-            .on_status = bridge_on_status,
-            .should_cancel = bridge_should_cancel,
-            .max_retries = cb ? cb->max_retries : 0,
-            .userdata = &bridge,
-        };
-
         CURLcode curl_rc = CURLE_OK;
-        resp = run_stream_attempt(proto, cfg, url, payload, &bridge_cb, &curl_rc);
-        bridge_flush_overlap(&bridge);
-        accumulate_usage(&acc_usage, &resp->usage);
-
+        resp = run_stream_attempt(proto, cfg, url, payload, cb, &curl_rc);
         if (!resp->error || resp->cancelled) {
-            if (!resp->cancelled &&
-                (in_continuation || acc_content->len > 0 || acc_reasoning->len > 0)) {
-                g_free(resp->content);
-                resp->content = g_strdup(acc_content->str);
-                g_free(resp->reasoning);
-                resp->reasoning = g_strdup(acc_reasoning->str);
-                resp->usage = acc_usage;
-            }
             return resp;
         }
 
@@ -3039,7 +2681,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         if (resp->error_kind == LLM_ERR_INVALID_REQUEST &&
             (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             // Anthropic adaptive thinking <-> legacy budget_tokens fallback.
-            if (proto == LLM_PROTO_ANTHROPIC && call_send_effort && !tried_adaptive_flip) {
+            if (proto == LLM_PROTO_ANTHROPIC && send_effort && !tried_adaptive_flip) {
                 if (use_adaptive && (err_mentions_ci(resp, "adaptive") ||
                                      err_mentions_ci(resp, "output_config"))) {
                     use_adaptive = false;
@@ -3060,7 +2702,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                 }
             }
             // Google Gemini thinkingLevel <-> thinkingBudget fallback.
-            if (proto == LLM_PROTO_GOOGLE && call_send_effort && !tried_google_flip) {
+            if (proto == LLM_PROTO_GOOGLE && send_effort && !tried_google_flip) {
                 if (use_thinking_level && err_mentions_ci(resp, "thinkingLevel")) {
                     use_thinking_level = false;
                     tried_google_flip = true;
@@ -3100,11 +2742,11 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             }
             // Check explicit parameter errors first (e.g. `"model" does not support thinking`)
             // before generic unknown-field fallbacks.
-            if (call_send_effort && (err_mentions_effort_or_thinking(resp) ||
-                                     (cur_effort && (g_str_equal(cur_effort, "max") ||
-                                                     g_str_equal(cur_effort, "xhigh") ||
-                                                     g_str_equal(cur_effort, "minimal")) &&
-                                      err_mentions_ci(resp, cur_effort)))) {
+            if (send_effort && (err_mentions_effort_or_thinking(resp) ||
+                                (cur_effort && (g_str_equal(cur_effort, "max") ||
+                                                g_str_equal(cur_effort, "xhigh") ||
+                                                g_str_equal(cur_effort, "minimal")) &&
+                                 err_mentions_ci(resp, cur_effort)))) {
                 const char *down = downgrade_effort_level(cur_effort);
                 if (down) {
                     g_free(cur_effort);
@@ -3147,7 +2789,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                     param_fallbacks++;
                     continue;
                 }
-                if (call_send_effort) {
+                if (send_effort) {
                     send_effort = false;
                     remember_no_effort_model(url, cfg->model);
                     param_fallbacks++;
@@ -3159,22 +2801,6 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
                     continue;
                 }
             }
-        }
-
-        // Safety fallback: if a provider rejects the synthetic continuation history itself,
-        // disable continuation once and restart the original request cleanly.
-        if (in_continuation && !cont_disabled && !resp->retryable &&
-            (resp->error_kind == LLM_ERR_INVALID_REQUEST ||
-             resp->error_kind == LLM_ERR_CONTEXT_OVERFLOW)) {
-            cont_disabled = true;
-            in_continuation = false;
-            g_string_set_size(acc_content, 0);
-            g_string_set_size(acc_reasoning, 0);
-            acc_usage = (LlmUsage){0};
-            if (cb && cb->on_reset) {
-                cb->on_reset("restarting request", cb->userdata);
-            }
-            continue;
         }
 
         if (!resp->retryable || retries >= max_retries) {
@@ -3198,11 +2824,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         delay_ms = CLAMP(delay_ms, 500, RETRY_AFTER_MAX_MS);
         retries++;
 
-        bool will_continue = !cont_disabled && (acc_content->len > 0 || acc_reasoning->len >= 64);
-        g_autofree char *base_reason = format_retry_reason(resp);
-        g_autofree char *reason = will_continue
-                                      ? g_strdup_printf("%s (continuing)", base_reason)
-                                      : g_steal_pointer(&base_reason);
+        g_autofree char *reason = format_retry_reason(resp);
         if (!sleep_cancellable_with_retry_cb(cb, retries, max_retries, delay_ms, reason)) {
             resp->cancelled = true;
             resp->error_kind = LLM_ERR_CANCELLED;
@@ -3210,24 +2832,9 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
             resp->error = g_strdup("Cancelled");
             return resp;
         }
-        if (will_continue) {
-            in_continuation = true;
-            if (acc_content->len == 0 && acc_reasoning->len >= 64) {
-                static const char sep[] = "\n\n[Resuming after stream interruption…]\n\n";
-                g_string_append_len(acc_reasoning, sep, (gssize)(sizeof(sep) - 1));
-                if (cb && cb->on_reasoning) {
-                    cb->on_reasoning(sep, sizeof(sep) - 1, cb->userdata);
-                }
-            }
-        } else {
-            bool had_partial = acc_content->len > 0 || acc_reasoning->len > 0;
-            g_string_set_size(acc_content, 0);
-            g_string_set_size(acc_reasoning, 0);
-            acc_usage = (LlmUsage){0};
-            in_continuation = false;
-            if (had_partial && cb && cb->on_reset) {
-                cb->on_reset(reason, cb->userdata);
-            }
+        if (cb && cb->on_reset &&
+            ((resp->content && *resp->content) || (resp->reasoning && *resp->reasoning))) {
+            cb->on_reset(reason, cb->userdata);
         }
     }
     return resp;

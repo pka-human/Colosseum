@@ -8120,44 +8120,46 @@ static gpointer mock_cont_thread(gpointer data) {
 
         const char *sse = "";
         if (mode == 0) {
-            // OpenAI content drop with overlap on continuation.
+            // OpenAI premature EOF mid-content -> clean retry with identical payload.
             sse = (idx == 0)
                       ? "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1 thinking\"}}]}\n\n"
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"&say Hello \"}}]}\n\n"
-                      : "data: {\"choices\":[{\"delta\":{\"content\":\"Hello world\\n&end\\n\"},"
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"&say Partial \"}}]}\n\n"
+                      : "data: {\"choices\":[{\"delta\":{\"content\":\"&say Clean full reply\\n&end\\n\"},"
                         "\"finish_reason\":\"stop\"}]}\n\n"
                         "data: [DONE]\n\n";
         } else if (mode == 1) {
-            // OpenAI reasoning-only drop (>64 chars).
+            // OpenAI premature EOF reasoning-only -> clean retry with identical payload.
             sse = (idx == 0)
                       ? "data: {\"choices\":[{\"delta\":{\"reasoning_content\":"
-                        "\"Analyzing the architecture carefully across all modules and checking every single invariant before writing code.\"}}]}\n\n"
+                        "\"Analyzing the architecture carefully across all modules before answering.\"}}]}\n\n"
                       : "data: {\"choices\":[{\"delta\":{\"content\":\"&final Done\\n&end\\n\"},"
                         "\"finish_reason\":\"stop\"}]}\n\n"
                         "data: [DONE]\n\n";
         } else if (mode == 2) {
-            // Anthropic content drop without message_stop.
+            // Anthropic premature EOF without message_stop -> clean retry keeping thinking intact.
             sse = (idx == 0)
                       ? "event: message_start\n"
                         "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n"
                         "event: content_block_delta\n"
                         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Claude thought\"}}\n\n"
                         "event: content_block_delta\n"
-                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"&say Alpha \"}}\n\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"&say Partial \"}}\n\n"
                       : "event: message_start\n"
-                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":60,\"output_tokens\":0}}}\n\n"
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n"
                         "event: content_block_delta\n"
-                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Alpha Beta\\n&end\"}}\n\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Fresh thought\"}}\n\n"
+                        "event: content_block_delta\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"&say Alpha Beta\\n&end\"}}\n\n"
                         "event: message_delta\n"
                         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n"
                         "event: message_stop\n"
                         "data: {\"type\":\"message_stop\"}\n\n";
         } else {
-            // Google Gemini content drop without finishReason.
+            // Google Gemini premature EOF without finishReason -> clean retry with identical payload.
             sse = (idx == 0)
                       ? "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini thought\",\"thought\":true}]}}]}\n\n"
-                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say Gamma \"}]}}]}\n\n"
-                      : "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gamma Delta\\n&end\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say Partial \"}]}}]}\n\n"
+                      : "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say Gamma Delta\\n&end\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         }
         g_autofree char *http = g_strdup_printf(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -8177,20 +8179,9 @@ static gpointer mock_cont_thread(gpointer data) {
     return NULL;
 }
 
-static void stream_continuation_and_ai_builder_reply_test(void) {
-    // 1. Unit tests for llm_continuation_overlap_len()
-    g_assert_cmpuint(llm_continuation_overlap_len("hello world", 11, " next", 5), ==, 0);
-    g_assert_cmpuint(llm_continuation_overlap_len("&say Hello ", 11, "Hello world", 11), ==, 6);
-    g_assert_cmpuint(llm_continuation_overlap_len("abc", 3, "bc!", 3), ==, 0); // <4 bytes
-    g_assert_cmpuint(llm_continuation_overlap_len("line1\nX\n", 8, "X\nline2", 7), ==, 2); // exact line
-    g_assert_cmpuint(llm_continuation_overlap_len("prefix ending here", 18, "\nending here next", 17),
-                     ==, 12);
-    // UTF-8 multibyte boundary safety
-    const char *u1 = "Привет мир";
-    const char *u2 = "мир!";
-    g_assert_cmpuint(llm_continuation_overlap_len(u1, strlen(u1), u2, strlen(u2)), ==, strlen("мир"));
-
-    // 2. Mock server tests for OpenAI, Anthropic, and Gemini stream-drop continuation
+static void stream_premature_eof_retry_and_ai_builder_reply_test(void) {
+    // 1. Mock server tests: premature SSE EOF triggers a clean KV-cache-preserving retry
+    //    (byte-identical request payload, unchanged effort/thinking, on_reset called once).
     test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
     g_assert_true(fd != TEST_INVALID_SOCK);
     int opt = 1;
@@ -8215,7 +8206,7 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
     g_ptr_array_add(msgs, llm_message_new("system", "You are Colosseum."));
     g_ptr_array_add(msgs, llm_message_new("user", "Say hi."));
 
-    // 2a. OpenAI content continuation
+    // 1a. OpenAI content drop -> clean identical retry with effort=high preserved
     {
         g_mutex_lock(&srv.lock);
         srv.mode = 0;
@@ -8233,21 +8224,19 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
         LlmResponse *r = llm_chat_stream(cfg, msgs, "k-oai", &cb);
         g_assert_nonnull(r);
         g_assert_null(r->error);
-        g_assert_cmpint(resets, ==, 0);
-        g_assert_cmpstr(r->content, ==, "&say Hello world\n&end\n");
-        g_assert_nonnull(strstr(r->reasoning, "Step 1 thinking"));
+        g_assert_cmpint(resets, ==, 1);
+        g_assert_cmpstr(r->content, ==, "&say Clean full reply\n&end\n");
         g_mutex_lock(&srv.lock);
         g_assert_cmpuint(srv.requests->len, ==, 2);
-        const char *req2 = srv.requests->pdata[1];
-        g_assert_nonnull(strstr(req2, "&say Hello "));
-        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
-        g_assert_nonnull(strstr(req2, "\"low\""));
+        g_assert_cmpstr((const char *)srv.requests->pdata[0], ==,
+                        (const char *)srv.requests->pdata[1]);
+        g_assert_nonnull(strstr((const char *)srv.requests->pdata[1], "\"high\""));
         g_mutex_unlock(&srv.lock);
         llm_response_free(r);
         config_free(cfg);
     }
 
-    // 2b. OpenAI reasoning-only continuation
+    // 1b. OpenAI reasoning-only drop -> clean identical retry (no <prior_reasoning> injection)
     {
         g_mutex_lock(&srv.lock);
         srv.mode = 1;
@@ -8265,20 +8254,19 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
         LlmResponse *r = llm_chat_stream(cfg, msgs, "k-oai-r", &cb);
         g_assert_nonnull(r);
         g_assert_null(r->error);
-        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpint(resets, ==, 1);
         g_assert_cmpstr(r->content, ==, "&final Done\n&end\n");
-        g_assert_nonnull(strstr(r->reasoning, "Analyzing the architecture"));
         g_mutex_lock(&srv.lock);
         g_assert_cmpuint(srv.requests->len, ==, 2);
-        const char *req2 = srv.requests->pdata[1];
-        g_assert_nonnull(strstr(req2, "<prior_reasoning>"));
-        g_assert_nonnull(strstr(req2, "Analyzing the architecture"));
+        g_assert_cmpstr((const char *)srv.requests->pdata[0], ==,
+                        (const char *)srv.requests->pdata[1]);
+        g_assert_null(strstr((const char *)srv.requests->pdata[1], "<prior_reasoning>"));
         g_mutex_unlock(&srv.lock);
         llm_response_free(r);
         config_free(cfg);
     }
 
-    // 2c. Anthropic content continuation
+    // 1c. Anthropic drop -> clean identical retry keeping "thinking" intact for cache hit
     {
         g_mutex_lock(&srv.lock);
         srv.mode = 2;
@@ -8297,21 +8285,20 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
         LlmResponse *r = llm_chat_stream(cfg, msgs, "k-ant", &cb);
         g_assert_nonnull(r);
         g_assert_null(r->error);
-        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpint(resets, ==, 1);
         g_assert_cmpstr(r->content, ==, "&say Alpha Beta\n&end");
-        g_assert_nonnull(strstr(r->reasoning, "Claude thought"));
+        g_assert_cmpstr(r->reasoning, ==, "Fresh thought");
         g_mutex_lock(&srv.lock);
         g_assert_cmpuint(srv.requests->len, ==, 2);
-        const char *req2 = srv.requests->pdata[1];
-        g_assert_null(strstr(req2, "\"thinking\""));
-        g_assert_nonnull(strstr(req2, "&say Alpha "));
-        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
+        g_assert_cmpstr((const char *)srv.requests->pdata[0], ==,
+                        (const char *)srv.requests->pdata[1]);
+        g_assert_nonnull(strstr((const char *)srv.requests->pdata[1], "\"thinking\""));
         g_mutex_unlock(&srv.lock);
         llm_response_free(r);
         config_free(cfg);
     }
 
-    // 2d. Google Gemini content continuation
+    // 1d. Google Gemini drop -> clean identical retry
     {
         g_mutex_lock(&srv.lock);
         srv.mode = 3;
@@ -8330,15 +8317,12 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
         LlmResponse *r = llm_chat_stream(cfg, msgs, "k-goo", &cb);
         g_assert_nonnull(r);
         g_assert_null(r->error);
-        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpint(resets, ==, 1);
         g_assert_cmpstr(r->content, ==, "&say Gamma Delta\n&end");
-        g_assert_nonnull(strstr(r->reasoning, "Gemini thought"));
         g_mutex_lock(&srv.lock);
         g_assert_cmpuint(srv.requests->len, ==, 2);
-        const char *req2 = srv.requests->pdata[1];
-        g_assert_nonnull(strstr(req2, "\"role\":\"model\""));
-        g_assert_nonnull(strstr(req2, "&say Gamma "));
-        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
+        g_assert_cmpstr((const char *)srv.requests->pdata[0], ==,
+                        (const char *)srv.requests->pdata[1]);
         g_mutex_unlock(&srv.lock);
         llm_response_free(r);
         config_free(cfg);
@@ -8351,7 +8335,7 @@ static void stream_continuation_and_ai_builder_reply_test(void) {
     g_ptr_array_unref(srv.requests);
     g_mutex_clear(&srv.lock);
 
-    // 3. AI Builder conversational reply (no draft emitted) must return ok=true, error=NULL.
+    // 2. AI Builder conversational reply (no draft emitted) must return ok=true, error=NULL.
     {
         g_autofree char *tmp = g_dir_make_tmp("colo-aibuild-reply-XXXXXX", NULL);
         const char *saved_xdg = g_getenv("XDG_CONFIG_HOME");
@@ -8488,8 +8472,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/audit/batch6-regressions", audit_batch6_regressions_test);
     g_test_add_func("/server/custom-agent-support-bot-pool",
                     server_custom_agent_support_bot_pool_test);
-    g_test_add_func("/llm/stream-continuation-and-builder-reply",
-                    stream_continuation_and_ai_builder_reply_test);
+    g_test_add_func("/llm/stream-premature-eof-retry-and-builder-reply",
+                    stream_premature_eof_retry_and_ai_builder_reply_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {
