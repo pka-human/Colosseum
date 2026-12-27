@@ -83,7 +83,9 @@ static const ColoBuiltinPackDef dialog_pack = {
 };
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
-    {"thoughts", "&thoughts", "Brief private reasoning (English, max 100 words).",
+    {"thoughts", "&thoughts",
+     "Brief persistent working notes (English, max 100 words): record key findings, decisions, "
+     "and next step so they stay visible across turns.",
      CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"status", "&status <at most 8 words>",

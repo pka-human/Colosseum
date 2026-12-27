@@ -402,7 +402,7 @@ ColoConfig *config_load(void) {
     cfg->no_models_db = false;
     cfg->model_overrides = g_ptr_array_new_with_free_func(model_override_free);
     cfg->show_thoughts = false;
-    cfg->thoughts_protocol = false;
+    cfg->thoughts_protocol = true;
     cfg->use_primer = true;
     cfg->auto_title = true;
     cfg->disabled_packs = g_strdup("");

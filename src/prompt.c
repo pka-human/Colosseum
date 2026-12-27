@@ -83,7 +83,9 @@ char *prompt_build(const ProtocolProfile *p) {
                          "narration, no markup.\n");
     if (p->thoughts == THOUGHTS_REQUIRED) {
         g_string_append(out, "- **First line:** Every message with action commands MUST start "
-                             "with `&thoughts` at column 0 (max 100 words, English).\n");
+                             "with `&thoughts` at column 0 (max 100 words, English): record key "
+                             "findings, design decisions, and the next step so you keep "
+                             "continuity across turns.\n");
     }
     g_string_append(
         out,

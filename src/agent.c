@@ -139,7 +139,7 @@ static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
     const char *src_ua = config_effective_user_agent(src);
     c->user_agent = g_strdup(src_ua ? src_ua : "");
     c->show_thoughts = false;
-    c->thoughts_protocol = (src && src->thoughts_protocol) || config_is_gladius(c);
+    c->thoughts_protocol = (src ? src->thoughts_protocol : true) || config_is_gladius(c);
     c->use_primer = src ? src->use_primer : true;
     c->auto_title = false;
     c->recent_models = g_ptr_array_new_with_free_func(g_free);
@@ -282,10 +282,10 @@ void colo_runtime_init(void) {
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     colo_runtime_init();
     ProtocolProfile *p = profile_new_default();
-    // Arena.ai is a stateful chat protocol where hidden reasoning frames may not be
-    // carried between turns; enabling protocol &thoughts keeps reasoning visible
-    // across turns and populates the recent-thoughts section for /compact.
-    if (cfg && (cfg->thoughts_protocol || config_is_gladius(cfg))) {
+    // Protocol &thoughts stays enabled by default so concise working notes survive across turns
+    // without resending hidden reasoning_content or busting KV cache; users can opt out via
+    // --no-thoughts or /thoughts protocol (Gladius always forces it ON).
+    if (!cfg || cfg->thoughts_protocol || config_is_gladius(cfg)) {
         profile_set_thoughts(p, THOUGHTS_REQUIRED);
     } else {
         profile_set_thoughts(p, THOUGHTS_OFF);

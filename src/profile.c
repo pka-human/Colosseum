@@ -456,7 +456,7 @@ static void sync_flags(ProtocolProfile *p) {
 
 ProtocolProfile *profile_new_default(void) {
     ProtocolProfile *p = alloc_base("Colosseum", "a coding agent harness");
-    p->thoughts = THOUGHTS_OFF;
+    p->thoughts = THOUGHTS_REQUIRED;
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = true;

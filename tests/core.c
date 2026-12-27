@@ -423,14 +423,14 @@ static void ask_and_timing(void) {
     session_close(&s);
 }
 static void composable_profiles(void) {
-    // 1. Default profile: thoughts off, native &look without body, detailed truncated target.
+    // 1. Default profile: thoughts required, native &look without body, detailed truncated target.
     ProtocolProfile *def = profile_new_default();
-    g_assert_cmpint(def->thoughts, ==, THOUGHTS_OFF);
+    g_assert_cmpint(def->thoughts, ==, THOUGHTS_REQUIRED);
     g_assert_cmpint(def->vision, ==, VISION_NATIVE);
     g_autofree char *prompt = prompt_build(def);
     g_assert_nonnull(strstr(prompt, "running in Colosseum"));
     g_assert_null(strstr(prompt, "not a chat assistant"));
-    g_assert_null(strstr(prompt, "&thoughts"));
+    g_assert_nonnull(strstr(prompt, "&thoughts"));
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
@@ -445,6 +445,11 @@ static void composable_profiles(void) {
     batch_free(b);
 
     const char *thoughts_msg = "&thoughts hidden\n&read README.md\n&end\n";
+    b = protocol_parse_with_profile(thoughts_msg, strlen(thoughts_msg), COMPLETE, def);
+    g_assert_null(b->issue);
+    batch_free(b);
+
+    profile_set_thoughts(def, THOUGHTS_OFF);
     b = protocol_parse_with_profile(thoughts_msg, strlen(thoughts_msg), COMPLETE, def);
     g_assert_cmpstr(b->issue, ==, "parse");
     batch_free(b);

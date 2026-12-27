@@ -3023,8 +3023,8 @@ void submit(UI *u) {
                     agent_sync_profile(u->agent);
                     save_config_with_notice(
                         u, u->config->thoughts_protocol
-                               ? "Protocol &thoughts enabled (applies to new epochs)"
-                               : "Protocol &thoughts disabled (default)");
+                               ? "Protocol &thoughts enabled (default, applies to new epochs)"
+                               : "Protocol &thoughts disabled (applies to new epochs)");
                 }
             } else if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "show") ||
                                g_str_equal(arg, "off") || g_str_equal(arg, "hide") ||
