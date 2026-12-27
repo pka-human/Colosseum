@@ -530,7 +530,11 @@ bool gladius_is_managed_running(void) {
     return alive;
 }
 
-static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int timeout_ms) {
+static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int timeout_ms,
+                                      bool *exited_out) {
+    if (exited_out) {
+        *exited_out = false;
+    }
     char buf[8192];
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
     while (g_get_monotonic_time() < deadline) {
@@ -548,6 +552,9 @@ static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int tim
             }
         }
         if (managed_pid_exited(pid)) {
+            if (exited_out) {
+                *exited_out = true;
+            }
             // Child exited — check once more if it flushed a line right before exit.
             n = read_fd_from_start(fd, buf, sizeof(buf) - 1);
             if (n > 0) {
@@ -632,6 +639,9 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
                 g_mutex_unlock(&g_mgr_lock);
                 return true;
             }
+        } else {
+            g_spawn_close_pid(g_managed_pid);
+            g_managed_pid = (GPid)0;
         }
         stop_managed_locked();
     }
@@ -724,7 +734,8 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
     }
 
     g_autofree char *line = NULL;
-    bool got_line = read_startup_line_from_fd(stdout_fd, pid, &line, 15000);
+    bool child_exited = false;
+    bool got_line = read_startup_line_from_fd(stdout_fd, pid, &line, 15000, &child_exited);
     close(stdout_fd);
 
     if (!got_line || !line) {
@@ -734,7 +745,12 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
             ebuf[n] = '\0';
         }
         close(stderr_fd);
-        g_managed_pid = pid;
+        if (child_exited) {
+            g_spawn_close_pid(pid);
+            g_managed_pid = (GPid)0;
+        } else {
+            g_managed_pid = pid;
+        }
 #ifdef _WIN32
         g_managed_out_path = g_steal_pointer(&out_path);
         g_managed_err_path = g_steal_pointer(&err_path);
@@ -1367,6 +1383,15 @@ static bool gladius_recover_turn_stream(const char *base_url, const char *token,
         }
         return true;
     }
+    if (resp->cancelled || (cb && cb->should_cancel && cb->should_cancel(cb->userdata))) {
+        resp->cancelled = true;
+        resp->error_kind = LLM_ERR_CANCELLED;
+        g_free(resp->error);
+        resp->error = g_strdup("Cancelled");
+    } else if (!resp->error) {
+        resp->error_kind = LLM_ERR_SERVER;
+        resp->error = g_strdup("Gladius stream recovery failed");
+    }
     return false;
 }
 
@@ -1589,6 +1614,21 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                 resp->usage.total_tokens = est_in + est_out;
                 return resp;
             }
+            g_string_free(st.raw_body, true);
+            if (resp->cancelled || (cb && cb->should_cancel && cb->should_cancel(cb->userdata))) {
+                resp->cancelled = true;
+                resp->error_kind = LLM_ERR_CANCELLED;
+                g_free(resp->error);
+                resp->error = g_strdup("Cancelled");
+                gladius_stop_aborted_turn(cfg, resp, arena_sid, is_aux);
+            } else {
+                resp->retryable = false;
+                if (!resp->error) {
+                    resp->error_kind = LLM_ERR_SERVER;
+                    resp->error = g_strdup("Gladius stream recovery failed");
+                }
+            }
+            return resp;
         }
 
         if (st.silence_timed_out) {
@@ -1660,6 +1700,7 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
             if (!st.got_error && !st.got_done && (!resp->content || !*resp->content)) {
                 resp->error_kind = LLM_ERR_SERVER;
                 resp->retryable = !st.got_session;
+                g_free(resp->error);
                 resp->error = g_strdup("Gladius stream ended without a reply");
             } else if (!st.got_error) {
                 if (resp->finish == UNKNOWN) {
@@ -1938,10 +1979,12 @@ bool gladius_fetch_accounts(const ColoConfig *cfg, bool refresh, bool live,
         }
         return false;
     }
-    JsonObject *root = json_node_get_object(json_parser_get_root(parser));
-    JsonArray *arr = (root && json_object_has_member(root, "accounts"))
-                         ? json_object_get_array_member(root, "accounts")
-                         : NULL;
+    JsonNode *rroot = json_parser_get_root(parser);
+    JsonObject *root = (rroot && JSON_NODE_HOLDS_OBJECT(rroot)) ? json_node_get_object(rroot) : NULL;
+    JsonNode *an = (root && json_object_has_member(root, "accounts"))
+                       ? json_object_get_member(root, "accounts")
+                       : NULL;
+    JsonArray *arr = (an && JSON_NODE_HOLDS_ARRAY(an)) ? json_node_get_array(an) : NULL;
     GPtrArray *list = g_ptr_array_new_with_free_func(gladius_account_info_free);
     if (arr) {
         guint len = json_array_get_length(arr);
@@ -2064,12 +2107,17 @@ GladiusStatus *gladius_get_status(const ColoConfig *cfg) {
         status == 200 && hbody) {
         g_autoptr(JsonParser) p = json_parser_new();
         if (json_parser_load_from_data(p, hbody, -1, NULL)) {
-            JsonObject *o = json_node_get_object(json_parser_get_root(p));
-            st->active_sessions = (int)json_int_or(o, "activeSessions", 0);
-            st->active_turns = (int)json_int_or(o, "activeTurns", 0);
-            JsonNode *pn = json_object_get_member(o, "pooledAccounts");
-            if (pn && JSON_NODE_HOLDS_ARRAY(pn)) {
-                st->pooled_accounts = (int)json_array_get_length(json_node_get_array(pn));
+            JsonNode *hr = json_parser_get_root(p);
+            if (hr && JSON_NODE_HOLDS_OBJECT(hr)) {
+                JsonObject *o = json_node_get_object(hr);
+                st->active_sessions = (int)json_int_or(o, "activeSessions", 0);
+                st->active_turns = (int)json_int_or(o, "activeTurns", 0);
+                JsonNode *pn = json_object_has_member(o, "pooledAccounts")
+                                   ? json_object_get_member(o, "pooledAccounts")
+                                   : NULL;
+                if (pn && JSON_NODE_HOLDS_ARRAY(pn)) {
+                    st->pooled_accounts = (int)json_array_get_length(json_node_get_array(pn));
+                }
             }
         }
     }
@@ -2368,7 +2416,15 @@ bool gladius_cancel_job(const ColoConfig *cfg, const char *job_id, char **err_ou
     if (!http_request_json(base_url, token, "POST", path, "{}", 10, &status, &body, err_out)) {
         return false;
     }
-    return status < 400;
+    if (status >= 400) {
+        g_autofree char *emsg = NULL;
+        extract_gladius_error(body, status, NULL, &emsg, NULL, NULL);
+        if (err_out) {
+            *err_out = g_strdup(emsg ? emsg : "Failed to cancel Gladius job");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool gladius_remove_prepared(const ColoConfig *cfg, const char *session_id, bool keep_remote,
@@ -2492,7 +2548,15 @@ bool gladius_session_stop(const ColoConfig *cfg, const char *arena_session_id, c
     if (!http_request_json(base_url, token, "POST", path, "{}", 20, &status, &body, err_out)) {
         return false;
     }
-    return status < 400;
+    if (status >= 400) {
+        g_autofree char *emsg = NULL;
+        extract_gladius_error(body, status, NULL, &emsg, NULL, NULL);
+        if (err_out) {
+            *err_out = g_strdup(emsg ? emsg : "Failed to stop Gladius session");
+        }
+        return false;
+    }
+    return true;
 }
 
 void gladius_recycle_preview_free(GladiusRecyclePreview *p) {
@@ -2667,5 +2731,13 @@ bool gladius_session_delete(const ColoConfig *cfg, const char *arena_session_id,
                            &body, err_out)) {
         return false;
     }
-    return status < 400;
+    if (status >= 400) {
+        g_autofree char *emsg = NULL;
+        extract_gladius_error(body, status, NULL, &emsg, NULL, NULL);
+        if (err_out) {
+            *err_out = g_strdup(emsg ? emsg : "Failed to delete Gladius session");
+        }
+        return false;
+    }
+    return true;
 }

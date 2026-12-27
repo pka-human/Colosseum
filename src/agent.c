@@ -24,7 +24,10 @@ typedef struct SubAgent {
     ColoConfig *cfg;
     ProtocolProfile *profile;
     ToolContext *tools;
+    GPtrArray *changed_files_mirror; // char*, protected by sub->lock
     GPtrArray *history; // LlmMessage*
+    guint task_msg_idx;
+    char *cache_key;    // owned snapshot taken at spawn time
     GPtrArray *inbox;   // char* queued §parent messages
     GPtrArray *trace;   // char* recent tool steps / notes
     GMutex lock;
@@ -177,7 +180,9 @@ static void subagent_free(gpointer data) {
     config_free(sub->cfg);
     g_ptr_array_unref(sub->history);
     g_ptr_array_unref(sub->inbox);
+    g_clear_pointer(&sub->changed_files_mirror, g_ptr_array_unref);
     g_clear_pointer(&sub->trace, g_ptr_array_unref);
+    g_free(sub->cache_key);
     g_mutex_clear(&sub->lock);
     g_free(sub->name);
     g_free(sub->role);
@@ -238,10 +243,10 @@ static SubAgentSnapshot *sub_snapshot_locked(const SubAgent *sub, SubAgentState 
     s->finished_us = sub->finished_us;
     s->last_active_us = sub->last_active_us;
     s->changed_files = g_ptr_array_new_with_free_func(g_free);
-    if (sub->tools && sub->tools->changed_files) {
-        for (guint i = 0; i < sub->tools->changed_files->len; i++) {
+    if (sub->changed_files_mirror) {
+        for (guint i = 0; i < sub->changed_files_mirror->len; i++) {
             g_ptr_array_add(s->changed_files,
-                            g_strdup((const char *)sub->tools->changed_files->pdata[i]));
+                            g_strdup((const char *)sub->changed_files_mirror->pdata[i]));
         }
     }
     s->trace = g_ptr_array_new_with_free_func(g_free);
@@ -535,6 +540,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
 static void init_epoch_prefix(Agent *a) {
     init_primer_prefix(a->history, a->profile, a->config, false);
+    a->epoch_prefix_len = a->history->len;
 }
 
 static char *run_git_short(const char *root, char **argv) {
@@ -1066,8 +1072,10 @@ void agent_reset(Agent *a) {
     a->current_user_turn = 0;
     a->undo_seq = 0;
     g_mutex_unlock(&a->undo_lock);
+    g_mutex_lock(&a->swarm_lock);
     a->review_rounds = 0;
     a->review_plateau_streak = 0;
+    g_mutex_unlock(&a->swarm_lock);
     a->stats = (AgentStats){.epoch = 1};
     a->epoch_started = false;
     agent_clear_gladius_session(a);
@@ -1308,6 +1316,25 @@ void agent_rebuild_from_session(Agent *a) {
                     prev->content = merged;
                 }
                 g_ptr_array_set_size(pending_notes, 0);
+                if (a->profile && a->profile->plain_chat) {
+                    append_message(a, "assistant", e->body, NULL);
+                } else {
+                    const char *tag = (!has_subsequent_actions && a->profile &&
+                                       a->profile->require_final_say)
+                                          ? "final"
+                                          : "say";
+                    g_autofree char *asst = g_strdup_printf("&%s\n%s\n&end", tag, e->body);
+                    append_message(a, "assistant", asst, NULL);
+                }
+                last_was_user = false;
+            } else if (pending_notes->len > 0) {
+                g_autoptr(GString) pre_notes = g_string_new(NULL);
+                for (guint pi = 0; pi < pending_notes->len; pi++) {
+                    g_string_append_printf(pre_notes, "%s%s", pi ? "\n" : "",
+                                           (const char *)pending_notes->pdata[pi]);
+                }
+                g_ptr_array_set_size(pending_notes, 0);
+                append_message(a, "user", pre_notes->str, NULL);
                 if (a->profile && a->profile->plain_chat) {
                     append_message(a, "assistant", e->body, NULL);
                 } else {
@@ -2385,7 +2412,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
         bool last_is_assistant =
             sub->history->len > 0 &&
             g_str_equal(((LlmMessage *)sub->history->pdata[sub->history->len - 1])->role, "assistant");
-        if (last_is_assistant && sub->inbox->len > 0) {
+        if ((step == 0 || last_is_assistant) && sub->inbox->len > 0) {
             g_autoptr(GString) combined = g_string_new(NULL);
             for (guint i = 0; i < sub->inbox->len; i++) {
                 const char *m = sub->inbox->pdata[i];
@@ -2402,7 +2429,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
         g_mutex_unlock(&sub->lock);
 
         prune_old_history_images(sub->history, 4);
-        g_autofree char *ckey = g_strdup_printf("%s-sub-%s", sub->parent->cache_key, sub->name);
+        const char *ckey = sub->cache_key ? sub->cache_key : "";
         LlmCallbacks lcb = {.on_reasoning = sub_on_reasoning,
                             .on_status = sub_on_status,
                             .on_reset = sub_on_reset,
@@ -2457,9 +2484,13 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     g_clear_pointer(&sub->gladius_session_id, g_free);
                     sub->gladius_prepared = false;
                 }
-                // Keep system + initial task (0..1) and last 4 messages, dropping middle turns.
-                while (sub->history->len > 6) {
-                    g_ptr_array_remove_index(sub->history, 2);
+                // Preserve prefix through the real task brief (task_msg_idx) and remove middle
+                // turns in (assistant, user) pairs so role alternation stays intact.
+                guint drop_at = sub->task_msg_idx + 1;
+                guint min_keep = drop_at + 4;
+                while (sub->history->len > min_keep && drop_at + 1 < sub->history->len) {
+                    g_ptr_array_remove_index(sub->history, drop_at);
+                    g_ptr_array_remove_index(sub->history, drop_at);
                 }
                 step--;
                 continue;
@@ -2485,8 +2516,10 @@ static gpointer subagent_thread_run(SubAgent *sub) {
         overflow_retried = false;
         media_retried = false;
 
+        g_mutex_lock(&sub->lock);
         sub->turns++;
         sub->total_tokens += resp->usage.prompt_tokens + resp->usage.completion_tokens;
+        g_mutex_unlock(&sub->lock);
         g_autofree char *step_reasoning = NULL;
         if (resp->reasoning && *resp->reasoning) {
             step_reasoning = g_strdup(resp->reasoning);
@@ -2622,6 +2655,13 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 g_mutex_lock(&sub->lock);
                 g_clear_pointer(&sub->live_tool_name, g_free);
                 g_clear_pointer(&sub->live_tool_arg, g_free);
+                if (sub->tools && sub->tools->changed_files && sub->changed_files_mirror) {
+                    for (guint ci = sub->changed_files_mirror->len;
+                         ci < sub->tools->changed_files->len; ci++) {
+                        g_ptr_array_add(sub->changed_files_mirror,
+                                        g_strdup(sub->tools->changed_files->pdata[ci]));
+                    }
+                }
                 g_mutex_unlock(&sub->lock);
                 if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
                     g_autofree char *res_clip = g_strndup(res ? res : "", 64 * 1024);
@@ -2847,8 +2887,9 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
         return g_strdup("sub limit review: max 3 review rounds reached in this user turn");
     }
     // Check name collision (if an IDLE review critic has the same name, archive & replace it cleanly).
-    SubAgent *existing = g_hash_table_lookup(a->subagents, name);
-    if (existing) {
+    gpointer existing_k = NULL, existing_v = NULL;
+    if (g_hash_table_lookup_extended(a->subagents, name, &existing_k, &existing_v)) {
+        SubAgent *existing = existing_v;
         g_mutex_lock(&existing->lock);
         bool can_replace = g_str_equal(existing->role, "review") && existing->state == SUB_STATE_IDLE;
         SubAgentSnapshot *replaced_snap =
@@ -2856,7 +2897,18 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
         g_mutex_unlock(&existing->lock);
         if (can_replace) {
             archive_subagent_locked(a, replaced_snap);
-            g_hash_table_remove(a->subagents, name);
+            g_hash_table_steal(a->subagents, name);
+            g_mutex_unlock(&a->swarm_lock);
+            // Free outside swarm_lock to avoid AB-BA deadlock with deliver_subagent_report().
+            g_free(existing_k);
+            subagent_free(existing);
+            g_mutex_lock(&a->swarm_lock);
+            if (g_hash_table_contains(a->subagents, name)) {
+                g_mutex_unlock(&a->swarm_lock);
+                *kind = "err";
+                return g_strdup_printf("sub exists: '%s' is already active (use &submsg or &subfree)",
+                                       name);
+            }
         } else {
             g_mutex_unlock(&a->swarm_lock);
             *kind = "err";
@@ -2942,9 +2994,11 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     } else if (owns && *owns) {
         tool_context_set_owns(sub->tools, owns);
     }
+    sub->changed_files_mirror = g_ptr_array_new_with_free_func(g_free);
     sub->history = g_ptr_array_new_with_free_func(llm_message_free);
     sub->inbox = g_ptr_array_new_with_free_func(g_free);
     sub->trace = g_ptr_array_new_with_free_func(g_free);
+    sub->cache_key = g_strdup_printf("%s-sub-%s", a->cache_key ? a->cache_key : "colo", name);
     g_mutex_init(&sub->lock);
 
     g_autofree char *env =
@@ -2966,6 +3020,7 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
         init_primer_prefix(sub->history, sub->profile, sub->cfg, true);
         append_message_to(sub->history, "user", first_msg, NULL);
     }
+    sub->task_msg_idx = sub->history->len > 0 ? sub->history->len - 1 : 0;
 
     g_hash_table_insert(a->subagents, g_strdup(name), sub);
 
@@ -3041,9 +3096,16 @@ static char *do_submsg(Agent *a, const char *arg, const char *body, const char *
         g_thread_join(old_thread);
     }
     if (restart) {
+        g_mutex_lock(&a->swarm_lock);
+        if (g_hash_table_lookup(a->subagents, name) != sub) {
+            g_mutex_unlock(&a->swarm_lock);
+            *kind = "out";
+            return g_strdup_printf("submsg %s: stopped", name);
+        }
         g_mutex_lock(&sub->lock);
         sub->thread = g_thread_new(sub->name, subagent_thread_fn, sub);
         g_mutex_unlock(&sub->lock);
+        g_mutex_unlock(&a->swarm_lock);
     }
     *kind = "out";
     return g_strdup_printf("submsg %s: %s", name, restart ? "resumed" : "queued");
@@ -4009,9 +4071,7 @@ static char *format_active_tasks_summary(Agent *a) {
             SubAgent *sub = v;
             g_mutex_lock(&sub->lock);
             if (sub->state == SUB_STATE_WORKING) {
-                guint nch = (sub->tools && sub->tools->changed_files)
-                                ? sub->tools->changed_files->len
-                                : 0;
+                guint nch = sub->changed_files_mirror ? sub->changed_files_mirror->len : 0;
                 g_string_append_printf(s, "\n- sub %s [role=%s, turns=%d, status=%s, changed=%u]",
                                        sub->name, sub->role ? sub->role : "work", sub->turns,
                                        sub->live_status ? sub->live_status : "working", nch);
@@ -4812,14 +4872,14 @@ static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
     }
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
-    if (is_active) {
+    if (is_active && !a->epoch_started) {
         agent_refresh_system_prompt(a);
     }
     *kind = "out";
     return g_strdup_printf(
         "agent %s saved (%s scope): %s\nNOT activated: agents are never activated live by "
-        "the agent; active_agent remains %s. The user must explicitly activate it with "
-        "/agent %s (or WebUI -> Studio -> Agents).",
+        "the agent; active_agent remains %s. Changes apply on next epoch/compaction or /agent %s "
+        "(or WebUI -> Studio -> Agents).",
         installed_name, ws ? "workspace" : "global", path,
         a->profile->active_agent ? a->profile->active_agent : "", installed_name);
 }
@@ -5767,7 +5827,11 @@ static char *run_separate_compact(Agent *a, guint prefix_end, const char *prev_s
         guint hi = MIN(items->len, lo + step);
         g_autofree char *chunk = render_items_range(items, lo, hi, 3);
         if (strlen(chunk) > budget_chars) {
-            chunk[budget_chars] = '\0';
+            size_t cut = budget_chars;
+            while (cut > 0 && (((unsigned char)chunk[cut]) & 0xC0) == 0x80) {
+                cut--;
+            }
+            chunk[cut] = '\0';
         }
         g_autofree char *part = call_separate_summarizer(a, chunk, prev_summary, cancelled_out);
         if (*cancelled_out) {
@@ -5838,7 +5902,9 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         }
         return false;
     }
-    guint prefix_end = (a->config && a->config->use_primer && a->history->len >= 7) ? 7 : 1;
+    guint prefix_end = (a->epoch_prefix_len > 0 && a->epoch_prefix_len <= a->history->len)
+                           ? a->epoch_prefix_len
+                           : MIN(1u, a->history->len);
     bool has_live_history = a->epoch_started && a->history->len > 1;
     g_autoptr(GPtrArray) sqlite_check =
         has_live_history ? NULL : session_events(a->session, 16);
@@ -6126,20 +6192,30 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
 
     g_string_append_printf(ho, "\n## D. Agents\n%s\n", agents_sec ? agents_sec : "subs: none");
 
+    bool has_fs = !a->profile || profile_has_pack_enabled(a->profile, PACK_FS);
+    bool has_exec = !a->profile || profile_has_pack_enabled(a->profile, PACK_EXEC);
+    bool no_ws = a->profile && a->profile->no_workspace;
     char *st_argv[] = {"git", "status", "--short", NULL};
     char *df_argv[] = {"git", "diff", "--stat", NULL};
-    g_autofree char *gst = run_git_short(a->session->path, st_argv);
-    g_autofree char *gdf = run_git_short(a->session->path, df_argv);
+    g_autofree char *gst = (!no_ws && (has_fs || has_exec))
+                               ? run_git_short(a->session->path, st_argv)
+                               : NULL;
+    g_autofree char *gdf = (!no_ws && (has_fs || has_exec))
+                               ? run_git_short(a->session->path, df_argv)
+                               : NULL;
     if ((gst && *gst) || (gdf && *gdf) || (registry_sec && *registry_sec)) {
         g_string_append(ho, "\n## E. Workspace\n");
         if (gst && *gst) {
-            g_string_append_printf(ho, "git status:\n%s\n", gst);
+            g_autofree char *egst = tools_escape_sigils(gst);
+            g_string_append_printf(ho, "git status:\n%s\n", egst);
         }
         if (gdf && *gdf) {
-            g_string_append_printf(ho, "git diff --stat:\n%s\n", gdf);
+            g_autofree char *egdf = tools_escape_sigils(gdf);
+            g_string_append_printf(ho, "git diff --stat:\n%s\n", egdf);
         }
         if (registry_sec && *registry_sec) {
-            g_string_append_printf(ho, "%s\n", registry_sec);
+            g_autofree char *ereg = tools_escape_sigils(registry_sec);
+            g_string_append_printf(ho, "%s\n", ereg);
         }
     }
 
@@ -6889,12 +6965,25 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         }
 
         if (will_cancel) {
+            GPtrArray *drop = tool_context_take_images(a->tools);
+            if (drop) g_ptr_array_unref(drop);
             return AGENT_CANCELLED;
         }
         if (will_pause_ask) {
+            GPtrArray *images = tool_context_take_images(a->tools);
+            if (reply->len > 0) {
+                g_strchomp(reply->str);
+                append_message(a, "user", reply->str, images);
+            } else if (images && images->len > 0) {
+                append_message(a, "user", "§out attached images", images);
+            } else if (images) {
+                g_ptr_array_unref(images);
+            }
             return AGENT_WAITING_ASK;
         }
         if (will_stop_err) {
+            GPtrArray *drop = tool_context_take_images(a->tools);
+            if (drop) g_ptr_array_unref(drop);
             g_free(a->last_error);
             a->last_error = g_strdup("Stopped after repeated protocol errors.");
             return AGENT_ERROR;
@@ -7022,6 +7111,32 @@ static void plain_on_status(const char *status, void *ud) {
     }
 }
 
+static void plain_on_reset(const char *reason, void *ud) {
+    PlainStreamState *st = ud;
+    g_string_truncate(st->content, 0);
+    g_string_truncate(st->reasoning, 0);
+    if (st->cb && st->cb->on_say_stream) {
+        st->cb->on_say_stream("", st->cb->userdata);
+    }
+    if (st->cb && st->cb->on_reasoning_stream) {
+        st->cb->on_reasoning_stream("", st->cb->userdata);
+    }
+    if (st->cb && st->cb->on_status && reason && *reason) {
+        st->cb->on_status(reason, st->cb->userdata);
+    }
+}
+
+static void plain_on_retry(int attempt, int max_attempts, int delay_ms, const char *reason,
+                           void *ud) {
+    PlainStreamState *st = ud;
+    if (st->cb && st->cb->on_status) {
+        g_autofree char *msg = g_strdup_printf(
+            "Retrying %d/%d in %.1fs (%s)", attempt, max_attempts, delay_ms / 1000.0,
+            reason ? reason : "transient error");
+        st->cb->on_status(msg, st->cb->userdata);
+    }
+}
+
 static bool plain_should_cancel(void *ud) {
     PlainStreamState *st = ud;
     return g_atomic_int_get(&st->agent->cancel) != 0;
@@ -7039,6 +7154,8 @@ static AgentOutcome run_plain_chat_turn(Agent *a, const AgentCallbacks *cb) {
         .on_content = plain_on_content,
         .on_reasoning = plain_on_reasoning,
         .on_status = plain_on_status,
+        .on_reset = plain_on_reset,
+        .on_retry = plain_on_retry,
         .should_cancel = plain_should_cancel,
         .max_retries = 3,
         .userdata = &ps,
@@ -7054,7 +7171,13 @@ static AgentOutcome run_plain_chat_turn(Agent *a, const AgentCallbacks *cb) {
         if (resp && !resp->error && !resp->cancelled) {
             agent_record_gladius_meta(a, resp);
             a->gladius_last_turn_steps++;
+            a->gladius_undone_once = false;
             a->gladius_stopped = false;
+        } else if (resp && resp->error && !resp->cancelled) {
+            const GladiusResponseMeta *gm = gladius_response_meta(resp);
+            if (gm && gm->session_id && *gm->session_id) {
+                agent_record_gladius_meta(a, resp);
+            }
         }
     } else {
         resp = llm_chat_stream(a->config, a->history, a->cache_key, &lcb);
@@ -7097,8 +7220,10 @@ AgentOutcome agent_run_user(Agent *a, const char *user_text, const AgentCallback
     g_clear_pointer(&a->last_error, g_free);
     agent_sync_profile(a);
     // Reset per-user-turn critique round counters (Spec §7.8) and copy-on-write undo tracker.
+    g_mutex_lock(&a->swarm_lock);
     a->review_rounds = 0;
     a->review_plateau_streak = 0;
+    g_mutex_unlock(&a->swarm_lock);
     a->gladius_last_turn_steps = 0;
     g_mutex_lock(&a->undo_lock);
     a->current_user_turn = a->session->last_turn;

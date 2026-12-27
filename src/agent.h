@@ -99,6 +99,7 @@ typedef struct {
     char *last_compact_summary; // previous LLM summary (for merging on repeat compact)
     char *cache_key;
     bool epoch_started;
+    guint epoch_prefix_len;
     AgentStats stats;
     volatile gint cancel;
     char *last_error;
