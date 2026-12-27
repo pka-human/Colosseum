@@ -374,7 +374,42 @@ static size_t mem_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
     return n;
 }
 
+static void rm_tree_local(const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        GDir *d = g_dir_open(path, 0, NULL);
+        if (d) {
+            const char *fn;
+            while ((fn = g_dir_read_name(d)) != NULL) {
+                g_autofree char *child = g_build_filename(path, fn, NULL);
+                rm_tree_local(child);
+            }
+            g_dir_close(d);
+        }
+        g_rmdir(path);
+    } else {
+        g_unlink(path);
+    }
+}
+
+static bool valid_asset_filename(const char *name) {
+    if (!name || !*name || strstr(name, "..")) {
+        return false;
+    }
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool http_get_string(const char *url, long timeout_sec, char **body_out, char **err_out) {
+    llm_ensure_curl_init();
     CURL *curl = curl_easy_init();
     if (!curl) {
         if (err_out) {
@@ -383,6 +418,7 @@ static bool http_get_string(const char *url, long timeout_sec, char **body_out, 
         return false;
     }
     llm_configure_curl_ssl(curl);
+    const char *allow_protos = g_getenv("COLOSSEUM_UPDATE_URL") ? "http,https" : "https";
     g_autoptr(GString) buf = g_string_new(NULL);
     g_autofree char *ua = g_strdup_printf("Colosseum/%s", COLOSSEUM_VERSION);
     struct curl_slist *hdrs = NULL;
@@ -391,7 +427,10 @@ static bool http_get_string(const char *url, long timeout_sec, char **body_out, 
     curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, allow_protos);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, allow_protos);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mem_write_cb);
@@ -421,7 +460,10 @@ static const char *jstr_opt(JsonObject *obj, const char *key) {
     if (!obj || !json_object_has_member(obj, key) || json_object_get_null_member(obj, key)) {
         return NULL;
     }
-    return json_object_get_string_member(obj, key);
+    JsonNode *n = json_object_get_member(obj, key);
+    return (n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING)
+               ? json_node_get_string(n)
+               : NULL;
 }
 
 bool updater_check_sync(UpdateStatus *out, char **err_out) {
@@ -503,7 +545,7 @@ bool updater_check_sync(UpdateStatus *out, char **err_out) {
             if (g_str_equal(aname, "SHA256SUMS.txt")) {
                 g_free(out->checksums_url);
                 out->checksums_url = g_strdup(aurl);
-            } else if (g_str_has_suffix(aname, want_suffix)) {
+            } else if (g_str_has_suffix(aname, want_suffix) && valid_asset_filename(aname)) {
                 bool is_srv_asset = g_str_has_prefix(aname, "colosseum-server-");
                 if ((COLO_ASSET_IS_SERVER && is_srv_asset) ||
                     (!COLO_ASSET_IS_SERVER && !is_srv_asset && g_str_has_prefix(aname, "colosseum-"))) {
@@ -533,11 +575,16 @@ typedef struct {
     UpdateProgressCb cb;
     void *userdata;
     int last_pct;
+    size_t written;
 } DownloadCtx;
 
 static size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     DownloadCtx *ctx = userdata;
     size_t n = size * nmemb;
+    if (ctx->written + n > 256u * 1024u * 1024u) {
+        return 0;
+    }
+    ctx->written += n;
     if (ctx->sha && n > 0) {
         g_checksum_update(ctx->sha, (const guchar *)ptr, (gssize)n);
     }
@@ -570,6 +617,7 @@ static bool download_archive(const char *url, const char *dst_path, UpdateProgre
         }
         return false;
     }
+    llm_ensure_curl_init();
     CURL *curl = curl_easy_init();
     if (!curl) {
         fclose(fp);
@@ -579,12 +627,16 @@ static bool download_archive(const char *url, const char *dst_path, UpdateProgre
         return false;
     }
     llm_configure_curl_ssl(curl);
+    const char *allow_protos = g_getenv("COLOSSEUM_UPDATE_URL") ? "http,https" : "https";
     GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
     DownloadCtx ctx = {.fp = fp, .sha = sha, .cb = cb, .userdata = userdata, .last_pct = -1};
     g_autofree char *ua = g_strdup_printf("Colosseum/%s", COLOSSEUM_VERSION);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, allow_protos);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, allow_protos);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
@@ -618,13 +670,20 @@ static bool download_archive(const char *url, const char *dst_path, UpdateProgre
 
 static bool verify_checksum_from_manifest(const char *checksums_url, const char *asset_name,
                                           const char *actual_sha256, char **err_out) {
-    if (!checksums_url || !*checksums_url || !asset_name || !actual_sha256) {
-        return true;
+    if (!checksums_url || !*checksums_url || !asset_name || !*asset_name || !actual_sha256) {
+        if (err_out) {
+            *err_out = g_strdup("Release is missing SHA256SUMS.txt checksum manifest");
+        }
+        return false;
     }
     g_autofree char *body = NULL;
-    if (!http_get_string(checksums_url, 15, &body, NULL) || !body) {
-        // Non-fatal if SHA256SUMS.txt is absent; only fail on actual mismatch.
-        return true;
+    g_autofree char *dl_err = NULL;
+    if (!http_get_string(checksums_url, 15, &body, &dl_err) || !body) {
+        if (err_out) {
+            *err_out = g_strdup_printf("Failed to download SHA256SUMS.txt: %s",
+                                       dl_err ? dl_err : "empty response");
+        }
+        return false;
     }
     g_auto(GStrv) lines = g_strsplit(body, "\n", -1);
     for (char **p = lines; *p; p++) {
@@ -646,6 +705,9 @@ static bool verify_checksum_from_manifest(const char *checksums_url, const char 
         if (*sp == '*') {
             sp++;
         }
+        if (g_str_has_prefix(sp, "./")) {
+            sp += 2;
+        }
         if (g_str_equal(sp, asset_name)) {
             if (g_ascii_strcasecmp(hash, actual_sha256) != 0) {
                 if (err_out) {
@@ -657,7 +719,10 @@ static bool verify_checksum_from_manifest(const char *checksums_url, const char 
             return true;
         }
     }
-    return true;
+    if (err_out) {
+        *err_out = g_strdup_printf("No SHA-256 entry found for %s in SHA256SUMS.txt", asset_name);
+    }
+    return false;
 }
 
 static char *find_extracted_binary_root(const char *stage_dir, const char *bin_name, int depth) {
@@ -759,6 +824,14 @@ static bool copy_tree_atomic_unix(const char *src_dir, const char *dst_dir, char
                 break;
             }
             target[tlen] = '\0';
+            if (target[0] == '/' || strstr(target, "..")) {
+                if (err_out) {
+                    *err_out = g_strdup_printf("Refusing unsafe symlink target in update: %s -> %s",
+                                               src, target);
+                }
+                ok = false;
+                break;
+            }
             g_autofree char *tmp = g_strdup_printf("%s.colo-new.%d", dst, (int)getpid());
             g_unlink(tmp);
             if (symlink(target, tmp) != 0) {
@@ -802,7 +875,49 @@ static bool copy_tree_atomic_unix(const char *src_dir, const char *dst_dir, char
 }
 #endif
 
+static bool validate_archive_entries(const char *archive_path, char **err_out) {
+    g_autofree char *out = NULL;
+    int status = 0;
+#ifdef _WIN32
+    char *argv[] = {(char *)"tar.exe", (char *)"-tf", (char *)archive_path, NULL};
+#else
+    char *argv[] = {(char *)"tar", (char *)"-tzf", (char *)archive_path, NULL};
+#endif
+    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, NULL, &status,
+                      NULL) ||
+        status != 0 || !out) {
+        return true; // let extraction surface the real format error
+    }
+    g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
+    for (char **p = lines; *p; p++) {
+        char *ln = g_strstrip(*p);
+        if (!*ln) {
+            continue;
+        }
+        if (ln[0] == '/' || ln[0] == '\\' ||
+            (g_ascii_isalpha(ln[0]) && ln[1] == ':')) {
+            if (err_out) {
+                *err_out = g_strdup_printf("Refusing archive with absolute path: %s", ln);
+            }
+            return false;
+        }
+        g_auto(GStrv) segs = g_strsplit_set(ln, "/\\", -1);
+        for (int i = 0; segs[i]; i++) {
+            if (g_str_equal(segs[i], "..")) {
+                if (err_out) {
+                    *err_out = g_strdup_printf("Refusing archive with path traversal: %s", ln);
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool extract_archive(const char *archive_path, const char *extract_dir, char **err_out) {
+    if (!validate_archive_entries(archive_path, err_out)) {
+        return false;
+    }
     if (g_mkdir_with_parents(extract_dir, 0700) != 0) {
         if (err_out) {
             *err_out = g_strdup("Cannot create staging directory");
@@ -820,13 +935,15 @@ static bool extract_archive(const char *archive_path, const char *extract_dir, c
     if (!ok || status != 0) {
         g_clear_error(&gerr);
         g_clear_pointer(&stderr_s, g_free);
-        g_autofree char *ps_cmd = g_strdup_printf(
-            "Expand-Archive -LiteralPath '%s' -DestinationPath '%s' -Force", archive_path,
-            extract_dir);
+        char **ps_env = g_get_environ();
+        ps_env = g_environ_setenv(ps_env, "COLO_ARC", archive_path, TRUE);
+        ps_env = g_environ_setenv(ps_env, "COLO_DST", extract_dir, TRUE);
         char *ps_argv[] = {(char *)"powershell.exe", (char *)"-NoProfile", (char *)"-Command",
-                           ps_cmd, NULL};
-        ok = g_spawn_sync(NULL, ps_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &stderr_s,
+                           (char *)"Expand-Archive -LiteralPath $env:COLO_ARC -DestinationPath $env:COLO_DST -Force",
+                           NULL};
+        ok = g_spawn_sync(NULL, ps_argv, ps_env, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &stderr_s,
                           &status, &gerr);
+        g_strfreev(ps_env);
     }
 #else
     char *tar_argv[] = {(char *)"tar", (char *)"-xzf", (char *)archive_path, (char *)"-C",
@@ -871,11 +988,20 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         return false;
     }
 
-    g_autofree char *work_dir =
-        g_strdup_printf("%s%ccolosseum-update-%d", g_get_tmp_dir(), G_DIR_SEPARATOR, (int)getpid());
-    g_mkdir_with_parents(work_dir, 0700);
-    g_autofree char *archive_path =
-        g_build_filename(work_dir, info->asset_name ? info->asset_name : "update.pkg", NULL);
+    if (!info->asset_name || !valid_asset_filename(info->asset_name)) {
+        if (err_out) {
+            *err_out = g_strdup("Invalid release asset filename");
+        }
+        return false;
+    }
+    g_autofree char *work_dir = g_dir_make_tmp("colosseum-update-XXXXXX", NULL);
+    if (!work_dir) {
+        if (err_out) {
+            *err_out = g_strdup("Cannot create temporary update directory");
+        }
+        return false;
+    }
+    g_autofree char *archive_path = g_build_filename(work_dir, info->asset_name, NULL);
     g_autofree char *extract_dir = g_build_filename(work_dir, "stage", NULL);
 
     if (cb) {
@@ -883,6 +1009,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     }
     g_autofree char *actual_sha = NULL;
     if (!download_archive(info->asset_url, archive_path, cb, userdata, &actual_sha, err_out)) {
+        rm_tree_local(work_dir);
         return false;
     }
 
@@ -891,7 +1018,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     }
     if (!verify_checksum_from_manifest(info->checksums_url, info->asset_name, actual_sha,
                                        err_out)) {
-        g_unlink(archive_path);
+        rm_tree_local(work_dir);
         return false;
     }
 
@@ -899,6 +1026,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         cb(UPDATE_INSTALLING, 100, "Extracting update...", userdata);
     }
     if (!extract_archive(archive_path, extract_dir, err_out)) {
+        rm_tree_local(work_dir);
         return false;
     }
     g_unlink(archive_path);
@@ -1028,7 +1156,8 @@ static void win_delete_dir_recursive_w(const wchar_t *dir) {
             size_t clen = dlen + 1 + wcslen(fd.cFileName) + 1;
             g_autofree wchar_t *child = g_new(wchar_t, clen);
             swprintf(child, clen, L"%ls\\%ls", dir, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
                 win_delete_dir_recursive_w(child);
             } else {
                 SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
@@ -1222,8 +1351,14 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
     g_autoptr(GPtrArray) rargs = build_restart_args(self_exe, strip_open);
 
 #ifdef _WIN32
+    if (!stage_dir || !*stage_dir) {
+        if (err_out) {
+            *err_out = g_strdup("Missing update stage directory");
+        }
+        return false;
+    }
     g_autofree char *exe_dir = g_path_get_dirname(self_exe);
-    g_autofree char *extract_dir = g_build_filename(stage_dir ? stage_dir : "", "stage", NULL);
+    g_autofree char *extract_dir = g_build_filename(stage_dir, "stage", NULL);
     g_autofree char *src_bin = find_extracted_binary_root(extract_dir, COLO_BIN_NAME, 0);
     if (!src_bin) {
         if (err_out) {
@@ -1329,7 +1464,7 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
     return true;
 #else
     if (stage_dir && *stage_dir) {
-        char *rm_argv[] = {(char *)"rm", (char *)"-rf", (char *)stage_dir, NULL};
+        char *rm_argv[] = {(char *)"rm", (char *)"-rf", (char *)"--", (char *)stage_dir, NULL};
         g_spawn_sync(NULL, rm_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, NULL, NULL);
     }
     if (!is_tui) {

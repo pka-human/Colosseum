@@ -1,5 +1,6 @@
 #include "builder.h"
 #include "agent.h"
+#include "lua_pack.h"
 #include "mcp.h"
 #include "tools.h"
 #include "web_assets.h"
@@ -290,7 +291,9 @@ StudioValidation *studio_validate_draft(StudioKind kind, bool prefer_ini, const 
     ProtocolProfile *probe = profile_new_default();
     guint before_n = probe->packs->len;
     char verr[512] = {0};
-    bool ok = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
+    bool ok = g_str_has_suffix(tmp_file, ".lua")
+                  ? lua_pack_validate_file(probe, tmp_file, verr, sizeof verr)
+                  : profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
     if (ok && probe->packs->len > before_n) {
         PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
         if (as_agent && !added->is_agent) {
@@ -464,6 +467,16 @@ static void sb_on_status(const char *text, void *ud) {
     }
 }
 
+static void sb_on_stream_cancel_check(const char *text, void *ud) {
+    (void)text;
+    StudioBuilderCtx *ctx = ud;
+    if (ctx->cb && ctx->cb->should_cancel && ctx->cb->should_cancel(ctx->cb->userdata)) {
+        if (ctx->agent) {
+            agent_cancel(ctx->agent);
+        }
+    }
+}
+
 static void sb_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
     (void)body;
     StudioBuilderCtx *ctx = ud;
@@ -600,12 +613,14 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     run_cfg.model_title = g_strdup(cfg->model_title);
     run_cfg.gladius_bin = g_strdup(cfg->gladius_bin);
     run_cfg.gladius_account = g_strdup(cfg->gladius_account);
+    run_cfg.gladius_auto_start = cfg->gladius_auto_start;
     const char *ua = config_effective_user_agent(cfg);
     run_cfg.user_agent = g_strdup(ua ? ua : "");
     run_cfg.effort = g_strdup(cfg->effort ? cfg->effort : "medium");
     run_cfg.context_window = cfg->context_window;
     run_cfg.context_window_manual = cfg->context_window_manual;
     run_cfg.max_tokens = cfg->max_tokens;
+    run_cfg.max_tokens_manual = cfg->max_tokens_manual;
     run_cfg.use_primer = cfg->use_primer;
     run_cfg.thoughts_protocol = cfg->thoughts_protocol;
     run_cfg.active_provider = g_strdup("");
@@ -760,6 +775,8 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     session_note(&tmp_s, prompt);
     AgentCallbacks acb = {
         .on_status = sb_on_status,
+        .on_say_stream = sb_on_stream_cancel_check,
+        .on_reasoning_stream = sb_on_stream_cancel_check,
         .on_tool_start = sb_on_tool_start,
         .userdata = &bctx,
     };

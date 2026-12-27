@@ -337,6 +337,26 @@ static void derive_missing_tokens(Theme *t, const bool set_mask[COLOR_COUNT]) {
     if (!set_mask[EMPHASIS]) t->rgb[EMPHASIS] = t->rgb[ACCENT];
 }
 
+static const char *theme_jstr(JsonObject *obj, const char *key) {
+    if (!obj || !json_object_has_member(obj, key) || json_object_get_null_member(obj, key)) {
+        return NULL;
+    }
+    JsonNode *n = json_object_get_member(obj, key);
+    return (n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING)
+               ? json_node_get_string(n)
+               : NULL;
+}
+
+static bool theme_jbool(JsonObject *obj, const char *key, bool def) {
+    if (!obj || !json_object_has_member(obj, key) || json_object_get_null_member(obj, key)) {
+        return def;
+    }
+    JsonNode *n = json_object_get_member(obj, key);
+    return (n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_BOOLEAN)
+               ? json_node_get_boolean(n)
+               : def;
+}
+
 static bool parse_theme_json_text(const char *json_text, const char *fallback_id,
                                   CustomThemeEntry **out_entry, char *err, size_t err_size) {
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -356,10 +376,10 @@ static bool parse_theme_json_text(const char *json_text, const char *fallback_id
     }
     JsonObject *obj = json_node_get_object(root);
 
-    const char *base_name = json_object_has_member(obj, "base") &&
-                                    !json_object_get_null_member(obj, "base")
-                                ? json_object_get_string_member(obj, "base")
-                                : "vesper";
+    const char *base_name = theme_jstr(obj, "base");
+    if (!base_name) {
+        base_name = "vesper";
+    }
     int base_idx = find_builtin_by_name_or_id(base_name);
     if (base_idx < 0) {
         base_idx = find_builtin_by_name_or_id("vesper");
@@ -371,13 +391,8 @@ static bool parse_theme_json_text(const char *json_text, const char *fallback_id
     CustomThemeEntry *ent = g_new0(CustomThemeEntry, 1);
     ent->theme = themes[base_idx];
 
-    const char *name = (json_object_has_member(obj, "name") &&
-                        !json_object_get_null_member(obj, "name"))
-                           ? json_object_get_string_member(obj, "name")
-                           : NULL;
-    const char *id = (json_object_has_member(obj, "id") && !json_object_get_null_member(obj, "id"))
-                         ? json_object_get_string_member(obj, "id")
-                         : NULL;
+    const char *name = theme_jstr(obj, "name");
+    const char *id = theme_jstr(obj, "id");
 
     if (!name || !*name) {
         name = (id && *id) ? id : (fallback_id ? fallback_id : "Custom Theme");
@@ -398,14 +413,12 @@ static bool parse_theme_json_text(const char *json_text, const char *fallback_id
     ent->theme.name = ent->name_buf;
     ent->theme.id = ent->id_buf;
 
-    if (json_object_has_member(obj, "is_light") && !json_object_get_null_member(obj, "is_light")) {
-        ent->theme.is_light = json_object_get_boolean_member(obj, "is_light");
-    }
+    ent->theme.is_light = theme_jbool(obj, "is_light", ent->theme.is_light);
 
     JsonObject *colors = obj;
     if (json_object_has_member(obj, "colors") && !json_object_get_null_member(obj, "colors")) {
         JsonNode *cn = json_object_get_member(obj, "colors");
-        if (JSON_NODE_HOLDS_OBJECT(cn)) {
+        if (cn && JSON_NODE_HOLDS_OBJECT(cn)) {
             colors = json_node_get_object(cn);
         }
     }
@@ -413,9 +426,8 @@ static bool parse_theme_json_text(const char *json_text, const char *fallback_id
     bool set_mask[COLOR_COUNT] = {0};
     int any_color = 0;
     for (int i = 0; i < COLOR_COUNT; i++) {
-        if (json_object_has_member(colors, COLOR_KEYS[i]) &&
-            !json_object_get_null_member(colors, COLOR_KEYS[i])) {
-            const char *hex = json_object_get_string_member(colors, COLOR_KEYS[i]);
+        const char *hex = theme_jstr(colors, COLOR_KEYS[i]);
+        if (hex) {
             int rgb = 0;
             if (parse_hex_color(hex, &rgb)) {
                 ent->theme.rgb[i] = rgb;
@@ -629,8 +641,53 @@ const char *theme_source_path(int index) {
     return p;
 }
 
+bool theme_copy_by_index(int index, Theme *out, char **name_out, char **id_out,
+                         char **source_out) {
+    if (!out) {
+        return false;
+    }
+    if (name_out) *name_out = NULL;
+    if (id_out) *id_out = NULL;
+    if (source_out) *source_out = NULL;
+    if (index >= 0 && index < theme_count) {
+        *out = themes[index];
+        if (name_out) *name_out = g_strdup(themes[index].name);
+        if (id_out) *id_out = g_strdup(themes[index].id);
+        out->name = name_out ? *name_out : themes[index].name;
+        out->id = id_out ? *id_out : themes[index].id;
+        return true;
+    }
+    g_mutex_lock(&g_themes_lock);
+    ensure_loaded_locked();
+    int ci = index - theme_count;
+    bool found = false;
+    if (g_custom_themes && ci >= 0 && ci < (int)g_custom_themes->len) {
+        CustomThemeEntry *ent = g_custom_themes->pdata[ci];
+        *out = ent->theme;
+        if (name_out) *name_out = g_strdup(ent->theme.name ? ent->theme.name : "");
+        if (id_out) *id_out = g_strdup(ent->theme.id ? ent->theme.id : "");
+        if (source_out) *source_out = g_strdup(ent->source_path ? ent->source_path : "");
+        out->name = name_out ? *name_out : "";
+        out->id = id_out ? *id_out : "";
+        found = true;
+    }
+    g_mutex_unlock(&g_themes_lock);
+    if (!found) {
+        *out = themes[0];
+        if (name_out) *name_out = g_strdup(themes[0].name);
+        if (id_out) *id_out = g_strdup(themes[0].id);
+        out->name = name_out ? *name_out : themes[0].name;
+        out->id = id_out ? *id_out : themes[0].id;
+    }
+    return found;
+}
+
 char *theme_export_json(int index) {
-    const Theme *t = theme_get(index);
+    Theme snap = {0};
+    g_autofree char *tname = NULL;
+    g_autofree char *tid = NULL;
+    theme_copy_by_index(index, &snap, &tname, &tid, NULL);
+    const Theme *t = &snap;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "name");

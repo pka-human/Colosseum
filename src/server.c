@@ -74,6 +74,14 @@ typedef struct {
     char *output;
 } PendingExtCall;
 
+typedef struct ColoServer ColoServer;
+
+typedef struct {
+    ColoServer *srv;
+    Agent *agent;
+    char *session_key;
+} SrvExtHookCtx;
+
 struct ColoServer {
     Session *session;
     ColoConfig *cfg;
@@ -137,6 +145,7 @@ struct ColoServer {
     int max_concurrent_sessions;
     GMutex pool_lock;
     GHashTable *session_pool; // char* key -> PooledSession*
+    SrvExtHookCtx ext_hook_ctx;
 };
 
 typedef struct {
@@ -150,7 +159,8 @@ typedef struct {
     bool busy;
     GThread *turn_thread;
     gint64 last_active_us;
-    int refcount;
+    volatile gint refcount;
+    SrvExtHookCtx ext_hook_ctx;
     char *last_error;
     char *last_say;
     char *last_tool_output;
@@ -159,6 +169,15 @@ typedef struct {
     char *pending_ask_question;
     char *pending_ask_body;
 } PooledSession;
+
+static ColoConfig *clone_server_config_locked(const ColoConfig *src);
+static void http_pool_worker(gpointer data, gpointer user_data);
+
+static void server_free_ext_hook_ctx(SrvExtHookCtx *ctx) {
+    if (ctx) {
+        g_clear_pointer(&ctx->session_key, g_free);
+    }
+}
 
 static bool server_no_workspace_locked(const ColoServer *srv) {
     return srv->no_workspace || (srv->prof && srv->prof->no_workspace);
@@ -333,18 +352,25 @@ static void json_add_stats_obj(JsonBuilder *b, const AgentStats *st) {
 
 #ifndef COLOSSEUM_SERVER_ONLY
 static void json_add_theme_obj(JsonBuilder *b, int idx) {
-    const Theme *t = theme_get(idx);
+    Theme tcopy = {0};
+    g_autofree char *name_copy = NULL;
+    g_autofree char *id_copy = NULL;
+    g_autofree char *src = NULL;
+    if (!theme_copy_by_index(idx, &tcopy, &name_copy, &id_copy, &src)) {
+        json_builder_begin_object(b);
+        json_builder_end_object(b);
+        return;
+    }
     bool is_custom = theme_is_custom(idx);
-    const char *src = theme_source_path(idx);
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "index");
     json_builder_add_int_value(b, idx);
     json_builder_set_member_name(b, "id");
-    json_builder_add_string_value(b, t->id);
+    json_builder_add_string_value(b, id_copy ? id_copy : "");
     json_builder_set_member_name(b, "name");
-    json_builder_add_string_value(b, t->name);
+    json_builder_add_string_value(b, name_copy ? name_copy : "");
     json_builder_set_member_name(b, "is_light");
-    json_builder_add_boolean_value(b, t->is_light);
+    json_builder_add_boolean_value(b, tcopy.is_light);
     json_builder_set_member_name(b, "custom");
     json_builder_add_boolean_value(b, is_custom);
     if (src && *src) {
@@ -355,7 +381,7 @@ static void json_add_theme_obj(JsonBuilder *b, int idx) {
     json_builder_begin_object(b);
     for (int i = 0; i < COLOR_COUNT; i++) {
         char hex[16];
-        snprintf(hex, sizeof hex, "#%06x", t->rgb[i] & 0xffffff);
+        snprintf(hex, sizeof hex, "#%06x", tcopy.rgb[i] & 0xffffff);
         json_builder_set_member_name(b, theme_color_key((Color)i));
         json_builder_add_string_value(b, hex);
     }
@@ -445,6 +471,21 @@ static char *srv_url_decode(const char *s, size_t len) {
         }
     }
     return g_string_free(out, false);
+}
+
+static char *srv_url_decode_path(const char *s, size_t len) {
+    g_autofree char *seg = g_strndup(s ? s : "", len);
+    char *dec = g_uri_unescape_string(seg, NULL);
+    if (!dec || !*dec) {
+        g_free(dec);
+        return NULL;
+    }
+    if (strchr(dec, '/') || strchr(dec, '\\') || g_str_equal(dec, ".") ||
+        g_str_equal(dec, "..") || strstr(dec, "..")) {
+        g_free(dec);
+        return NULL;
+    }
+    return dec;
 }
 
 static char *srv_query_param(const char *query, const char *key) {
@@ -738,7 +779,14 @@ static void json_add_profile_obj(JsonBuilder *b, const ProtocolProfile *prof) {
 
 static char *srv_external_tool_hook(const CommandSpec *spec, const char *argument, const char *body,
                                     const char **kind, void *userdata) {
-    ColoServer *srv = userdata;
+    SrvExtHookCtx *hctx = userdata;
+    ColoServer *srv = hctx ? hctx->srv : NULL;
+    Agent *caller_agent = hctx ? hctx->agent : NULL;
+    const char *session_key = hctx ? hctx->session_key : NULL;
+    if (!srv) {
+        *kind = "err";
+        return g_strdup("External tool host unavailable");
+    }
     PendingExtCall *call = g_new0(PendingExtCall, 1);
     g_mutex_init(&call->lock);
     g_cond_init(&call->cond);
@@ -750,7 +798,7 @@ static char *srv_external_tool_hook(const CommandSpec *spec, const char *argumen
     int sid = 0;
     g_mutex_lock(&srv->lock);
     call->id = g_strdup_printf("call-%d", ++srv->ext_seq);
-    sid = srv->session ? srv->session->id : 0;
+    sid = (!session_key && srv->session) ? srv->session->id : 0;
     g_hash_table_insert(srv->ext_calls, g_strdup(call->id), call);
 
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -759,6 +807,10 @@ static char *srv_external_tool_hook(const CommandSpec *spec, const char *argumen
     json_builder_add_string_value(b, call->id);
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, sid);
+    if (session_key && *session_key) {
+        json_builder_set_member_name(b, "session_key");
+        json_builder_add_string_value(b, session_key);
+    }
     json_builder_set_member_name(b, "command");
     json_builder_add_string_value(b, call->command);
     json_builder_set_member_name(b, "pack");
@@ -781,7 +833,7 @@ static char *srv_external_tool_hook(const CommandSpec *spec, const char *argumen
     g_mutex_lock(&call->lock);
     while (!call->resolved) {
         if (g_atomic_int_get(&srv->stop_flag) ||
-            (srv->agent && g_atomic_int_get(&srv->agent->cancel))) {
+            (caller_agent && g_atomic_int_get(&caller_agent->cancel))) {
             break;
         }
         gint64 now = g_get_monotonic_time();
@@ -1174,21 +1226,32 @@ static gpointer run_turn_thread(gpointer data) {
     }
     if (srv->agent->gladius_config_dirty) {
         srv->agent->gladius_config_dirty = false;
+        g_mutex_lock(&srv->lock);
         config_save(srv->cfg, NULL);
+        g_mutex_unlock(&srv->lock);
     }
 
     // Optional auto-title on first completed/ask turn if session is still untitled.
     g_autofree char *generated_title = NULL;
+    ColoConfig *title_cfg = NULL;
+    bool want_title = false;
+    g_mutex_lock(&srv->lock);
     if ((out == AGENT_DONE || out == AGENT_WAITING_ASK) && srv->cfg->auto_title &&
         !session_has_custom_title(srv->session, srv->session->id)) {
+        want_title = true;
+        title_cfg = clone_server_config_locked(srv->cfg);
+    }
+    g_mutex_unlock(&srv->lock);
+    if (want_title && title_cfg) {
         g_autofree char *first_prompt = session_first_user_prompt(srv->session);
         const char *title_src = (first_prompt && *first_prompt) ? first_prompt : job->prompt;
         if (title_src && *title_src) {
-            generated_title = agent_generate_title(srv->cfg, title_src, &srv->agent->cancel);
+            generated_title = agent_generate_title(title_cfg, title_src, &srv->agent->cancel);
             if (generated_title && *generated_title) {
                 session_rename(srv->session, generated_title);
             }
         }
+        config_free(title_cfg);
     }
 
     g_mutex_lock(&srv->lock);
@@ -1296,18 +1359,38 @@ static void http_req_free(HttpReq *r) {
     g_free(r->body);
 }
 
-static bool http_read_request(srv_sock_t fd, HttpReq *req) {
+static bool http_read_request(srv_sock_t fd, HttpReq *req, volatile gint *stop_flag) {
     memset(req, 0, sizeof *req);
     req->headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_autoptr(GByteArray) buf = g_byte_array_new();
     char tmp[4096];
     char *hdr_end = NULL;
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
 
     while (!hdr_end) {
-        struct pollfd pfd = {.fd = fd, .events = SRV_POLLIN};
-        int pr = srv_sock_poll(&pfd, 1, 15000);
-        if (pr <= 0) {
+        if (stop_flag && g_atomic_int_get(stop_flag)) {
             return false;
+        }
+        gint64 now = g_get_monotonic_time();
+        if (now >= deadline) {
+            return false;
+        }
+        struct pollfd pfd = {.fd = fd, .events = SRV_POLLIN};
+        int wait_ms = (int)MIN((deadline - now) / 1000, 250);
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        int pr = srv_sock_poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) {
+                continue;
+            }
+#endif
+            return false;
+        }
+        if (pr == 0) {
+            continue;
         }
 #ifdef _WIN32
         int n = recv(fd, tmp, (int)sizeof tmp, 0);
@@ -1383,9 +1466,29 @@ static bool http_read_request(srv_sock_t fd, HttpReq *req) {
         have = copy_n;
     }
     while (have < content_len) {
-        struct pollfd pfd = {.fd = fd, .events = SRV_POLLIN};
-        if (srv_sock_poll(&pfd, 1, 15000) <= 0) {
+        if (stop_flag && g_atomic_int_get(stop_flag)) {
             return false;
+        }
+        gint64 now = g_get_monotonic_time();
+        if (now >= deadline) {
+            return false;
+        }
+        struct pollfd pfd = {.fd = fd, .events = SRV_POLLIN};
+        int wait_ms = (int)MIN((deadline - now) / 1000, 250);
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        int pr = srv_sock_poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) {
+                continue;
+            }
+#endif
+            return false;
+        }
+        if (pr == 0) {
+            continue;
         }
 #ifdef _WIN32
         int want = (int)MIN(content_len - have, (size_t)65536);
@@ -1430,14 +1533,32 @@ static const char *status_text(int code) {
         return "Method Not Allowed";
     case 409:
         return "Conflict";
+    case 413:
+        return "Payload Too Large";
+    case 415:
+        return "Unsupported Media Type";
+    case 503:
+        return "Service Unavailable";
     default:
         return "Internal Server Error";
     }
 }
 
+static void append_cors_header(GString *hdr, const ColoServer *srv, bool include_methods) {
+    if (!srv || !srv->cors_origin || !*srv->cors_origin) {
+        return;
+    }
+    g_string_append_printf(hdr, "Access-Control-Allow-Origin: %s\r\n", srv->cors_origin);
+    if (include_methods) {
+        g_string_append(
+            hdr,
+            "Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n");
+    }
+}
+
 static void send_response_etag(ColoServer *srv, srv_sock_t fd, int code, const char *ctype,
                                const char *etag, const void *data, size_t len) {
-    const char *cors = (srv->cors_origin && *srv->cors_origin) ? srv->cors_origin : "*";
     g_autoptr(GString) hdr = g_string_new(NULL);
     g_string_append_printf(hdr, "HTTP/1.1 %d %s\r\n", code, status_text(code));
     if (code != 304) {
@@ -1449,13 +1570,9 @@ static void send_response_etag(ColoServer *srv, srv_sock_t fd, int code, const c
     if (etag && *etag) {
         g_string_append_printf(hdr, "ETag: %s\r\n", etag);
     }
-    g_string_append_printf(hdr,
-                           "Cache-Control: no-cache\r\n"
-                           "Access-Control-Allow-Origin: %s\r\n"
-                           "Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n"
-                           "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n"
-                           "Connection: close\r\n\r\n",
-                           cors);
+    g_string_append(hdr, "Cache-Control: no-cache\r\n");
+    append_cors_header(hdr, srv, true);
+    g_string_append(hdr, "Connection: close\r\n\r\n");
     if (code != 304 && data && len > 0 && len <= 16384) {
         g_string_append_len(hdr, (const char *)data, (gssize)len);
         sock_send_all(fd, hdr->str, hdr->len);
@@ -1661,6 +1778,52 @@ static const char *look_sniff_raster_mime(const unsigned char *bytes, size_t len
         return "image/bmp";
     }
     return NULL;
+}
+
+static char *look_realpath(const char *path) {
+    if (!path || !*path) {
+        return NULL;
+    }
+#ifdef _WIN32
+    g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (!wpath) {
+        return NULL;
+    }
+    HANDLE h = CreateFileW((LPCWSTR)wpath, 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
+    if (need == 0) {
+        CloseHandle(h);
+        return NULL;
+    }
+    g_autofree wchar_t *wbuf = g_new0(wchar_t, need + 1);
+    DWORD got = GetFinalPathNameByHandleW(h, wbuf, need + 1, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (got == 0 || got > need) {
+        return NULL;
+    }
+    const wchar_t *wp = wbuf;
+    if (wcsncmp(wp, L"\\\\?\\UNC\\", 8) == 0) {
+        g_autofree char *tail = g_utf16_to_utf8((const gunichar2 *)(wp + 8), -1, NULL, NULL, NULL);
+        return tail ? g_strconcat("//", tail, NULL) : NULL;
+    }
+    if (wcsncmp(wp, L"\\\\?\\", 4) == 0) {
+        wp += 4;
+    }
+    return g_utf16_to_utf8((const gunichar2 *)wp, -1, NULL, NULL, NULL);
+#else
+    char *rp = realpath(path, NULL);
+    if (!rp) {
+        return NULL;
+    }
+    char *dup = g_strdup(rp);
+    free(rp);
+    return dup;
+#endif
 }
 
 static char *look_norm_slashes(const char *path) {
@@ -1893,15 +2056,14 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 }
 
 static void handle_sse(ColoServer *srv, srv_sock_t fd, int session_filter) {
-    const char *cors = (srv->cors_origin && *srv->cors_origin) ? srv->cors_origin : "*";
     g_autoptr(GString) hdr = g_string_new(NULL);
-    g_string_append_printf(hdr,
-                           "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: text/event-stream\r\n"
-                           "Cache-Control: no-cache\r\n"
-                           "Connection: keep-alive\r\n"
-                           "Access-Control-Allow-Origin: %s\r\n\r\n",
-                           cors);
+    g_string_append(hdr,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "Connection: keep-alive\r\n");
+    append_cors_header(hdr, srv, false);
+    g_string_append(hdr, "\r\n");
     if (!sock_send_all(fd, hdr->str, hdr->len)) {
         return;
     }
@@ -2008,6 +2170,43 @@ static bool token_matches_list(const char *configured, const char *candidate) {
             }
         }
         p = end;
+    }
+    return false;
+}
+
+static bool check_origin(const ColoServer *srv, const HttpReq *req) {
+    if (!srv || !req || !req->headers) {
+        return true;
+    }
+    const char *m = req->method;
+    bool is_mut = g_str_equal(m, "POST") || g_str_equal(m, "PATCH") || g_str_equal(m, "PUT") ||
+                  g_str_equal(m, "DELETE");
+    if (!is_mut) {
+        return true;
+    }
+    if ((srv->auth_token && *srv->auth_token) || (srv->cors_origin && *srv->cors_origin)) {
+        return true;
+    }
+    const char *origin = g_hash_table_lookup(req->headers, "origin");
+    if (!origin || !*origin) {
+        return true;
+    }
+    g_autofree char *o_low = g_ascii_strdown(origin, -1);
+    g_strstrip(o_low);
+    g_autofree char *a_local = g_strdup_printf("http://localhost:%d", srv->port);
+    g_autofree char *a_v4 = g_strdup_printf("http://127.0.0.1:%d", srv->port);
+    g_autofree char *a_v6 = g_strdup_printf("http://[::1]:%d", srv->port);
+    if (g_str_equal(o_low, a_local) || g_str_equal(o_low, a_v4) || g_str_equal(o_low, a_v6)) {
+        return true;
+    }
+    if (srv->host && *srv->host && !g_str_equal(srv->host, "0.0.0.0") &&
+        !g_str_equal(srv->host, "::") && !g_str_equal(srv->host, "*")) {
+        g_autofree char *a_host = strchr(srv->host, ':')
+                                      ? g_strdup_printf("http://[%s]:%d", srv->host, srv->port)
+                                      : g_strdup_printf("http://%s:%d", srv->host, srv->port);
+        if (g_ascii_strcasecmp(o_low, a_host) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -2156,14 +2355,15 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_string_value(b, COLOSSEUM_VERSION);
     json_builder_set_member_name(b, "boot_id");
     json_builder_add_string_value(b, srv->boot_id ? srv->boot_id : "");
+    bool no_ws = server_no_workspace_locked(srv);
     json_builder_set_member_name(b, "root");
-    json_builder_add_string_value(b, srv->session->path ? srv->session->path : ".");
+    json_builder_add_string_value(b, no_ws ? "" : (srv->session->path ? srv->session->path : "."));
     json_builder_set_member_name(b, "session_id");
     json_builder_add_int_value(b, srv->session->id);
     json_builder_set_member_name(b, "busy");
     json_builder_add_boolean_value(b, srv->busy);
     json_builder_set_member_name(b, "no_workspace");
-    json_builder_add_boolean_value(b, server_no_workspace_locked(srv));
+    json_builder_add_boolean_value(b, no_ws);
     json_builder_set_member_name(b, "pool_sessions");
     json_builder_add_int_value(b, (gint64)server_pool_count(srv));
     json_builder_set_member_name(b, "max_sessions");
@@ -2492,16 +2692,15 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         .client_gone = false,
         .content = g_string_new(NULL),
     };
-    const char *cors = (srv->cors_origin && *srv->cors_origin) ? srv->cors_origin : "*";
-    g_autofree char *hdr = g_strdup_printf(
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Access-Control-Allow-Origin: %s\r\n"
-        "Connection: close\r\n\r\n",
-        cors);
-    if (!sock_send_all(fd, hdr, strlen(hdr))) {
+    g_autoptr(GString) hdr = g_string_new(NULL);
+    g_string_append(hdr,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "X-Accel-Buffering: no\r\n");
+    append_cors_header(hdr, srv, false);
+    g_string_append(hdr, "Connection: close\r\n\r\n");
+    if (!sock_send_all(fd, hdr->str, hdr->len)) {
         ctx.client_gone = true;
     } else {
         g_autoptr(JsonBuilder) sb = json_builder_new();
@@ -2678,70 +2877,52 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
     // Clone current config & profile safely under lock so stateless runs are isolated!
     g_mutex_lock(&srv->lock);
-    ProtocolProfile *prof = profile_clone(srv->prof);
+    bool no_ws = server_no_workspace_locked(srv);
     const char *root_override = jstr(obj, "root");
+    if (no_ws && root_override && *root_override) {
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 403, "Workspace root override is disabled (--no-workspace)");
+        return;
+    }
+    ProtocolProfile *prof = profile_clone(srv->prof);
+    if (no_ws && prof) {
+        prof->no_workspace = true;
+    }
     g_autofree char *root_path =
         g_strdup((root_override && *root_override) ? root_override : srv->session->path);
-
-    ColoConfig run_cfg = *srv->cfg;
-    run_cfg.provider_kind = g_strdup(srv->cfg->provider_kind);
-    run_cfg.base_url = g_strdup(srv->cfg->base_url);
-    run_cfg.api_key = g_strdup(srv->cfg->api_key);
-    run_cfg.model = g_strdup(srv->cfg->model);
-    run_cfg.model_explore = g_strdup(srv->cfg->model_explore);
-    run_cfg.model_work = g_strdup(srv->cfg->model_work);
-    run_cfg.model_review = g_strdup(srv->cfg->model_review);
-    run_cfg.model_title = g_strdup(srv->cfg->model_title);
-    run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
-    run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
-    const char *base_ua = config_effective_user_agent(srv->cfg);
-    run_cfg.user_agent = g_strdup(base_ua ? base_ua : "");
-    run_cfg.effort = g_strdup(srv->cfg->effort);
-    run_cfg.disabled_packs = g_strdup(srv->cfg->disabled_packs);
-    run_cfg.active_provider = g_strdup("");
-    run_cfg.recent_models = NULL;
-    run_cfg.providers = NULL;
+    ColoConfig *run_cfg = clone_server_config_locked(srv->cfg);
     g_mutex_unlock(&srv->lock);
 
     const char *m_ov = jstr(obj, "model");
     if (m_ov && *m_ov) {
-        g_free(run_cfg.model);
-        run_cfg.model = g_strdup(m_ov);
+        g_free(run_cfg->model);
+        run_cfg->model = g_strdup(m_ov);
     }
     const char *ua_ov = jstr(obj, "user_agent");
     if (ua_ov) {
-        config_set_user_agent(&run_cfg, ua_ov);
+        config_set_user_agent(run_cfg, ua_ov);
     }
     if (json_object_has_member(obj, "context_window") &&
         !json_object_get_null_member(obj, "context_window")) {
-        config_set_context_window(&run_cfg, (int)json_object_get_int_member(obj, "context_window"));
+        config_set_context_window(run_cfg, (int)jint(obj, "context_window", run_cfg->context_window));
     }
     const char *e_ov = jstr(obj, "effort");
     if (e_ov && *e_ov) {
-        config_set_effort(&run_cfg, e_ov);
+        config_set_effort(run_cfg, e_ov);
     }
     const char *agent_ov = jstr(obj, "agent");
     if (agent_ov && *agent_ov) {
         if (!profile_set_agent(prof, agent_ov)) {
             g_autofree char *merr = g_strdup_printf("Unknown agent '%s'", agent_ov);
             profile_free(prof);
-            g_free(run_cfg.provider_kind);
-            g_free(run_cfg.base_url);
-            g_free(run_cfg.api_key);
-            g_free(run_cfg.model);
-            g_free(run_cfg.model_explore);
-            g_free(run_cfg.model_work);
-            g_free(run_cfg.model_review);
-            g_free(run_cfg.model_title);
-            g_free(run_cfg.gladius_bin);
-            g_free(run_cfg.gladius_account);
-            g_free(run_cfg.user_agent);
-            g_free(run_cfg.effort);
-            g_free(run_cfg.disabled_packs);
-            g_free(run_cfg.active_provider);
+            config_free(run_cfg);
             g_object_unref(parser);
             send_json_error(srv, fd, 400, merr);
             return;
+        }
+        if (no_ws && prof) {
+            prof->no_workspace = true;
         }
     }
     const char *sys_ov = jstr(obj, "system_prompt");
@@ -2757,14 +2938,37 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         JsonNode *pn = json_object_get_member(obj, "packs");
         if (JSON_NODE_HOLDS_ARRAY(pn)) {
             JsonArray *arr = json_node_get_array(pn);
+            guint n = json_array_get_length(arr);
+            if (no_ws) {
+                for (guint i = 0; i < n; i++) {
+                    JsonNode *el = json_array_get_element(arr, i);
+                    const char *pkname = (el && JSON_NODE_HOLDS_VALUE(el) &&
+                                          json_node_get_value_type(el) == G_TYPE_STRING)
+                                             ? json_node_get_string(el)
+                                             : NULL;
+                    if (pkname && (g_ascii_strcasecmp(pkname, "fs") == 0 ||
+                                   g_ascii_strcasecmp(pkname, "exec") == 0)) {
+                        profile_free(prof);
+                        config_free(run_cfg);
+                        g_object_unref(parser);
+                        send_json_error(
+                            srv, fd, 403,
+                            "Packs 'fs' and 'exec' are disabled (--no-workspace)");
+                        return;
+                    }
+                }
+            }
             // Disable all first, then enable listed packs.
             for (guint i = 0; prof->packs && i < prof->packs->len; i++) {
                 PackInfo *pk = prof->packs->pdata[i];
                 profile_set_pack_enabled(prof, pk->name, false);
             }
-            guint n = json_array_get_length(arr);
             for (guint i = 0; i < n; i++) {
-                const char *pkname = json_array_get_string_element(arr, i);
+                JsonNode *el = json_array_get_element(arr, i);
+                const char *pkname = (el && JSON_NODE_HOLDS_VALUE(el) &&
+                                      json_node_get_value_type(el) == G_TYPE_STRING)
+                                         ? json_node_get_string(el)
+                                         : NULL;
                 if (pkname && *pkname) {
                     profile_set_pack_enabled(prof, pkname, true);
                 }
@@ -2777,28 +2981,16 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_autofree char *err = g_strdup(tmp_s.error);
         session_close(&tmp_s);
         profile_free(prof);
-        g_free(run_cfg.provider_kind);
-        g_free(run_cfg.base_url);
-        g_free(run_cfg.api_key);
-        g_free(run_cfg.model);
-        g_free(run_cfg.model_explore);
-        g_free(run_cfg.model_work);
-        g_free(run_cfg.model_review);
-        g_free(run_cfg.model_title);
-        g_free(run_cfg.gladius_bin);
-        g_free(run_cfg.gladius_account);
-        g_free(run_cfg.user_agent);
-        g_free(run_cfg.effort);
-        g_free(run_cfg.disabled_packs);
-        g_free(run_cfg.active_provider);
+        config_free(run_cfg);
         g_object_unref(parser);
         send_json_error(srv, fd, 400, err);
         return;
     }
 
     gint64 t0 = g_get_monotonic_time();
-    Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
-    agent_set_external_tool_hook(ag, srv_external_tool_hook, srv);
+    Agent *ag = agent_new(&tmp_s, run_cfg, prof);
+    SrvExtHookCtx run_hctx = {.srv = srv, .agent = ag, .session_key = NULL};
+    agent_set_external_tool_hook(ag, srv_external_tool_hook, &run_hctx);
     session_note(&tmp_s, prompt);
     AgentCallbacks cb = {0};
     AgentOutcome out = agent_run_user(ag, prompt, &cb);
@@ -2829,20 +3021,7 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
     agent_free(ag);
     session_close(&tmp_s);
-    g_free(run_cfg.provider_kind);
-    g_free(run_cfg.base_url);
-    g_free(run_cfg.api_key);
-    g_free(run_cfg.model);
-    g_free(run_cfg.model_explore);
-    g_free(run_cfg.model_work);
-    g_free(run_cfg.model_review);
-    g_free(run_cfg.model_title);
-    g_free(run_cfg.gladius_bin);
-    g_free(run_cfg.gladius_account);
-    g_free(run_cfg.user_agent);
-    g_free(run_cfg.effort);
-    g_free(run_cfg.disabled_packs);
-    g_free(run_cfg.active_provider);
+    config_free(run_cfg);
     g_object_unref(parser);
 
     send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
@@ -3198,7 +3377,9 @@ static void pack_builder_validate_draft(PackBuilderCtx *ctx, const char *filenam
     ProtocolProfile *probe = profile_new_default();
     guint before_n = probe->packs->len;
     char verr[512] = {0};
-    bool ok = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
+    bool ok = g_str_has_suffix(tmp_file, ".lua")
+                  ? lua_pack_validate_file(probe, tmp_file, verr, sizeof verr)
+                  : profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
     if (ok && probe->packs->len > before_n) {
         PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
         if (ctx->as_agent && !added->is_agent) {
@@ -3408,12 +3589,14 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     run_cfg.model_title = g_strdup(srv->cfg->model_title);
     run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
     run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
+    run_cfg.gladius_auto_start = srv->cfg->gladius_auto_start;
     const char *ab_ua = config_effective_user_agent(srv->cfg);
     run_cfg.user_agent = g_strdup(ab_ua ? ab_ua : "");
     run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "medium");
     run_cfg.context_window = srv->cfg->context_window;
     run_cfg.context_window_manual = srv->cfg->context_window_manual;
     run_cfg.max_tokens = srv->cfg->max_tokens;
+    run_cfg.max_tokens_manual = srv->cfg->max_tokens_manual;
     run_cfg.use_primer = srv->cfg->use_primer;
     run_cfg.thoughts_protocol = srv->cfg->thoughts_protocol;
     run_cfg.active_provider = g_strdup("");
@@ -3698,16 +3881,15 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     bctx.fd = fd;
     bctx.t0 = t0;
     if (stream_sse) {
-        const char *cors = (srv->cors_origin && *srv->cors_origin) ? srv->cors_origin : "*";
-        g_autofree char *hdr = g_strdup_printf(
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Access-Control-Allow-Origin: %s\r\n"
-            "Connection: close\r\n\r\n",
-            cors);
-        if (!sock_send_all(fd, hdr, strlen(hdr))) {
+        g_autoptr(GString) hdr = g_string_new(NULL);
+        g_string_append(hdr,
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "X-Accel-Buffering: no\r\n");
+        append_cors_header(hdr, srv, false);
+        g_string_append(hdr, "Connection: close\r\n\r\n");
+        if (!sock_send_all(fd, hdr->str, hdr->len)) {
             bctx.client_gone = true;
         } else {
             g_autoptr(JsonBuilder) sb = json_builder_new();
@@ -3889,6 +4071,19 @@ static void handle_api_packs_post(ColoServer *srv, srv_sock_t fd, const HttpReq 
     bool enabled = jbool(obj, "enabled", true);
 
     g_mutex_lock(&srv->lock);
+    if (srv->busy) {
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 409, "Cannot modify packs while a turn is running");
+        return;
+    }
+    if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 && server_no_workspace_locked(srv)) {
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 403,
+                        "Workspace pack mutations are disabled (--no-workspace)");
+        return;
+    }
     PackInfo *existing = profile_find_pack(srv->prof, name);
     if (existing && existing->builtin) {
         g_mutex_unlock(&srv->lock);
@@ -4044,7 +4239,8 @@ static ColoConfig *clone_server_config_locked(const ColoConfig *src) {
     c->gladius_bin = g_strdup(src->gladius_bin ? src->gladius_bin : "");
     c->gladius_account = g_strdup(src->gladius_account ? src->gladius_account : "");
     c->gladius_auto_start = src->gladius_auto_start;
-    c->user_agent = g_strdup(src->user_agent ? src->user_agent : "");
+    const char *eff_ua = config_effective_user_agent(src);
+    c->user_agent = g_strdup(eff_ua ? eff_ua : "");
     c->effort = g_strdup(src->effort ? src->effort : "medium");
     c->max_tokens = src->max_tokens;
     c->max_tokens_manual = src->max_tokens_manual;
@@ -4056,6 +4252,9 @@ static ColoConfig *clone_server_config_locked(const ColoConfig *src) {
     c->thoughts_protocol = src->thoughts_protocol;
     c->use_primer = src->use_primer;
     c->auto_title = src->auto_title;
+    c->disabled_packs = g_strdup(src->disabled_packs ? src->disabled_packs : "");
+    c->disabled_commands = g_strdup(src->disabled_commands ? src->disabled_commands : "");
+    c->enabled_commands = g_strdup(src->enabled_commands ? src->enabled_commands : "");
     c->active_agent = g_strdup(src->active_agent ? src->active_agent : "coding");
     c->active_provider = g_strdup(src->active_provider ? src->active_provider : "");
     return c;
@@ -4090,6 +4289,7 @@ static void pooled_session_free(PooledSession *ps) {
         agent_free(ps->agent);
         ps->agent = NULL;
     }
+    server_free_ext_hook_ctx(&ps->ext_hook_ctx);
     session_close(&ps->session);
     config_free(ps->cfg);
     g_free(ps->key);
@@ -4146,9 +4346,11 @@ static PooledSession *pool_acquire_session(ColoServer *srv, const char *key, boo
     g_mutex_lock(&srv->pool_lock);
     PooledSession *ps = g_hash_table_lookup(srv->session_pool, key);
     if (ps) {
-        ps->refcount++;
-        ps->last_active_us = g_get_monotonic_time();
+        g_atomic_int_inc(&ps->refcount);
         g_mutex_unlock(&srv->pool_lock);
+        g_mutex_lock(&ps->lock);
+        ps->last_active_us = g_get_monotonic_time();
+        g_mutex_unlock(&ps->lock);
         return ps;
     }
     if (!create) {
@@ -4160,19 +4362,22 @@ static PooledSession *pool_acquire_session(ColoServer *srv, const char *key, boo
     }
     if (g_hash_table_size(srv->session_pool) >= (guint)srv->max_concurrent_sessions) {
         PooledSession *victim = NULL;
+        gint64 victim_last = 0;
         GHashTableIter it;
         gpointer k, v;
         g_hash_table_iter_init(&it, srv->session_pool);
         while (g_hash_table_iter_next(&it, &k, &v)) {
             PooledSession *cand = v;
-            if (cand->refcount > 0) {
+            if (g_atomic_int_get(&cand->refcount) > 0) {
                 continue;
             }
             if (g_mutex_trylock(&cand->lock)) {
                 bool idle = !cand->busy;
+                gint64 last_us = cand->last_active_us;
                 g_mutex_unlock(&cand->lock);
-                if (idle && (!victim || cand->last_active_us < victim->last_active_us)) {
+                if (idle && (!victim || last_us < victim_last)) {
                     victim = cand;
+                    victim_last = last_us;
                 }
             }
         }
@@ -4225,32 +4430,71 @@ static PooledSession *pool_acquire_session(ColoServer *srv, const char *key, boo
     np->session.interactive = true;
     np->agent = agent_new(&np->session, np->cfg, prof_copy);
     np->prof = np->agent->profile;
-    agent_set_external_tool_hook(np->agent, srv_external_tool_hook, srv);
-    np->refcount = 1;
+    np->ext_hook_ctx.srv = srv;
+    np->ext_hook_ctx.agent = np->agent;
+    np->ext_hook_ctx.session_key = g_strdup(np->key);
+    agent_set_external_tool_hook(np->agent, srv_external_tool_hook, &np->ext_hook_ctx);
+    g_atomic_int_set(&np->refcount, 1);
 
+    PooledSession *evicted2 = NULL;
     g_mutex_lock(&srv->pool_lock);
     PooledSession *race = g_hash_table_lookup(srv->session_pool, key);
     if (race) {
-        race->refcount++;
-        race->last_active_us = g_get_monotonic_time();
+        g_atomic_int_inc(&race->refcount);
         g_mutex_unlock(&srv->pool_lock);
+        g_mutex_lock(&race->lock);
+        race->last_active_us = g_get_monotonic_time();
+        g_mutex_unlock(&race->lock);
         pooled_session_free(np);
         return race;
     }
+    if (g_hash_table_size(srv->session_pool) >= (guint)srv->max_concurrent_sessions) {
+        PooledSession *victim = NULL;
+        gint64 victim_last = 0;
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, srv->session_pool);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            PooledSession *cand = v;
+            if (g_atomic_int_get(&cand->refcount) > 0) {
+                continue;
+            }
+            if (g_mutex_trylock(&cand->lock)) {
+                bool idle = !cand->busy;
+                gint64 last_us = cand->last_active_us;
+                g_mutex_unlock(&cand->lock);
+                if (idle && (!victim || last_us < victim_last)) {
+                    victim = cand;
+                    victim_last = last_us;
+                }
+            }
+        }
+        if (!victim) {
+            g_mutex_unlock(&srv->pool_lock);
+            pooled_session_free(np);
+            if (err && err_size) {
+                snprintf(err, err_size, "Session pool full (max %d concurrent sessions)",
+                         srv->max_concurrent_sessions);
+            }
+            return NULL;
+        }
+        g_hash_table_steal(srv->session_pool, victim->key);
+        evicted2 = victim;
+    }
     g_hash_table_insert(srv->session_pool, np->key, np);
     g_mutex_unlock(&srv->pool_lock);
+    if (evicted2) {
+        pooled_session_free(evicted2);
+    }
     return np;
 }
 
 static void pool_release_session(ColoServer *srv, PooledSession *ps) {
-    if (!srv || !ps) {
+    (void)srv;
+    if (!ps) {
         return;
     }
-    g_mutex_lock(&srv->pool_lock);
-    if (ps->refcount > 0) {
-        ps->refcount--;
-    }
-    g_mutex_unlock(&srv->pool_lock);
+    g_atomic_int_add(&ps->refcount, -1);
 }
 
 typedef struct {
@@ -4426,8 +4670,16 @@ static void handle_pool_event(ColoServer *srv, srv_sock_t fd, const char *sessio
     if (ps->busy) {
         agent_queue_push(ps->agent, formatted);
         g_mutex_unlock(&ps->lock);
-        g_autofree char *js =
-            g_strdup_printf("{\"ok\":true,\"session_id\":\"%s\",\"queued\":true}", session_key);
+        g_autoptr(JsonBuilder) jb = json_builder_new();
+        json_builder_begin_object(jb);
+        json_builder_set_member_name(jb, "ok");
+        json_builder_add_boolean_value(jb, TRUE);
+        json_builder_set_member_name(jb, "session_id");
+        json_builder_add_string_value(jb, session_key);
+        json_builder_set_member_name(jb, "queued");
+        json_builder_add_boolean_value(jb, TRUE);
+        json_builder_end_object(jb);
+        g_autofree char *js = json_build_to_string(jb);
         pool_release_session(srv, ps);
         send_json(srv, fd, 202, js);
         return;
@@ -4441,15 +4693,21 @@ static void handle_pool_event(ColoServer *srv, srv_sock_t fd, const char *sessio
     if (ps->busy) {
         agent_queue_push(ps->agent, formatted);
         g_mutex_unlock(&ps->lock);
-        g_autofree char *js =
-            g_strdup_printf("{\"ok\":true,\"session_id\":\"%s\",\"queued\":true}", session_key);
+        g_autoptr(JsonBuilder) jb = json_builder_new();
+        json_builder_begin_object(jb);
+        json_builder_set_member_name(jb, "ok");
+        json_builder_add_boolean_value(jb, TRUE);
+        json_builder_set_member_name(jb, "session_id");
+        json_builder_add_string_value(jb, session_key);
+        json_builder_set_member_name(jb, "queued");
+        json_builder_add_boolean_value(jb, TRUE);
+        json_builder_end_object(jb);
+        g_autofree char *js = json_build_to_string(jb);
         pool_release_session(srv, ps);
         send_json(srv, fd, 202, js);
         return;
     }
-    g_mutex_lock(&srv->pool_lock);
-    ps->refcount++; // worker thread ref
-    g_mutex_unlock(&srv->pool_lock);
+    g_atomic_int_inc(&ps->refcount); // worker thread ref
     session_note(&ps->session, formatted);
     ps->busy = true;
     ps->last_active_us = g_get_monotonic_time();
@@ -4465,13 +4723,27 @@ static void handle_pool_event(ColoServer *srv, srv_sock_t fd, const char *sessio
         while (ps->busy && !g_atomic_int_get(&srv->stop_flag)) {
             g_cond_wait(&ps->done_cond, &ps->lock);
         }
+        if (ps->busy) {
+            g_mutex_unlock(&ps->lock);
+            pool_release_session(srv, ps);
+            send_json_error(srv, fd, 503, "Server shutting down");
+            return;
+        }
         pool_send_wait_result_locked(srv, fd, ps);
         return;
     }
     g_mutex_unlock(&ps->lock);
     pool_release_session(srv, ps);
-    g_autofree char *js =
-        g_strdup_printf("{\"ok\":true,\"session_id\":\"%s\",\"started\":true}", session_key);
+    g_autoptr(JsonBuilder) jb = json_builder_new();
+    json_builder_begin_object(jb);
+    json_builder_set_member_name(jb, "ok");
+    json_builder_add_boolean_value(jb, TRUE);
+    json_builder_set_member_name(jb, "session_id");
+    json_builder_add_string_value(jb, session_key);
+    json_builder_set_member_name(jb, "started");
+    json_builder_add_boolean_value(jb, TRUE);
+    json_builder_end_object(jb);
+    g_autofree char *js = json_build_to_string(jb);
     send_json(srv, fd, 202, js);
 }
 
@@ -4486,6 +4758,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
     // /api/health is always readable for readiness checks.
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/health")) {
+        g_mutex_lock(&srv->lock);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "ok");
@@ -4532,19 +4805,24 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_set_member_name(b, "auth_required");
         json_builder_add_boolean_value(b, srv->auth_token && *srv->auth_token);
         json_builder_set_member_name(b, "root");
-        json_builder_add_string_value(b, srv->session->path ? srv->session->path : ".");
+        json_builder_add_string_value(b, no_ws ? "" : (srv->session->path ? srv->session->path : "."));
         json_builder_set_member_name(b, "uptime_s");
         json_builder_add_int_value(b, (g_get_monotonic_time() - srv->started_us) / G_USEC_PER_SEC);
         json_builder_set_member_name(b, "connected");
         json_builder_add_boolean_value(b, config_is_connected(srv->cfg));
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
+        g_mutex_unlock(&srv->lock);
         send_json(srv, fd, 200, js);
         return;
     }
 
     if (!check_auth(srv, req)) {
         send_json_error(srv, fd, 401, "Unauthorized: provide Authorization: Bearer <token>");
+        return;
+    }
+    if (!check_origin(srv, req)) {
+        send_json_error(srv, fd, 403, "Cross-origin request denied");
         return;
     }
 
@@ -4604,6 +4882,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot modify profile while a turn is running");
+            return;
+        }
         bool prev_plain = srv->prof->plain_chat;
         const char *want_agent = jstr(obj, "agent");
         if (want_agent && *want_agent) {
@@ -4775,6 +5059,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             while (srv->busy && !g_atomic_int_get(&srv->stop_flag)) {
                 g_cond_wait(&srv->busy_cond, &srv->lock);
             }
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 503, "Server shutting down");
+                return;
+            }
             g_autofree char *say = session_latest(srv->session, "say");
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
@@ -4837,8 +5126,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     if (g_str_has_prefix(p, "/api/pool/sessions/")) {
         const char *rest = p + strlen("/api/pool/sessions/");
         const char *slash = strchr(rest, '/');
-        g_autofree char *key = slash ? g_strndup(rest, (size_t)(slash - rest)) : g_strdup(rest);
+        g_autofree char *key = srv_url_decode_path(rest, slash ? (size_t)(slash - rest) : strlen(rest));
         const char *sub = slash ? slash : "";
+        if (!key) {
+            send_json_error(srv, fd, 400, "Invalid session_id");
+            return;
+        }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/cancel")) {
             PooledSession *ps = pool_acquire_session(srv, key, false, NULL, 0);
             if (!ps) {
@@ -4880,9 +5173,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 g_thread_join(old);
                 g_mutex_lock(&ps->lock);
             }
-            g_mutex_lock(&srv->pool_lock);
-            ps->refcount++;
-            g_mutex_unlock(&srv->pool_lock);
+            if (ps->busy || ps->pending_ask_id <= 0) {
+                g_mutex_unlock(&ps->lock);
+                pool_release_session(srv, ps);
+                g_clear_object(&parser);
+                send_json_error(srv, fd, 409, "No pending &ask question on this session");
+                return;
+            }
+            g_atomic_int_inc(&ps->refcount);
             session_answer(&ps->session, ps->pending_ask_id, answer);
             g_autofree char *qtitle = g_strdup(ps->pending_ask_question ? ps->pending_ask_question : "");
             ps->pending_ask_id = 0;
@@ -4901,6 +5199,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 while (ps->busy && !g_atomic_int_get(&srv->stop_flag)) {
                     g_cond_wait(&ps->done_cond, &ps->lock);
                 }
+                if (ps->busy) {
+                    g_mutex_unlock(&ps->lock);
+                    pool_release_session(srv, ps);
+                    send_json_error(srv, fd, 503, "Server shutting down");
+                    return;
+                }
                 pool_send_wait_result_locked(srv, fd, ps);
                 return;
             }
@@ -4918,7 +5222,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 404, "Pooled session not found");
                 return;
             }
-            if (ps->refcount > 0) {
+            if (g_atomic_int_get(&ps->refcount) > 0) {
                 g_mutex_unlock(&srv->pool_lock);
                 send_json_error(srv, fd, 409, "Pooled session is currently in use");
                 return;
@@ -5105,12 +5409,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 #endif
         g_autofree char *joined =
             is_abs ? g_strdup(expanded) : g_build_filename(root, expanded, NULL);
-        g_autofree char *canon = g_canonicalize_filename(joined, NULL);
-        g_autofree char *canon_root = g_canonicalize_filename(root, NULL);
-        g_autofree char *canon_tmp = g_canonicalize_filename(g_get_tmp_dir(), NULL);
+        g_autofree char *canon = look_realpath(joined);
+        g_autofree char *canon_root = look_realpath(root);
+        g_autofree char *canon_tmp = look_realpath(g_get_tmp_dir());
+        if (!canon) {
+            send_json_error(srv, fd, 404, "Image file not found");
+            return;
+        }
         g_autofree char *norm_path = look_norm_slashes(canon);
-        g_autofree char *norm_root = look_norm_slashes(canon_root);
-        g_autofree char *norm_tmp = look_norm_slashes(canon_tmp);
+        g_autofree char *norm_root = look_norm_slashes(canon_root ? canon_root : root);
+        g_autofree char *norm_tmp = look_norm_slashes(canon_tmp ? canon_tmp : g_get_tmp_dir());
 
         if (look_path_has_secret_seg(norm_path) ||
             (!look_path_is_within(norm_path, norm_root) &&
@@ -5118,8 +5426,17 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json_error(srv, fd, 403, "Path is outside allowed workspace or temp directories");
             return;
         }
-        if (!g_file_test(canon, G_FILE_TEST_IS_REGULAR)) {
+        GStatBuf st;
+        if (g_stat(canon, &st) != 0 || !S_ISREG(st.st_mode)) {
             send_json_error(srv, fd, 404, "Image file not found");
+            return;
+        }
+        if (st.st_size <= 0) {
+            send_json_error(srv, fd, 404, "Image file is empty");
+            return;
+        }
+        if (st.st_size > 8 * 1024 * 1024) {
+            send_json_error(srv, fd, 413, "Image exceeds 8 MiB limit");
             return;
         }
         g_autofree char *bytes = NULL;
@@ -5337,6 +5654,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             srv->active_theme = theme_load_or(theme_find("vesper"));
         }
         int active = srv->active_theme;
+        Theme active_copy = {0};
+        g_autofree char *active_id_copy = NULL;
+        theme_copy_by_index(active, &active_copy, NULL, &active_id_copy, NULL);
         g_autofree char *tdir = theme_user_dir();
         g_autofree char *wtdir = theme_workspace_dir(srv->session->path);
         g_mutex_unlock(&srv->lock);
@@ -5347,7 +5667,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_set_member_name(b, "active");
         json_builder_add_int_value(b, active);
         json_builder_set_member_name(b, "active_id");
-        json_builder_add_string_value(b, theme_get(active)->id);
+        json_builder_add_string_value(b, active_id_copy ? active_id_copy : "");
         json_builder_set_member_name(b, "themes_dir");
         json_builder_add_string_value(b, tdir ? tdir : "");
         json_builder_set_member_name(b, "workspace_themes_dir");
@@ -5400,6 +5720,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *raw_json = jstr(obj, "raw_json");
         bool select_now = jbool(obj, "select", true);
         g_mutex_lock(&srv->lock);
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace theme mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws_root =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         char terr[256] = {0};
@@ -5577,6 +5905,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         g_mutex_lock(&srv->lock);
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace skill mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         g_autofree char *inst_name = NULL;
@@ -5808,6 +6144,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     }
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/agents/reload")) {
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Cannot reload agents while a turn is running");
+            return;
+        }
         profile_load_default_packs(srv->prof, srv->session->path);
         agent_refresh_system_prompt(srv->agent);
         g_autoptr(JsonBuilder) b = json_builder_new();
@@ -5839,6 +6180,20 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *scope = jstr(obj, "scope");
 
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot install agents while a turn is running");
+            return;
+        }
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace agent mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws_root =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         char ierr[256] = {0};
@@ -5923,9 +6278,18 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "DELETE") && !slash) {
-            g_autofree char *pname = srv_url_decode(rest, strlen(rest));
+            g_autofree char *pname = srv_url_decode_path(rest, strlen(rest));
+            if (!pname) {
+                send_json_error(srv, fd, 400, "Invalid agent name");
+                return;
+            }
             char derr[256] = {0};
             g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot delete agents while a turn is running");
+                return;
+            }
             bool was_active = srv->prof->active_agent &&
                               g_ascii_strcasecmp(srv->prof->active_agent, pname) == 0;
             bool ok = profile_delete_custom_pack(srv->prof, pname, true, derr, sizeof derr);
@@ -5992,6 +6356,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     }
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/packs/reload")) {
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Cannot reload packs while a turn is running");
+            return;
+        }
         profile_load_default_packs(srv->prof, srv->session->path);
         agent_refresh_system_prompt(srv->agent);
         g_autoptr(JsonBuilder) b = json_builder_new();
@@ -6034,6 +6403,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         g_autofree char *tmp_dir = g_dir_make_tmp("colo-validate-XXXXXX", NULL);
+        if (!tmp_dir) {
+            g_object_unref(parser);
+            send_json_error(srv, fd, 500, "Failed to allocate temporary validation directory");
+            return;
+        }
         g_autofree char *check_dir =
             as_agent ? g_build_filename(tmp_dir, "agents", NULL) : g_strdup(tmp_dir);
         if (as_agent && check_dir) {
@@ -6051,7 +6425,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         ProtocolProfile *probe = profile_new_default();
         guint before_n = probe->packs->len;
         char verr[512] = {0};
-        bool valid = profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
+        bool valid = g_str_has_suffix(tmp_file, ".lua")
+                         ? lua_pack_validate_file(probe, tmp_file, verr, sizeof verr)
+                         : profile_load_pack_file(probe, tmp_file, verr, sizeof verr);
         PackInfo *added =
             (valid && probe->packs->len > before_n) ? probe->packs->pdata[probe->packs->len - 1]
                                                     : NULL;
@@ -6100,6 +6476,20 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *scope = jstr(obj, "scope");
 
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot install packs while a turn is running");
+            return;
+        }
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace pack mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws_root =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         char ierr[256] = {0};
@@ -6261,7 +6651,20 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             bool want_en = jbool(obj, "enabled", true);
 
             g_mutex_lock(&srv->lock);
-            PackInfo *pk = profile_find_pack(srv->prof, pack_name);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "Cannot modify packs while a turn is running");
+                return;
+            }
+            g_autofree char *decoded_pack = srv_url_decode_path(pack_name, strlen(pack_name));
+            if (!decoded_pack) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 400, "Invalid pack name");
+                return;
+            }
+            PackInfo *pk = profile_find_pack(srv->prof, decoded_pack);
             if (!pk) {
                 g_mutex_unlock(&srv->lock);
                 g_object_unref(parser);
@@ -6343,9 +6746,18 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "DELETE")) {
-            g_autofree char *decoded_name = srv_url_decode(pack_name, strlen(pack_name));
+            g_autofree char *decoded_name = srv_url_decode_path(pack_name, strlen(pack_name));
+            if (!decoded_name) {
+                send_json_error(srv, fd, 400, "Invalid pack name");
+                return;
+            }
             char derr[256] = {0};
             g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot delete packs while a turn is running");
+                return;
+            }
             bool was_active = srv->prof->active_agent &&
                               g_ascii_strcasecmp(srv->prof->active_agent, decoded_name) == 0;
             bool ok = profile_delete_custom_pack(srv->prof, decoded_name, true, derr, sizeof derr);
@@ -6402,7 +6814,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     }
     if (g_str_equal(m, "POST") && g_str_equal(p, "/api/mcp/reload")) {
         g_mutex_lock(&srv->lock);
-        mcp_reload(srv->session->path);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            send_json_error(srv, fd, 409, "Cannot reload MCP servers while a turn is running");
+            return;
+        }
+        mcp_reload(server_no_workspace_locked(srv) ? NULL : srv->session->path);
         agent_refresh_system_prompt(srv->agent);
         g_mutex_unlock(&srv->lock);
         g_autoptr(JsonBuilder) b = json_builder_new();
@@ -6426,6 +6843,20 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *raw_json = jstr(obj, "json");
         const char *scope = jstr(obj, "scope");
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot import MCP servers while a turn is running");
+            return;
+        }
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace MCP mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws_root =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         char merr[256] = {0};
@@ -6509,6 +6940,34 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         const char *scope = jstr(obj, "scope");
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_free(info.name);
+            g_free(info.description);
+            g_free(info.command);
+            g_free(info.url);
+            g_ptr_array_unref(info.args);
+            g_hash_table_unref(info.env);
+            g_hash_table_unref(info.headers);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot modify MCP servers while a turn is running");
+            return;
+        }
+        if (scope && g_ascii_strcasecmp(scope, "workspace") == 0 &&
+            server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_free(info.name);
+            g_free(info.description);
+            g_free(info.command);
+            g_free(info.url);
+            g_ptr_array_unref(info.args);
+            g_hash_table_unref(info.env);
+            g_hash_table_unref(info.headers);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403,
+                            "Workspace MCP mutations are disabled (--no-workspace)");
+            return;
+        }
         const char *ws_root =
             (scope && g_ascii_strcasecmp(scope, "workspace") == 0) ? srv->session->path : NULL;
         char merr[256] = {0};
@@ -6560,10 +7019,21 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 400, "Invalid JSON");
                 return;
             }
-            g_autofree char *sname = srv_url_decode(rest, strlen(rest));
+            g_autofree char *sname = srv_url_decode_path(rest, strlen(rest));
+            if (!sname) {
+                g_object_unref(parser);
+                send_json_error(srv, fd, 400, "Invalid MCP server name");
+                return;
+            }
             bool en = jbool(obj, "enabled", true);
             char merr[256] = {0};
             g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "Cannot modify MCP servers while a turn is running");
+                return;
+            }
             bool ok = mcp_set_enabled(sname, en, merr, sizeof merr);
             if (ok) {
                 agent_refresh_system_prompt(srv->agent);
@@ -6586,9 +7056,18 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "DELETE") && !slash) {
-            g_autofree char *sname = srv_url_decode(rest, strlen(rest));
+            g_autofree char *sname = srv_url_decode_path(rest, strlen(rest));
+            if (!sname) {
+                send_json_error(srv, fd, 400, "Invalid MCP server name");
+                return;
+            }
             char merr[256] = {0};
             g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot delete MCP servers while a turn is running");
+                return;
+            }
             bool ok = mcp_delete_server(sname, merr, sizeof merr);
             if (ok) {
                 agent_refresh_system_prompt(srv->agent);
@@ -6624,6 +7103,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot modify config while a turn is running");
+            return;
+        }
         const char *s;
         if ((s = jstr(obj, "model"))) {
             config_set_model(srv->cfg, s);
@@ -6743,6 +7228,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         g_mutex_lock(&srv->lock);
+        if (srv->busy) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 409, "Cannot modify providers while a turn is running");
+            return;
+        }
         ProviderConfig *existing = id ? config_find_provider(srv->cfg, id) : NULL;
         const char *use_key =
             (key && *key) ? key : (existing && existing->api_key ? existing->api_key : "");
@@ -6775,8 +7266,17 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *rest = p + strlen("/api/providers/");
         const char *slash = strchr(rest, '/');
         if (g_str_equal(m, "POST") && slash && g_str_equal(slash, "/select")) {
-            g_autofree char *pid = g_strndup(rest, (size_t)(slash - rest));
+            g_autofree char *pid = srv_url_decode_path(rest, (size_t)(slash - rest));
+            if (!pid) {
+                send_json_error(srv, fd, 400, "Invalid provider id");
+                return;
+            }
             g_mutex_lock(&srv->lock);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot switch provider while a turn is running");
+                return;
+            }
             bool ok = config_select_provider(srv->cfg, pid);
             if (ok) {
                 agent_clear_gladius_session(srv->agent);
@@ -6792,8 +7292,18 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "DELETE") && !slash) {
+            g_autofree char *pid = srv_url_decode_path(rest, strlen(rest));
+            if (!pid) {
+                send_json_error(srv, fd, 400, "Invalid provider id");
+                return;
+            }
             g_mutex_lock(&srv->lock);
-            bool ok = config_delete_provider(srv->cfg, rest);
+            if (srv->busy) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot delete provider while a turn is running");
+                return;
+            }
+            bool ok = config_delete_provider(srv->cfg, pid);
             if (ok) {
                 config_save(srv->cfg, NULL);
             }
@@ -6820,33 +7330,47 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
         g_mutex_lock(&srv->lock);
         ProviderConfig *ref_pc = (ov_id && *ov_id) ? config_find_provider(srv->cfg, ov_id) : NULL;
-        ColoConfig snap = *srv->cfg;
-        snap.provider_kind =
-            g_strdup((ov_kind && *ov_kind)
-                         ? ov_kind
-                         : (ref_pc && ref_pc->kind ? ref_pc->kind : srv->cfg->provider_kind));
-        snap.base_url =
-            g_strdup((ov_url && *ov_url)
-                         ? ov_url
-                         : (ref_pc && ref_pc->base_url ? ref_pc->base_url : srv->cfg->base_url));
-        snap.api_key =
-            g_strdup((ov_key && *ov_key)
-                         ? ov_key
-                         : (ref_pc && ref_pc->api_key ? ref_pc->api_key : srv->cfg->api_key));
-        snap.model = g_strdup(ref_pc && ref_pc->model ? ref_pc->model : srv->cfg->model);
-        snap.gladius_bin = g_strdup(ref_pc && ref_pc->gladius_bin ? ref_pc->gladius_bin
-                                                                  : srv->cfg->gladius_bin);
-        snap.gladius_account = g_strdup(ref_pc && ref_pc->gladius_account
-                                            ? ref_pc->gladius_account
-                                            : srv->cfg->gladius_account);
-        const char *use_ua = (ov_ua && *ov_ua)
-                                 ? ov_ua
-                                 : (ref_pc && ref_pc->user_agent && *ref_pc->user_agent
-                                        ? ref_pc->user_agent
-                                        : config_effective_user_agent(srv->cfg));
-        snap.user_agent = g_strdup(use_ua ? use_ua : "");
-        snap.recent_models = NULL;
-        snap.providers = NULL;
+        ColoConfig *snap = clone_server_config_locked(srv->cfg);
+        if (ov_kind && *ov_kind) {
+            g_free(snap->provider_kind);
+            snap->provider_kind = g_strdup(ov_kind);
+        } else if (ref_pc && ref_pc->kind) {
+            g_free(snap->provider_kind);
+            snap->provider_kind = g_strdup(ref_pc->kind);
+        }
+        if (ov_url && *ov_url) {
+            g_free(snap->base_url);
+            snap->base_url = g_strdup(ov_url);
+        } else if (ref_pc && ref_pc->base_url) {
+            g_free(snap->base_url);
+            snap->base_url = g_strdup(ref_pc->base_url);
+        }
+        if (ov_key && *ov_key) {
+            g_free(snap->api_key);
+            snap->api_key = g_strdup(ov_key);
+        } else if (ref_pc && ref_pc->api_key) {
+            g_free(snap->api_key);
+            snap->api_key = g_strdup(ref_pc->api_key);
+        }
+        if (ref_pc && ref_pc->model) {
+            g_free(snap->model);
+            snap->model = g_strdup(ref_pc->model);
+        }
+        if (ref_pc && ref_pc->gladius_bin) {
+            g_free(snap->gladius_bin);
+            snap->gladius_bin = g_strdup(ref_pc->gladius_bin);
+        }
+        if (ref_pc && ref_pc->gladius_account) {
+            g_free(snap->gladius_account);
+            snap->gladius_account = g_strdup(ref_pc->gladius_account);
+        }
+        if (ov_ua && *ov_ua) {
+            g_free(snap->user_agent);
+            snap->user_agent = g_strdup(ov_ua);
+        } else if (ref_pc && ref_pc->user_agent && *ref_pc->user_agent) {
+            g_free(snap->user_agent);
+            snap->user_agent = g_strdup(ref_pc->user_agent);
+        }
         g_autoptr(GPtrArray) recents = g_ptr_array_new_with_free_func(g_free);
         GPtrArray *src_rec = (ref_pc && ref_pc->recent_models) ? ref_pc->recent_models
                                                                : srv->cfg->recent_models;
@@ -6858,14 +7382,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
         g_autoptr(GPtrArray) models = NULL;
         g_autofree char *merr = NULL;
-        bool ok = llm_fetch_models(&snap, &models, &merr);
-        g_free(snap.provider_kind);
-        g_free(snap.base_url);
-        g_free(snap.api_key);
-        g_free(snap.model);
-        g_free(snap.gladius_bin);
-        g_free(snap.gladius_account);
-        g_free(snap.user_agent);
+        bool ok = llm_fetch_models(snap, &models, &merr);
+        config_free(snap);
 
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -7086,13 +7604,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         if (g_str_equal(m, "DELETE") && !*sub) {
             g_mutex_lock(&srv->lock);
-            if (srv->busy && sid == srv->session->id) {
+            bool deleting_active = (sid == srv->session->id);
+            if (srv->busy && deleting_active) {
                 g_mutex_unlock(&srv->lock);
                 send_json_error(srv, fd, 409, "Cannot delete active running session");
                 return;
             }
             bool ok = session_delete(srv->session, sid);
-            if (ok) {
+            if (ok && deleting_active) {
                 agent_reset(srv->agent);
                 agent_rebuild_from_session(srv->agent);
             }
@@ -7106,6 +7625,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if ((g_str_equal(m, "DELETE") && g_str_equal(sub, "/queue")) ||
             (g_str_equal(m, "POST") && g_str_equal(sub, "/queue/pop"))) {
             g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Session is not active");
+                return;
+            }
             g_autofree char *popped = agent_queue_pop_all(srv->agent);
             guint qlen = agent_queue_len(srv->agent);
             broadcast_queue_locked(srv);
@@ -7237,6 +7761,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 while (srv->busy && !g_atomic_int_get(&srv->stop_flag)) {
                     g_cond_wait(&srv->busy_cond, &srv->lock);
                 }
+                if (srv->busy) {
+                    g_mutex_unlock(&srv->lock);
+                    g_object_unref(parser);
+                    send_json_error(srv, fd, 503, "Server shutting down");
+                    return;
+                }
                 g_autofree char *say = session_latest(srv->session, "say");
                 g_autoptr(JsonBuilder) b = json_builder_new();
                 json_builder_begin_object(b);
@@ -7268,6 +7798,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 return;
             }
             g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "Session is not active");
+                return;
+            }
             if (srv->busy || srv->pending_ask_id <= 0) {
                 g_mutex_unlock(&srv->lock);
                 g_object_unref(parser);
@@ -7342,11 +7878,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 agent_reset(srv->agent);
                 agent_rebuild_from_session(srv->agent);
             }
-            if (srv->turn_thread) {
+            while (srv->turn_thread) {
                 GThread *old = g_steal_pointer(&srv->turn_thread);
                 g_mutex_unlock(&srv->lock);
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
+            }
+            if (srv->busy || sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Cannot compact while session state is changing");
+                return;
             }
             srv->busy = true;
             g_free(srv->live_status);
@@ -7406,6 +7947,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 g_clear_object(&up);
             }
             g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Session is not active");
+                return;
+            }
             if (srv->busy) {
                 g_mutex_unlock(&srv->lock);
                 send_json_error(srv, fd, 409, "Cannot undo while a turn is running");
@@ -7454,6 +8000,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         if (g_str_equal(m, "POST") && g_str_equal(sub, "/redo")) {
             g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Session is not active");
+                return;
+            }
             if (srv->busy) {
                 g_mutex_unlock(&srv->lock);
                 send_json_error(srv, fd, 409, "Cannot redo while a turn is running");
@@ -7497,6 +8048,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         if (g_str_equal(m, "GET") && g_str_equal(sub, "/export")) {
             g_mutex_lock(&srv->lock);
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 409, "Session is not active");
+                return;
+            }
             g_autofree char *md = session_export_markdown(srv->session);
             g_mutex_unlock(&srv->lock);
             send_response(srv, fd, 200, "text/markdown; charset=utf-8", md ? md : "",
@@ -7567,10 +8123,19 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             return;
         }
         if (g_str_equal(m, "GET") && g_str_equal(sub, "/diff")) {
+            g_mutex_lock(&srv->lock);
+            if (server_no_workspace_locked(srv)) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 403,
+                                "Workspace filesystem endpoints are disabled (--no-workspace)");
+                return;
+            }
+            g_autofree char *ws_path = g_strdup(srv->session->path ? srv->session->path : ".");
+            g_mutex_unlock(&srv->lock);
             char *st_argv[] = {"git", "status", "--short", NULL};
             char *df_argv[] = {"git", "diff", NULL};
-            g_autofree char *gst = run_git_cmd(srv->session->path, st_argv);
-            g_autofree char *gdf = run_git_cmd(srv->session->path, df_argv);
+            g_autofree char *gst = run_git_cmd(ws_path, st_argv);
+            g_autofree char *gdf = run_git_cmd(ws_path, df_argv);
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "ok");
@@ -7687,7 +8252,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 static gpointer conn_thread(gpointer data) {
     ConnTask *task = data;
     HttpReq req = {0};
-    if (http_read_request(task->fd, &req)) {
+    if (http_read_request(task->fd, &req, &task->srv->stop_flag)) {
         if (g_str_has_prefix(req.path, "/api/")) {
             handle_api(task->srv, task->fd, &req);
         } else {
@@ -7905,7 +8470,10 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     // by having server own srv->prof via srv->agent->profile!
     srv->agent = agent_new(session, cfg, profile_clone(prof));
     srv->prof = srv->agent->profile;
-    agent_set_external_tool_hook(srv->agent, srv_external_tool_hook, srv);
+    srv->ext_hook_ctx.srv = srv;
+    srv->ext_hook_ctx.agent = srv->agent;
+    srv->ext_hook_ctx.session_key = NULL;
+    agent_set_external_tool_hook(srv->agent, srv_external_tool_hook, &srv->ext_hook_ctx);
 
     srv->host = g_strdup(host);
     srv->port = bound_port;
@@ -7916,7 +8484,9 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     srv->open_browser = opts ? opts->open_browser : false;
 #endif
     srv->auth_token = g_strdup(opts && opts->auth_token ? opts->auth_token : "");
-    srv->cors_origin = g_strdup(opts && opts->cors_origin ? opts->cors_origin : "*");
+    srv->cors_origin = (opts && opts->cors_origin && *opts->cors_origin)
+                           ? g_strdup(opts->cors_origin)
+                           : NULL;
 #ifndef COLOSSEUM_SERVER_ONLY
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
 #endif
@@ -7934,6 +8504,9 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     g_mutex_init(&srv->pool_lock);
     srv->session_pool = g_hash_table_new(g_str_hash, g_str_equal);
     srv->listen_fd = lfd;
+    srv->http_pool = g_thread_pool_new(http_pool_worker, srv, 64, FALSE, NULL);
+    g_thread_pool_set_max_idle_time(10000);
+    g_thread_pool_set_max_unused_threads(4);
     srv->started_us = g_get_monotonic_time();
     srv->last_wake_us = srv->started_us;
     srv->watcher_last_us = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -8000,7 +8573,7 @@ bool colo_server_trigger_event(ColoServer *srv, const char *source, const char *
         g_mutex_unlock(&srv->lock);
         return true;
     }
-    if (srv->turn_thread) {
+    while (srv->turn_thread) {
         GThread *old = g_steal_pointer(&srv->turn_thread);
         g_mutex_unlock(&srv->lock);
         g_thread_join(old);
@@ -8181,22 +8754,19 @@ static gpointer accept_loop_fn(gpointer data) {
 #endif
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+#ifdef _WIN32
+        DWORD snd_to_ms = 15000;
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&snd_to_ms, sizeof snd_to_ms);
+#else
+        struct timeval snd_tv = {.tv_sec = 15, .tv_usec = 0};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof snd_tv);
+#endif
         ConnTask *t = g_new0(ConnTask, 1);
         t->srv = srv;
         t->fd = cfd;
-        if (srv->http_pool) {
-            if (!g_thread_pool_push(srv->http_pool, t, NULL)) {
-                srv_sock_close(cfd);
-                g_free(t);
-            }
-        } else {
-            GThread *th = g_thread_new("colo-http", conn_thread, t);
-            if (th) {
-                g_thread_unref(th);
-            } else {
-                srv_sock_close(cfd);
-                g_free(t);
-            }
+        if (!srv->http_pool || !g_thread_pool_push(srv->http_pool, t, NULL)) {
+            srv_sock_close(cfd);
+            g_free(t);
         }
     }
     return NULL;
@@ -8349,6 +8919,10 @@ void colo_server_free(ColoServer *srv) {
         return;
     }
     colo_server_stop(srv);
+    if (srv->accept_thread) {
+        g_thread_join(srv->accept_thread);
+        srv->accept_thread = NULL;
+    }
     if (srv->listen_fd != SRV_INVALID_SOCK) {
         srv_sock_close(srv->listen_fd);
         srv->listen_fd = SRV_INVALID_SOCK;
@@ -8356,10 +8930,6 @@ void colo_server_free(ColoServer *srv) {
     if (srv->scheduler_thread) {
         g_thread_join(srv->scheduler_thread);
         srv->scheduler_thread = NULL;
-    }
-    if (srv->accept_thread) {
-        g_thread_join(srv->accept_thread);
-        srv->accept_thread = NULL;
     }
     if (srv->http_pool) {
         g_thread_pool_free(srv->http_pool, TRUE, TRUE);
@@ -8396,6 +8966,7 @@ void colo_server_free(ColoServer *srv) {
     g_free(srv->boot_id);
     g_free(srv->wake_prompt);
     g_clear_pointer(&srv->watcher_last_us, g_hash_table_unref);
+    server_free_ext_hook_ctx(&srv->ext_hook_ctx);
     agent_free(srv->agent);
     g_hash_table_unref(srv->ext_calls);
     g_ptr_array_unref(srv->sse_clients);

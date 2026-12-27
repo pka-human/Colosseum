@@ -39,6 +39,8 @@ extern const int theme_count;
 const char *theme_color_key(Color c);
 int theme_total_count(void);
 const Theme *theme_get(int index);
+// Thread-safe snapshot copy of theme metadata (caller frees *name_out/*id_out/*source_out).
+bool theme_copy_by_index(int index, Theme *out, char **name_out, char **id_out, char **source_out);
 bool theme_is_custom(int index);
 const char *theme_source_path(int index);
 char *theme_user_dir(void);

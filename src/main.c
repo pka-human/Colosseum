@@ -15,6 +15,7 @@
 #include <getopt.h>
 #include <json-glib/json-glib.h>
 #include <locale.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -267,6 +268,29 @@ static void stdio_on_tool_result(const char *name, const char *arg, const char *
     stdio_emit("tool_result", b);
 }
 
+static const char *stdio_jstr(JsonObject *obj, const char *key) {
+    if (!obj || !key || !json_object_has_member(obj, key)) {
+        return "";
+    }
+    JsonNode *n = json_object_get_member(obj, key);
+    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_STRING) {
+        return "";
+    }
+    const char *v = json_node_get_string(n);
+    return v ? v : "";
+}
+
+static bool stdio_jbool(JsonObject *obj, const char *key, bool fallback) {
+    if (!obj || !key || !json_object_has_member(obj, key)) {
+        return fallback;
+    }
+    JsonNode *n = json_object_get_member(obj, key);
+    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) {
+        return fallback;
+    }
+    return json_node_get_boolean(n);
+}
+
 static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof) {
     Agent *agent = agent_new(s, cfg, prof);
     AgentCallbacks cb = {
@@ -313,9 +337,7 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
             continue;
         }
         JsonObject *obj = json_node_get_object(root);
-        const char *type = json_object_has_member(obj, "type")
-                               ? json_object_get_string_member(obj, "type")
-                               : "";
+        const char *type = stdio_jstr(obj, "type");
         if (g_str_equal(type, "quit") || g_str_equal(type, "exit")) {
             break;
         }
@@ -341,12 +363,8 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
             json_builder_end_object(b);
             stdio_emit("packs", b);
         } else if (g_str_equal(type, "pack_toggle")) {
-            const char *pname = json_object_has_member(obj, "pack")
-                                    ? json_object_get_string_member(obj, "pack")
-                                    : "";
-            bool en = json_object_has_member(obj, "enabled")
-                          ? json_object_get_boolean_member(obj, "enabled")
-                          : true;
+            const char *pname = stdio_jstr(obj, "pack");
+            bool en = stdio_jbool(obj, "enabled", true);
             bool ok = profile_set_pack_enabled(agent->profile, pname, en);
             if (ok) {
                 agent_refresh_system_prompt(agent);
@@ -364,9 +382,7 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
             json_builder_end_object(b);
             stdio_emit("pack_toggle", b);
         } else if (g_str_equal(type, "pack_load")) {
-            const char *path = json_object_has_member(obj, "path")
-                                   ? json_object_get_string_member(obj, "path")
-                                   : "";
+            const char *path = stdio_jstr(obj, "path");
             char perr[256] = {0};
             bool ok = profile_load_pack_file(agent->profile, path, perr, sizeof perr);
             if (ok) {
@@ -422,9 +438,7 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
             json_builder_end_object(b);
             stdio_emit("compact", b);
         } else if (g_str_equal(type, "run")) {
-            const char *prompt = json_object_has_member(obj, "prompt")
-                                     ? json_object_get_string_member(obj, "prompt")
-                                     : "";
+            const char *prompt = stdio_jstr(obj, "prompt");
             gint64 t0 = g_get_monotonic_time();
             session_note(s, prompt);
             AgentOutcome out = agent_run_user(agent, prompt, &cb);
@@ -473,17 +487,26 @@ static int run_stdio_backend(Session *s, ColoConfig *cfg, ProtocolProfile *prof)
 // ---------- Autonomous Long-Lived CLI Daemon Mode (`colo daemon`) ----------
 
 static volatile gint g_daemon_stop = 0;
+static Agent *volatile g_daemon_agent = NULL;
 
 #ifdef _WIN32
 static BOOL WINAPI daemon_ctrl_handler(DWORD type) {
     (void)type;
     g_atomic_int_set(&g_daemon_stop, 1);
+    Agent *a = g_daemon_agent;
+    if (a) {
+        g_atomic_int_set(&a->cancel, 1);
+    }
     return TRUE;
 }
 #else
 static void daemon_sig_handler(int sig) {
     (void)sig;
     g_atomic_int_set(&g_daemon_stop, 1);
+    Agent *a = g_daemon_agent;
+    if (a) {
+        g_atomic_int_set(&a->cancel, 1);
+    }
 }
 #endif
 
@@ -493,23 +516,27 @@ static int parse_duration_seconds(const char *s) {
     }
     char *end = NULL;
     double v = g_ascii_strtod(s, &end);
-    if (!end || end == s || v <= 0) {
+    if (!end || end == s || !isfinite(v) || v <= 0) {
         return 0;
     }
     while (*end == ' ' || *end == '\t') {
         end++;
     }
+    double mult = 1.0;
     char u = g_ascii_tolower(*end);
     if (u == 'd') {
-        return (int)(v * 86400.0);
+        mult = 86400.0;
+    } else if (u == 'h') {
+        mult = 3600.0;
+    } else if (u == 'm') {
+        mult = 60.0;
     }
-    if (u == 'h') {
-        return (int)(v * 3600.0);
+    double max_sec = (double)(86400 * 365);
+    double secs = v * mult;
+    if (!isfinite(secs) || secs > max_sec) {
+        return (int)max_sec;
     }
-    if (u == 'm') {
-        return (int)(v * 60.0);
-    }
-    return (int)v;
+    return (int)secs;
 }
 
 static char *daemon_timestamp(void) {
@@ -553,12 +580,51 @@ static void daemon_on_tool_result(const char *name, const char *arg, const char 
 }
 
 typedef struct {
+    volatile gint refcount;
     GMutex lock;
     GPtrArray *lines;
     Agent *agent;
     ColoServer *srv;
-    bool active;
+    bool busy;
+    bool shutting_down;
 } DaemonStdinCtx;
+
+static DaemonStdinCtx *daemon_stdin_ctx_new(Agent *agent, ColoServer *srv) {
+    DaemonStdinCtx *c = g_new0(DaemonStdinCtx, 1);
+    c->refcount = 1;
+    g_mutex_init(&c->lock);
+    c->lines = g_ptr_array_new_with_free_func(g_free);
+    c->agent = agent;
+    c->srv = srv;
+    return c;
+}
+
+static DaemonStdinCtx *daemon_stdin_ctx_ref(DaemonStdinCtx *c) {
+    g_atomic_int_inc(&c->refcount);
+    return c;
+}
+
+static void daemon_stdin_ctx_unref(DaemonStdinCtx *c) {
+    if (c && g_atomic_int_dec_and_test(&c->refcount)) {
+        g_mutex_clear(&c->lock);
+        if (c->lines) {
+            g_ptr_array_unref(c->lines);
+        }
+        g_free(c);
+    }
+}
+
+static void daemon_stdin_ctx_detach(DaemonStdinCtx *c) {
+    if (!c) {
+        return;
+    }
+    g_mutex_lock(&c->lock);
+    c->shutting_down = true;
+    c->agent = NULL;
+    c->srv = NULL;
+    g_mutex_unlock(&c->lock);
+    daemon_stdin_ctx_unref(c);
+}
 
 static gpointer daemon_stdin_thread(gpointer data) {
     DaemonStdinCtx *ctx = data;
@@ -568,27 +634,36 @@ static gpointer daemon_stdin_thread(gpointer data) {
         if (!*buf) {
             continue;
         }
-        if (g_str_equal(buf, "/quit") || g_str_equal(buf, "/exit")) {
-            g_atomic_int_set(&g_daemon_stop, 1);
-            if (ctx->agent) {
-                agent_cancel(ctx->agent);
-            }
-            if (ctx->srv) {
-                colo_server_stop(ctx->srv);
-            }
+        g_mutex_lock(&ctx->lock);
+        if (ctx->shutting_down) {
+            g_mutex_unlock(&ctx->lock);
             break;
         }
-        if (ctx->srv) {
-            colo_server_trigger_event(ctx->srv, "user", buf, NULL);
+        Agent *ag = ctx->agent;
+        ColoServer *srv = ctx->srv;
+        if (g_str_equal(buf, "/quit") || g_str_equal(buf, "/exit")) {
+            g_atomic_int_set(&g_daemon_stop, 1);
+            if (ag) {
+                agent_cancel(ag);
+            }
+            if (srv) {
+                colo_server_stop(srv);
+            }
+            g_mutex_unlock(&ctx->lock);
+            break;
+        }
+        if (srv) {
+            g_mutex_unlock(&ctx->lock);
+            colo_server_trigger_event(srv, "user", buf, NULL);
+        } else if (ag && ctx->busy) {
+            agent_queue_push(ag, buf);
+            g_mutex_unlock(&ctx->lock);
         } else {
-            g_mutex_lock(&ctx->lock);
             g_ptr_array_add(ctx->lines, g_strdup(buf));
             g_mutex_unlock(&ctx->lock);
-            if (ctx->agent) {
-                agent_queue_push(ctx->agent, buf);
-            }
         }
     }
+    daemon_stdin_ctx_unref(ctx);
     return NULL;
 }
 
@@ -615,16 +690,17 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
             fprintf(stderr, "colo daemon: %s\n", serr);
             return 1;
         }
-        DaemonStdinCtx sctx = {.srv = srv};
+        DaemonStdinCtx *sctx = daemon_stdin_ctx_new(NULL, srv);
         GThread *sth = NULL;
         if (!no_stdin) {
-            sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, &sctx);
+            sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, daemon_stdin_ctx_ref(sctx));
         }
         for (guint i = 0; kickoff && i < kickoff->len; i++) {
             colo_server_trigger_event(srv, "startup", kickoff->pdata[i], NULL);
         }
         int code = colo_server_run(srv);
         g_atomic_int_set(&g_daemon_stop, 1);
+        daemon_stdin_ctx_detach(sctx);
         colo_server_free(srv);
         if (sth) {
             g_thread_unref(sth);
@@ -633,6 +709,7 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
     }
 
     Agent *agent = agent_new(s, cfg, prof);
+    g_daemon_agent = agent;
     AgentCallbacks cb = {
         .on_status = daemon_on_status,
         .on_tool_start = daemon_on_tool_start,
@@ -640,12 +717,10 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
         .userdata = &verbose,
     };
 
-    DaemonStdinCtx sctx = {.agent = agent};
-    g_mutex_init(&sctx.lock);
-    sctx.lines = g_ptr_array_new_with_free_func(g_free);
+    DaemonStdinCtx *sctx = daemon_stdin_ctx_new(agent, NULL);
     GThread *sth = NULL;
     if (!no_stdin) {
-        sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, &sctx);
+        sth = g_thread_new("colo-d-stdin", daemon_stdin_thread, daemon_stdin_ctx_ref(sctx));
     }
 
     g_autofree char *ts0 = daemon_timestamp();
@@ -662,7 +737,13 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
     // Optional kickoff prompt(s)
     for (guint i = 0; kickoff && i < kickoff->len && !g_atomic_int_get(&g_daemon_stop); i++) {
         const char *kp = kickoff->pdata[i];
+        g_mutex_lock(&sctx->lock);
+        sctx->busy = true;
+        g_mutex_unlock(&sctx->lock);
         AgentOutcome out = agent_run_event(agent, "startup", kp, &cb);
+        g_mutex_lock(&sctx->lock);
+        sctx->busy = false;
+        g_mutex_unlock(&sctx->lock);
         g_autofree char *say = session_latest(s, "say");
         g_autofree char *ts = daemon_timestamp();
         if (say && *say) {
@@ -681,17 +762,19 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
     while (!g_atomic_int_get(&g_daemon_stop)) {
         // 1. Drain any pending stdin user messages
         g_autofree char *user_line = NULL;
-        g_mutex_lock(&sctx.lock);
-        if (sctx.lines->len > 0) {
-            user_line = g_steal_pointer(&sctx.lines->pdata[0]);
-            g_ptr_array_remove_index(sctx.lines, 0);
+        g_mutex_lock(&sctx->lock);
+        if (sctx->lines->len > 0) {
+            user_line = g_steal_pointer(&sctx->lines->pdata[0]);
+            g_ptr_array_remove_index(sctx->lines, 0);
+            sctx->busy = true;
         }
-        g_mutex_unlock(&sctx.lock);
-        // Clear duplicate queue push if agent was idle when stdin arrived
+        g_mutex_unlock(&sctx->lock);
         if (user_line && *user_line) {
-            agent_queue_clear(agent);
             session_note(s, user_line);
             AgentOutcome out = agent_run_user(agent, user_line, &cb);
+            g_mutex_lock(&sctx->lock);
+            sctx->busy = false;
+            g_mutex_unlock(&sctx->lock);
             persist_gladius_rollover(cfg, agent);
             g_autofree char *say = session_latest(s, "say");
             g_autofree char *ts = daemon_timestamp();
@@ -806,11 +889,11 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
 
     g_autofree char *tse = daemon_timestamp();
     fprintf(stderr, "[%s] Colosseum Harness daemon stopped.\n", tse);
+    g_daemon_agent = NULL;
+    daemon_stdin_ctx_detach(sctx);
     if (sth) {
         g_thread_unref(sth);
     }
-    g_mutex_clear(&sctx.lock);
-    g_ptr_array_unref(sctx.lines);
     agent_free(agent);
     return 0;
 }
@@ -1155,7 +1238,7 @@ int main(int argc, char **argv) {
     if (!srv_token || !*srv_token) {
         srv_token = getenv("COLOSSEUM_ACCESS_KEY");
     }
-    const char *srv_cors = "*";
+    const char *srv_cors = NULL;
     const char *srv_web_dir = NULL;
     int srv_max_sessions = 0;
     bool no_workspace_opt = false;
@@ -1282,12 +1365,22 @@ int main(int argc, char **argv) {
             return 0;
         } else if (g_str_equal(argv[1], "daemon")) {
             daemon_mode = true;
+#ifdef _WIN32
+            g_free(argv[1]);
+            argv[1] = g_strdup(argv[0]);
+#else
             argv[1] = argv[0];
+#endif
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "chat")) {
             cli_agent = "chat";
+#ifdef _WIN32
+            g_free(argv[1]);
+            argv[1] = g_strdup(argv[0]);
+#else
             argv[1] = argv[0];
+#endif
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "update")) {
@@ -1300,7 +1393,12 @@ int main(int argc, char **argv) {
             return run_cli_update(check_only);
         } else if (g_str_equal(argv[1], "serve") || g_str_equal(argv[1], "server")) {
             serve_mode = true;
+#ifdef _WIN32
+            g_free(argv[1]);
+            argv[1] = g_strdup(argv[0]);
+#else
             argv[1] = argv[0];
+#endif
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "web")) {
@@ -1312,12 +1410,22 @@ int main(int argc, char **argv) {
 #else
             open_browser = true;
 #endif
+#ifdef _WIN32
+            g_free(argv[1]);
+            argv[1] = g_strdup(argv[0]);
+#else
             argv[1] = argv[0];
+#endif
             argv++;
             argc--;
         } else if (g_str_equal(argv[1], "stdio")) {
             stdio_mode = true;
+#ifdef _WIN32
+            g_free(argv[1]);
+            argv[1] = g_strdup(argv[0]);
+#else
             argv[1] = argv[0];
+#endif
             argv++;
             argc--;
         }
@@ -1536,16 +1644,19 @@ int main(int argc, char **argv) {
         case OPT_HOST:
             srv_host = optarg;
             break;
-        case OPT_PORT:
-            srv_port = atoi(optarg);
-            if (srv_port < 0 || srv_port > 65535) {
+        case OPT_PORT: {
+            char *pend = NULL;
+            long pv = strtol(optarg, &pend, 10);
+            if (!pend || pend == optarg || *pend != '\0' || pv < 0 || pv > 65535) {
                 fputs("Invalid --port (expected 0-65535)\n", stderr);
                 return 2;
             }
+            srv_port = (int)pv;
             if (daemon_mode) {
                 daemon_with_http = true;
             }
             break;
+        }
         case OPT_API_ONLY:
             api_only = true;
             if (daemon_mode) {
