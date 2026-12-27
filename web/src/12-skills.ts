@@ -215,6 +215,60 @@
     }
   }
 
+  function updateSkillAiUndoBtn() {
+    const btn = $("btn-sk-ai-undo");
+    if (!btn) return;
+    const n = (state.skillAiUndoStack || []).length;
+    btn.hidden = n === 0;
+    btn.disabled = !!state.skillAiBusy;
+    const lbl = n > 0 ? `Undo last AI turn (${n})` : "Undo AI edit";
+    btn.title = lbl;
+    btn.setAttribute("aria-label", lbl);
+  }
+
+  function undoSkillAiBuilderTurn(targetIdx?: number) {
+    if (state.skillAiBusy) {
+      toast("Stop AI build before undoing", "err");
+      return;
+    }
+    let snap: any = null;
+    if (typeof targetIdx === "number") {
+      const msg = (state.skillAiHistory || [])[targetIdx];
+      snap = msg && msg.undoSnap ? msg.undoSnap : null;
+    } else if (state.skillAiUndoStack && state.skillAiUndoStack.length > 0) {
+      snap = state.skillAiUndoStack.pop();
+    }
+    if (!snap) return;
+    $("sk-content").value = snap.code ?? "";
+    if (typeof snap.filename === "string") $("sk-filename").value = snap.filename;
+    const keepLen = Math.min(state.skillAiHistory.length, snap.historyIdx);
+    state.skillAiHistory.length = Math.max(0, keepLen);
+    state.skillAiUndoStack = (state.skillAiUndoStack || []).filter(
+      (s: any) => s.historyIdx < snap.historyIdx
+    );
+    state.skillAiPendingAsk = null;
+    const promptEl = $("sk-ai-prompt");
+    if (promptEl && snap.prompt && (typeof targetIdx === "number" || !promptEl.value.trim())) {
+      promptEl.value = snap.prompt;
+      promptEl.focus();
+    }
+    syncSkillEditorView();
+    updateSkillAiUndoBtn();
+    renderSkillAiLog();
+    toast("Undid AI turn");
+  }
+
+  function skillAiMsgCopyText(m: any): string {
+    const parts: string[] = [];
+    if (m.text) parts.push(String(m.text));
+    if (m.ask && m.ask.question) {
+      const cleanQ = String(m.ask.question).replace(/\s+\[?multi\]?\s*$/i, "");
+      parts.push(cleanQ);
+      if (m.ask.body) parts.push(String(m.ask.body));
+    }
+    return parts.join("\n\n");
+  }
+
   function wireSkillAiLogStick(log: HTMLElement) {
     if (log.dataset.stickWired) return;
     log.dataset.stickWired = "1";
@@ -222,6 +276,14 @@
     log.addEventListener("scroll", () => {
       const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
       log.dataset.stick = gap <= 24 ? "1" : "0";
+    });
+    log.addEventListener("click", (ev: Event) => {
+      const copyCode = tgt(ev).closest(".copy-code-btn");
+      if (copyCode) {
+        const code = copyCode.closest(".code-block-wrap")?.querySelector("code");
+        copyText(code ? code.textContent : "");
+        flashCopied(copyCode);
+      }
     });
   }
 
@@ -331,6 +393,43 @@
           }
         }
         div.appendChild(askWrap);
+      }
+      const copyRaw = skillAiMsgCopyText(m);
+      const canUndo = !state.skillAiBusy && !!m.undoSnap;
+      if (copyRaw || canUndo) {
+        const foot = document.createElement("div");
+        foot.className = "editor-ai-msg-foot";
+        const actions = document.createElement("div");
+        actions.className = "editor-ai-msg-actions";
+        if (canUndo) {
+          const uBtn = document.createElement("button");
+          uBtn.type = "button";
+          uBtn.className = "tiny-copy-btn";
+          uBtn.title =
+            m.role === "user"
+              ? "Undo from this message (restores skill draft & puts prompt back)"
+              : "Undo this AI turn and restore previous skill draft";
+          uBtn.setAttribute("aria-label", uBtn.title);
+          uBtn.innerHTML = ICON_UNDO;
+          const undoTargetIdx = idx;
+          uBtn.addEventListener("click", () => undoSkillAiBuilderTurn(undoTargetIdx));
+          actions.appendChild(uBtn);
+        }
+        if (copyRaw) {
+          const cBtn = document.createElement("button");
+          cBtn.type = "button";
+          cBtn.className = "tiny-copy-btn";
+          cBtn.title = "Copy message";
+          cBtn.setAttribute("aria-label", "Copy message");
+          cBtn.innerHTML = ICON_COPY;
+          cBtn.addEventListener("click", () => {
+            copyText(copyRaw);
+            flashCopied(cBtn);
+          });
+          actions.appendChild(cBtn);
+        }
+        foot.appendChild(actions);
+        div.appendChild(foot);
       }
       if (liveEl) {
         log.insertBefore(div, liveEl);
@@ -521,7 +620,18 @@
           ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
           : x.text,
       }));
-    state.skillAiHistory.push({ role: "user", text: prompt });
+    const prevCode = $("sk-content").value;
+    const prevFn = $("sk-filename").value;
+    const turnSnap = {
+      code: prevCode,
+      filename: prevFn,
+      historyIdx: state.skillAiHistory.length,
+      prompt,
+    };
+    state.skillAiUndoStack.push(turnSnap);
+    updateSkillAiUndoBtn();
+
+    state.skillAiHistory.push({ role: "user", text: prompt, undoSnap: turnSnap });
     state.skillAiLive = {
       startedAt: Date.now(),
       step: 1,
@@ -538,17 +648,8 @@
       if (state.skillAiLive) renderSkillAiLiveCard();
     }, 250);
 
-    const prevCode = $("sk-content").value;
-    const prevFn = $("sk-filename").value;
-    let savedUndo = false;
     const applyDraftToSkillEditor = (draft: any) => {
       if (!draft || !draft.code) return;
-      if (!savedUndo) {
-        state.skillAiPrevCode = prevCode;
-        state.skillAiPrevFn = prevFn;
-        savedUndo = true;
-        if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = false;
-      }
       if (draft.filename) $("sk-filename").value = draft.filename;
       $("sk-content").value = draft.code;
       $("sk-content").scrollTop = 0;
@@ -714,38 +815,59 @@
           askAnswered: false,
           meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
           isErr: false,
+          undoSnap: turnSnap,
         });
         renderSkillAiLog();
         if (promptEl) promptEl.focus();
       } else {
-        const badgeHtml = res.valid
-          ? `<span class="editor-val-badge ok">✓ Valid SKILL.md${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
-          : res.has_draft
-          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
-          : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const hasDraft = !!res.has_draft;
+        const ok = !!res.ok;
+        const badgeHtml =
+          hasDraft && res.valid
+            ? `<span class="editor-val-badge ok">✓ Valid SKILL.md${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+            : hasDraft
+            ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
+            : ok
+            ? `<span class="editor-val-badge">Reply</span>`
+            : `<span class="editor-val-badge err">Error</span>`;
         const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
         state.skillAiLive = null;
         state.skillAiHistory.push({
           role: "assistant",
-          text: res.message || (res.valid ? "Generated and validated SKILL.md draft in editor." : res.error || "Failed to generate skill."),
+          text:
+            res.message ||
+            (hasDraft && res.valid
+              ? "Generated and validated SKILL.md draft in editor."
+              : res.error || "Failed to generate skill."),
           meta: `${badgeHtml} ${timing}`,
-          isErr: !res.has_draft && !res.ok,
+          isErr: !ok,
+          undoSnap: turnSnap,
         });
         renderSkillAiLog();
-        if (res.valid) {
+        if (hasDraft && res.valid) {
           toast(`AI built valid skill '${res.pack_name || res.filename}'`);
-        } else if (res.error) {
+        } else if (!ok && res.error) {
           toast(res.error, "err");
         }
       }
     } catch (err: any) {
       state.skillAiLive = null;
       if (err && err.name === "AbortError") {
-        state.skillAiHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
+        state.skillAiHistory.push({
+          role: "assistant",
+          text: "Build stopped.",
+          isErr: true,
+          undoSnap: turnSnap,
+        });
         renderSkillAiLog();
         toast("AI build cancelled");
       } else {
-        state.skillAiHistory.push({ role: "assistant", text: err.message, isErr: true });
+        state.skillAiHistory.push({
+          role: "assistant",
+          text: err.message,
+          isErr: true,
+          undoSnap: turnSnap,
+        });
         renderSkillAiLog();
         toast(err.message, "err");
       }
@@ -763,7 +885,8 @@
         sendBtn.classList.remove("danger-stop");
       }
       if (stEl) stEl.textContent = "";
-      renderSkillAiLiveCard();
+      updateSkillAiUndoBtn();
+      renderSkillAiLog();
     }
   }
 
@@ -800,9 +923,8 @@
 
     state.skillAiHistory = [];
     state.skillAiPendingAsk = null;
-    state.skillAiPrevCode = null;
-    state.skillAiPrevFn = null;
-    if ($("btn-sk-ai-undo")) $("btn-sk-ai-undo").hidden = true;
+    state.skillAiUndoStack = [];
+    updateSkillAiUndoBtn();
     renderSkillAiLog();
     setSkillEditorFullscreen(!!opts.fullscreen);
     setSkillAiOpen(!ro && !!opts.openAI);

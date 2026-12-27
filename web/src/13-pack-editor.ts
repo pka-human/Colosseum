@@ -60,12 +60,70 @@
     if (!msg) {
       el.hidden = true;
       el.textContent = "";
+      el.title = "";
       el.className = "editor-val-badge";
       return;
     }
     el.hidden = false;
     el.className = `editor-val-badge ${kind}`;
     el.textContent = msg;
+    el.title = msg;
+  }
+
+  function updateAiBuilderUndoBtn() {
+    const btn = $("btn-pi-ai-undo");
+    if (!btn) return;
+    const n = (state.aiBuilderUndoStack || []).length;
+    btn.hidden = n === 0;
+    btn.disabled = !!state.aiBuilderBusy;
+    const lbl = n > 0 ? `Undo last AI turn (${n})` : "Undo AI edit";
+    btn.title = lbl;
+    btn.setAttribute("aria-label", lbl);
+  }
+
+  function undoAiPackBuilderTurn(targetIdx?: number) {
+    if (state.aiBuilderBusy) {
+      toast("Stop AI build before undoing", "err");
+      return;
+    }
+    let snap: any = null;
+    if (typeof targetIdx === "number") {
+      const msg = (state.aiBuilderHistory || [])[targetIdx];
+      snap = msg && msg.undoSnap ? msg.undoSnap : null;
+    } else if (state.aiBuilderUndoStack && state.aiBuilderUndoStack.length > 0) {
+      snap = state.aiBuilderUndoStack.pop();
+    }
+    if (!snap) return;
+    $("pi-content").value = snap.code ?? "";
+    if (typeof snap.filename === "string") $("pi-filename").value = snap.filename;
+    if (snap.kind) setEditorKind(snap.kind);
+    const keepLen = Math.min(state.aiBuilderHistory.length, snap.historyIdx);
+    state.aiBuilderHistory.length = Math.max(0, keepLen);
+    state.aiBuilderUndoStack = (state.aiBuilderUndoStack || []).filter(
+      (s: any) => s.historyIdx < snap.historyIdx
+    );
+    state.aiBuilderPendingAsk = null;
+    const promptEl = $("pi-ai-prompt");
+    if (promptEl && snap.prompt && (typeof targetIdx === "number" || !promptEl.value.trim())) {
+      promptEl.value = snap.prompt;
+      promptEl.focus();
+    }
+    setEditorValStatus("", "");
+    syncPackEditorView();
+    updateAiBuilderUndoBtn();
+    renderAiBuilderLog();
+    toast("Undid AI turn");
+  }
+
+  function aiBuilderMsgCopyText(m: any): string {
+    const parts: string[] = [];
+    if (m.text) parts.push(String(m.text));
+    if (m.ask && m.ask.question) {
+      const cleanQ = String(m.ask.question).replace(/\s+\[?multi\]?\s*$/i, "");
+      parts.push(cleanQ);
+      if (m.ask.body) parts.push(String(m.ask.body));
+    }
+    return parts.join("\n\n");
   }
 
   function wireAiBuilderLogStick(log: HTMLElement) {
@@ -75,6 +133,14 @@
     log.addEventListener("scroll", () => {
       const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
       log.dataset.stick = gap <= 24 ? "1" : "0";
+    });
+    log.addEventListener("click", (ev: Event) => {
+      const copyCode = tgt(ev).closest(".copy-code-btn");
+      if (copyCode) {
+        const code = copyCode.closest(".code-block-wrap")?.querySelector("code");
+        copyText(code ? code.textContent : "");
+        flashCopied(copyCode);
+      }
     });
   }
 
@@ -184,6 +250,43 @@
           }
         }
         div.appendChild(askWrap);
+      }
+      const copyRaw = aiBuilderMsgCopyText(m);
+      const canUndo = !state.aiBuilderBusy && !!m.undoSnap;
+      if (copyRaw || canUndo) {
+        const foot = document.createElement("div");
+        foot.className = "editor-ai-msg-foot";
+        const actions = document.createElement("div");
+        actions.className = "editor-ai-msg-actions";
+        if (canUndo) {
+          const uBtn = document.createElement("button");
+          uBtn.type = "button";
+          uBtn.className = "tiny-copy-btn";
+          uBtn.title =
+            m.role === "user"
+              ? "Undo from this message (restores editor draft & puts prompt back)"
+              : "Undo this AI turn and restore previous editor draft";
+          uBtn.setAttribute("aria-label", uBtn.title);
+          uBtn.innerHTML = ICON_UNDO;
+          const undoTargetIdx = idx;
+          uBtn.addEventListener("click", () => undoAiPackBuilderTurn(undoTargetIdx));
+          actions.appendChild(uBtn);
+        }
+        if (copyRaw) {
+          const cBtn = document.createElement("button");
+          cBtn.type = "button";
+          cBtn.className = "tiny-copy-btn";
+          cBtn.title = "Copy message";
+          cBtn.setAttribute("aria-label", "Copy message");
+          cBtn.innerHTML = ICON_COPY;
+          cBtn.addEventListener("click", () => {
+            copyText(copyRaw);
+            flashCopied(cBtn);
+          });
+          actions.appendChild(cBtn);
+        }
+        foot.appendChild(actions);
+        div.appendChild(foot);
       }
       if (liveEl) {
         log.insertBefore(div, liveEl);
@@ -406,7 +509,19 @@
           ? `${x.text ? x.text + "\n" : ""}[Asked user]: ${x.ask.question}${x.ask.body ? "\n" + x.ask.body : ""}`
           : x.text,
       }));
-    state.aiBuilderHistory.push({ role: "user", text: prompt });
+    const prevCode = $("pi-content").value;
+    const prevFn = $("pi-filename").value;
+    const turnSnap = {
+      code: prevCode,
+      filename: prevFn,
+      kind: state.editorKind,
+      historyIdx: state.aiBuilderHistory.length,
+      prompt,
+    };
+    state.aiBuilderUndoStack.push(turnSnap);
+    updateAiBuilderUndoBtn();
+
+    state.aiBuilderHistory.push({ role: "user", text: prompt, undoSnap: turnSnap });
     state.aiBuilderLive = {
       startedAt: Date.now(),
       step: 1,
@@ -423,17 +538,8 @@
       if (state.aiBuilderLive) renderAiBuilderLiveCard();
     }, 250);
 
-    const prevCode = $("pi-content").value;
-    const prevFn = $("pi-filename").value;
-    let savedUndo = false;
     const applyDraftToEditor = (draft: any) => {
       if (!draft || !draft.code) return;
-      if (!savedUndo) {
-        state.aiBuilderPrevCode = prevCode;
-        state.aiBuilderPrevFn = prevFn;
-        savedUndo = true;
-        if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = false;
-      }
       if (draft.filename) $("pi-filename").value = draft.filename;
       if (typeof draft.is_agent === "boolean") {
         setEditorKind(draft.is_agent ? "agent" : "pack");
@@ -612,45 +718,68 @@
           askAnswered: false,
           meta: `<span class="editor-val-badge">? Clarification needed</span> ${timing}`,
           isErr: false,
+          undoSnap: turnSnap,
         });
         renderAiBuilderLog();
         if (promptEl) promptEl.focus();
       } else {
-        const badgeHtml = res.valid
-          ? `<span class="editor-val-badge ok">✓ Valid ${res.is_agent ? "agent" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
-          : res.has_draft
-          ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
-          : `<span class="editor-val-badge err">No draft emitted</span>`;
+        const hasDraft = !!res.has_draft;
+        const ok = !!res.ok;
+        const badgeHtml =
+          hasDraft && res.valid
+            ? `<span class="editor-val-badge ok">✓ Valid ${res.is_agent ? "agent" : "pack"}${res.pack_name ? ` '${esc(res.pack_name)}'` : ""}</span>`
+            : hasDraft
+            ? `<span class="editor-val-badge err">✗ ${esc(res.validation_error || "Validation error")}</span>`
+            : ok
+            ? `<span class="editor-val-badge">Reply</span>`
+            : `<span class="editor-val-badge err">Error</span>`;
         const timing = res.elapsed_ms ? `<span class="muted-text">${(res.elapsed_ms / 1000).toFixed(1)}s</span>` : "";
         const cmds = (res.commands || []).map((c: any) => `<code>&amp;${esc(c)}</code>`).join(" ");
-        setEditorValStatus(
-          res.valid ? "ok" : "err",
-          res.valid
-            ? `✓ Valid ${res.is_agent ? "agent" : "pack"} '${res.pack_name || ""}'`
-            : `✗ ${res.validation_error || res.error || "Check code"}`
-        );
+        if (hasDraft) {
+          setEditorValStatus(
+            res.valid ? "ok" : "err",
+            res.valid
+              ? `✓ Valid ${res.is_agent ? "agent" : "pack"} '${res.pack_name || ""}'`
+              : `✗ ${res.validation_error || "Check code"}`
+          );
+        }
         state.aiBuilderLive = null;
         state.aiBuilderHistory.push({
           role: "assistant",
-          text: res.message || (res.valid ? "Generated and validated draft in editor." : res.error || "Failed to generate draft."),
+          text:
+            res.message ||
+            (hasDraft && res.valid
+              ? "Generated and validated draft in editor."
+              : res.error || "Failed to generate draft."),
           meta: `${badgeHtml} ${cmds} ${timing}`,
-          isErr: !res.has_draft && !res.ok,
+          isErr: !ok,
+          undoSnap: turnSnap,
         });
         renderAiBuilderLog();
-        if (res.valid) {
+        if (hasDraft && res.valid) {
           toast(`AI built valid ${res.is_agent ? "agent" : "pack"} '${res.pack_name || res.filename}'`);
-        } else if (res.error) {
+        } else if (!ok && res.error) {
           toast(res.error, "err");
         }
       }
     } catch (err: any) {
       state.aiBuilderLive = null;
       if (err && err.name === "AbortError") {
-        state.aiBuilderHistory.push({ role: "assistant", text: "Build stopped.", isErr: true });
+        state.aiBuilderHistory.push({
+          role: "assistant",
+          text: "Build stopped.",
+          isErr: true,
+          undoSnap: turnSnap,
+        });
         renderAiBuilderLog();
         toast("AI build cancelled");
       } else {
-        state.aiBuilderHistory.push({ role: "assistant", text: err.message, isErr: true });
+        state.aiBuilderHistory.push({
+          role: "assistant",
+          text: err.message,
+          isErr: true,
+          undoSnap: turnSnap,
+        });
         renderAiBuilderLog();
         toast(err.message, "err");
       }
@@ -668,7 +797,8 @@
         sendBtn.classList.remove("danger-stop");
       }
       if (stEl) stEl.textContent = "";
-      renderAiBuilderLiveCard();
+      updateAiBuilderUndoBtn();
+      renderAiBuilderLog();
     }
   }
 
@@ -736,9 +866,8 @@
     $("pi-content").value = opts.content !== undefined ? opts.content : "";
     state.aiBuilderHistory = [];
     state.aiBuilderPendingAsk = null;
-    state.aiBuilderPrevCode = null;
-    state.aiBuilderPrevFn = null;
-    if ($("btn-pi-ai-undo")) $("btn-pi-ai-undo").hidden = true;
+    state.aiBuilderUndoStack = [];
+    updateAiBuilderUndoBtn();
     renderAiBuilderLog();
     setEditorValStatus("", "");
     setEditorFullscreen(!!opts.fullscreen);

@@ -5294,8 +5294,11 @@ static void live_on_reset(const char *reason, void *userdata) {
         lp->cb->on_reasoning_stream("", lp->cb->userdata);
     }
     if (lp->cb->on_status) {
-        g_autofree char *st = g_strdup_printf("Gladius: %s (restarting reply)",
-                                              reason ? reason : "reset");
+        g_autofree char *st = config_is_gladius(lp->agent->config)
+                                 ? g_strdup_printf("Gladius: %s (restarting reply)",
+                                                   reason ? reason : "reset")
+                                 : g_strdup_printf("Restarting reply: %s",
+                                                   reason ? reason : "reset");
         lp->cb->on_status(st, lp->cb->userdata);
     }
 }
@@ -5303,31 +5306,8 @@ static void live_on_reset(const char *reason, void *userdata) {
 static void live_on_retry(int attempt, int max_attempts, int delay_ms, const char *reason,
                           void *userdata) {
     LiveParse *lp = userdata;
-    g_string_set_size(lp->line_buf, 0);
-    g_string_set_size(lp->say_buf, 0);
-    g_string_set_size(lp->plan_buf, 0);
-    g_string_set_size(lp->todo_buf, 0);
-    g_string_set_size(lp->reasoning_buf, 0);
-    lp->in_say = false;
-    lp->in_plan = false;
-    lp->in_todo = false;
-    lp->saw_reasoning = false;
-    lp->saw_content = false;
-    lp->has_explicit_status = false;
     if (!lp->cb) {
         return;
-    }
-    if (lp->cb->on_say_stream) {
-        lp->cb->on_say_stream("", lp->cb->userdata);
-    }
-    if (lp->cb->on_plan_stream) {
-        lp->cb->on_plan_stream("", lp->cb->userdata);
-    }
-    if (lp->cb->on_todo_stream) {
-        lp->cb->on_todo_stream("", lp->cb->userdata);
-    }
-    if (lp->cb->on_reasoning_stream) {
-        lp->cb->on_reasoning_stream("", lp->cb->userdata);
     }
     if (lp->cb->on_status) {
         int sec = MAX(1, (delay_ms + 999) / 1000);

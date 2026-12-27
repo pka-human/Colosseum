@@ -3950,10 +3950,12 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         }
     }
 
+    bool has_reply = (say && *say);
+    bool build_ok = (out == AGENT_WAITING_ASK) || (out == AGENT_DONE && (bctx.has_draft || has_reply));
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "ok");
-    json_builder_add_boolean_value(b, out == AGENT_WAITING_ASK || (out == AGENT_DONE && bctx.has_draft));
+    json_builder_add_boolean_value(b, build_ok);
     json_builder_set_member_name(b, "outcome");
     json_builder_add_string_value(b, out == AGENT_DONE          ? "done"
                                      : out == AGENT_WAITING_ASK ? "ask"
@@ -4002,13 +4004,15 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     json_builder_add_string_value(b, model_label ? model_label : "");
     json_builder_set_member_name(b, "elapsed_ms");
     json_builder_add_int_value(b, elapsed_ms);
-    if (out == AGENT_ERROR && ag->last_error) {
+    if (out == AGENT_CANCELLED) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, "Cancelled.");
+    } else if (out == AGENT_ERROR && ag->last_error) {
         json_builder_set_member_name(b, "error");
         json_builder_add_string_value(b, ag->last_error);
-    } else if (out != AGENT_WAITING_ASK && !bctx.has_draft) {
+    } else if (!build_ok) {
         json_builder_set_member_name(b, "error");
-        json_builder_add_string_value(
-            b, (say && *say) ? say : "Builder finished without producing draft code");
+        json_builder_add_string_value(b, "Builder finished without a response");
     }
     json_builder_set_member_name(b, "stats");
     json_add_stats_obj(b, &ag->stats);

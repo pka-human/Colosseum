@@ -592,21 +592,14 @@
       });
     }
     if ($("btn-sk-ai-undo")) {
-      $("btn-sk-ai-undo").addEventListener("click", () => {
-        if (state.skillAiPrevCode === null) return;
-        $("sk-content").value = state.skillAiPrevCode;
-        if (state.skillAiPrevFn !== null) $("sk-filename").value = state.skillAiPrevFn;
-        state.skillAiPrevCode = null;
-        state.skillAiPrevFn = null;
-        $("btn-sk-ai-undo").hidden = true;
-        syncSkillEditorView();
-        toast("Reverted last AI edit");
-      });
+      $("btn-sk-ai-undo").addEventListener("click", () => undoSkillAiBuilderTurn());
     }
     if ($("btn-sk-ai-reset")) {
       $("btn-sk-ai-reset").addEventListener("click", () => {
         state.skillAiHistory = [];
         state.skillAiPendingAsk = null;
+        state.skillAiUndoStack = [];
+        updateSkillAiUndoBtn();
         renderSkillAiLog();
       });
     }
@@ -810,22 +803,14 @@
       });
     }
     if ($("btn-pi-ai-undo")) {
-      $("btn-pi-ai-undo").addEventListener("click", () => {
-        if (state.aiBuilderPrevCode === null) return;
-        $("pi-content").value = state.aiBuilderPrevCode;
-        if (state.aiBuilderPrevFn) $("pi-filename").value = state.aiBuilderPrevFn;
-        state.aiBuilderPrevCode = null;
-        state.aiBuilderPrevFn = null;
-        $("btn-pi-ai-undo").hidden = true;
-        setEditorValStatus("", "");
-        syncPackEditorView();
-        toast("Reverted last AI edit");
-      });
+      $("btn-pi-ai-undo").addEventListener("click", () => undoAiPackBuilderTurn());
     }
     if ($("btn-pi-ai-reset")) {
       $("btn-pi-ai-reset").addEventListener("click", () => {
         state.aiBuilderHistory = [];
         state.aiBuilderPendingAsk = null;
+        state.aiBuilderUndoStack = [];
+        updateAiBuilderUndoBtn();
         renderAiBuilderLog();
       });
     }

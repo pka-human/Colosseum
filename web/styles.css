@@ -2878,9 +2878,11 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   padding: 2px 2px 0;
   flex-shrink: 0;
 }
-.code-editor-bar-left { display: flex; align-items: center; gap: 10px; }
+.code-editor-bar-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+.code-editor-stat { white-space: nowrap; flex-shrink: 0; }
 .code-editor-ref { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 680px; }
 .editor-val-badge { font-size: 11px; padding: 1px 8px; border-radius: var(--radius-pill); border: 1px solid var(--hairline); }
+.code-editor-bar .editor-val-badge { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .editor-val-badge.ok { color: var(--added); background: color-mix(in srgb, var(--added) 12%, transparent); border-color: color-mix(in srgb, var(--added) 35%, transparent); }
 .editor-val-badge.err { color: var(--removed); background: color-mix(in srgb, var(--removed) 12%, transparent); border-color: color-mix(in srgb, var(--removed) 35%, transparent); }
 
@@ -2923,16 +2925,42 @@ details.act-cmd[open] > summary.act-cmd-head .chev { transform: rotate(90deg); }
   border-radius: var(--radius-sm);
 }
 .editor-ai-msg { padding: 9px 11px; border-radius: var(--radius-sm); font-size: 12px; line-height: 1.5; background: var(--surface-1); }
+.editor-ai-msg .msg-body { font-size: 12px; line-height: 1.5; }
+.editor-ai-msg .msg-body p { margin: 0 0 6px; }
+.editor-ai-msg .msg-body p:last-child { margin-bottom: 0; }
+.editor-ai-msg .msg-body ul, .editor-ai-msg .msg-body ol { margin: 4px 0 6px; padding-left: 18px; }
+.editor-ai-msg .msg-body pre { margin: 6px 0; }
 .editor-ai-msg.user { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--text); }
 .editor-ai-msg.ai { color: var(--text-soft); }
 .editor-ai-msg.err { color: var(--removed); background: color-mix(in srgb, var(--removed) 8%, transparent); }
 .editor-ai-msg.ask { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
+.editor-ai-msg-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 5px;
+}
+.editor-ai-msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.editor-ai-msg .tiny-copy-btn {
+  opacity: 0.45;
+  padding: 2px 6px;
+  transition: opacity 0.12s ease;
+}
+.editor-ai-msg:hover .tiny-copy-btn,
+.editor-ai-msg .tiny-copy-btn:focus-visible,
+.editor-ai-msg .tiny-copy-btn.copied {
+  opacity: 1;
+}
 .editor-ai-ask { margin-top: 6px; }
 .editor-ai-ask-q { font-size: 12px; color: var(--text); margin-bottom: 7px; line-height: 1.4; }
 .editor-ai-ask-opts { display: flex; flex-direction: column; gap: 5px; }
 .editor-ai-ask-btn { width: 100%; text-align: left; font-size: 11.5px; padding: 7px 10px; }
 .editor-ai-ask-btn:disabled { opacity: 0.6; cursor: default; }
 .editor-ai-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 5px; font-family: var(--font-mono); font-size: 10.5px; }
+.editor-ai-meta .editor-val-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .editor-ai-input-wrap {
   padding: 12px 14px;
   background: var(--surface-1);

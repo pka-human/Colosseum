@@ -83,6 +83,26 @@ typedef struct {
     StudioAiResult *result;
 } StudioAiJob;
 
+typedef struct {
+    char *code;
+    char *filename;
+    bool prefer_ini;
+    bool dirty;
+    guint ai_log_len;
+    char *prompt;
+} StudioAiUndo;
+
+static void studio_ai_undo_free(gpointer data) {
+    StudioAiUndo *u = data;
+    if (!u) {
+        return;
+    }
+    g_free(u->code);
+    g_free(u->filename);
+    g_free(u->prompt);
+    g_free(u);
+}
+
 struct StudioState {
     StudioTab tab;
     int sel;
@@ -133,6 +153,7 @@ struct StudioState {
     int ai_log_scroll;
     int ai_log_prev_len;
     int ai_log_max_scroll;
+    GPtrArray *ai_undo; // StudioAiUndo*
     StudioAiJob *ai_job;
     char *ed_banner;
     bool ed_banner_err;
@@ -257,6 +278,7 @@ void studio_init(UI *u) {
     st->ed_buf = g_string_new(NULL);
     st->ai_input = g_string_new(NULL);
     st->ai_log = g_ptr_array_new_with_free_func(g_free);
+    st->ai_undo = g_ptr_array_new_with_free_func(studio_ai_undo_free);
     st->cols = 2;
     u->studio = st;
 }
@@ -279,6 +301,7 @@ void studio_free(UI *u) {
     studio_validation_free(st->ed_val);
     g_string_free(st->ai_input, true);
     g_ptr_array_unref(st->ai_log);
+    g_ptr_array_unref(st->ai_undo);
     g_free(st->ed_banner);
     g_free(st);
     u->studio = NULL;
@@ -560,6 +583,7 @@ static void editor_open_content(UI *u, StudioKind kind, bool prefer_ini, bool ws
     g_string_truncate(st->ai_input, 0);
     st->ai_cursor = 0;
     g_ptr_array_set_size(st->ai_log, 0);
+    g_ptr_array_set_size(st->ai_undo, 0);
     st->ai_log_scroll = 0;
     st->ai_log_prev_len = 0;
     st->ai_log_max_scroll = 0;
@@ -1000,6 +1024,18 @@ static void editor_start_ai_build(UI *u) {
         editor_set_banner(st, "Connect an LLM provider first (/connect).", true);
         return;
     }
+    StudioAiUndo *snap = g_new0(StudioAiUndo, 1);
+    snap->code = g_strdup(st->ed_buf->str);
+    snap->filename = g_strdup(st->ed_filename->str);
+    snap->prefer_ini = st->ed_prefer_ini;
+    snap->dirty = st->ed_dirty;
+    snap->ai_log_len = st->ai_log->len;
+    snap->prompt = g_strdup(prompt);
+    if (st->ai_undo->len >= 32) {
+        g_ptr_array_remove_index(st->ai_undo, 0);
+    }
+    g_ptr_array_add(st->ai_undo, snap);
+
     g_ptr_array_add(st->ai_log, g_strdup_printf("You: %s", prompt));
     st->ai_log_scroll = 0;
     g_string_truncate(st->ai_input, 0);
@@ -1024,6 +1060,43 @@ static void editor_start_ai_build(UI *u) {
     j->thread = g_thread_new("colo-studio-ai", ai_job_thread_fn, j);
     st->ai_job = j;
     editor_set_banner(st, "AI Builder running…", false);
+    u->dirty = true;
+}
+
+static void editor_ai_undo(UI *u) {
+    StudioState *st = u->studio;
+    if (!st || st->ed_readonly_view) {
+        return;
+    }
+    if (st->ai_job) {
+        editor_set_banner(st, "Stop AI Builder before undoing.", true);
+        u->dirty = true;
+        return;
+    }
+    if (!st->ai_undo || st->ai_undo->len == 0) {
+        editor_set_banner(st, "Nothing to undo.", false);
+        u->dirty = true;
+        return;
+    }
+    StudioAiUndo *snap = g_ptr_array_steal_index(st->ai_undo, st->ai_undo->len - 1);
+    g_string_assign(st->ed_buf, snap->code ? snap->code : "");
+    st->ed_cursor = 0;
+    st->ed_follow_cursor = true;
+    g_string_assign(st->ed_filename, snap->filename && *snap->filename ? snap->filename : "draft");
+    st->ed_filename_cursor = st->ed_filename->len;
+    st->ed_prefer_ini = snap->prefer_ini;
+    st->ed_dirty = snap->dirty;
+    if (snap->ai_log_len < st->ai_log->len) {
+        g_ptr_array_set_size(st->ai_log, snap->ai_log_len);
+    }
+    st->ai_log_scroll = 0;
+    if (st->ai_input->len == 0 && snap->prompt && *snap->prompt) {
+        g_string_assign(st->ai_input, snap->prompt);
+        st->ai_cursor = st->ai_input->len;
+    }
+    studio_ai_undo_free(snap);
+    editor_revalidate(st);
+    editor_set_banner(st, "Undid last AI Builder turn.", false);
     u->dirty = true;
 }
 
@@ -1099,7 +1172,11 @@ bool studio_tick(UI *u, gint64 now) {
                                     g_strdup_printf("AI: %s",
                                                     r->message && *r->message ? r->message
                                                                               : "Draft updated."));
-                    editor_set_banner(st, "AI draft ready — review & Ctrl+S to save.", false);
+                    if (r->code && *r->code) {
+                        editor_set_banner(st, "AI draft ready — review & Ctrl+S to save.", false);
+                    } else {
+                        editor_set_banner(st, "AI replied.", false);
+                    }
                 } else {
                     const char *er = r->error ? r->error : "AI build failed.";
                     g_ptr_array_add(st->ai_log, g_strdup_printf("Err: %s", er));
@@ -2092,9 +2169,19 @@ void editor_render(UI *u, gint64 now) {
         st->ai_log_scroll = CLAMP(st->ai_log_scroll, 0, max_sc);
         st->ai_log_prev_len = total;
         st->ai_log_max_scroll = max_sc;
-        label(c, ax + 1, ay, ai_w - 2, ACCENT, true,
+        bool show_undo = !st->ai_job && st->ai_undo && st->ai_undo->len > 0;
+        const char *undo_lbl = " Undo ^Z ";
+        int uw = show_undo ? (int)strlen(undo_lbl) : 0;
+        int hdr_w = show_undo ? MAX(4, ai_w - 2 - uw - 1) : (ai_w - 2);
+        label(c, ax + 1, ay, hdr_w, ACCENT, true,
               st->ai_log_scroll > 0 ? "AI Builder  ↑ scrolled · End bottom"
                                     : "AI Builder  (Ctrl+B focus/toggle)");
+        if (show_undo && ai_w >= uw + 14) {
+            int ux = ax + ai_w - 1 - uw;
+            rect(c, ux, ay, uw, 1, RAISED);
+            ui_add_hit(u, ux, ay, uw, HIT_EDITOR_AI_UNDO, 0, NULL, false, true);
+            label(c, ux, ay, uw, EMPHASIS, false, undo_lbl);
+        }
         int start = MAX(0, max_sc - st->ai_log_scroll);
         for (int i = 0; i < log_h && start + i < total; i++) {
             const char *ln = wrapped->pdata[start + i];
@@ -2130,7 +2217,9 @@ void editor_render(UI *u, gint64 now) {
             label(c, ax + ai_w - 7, py, 6, INK, true, " Send ");
         }
         label(c, ax + 1, ay + ai_h - 1, ai_w - 2, MUTED, false,
-              "Enter send · Esc back to code");
+              (st->ai_undo && st->ai_undo->len > 0)
+                  ? "Enter send · ^Z undo · Esc back to code"
+                  : "Enter send · Esc back to code");
     }
 
     // Footer bar
@@ -2141,8 +2230,9 @@ void editor_render(UI *u, gint64 now) {
                   "Line %d/%d · %s · read-only · ↑↓/j/k/PgUp/PgDn scroll · Esc close",
                   st->ed_scroll_y + 1, nlines, lang)
             : g_strdup_printf(
-                  "Ln %d, Col %d · %s · ^S save · ^T check · ^B AI · ^G rename · ^K del line · Esc close",
-                  cur_row + 1, cur_col + 1, lang);
+                  "Ln %d, Col %d · %s · ^S save · ^T check · ^B AI%s · ^G rename · ^K del line · Esc close",
+                  cur_row + 1, cur_col + 1, lang,
+                  (st->ai_undo && st->ai_undo->len > 0) ? " · ^Z undo" : "");
     label(c, 1, h - 1, w - 2, MUTED, false, foot);
 }
 
@@ -2240,6 +2330,10 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         st->ed_editing_filename = !st->ed_editing_filename;
         st->ai_focus = false;
         st->ed_filename_cursor = st->ed_filename->len;
+        return;
+    }
+    if (ctrl && lkey == 'z' && !st->ed_editing_filename) {
+        editor_ai_undo(u);
         return;
     }
     if (ctrl && lkey == 'b') {
@@ -2440,6 +2534,9 @@ bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
         return true;
     case HIT_EDITOR_AI_STOP:
         if (st->ai_job) g_atomic_int_set(&st->ai_job->cancel, 1);
+        return true;
+    case HIT_EDITOR_AI_UNDO:
+        editor_ai_undo(u);
         return true;
     case HIT_EDITOR_DISCARD_CONFIRM:
         st->ed_confirm_discard = false;

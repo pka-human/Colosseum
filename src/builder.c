@@ -811,7 +811,8 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
         }
     }
 
-    res->ok = res->waiting_ask || (out == AGENT_DONE && bctx.has_draft);
+    bool has_reply = (say && *say);
+    res->ok = res->waiting_ask || (out == AGENT_DONE && (bctx.has_draft || has_reply));
     res->filename = g_strdup(bctx.filename);
     res->code = bctx.has_draft ? g_strdup(bctx.code) : NULL;
     res->validation = studio_validation_copy(bctx.validation);
@@ -821,7 +822,7 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     } else if (out == AGENT_ERROR && ag->last_error) {
         res->error = g_strdup(ag->last_error);
     } else if (!res->ok) {
-        res->error = g_strdup((say && *say) ? say : "Builder finished without producing draft code");
+        res->error = g_strdup("Builder finished without a response");
     }
 
     agent_free(ag);

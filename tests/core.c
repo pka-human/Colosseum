@@ -8054,6 +8054,359 @@ static void audit_batch6_regressions_test(void) {
     }
 }
 
+typedef struct {
+    test_sock_t listen_fd;
+    int port;
+    volatile gint stop;
+    GThread *thread;
+    GMutex lock;
+    GPtrArray *requests; // char*
+    int req_idx;
+    int mode; // 0=oai content, 1=oai reasoning, 2=anthropic content, 3=google content
+} MockContServer;
+
+static void mock_cont_reset_cb(const char *reason, void *ud) {
+    (void)reason;
+    int *resets = ud;
+    (*resets)++;
+}
+
+static gpointer mock_cont_thread(gpointer data) {
+    MockContServer *srv = data;
+    while (!g_atomic_int_get(&srv->stop)) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = TEST_POLLIN};
+        if (test_sock_poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        test_sock_t cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd == TEST_INVALID_SOCK) {
+            continue;
+        }
+        GString *req = g_string_new(NULL);
+        size_t hdr_end = 0;
+        size_t content_len = 0;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = test_sock_read(cfd, buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            g_string_append_len(req, buf, n);
+            if (!hdr_end) {
+                char *sep = strstr(req->str, "\r\n\r\n");
+                if (sep) {
+                    hdr_end = (size_t)(sep - req->str) + 4;
+                    g_autofree char *hdr = g_ascii_strdown(req->str, (gssize)hdr_end);
+                    char *cl = strstr(hdr, "content-length:");
+                    if (cl) {
+                        content_len = (size_t)strtoull(cl + 15, NULL, 10);
+                    }
+                    if (strstr(hdr, "expect: 100-continue")) {
+                        ssize_t u_ = test_sock_write(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+                        (void)u_;
+                    }
+                }
+            }
+            if (hdr_end && req->len >= hdr_end + content_len) {
+                break;
+            }
+        }
+        const char *json_body = (hdr_end && req->len >= hdr_end) ? req->str + hdr_end : "";
+        g_mutex_lock(&srv->lock);
+        int idx = srv->req_idx++;
+        g_ptr_array_add(srv->requests, g_strdup(json_body));
+        int mode = srv->mode;
+        g_mutex_unlock(&srv->lock);
+
+        const char *sse = "";
+        if (mode == 0) {
+            // OpenAI content drop with overlap on continuation.
+            sse = (idx == 0)
+                      ? "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1 thinking\"}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"&say Hello \"}}]}\n\n"
+                      : "data: {\"choices\":[{\"delta\":{\"content\":\"Hello world\\n&end\\n\"},"
+                        "\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+        } else if (mode == 1) {
+            // OpenAI reasoning-only drop (>64 chars).
+            sse = (idx == 0)
+                      ? "data: {\"choices\":[{\"delta\":{\"reasoning_content\":"
+                        "\"Analyzing the architecture carefully across all modules and checking every single invariant before writing code.\"}}]}\n\n"
+                      : "data: {\"choices\":[{\"delta\":{\"content\":\"&final Done\\n&end\\n\"},"
+                        "\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+        } else if (mode == 2) {
+            // Anthropic content drop without message_stop.
+            sse = (idx == 0)
+                      ? "event: message_start\n"
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n"
+                        "event: content_block_delta\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Claude thought\"}}\n\n"
+                        "event: content_block_delta\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"&say Alpha \"}}\n\n"
+                      : "event: message_start\n"
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":60,\"output_tokens\":0}}}\n\n"
+                        "event: content_block_delta\n"
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Alpha Beta\\n&end\"}}\n\n"
+                        "event: message_delta\n"
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n"
+                        "event: message_stop\n"
+                        "data: {\"type\":\"message_stop\"}\n\n";
+        } else {
+            // Google Gemini content drop without finishReason.
+            sse = (idx == 0)
+                      ? "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini thought\",\"thought\":true}]}}]}\n\n"
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"&say Gamma \"}]}}]}\n\n"
+                      : "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gamma Delta\\n&end\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        }
+        g_autofree char *http = g_strdup_printf(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            "Connection: close\r\n\r\n%s",
+            sse);
+        size_t sent = 0, total = strlen(http);
+        while (sent < total) {
+            ssize_t w = test_sock_write(cfd, http + sent, total - sent);
+            if (w <= 0) {
+                break;
+            }
+            sent += (size_t)w;
+        }
+        test_sock_close(cfd);
+        g_string_free(req, true);
+    }
+    return NULL;
+}
+
+static void stream_continuation_and_ai_builder_reply_test(void) {
+    // 1. Unit tests for llm_continuation_overlap_len()
+    g_assert_cmpuint(llm_continuation_overlap_len("hello world", 11, " next", 5), ==, 0);
+    g_assert_cmpuint(llm_continuation_overlap_len("&say Hello ", 11, "Hello world", 11), ==, 6);
+    g_assert_cmpuint(llm_continuation_overlap_len("abc", 3, "bc!", 3), ==, 0); // <4 bytes
+    g_assert_cmpuint(llm_continuation_overlap_len("line1\nX\n", 8, "X\nline2", 7), ==, 2); // exact line
+    g_assert_cmpuint(llm_continuation_overlap_len("prefix ending here", 18, "\nending here next", 17),
+                     ==, 12);
+    // UTF-8 multibyte boundary safety
+    const char *u1 = "Привет мир";
+    const char *u2 = "мир!";
+    g_assert_cmpuint(llm_continuation_overlap_len(u1, strlen(u1), u2, strlen(u2)), ==, strlen("мир"));
+
+    // 2. Mock server tests for OpenAI, Anthropic, and Gemini stream-drop continuation
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof opt);
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = 0};
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    socklen_t alen = sizeof addr;
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&addr, &alen), ==, 0);
+    g_assert_cmpint(listen(fd, 8), ==, 0);
+
+    MockContServer srv = {
+        .listen_fd = fd,
+        .port = ntohs(addr.sin_port),
+        .requests = g_ptr_array_new_with_free_func(g_free),
+    };
+    g_mutex_init(&srv.lock);
+    srv.thread = g_thread_new("mock-cont-srv", mock_cont_thread, &srv);
+
+    GPtrArray *msgs = g_ptr_array_new_with_free_func(llm_message_free);
+    g_ptr_array_add(msgs, llm_message_new("system", "You are Colosseum."));
+    g_ptr_array_add(msgs, llm_message_new("user", "Say hi."));
+
+    // 2a. OpenAI content continuation
+    {
+        g_mutex_lock(&srv.lock);
+        srv.mode = 0;
+        srv.req_idx = 0;
+        g_ptr_array_set_size(srv.requests, 0);
+        g_mutex_unlock(&srv.lock);
+        int resets = 0;
+        LlmCallbacks cb = {.on_reset = mock_cont_reset_cb, .max_retries = 2, .userdata = &resets};
+        ColoConfig *cfg = g_new0(ColoConfig, 1);
+        cfg->provider_kind = g_strdup("openai");
+        cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+        cfg->api_key = g_strdup("sk-test");
+        cfg->model = g_strdup("gpt-4o");
+        cfg->effort = g_strdup("high");
+        LlmResponse *r = llm_chat_stream(cfg, msgs, "k-oai", &cb);
+        g_assert_nonnull(r);
+        g_assert_null(r->error);
+        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpstr(r->content, ==, "&say Hello world\n&end\n");
+        g_assert_nonnull(strstr(r->reasoning, "Step 1 thinking"));
+        g_mutex_lock(&srv.lock);
+        g_assert_cmpuint(srv.requests->len, ==, 2);
+        const char *req2 = srv.requests->pdata[1];
+        g_assert_nonnull(strstr(req2, "&say Hello "));
+        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
+        g_assert_nonnull(strstr(req2, "\"low\""));
+        g_mutex_unlock(&srv.lock);
+        llm_response_free(r);
+        config_free(cfg);
+    }
+
+    // 2b. OpenAI reasoning-only continuation
+    {
+        g_mutex_lock(&srv.lock);
+        srv.mode = 1;
+        srv.req_idx = 0;
+        g_ptr_array_set_size(srv.requests, 0);
+        g_mutex_unlock(&srv.lock);
+        int resets = 0;
+        LlmCallbacks cb = {.on_reset = mock_cont_reset_cb, .max_retries = 2, .userdata = &resets};
+        ColoConfig *cfg = g_new0(ColoConfig, 1);
+        cfg->provider_kind = g_strdup("openai");
+        cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+        cfg->api_key = g_strdup("sk-test");
+        cfg->model = g_strdup("o3-mini");
+        cfg->effort = g_strdup("medium");
+        LlmResponse *r = llm_chat_stream(cfg, msgs, "k-oai-r", &cb);
+        g_assert_nonnull(r);
+        g_assert_null(r->error);
+        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpstr(r->content, ==, "&final Done\n&end\n");
+        g_assert_nonnull(strstr(r->reasoning, "Analyzing the architecture"));
+        g_mutex_lock(&srv.lock);
+        g_assert_cmpuint(srv.requests->len, ==, 2);
+        const char *req2 = srv.requests->pdata[1];
+        g_assert_nonnull(strstr(req2, "<prior_reasoning>"));
+        g_assert_nonnull(strstr(req2, "Analyzing the architecture"));
+        g_mutex_unlock(&srv.lock);
+        llm_response_free(r);
+        config_free(cfg);
+    }
+
+    // 2c. Anthropic content continuation
+    {
+        g_mutex_lock(&srv.lock);
+        srv.mode = 2;
+        srv.req_idx = 0;
+        g_ptr_array_set_size(srv.requests, 0);
+        g_mutex_unlock(&srv.lock);
+        int resets = 0;
+        LlmCallbacks cb = {.on_reset = mock_cont_reset_cb, .max_retries = 2, .userdata = &resets};
+        ColoConfig *cfg = g_new0(ColoConfig, 1);
+        cfg->provider_kind = g_strdup("anthropic");
+        cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1", srv.port);
+        cfg->api_key = g_strdup("sk-ant-test");
+        cfg->model = g_strdup("claude-sonnet-4-6");
+        cfg->effort = g_strdup("medium");
+        cfg->max_tokens = 8192;
+        LlmResponse *r = llm_chat_stream(cfg, msgs, "k-ant", &cb);
+        g_assert_nonnull(r);
+        g_assert_null(r->error);
+        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpstr(r->content, ==, "&say Alpha Beta\n&end");
+        g_assert_nonnull(strstr(r->reasoning, "Claude thought"));
+        g_mutex_lock(&srv.lock);
+        g_assert_cmpuint(srv.requests->len, ==, 2);
+        const char *req2 = srv.requests->pdata[1];
+        g_assert_null(strstr(req2, "\"thinking\""));
+        g_assert_nonnull(strstr(req2, "&say Alpha "));
+        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
+        g_mutex_unlock(&srv.lock);
+        llm_response_free(r);
+        config_free(cfg);
+    }
+
+    // 2d. Google Gemini content continuation
+    {
+        g_mutex_lock(&srv.lock);
+        srv.mode = 3;
+        srv.req_idx = 0;
+        g_ptr_array_set_size(srv.requests, 0);
+        g_mutex_unlock(&srv.lock);
+        int resets = 0;
+        LlmCallbacks cb = {.on_reset = mock_cont_reset_cb, .max_retries = 2, .userdata = &resets};
+        ColoConfig *cfg = g_new0(ColoConfig, 1);
+        cfg->provider_kind = g_strdup("google");
+        cfg->base_url = g_strdup_printf("http://127.0.0.1:%d/v1beta", srv.port);
+        cfg->api_key = g_strdup("aiza-test");
+        cfg->model = g_strdup("gemini-2.5-pro");
+        cfg->effort = g_strdup("high");
+        cfg->max_tokens = 8192;
+        LlmResponse *r = llm_chat_stream(cfg, msgs, "k-goo", &cb);
+        g_assert_nonnull(r);
+        g_assert_null(r->error);
+        g_assert_cmpint(resets, ==, 0);
+        g_assert_cmpstr(r->content, ==, "&say Gamma Delta\n&end");
+        g_assert_nonnull(strstr(r->reasoning, "Gemini thought"));
+        g_mutex_lock(&srv.lock);
+        g_assert_cmpuint(srv.requests->len, ==, 2);
+        const char *req2 = srv.requests->pdata[1];
+        g_assert_nonnull(strstr(req2, "\"role\":\"model\""));
+        g_assert_nonnull(strstr(req2, "&say Gamma "));
+        g_assert_nonnull(strstr(req2, "Stream interrupted mid-response"));
+        g_mutex_unlock(&srv.lock);
+        llm_response_free(r);
+        config_free(cfg);
+    }
+
+    g_ptr_array_unref(msgs);
+    g_atomic_int_set(&srv.stop, 1);
+    g_thread_join(srv.thread);
+    test_sock_close(srv.listen_fd);
+    g_ptr_array_unref(srv.requests);
+    g_mutex_clear(&srv.lock);
+
+    // 3. AI Builder conversational reply (no draft emitted) must return ok=true, error=NULL.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-aibuild-reply-XXXXXX", NULL);
+        const char *saved_xdg = g_getenv("XDG_CONFIG_HOME");
+        g_autofree char *xdg_copy = g_strdup(saved_xdg);
+        g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+        MockLlm llm;
+        mock_llm_start(&llm, "&final\\nI am Colosseum Pack Studio.\\n&end\\n");
+        ColoConfig *cfg = mock_llm_config(&llm);
+        ProtocolProfile *prof = agent_default_profile(cfg);
+
+        StudioAiResult *res = studio_ai_build(cfg, prof, tmp, STUDIO_KIND_PACK, false,
+                                              "mytools.lua", "", "Who are you?", NULL, NULL);
+        g_assert_nonnull(res);
+        g_assert_true(res->ok);
+        g_assert_null(res->error);
+        g_assert_null(res->code);
+        g_assert_nonnull(res->message);
+        g_assert_nonnull(strstr(res->message, "Colosseum Pack Studio"));
+        studio_ai_result_free(res);
+
+        Session s;
+        g_assert_true(session_open(&s, tmp, ":memory:"));
+        ColoServerConfig sopts = {.host = "127.0.0.1", .port = 0, .api_only = true};
+        char serr[256] = {0};
+        ColoServer *cs = colo_server_new(&s, cfg, prof, &sopts, serr, sizeof serr);
+        g_assert_nonnull(cs);
+        g_assert_true(colo_server_start_async(cs));
+        int port = colo_server_port(cs);
+        g_autofree char *u_ai = g_strdup_printf("http://127.0.0.1:%d/api/packs/ai-build", port);
+        char *body = NULL;
+        g_assert_cmpint(test_http_call("POST", u_ai,
+                                       "{\"prompt\":\"Who are you?\",\"kind\":\"pack\",\"format\":\"lua\"}",
+                                       NULL, &body),
+                        ==, 200);
+        g_assert_nonnull(strstr(body, "\"ok\":true"));
+        g_assert_nonnull(strstr(body, "\"has_draft\":false"));
+        g_assert_null(strstr(body, "\"error\":"));
+        g_assert_nonnull(strstr(body, "Colosseum Pack Studio"));
+        g_free(body);
+
+        colo_server_free(cs);
+        session_close(&s);
+        profile_free(prof);
+        config_free(cfg);
+        mock_llm_stop(&llm);
+        if (xdg_copy) {
+            g_setenv("XDG_CONFIG_HOME", xdg_copy, TRUE);
+        } else {
+            g_unsetenv("XDG_CONFIG_HOME");
+        }
+        test_rm_tree(tmp);
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -8135,6 +8488,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/audit/batch6-regressions", audit_batch6_regressions_test);
     g_test_add_func("/server/custom-agent-support-bot-pool",
                     server_custom_agent_support_bot_pool_test);
+    g_test_add_func("/llm/stream-continuation-and-builder-reply",
+                    stream_continuation_and_ai_builder_reply_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {
