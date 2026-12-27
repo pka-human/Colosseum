@@ -494,7 +494,8 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
                 "§parent\n[calibration example — do not reference] Check version.txt and report.",
                 NULL);
             g_autofree char *a1 = g_strdup_printf(
-                "%s&read version.txt\n&end", th ? "&thoughts\nRead version.txt first.\n" : "");
+                "%s&read version.txt\n&end",
+                th ? "&thoughts\nNeed current contents of version.txt before reporting.\n" : "");
             append_message_to(history, "assistant", a1, NULL);
             append_message_to(history, "user", "§out read version.txt lines=1-1/1\n1\t1", NULL);
             g_autofree char *a2 = g_strdup_printf(
@@ -512,7 +513,9 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a1 = g_strdup_printf(
             "%s%s&read version.txt\n&end",
-            th ? "&thoughts\nRead version.txt first.\n" : "",
+            th ? "&thoughts\nNeed to inspect version.txt first to confirm its current value and "
+                 "format before editing.\n"
+               : "",
             st ? "&status Checking version.txt\n" : "");
         append_message_to(history, "assistant", a1, NULL);
 
@@ -520,7 +523,10 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a2 = g_strdup_printf(
             "%s%s&edit version.txt\n&search\n1\n&replace\n2\n&bash 30\ncat version.txt\n&end",
-            th ? "&thoughts\nUpdate version.txt to 2 and verify.\n" : "",
+            th ? "&thoughts\nFindings: version.txt:1 currently holds '1' (single line). Decision: "
+                 "use &edit to bump 1 -> 2 rather than overwriting the file, then verify with "
+                 "cat.\n"
+               : "",
             st ? "&status Updating version.txt\n" : "");
         append_message_to(history, "assistant", a2, NULL);
 

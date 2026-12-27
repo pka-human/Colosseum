@@ -82,10 +82,15 @@ char *prompt_build(const ProtocolProfile *p) {
     g_string_append(out, ". Nothing comes before the first `&` command — no greeting, no "
                          "narration, no markup.\n");
     if (p->thoughts == THOUGHTS_REQUIRED) {
-        g_string_append(out, "- **First line:** Every message with action commands MUST start "
-                             "with `&thoughts` at column 0 (max 100 words, English): record key "
-                             "findings, design decisions, and the next step so you keep "
-                             "continuity across turns.\n");
+        g_string_append(
+            out,
+            "- **First line (`&thoughts`):** Every message with action commands MUST start with "
+            "`&thoughts` at column 0 (English; tight on trivial steps, up to ~250 words during "
+            "multi-step design/debugging). Hidden provider reasoning is NOT kept across turns, so "
+            "`&thoughts` is your persistent working memory: record concrete findings (exact "
+            "symbols, line/file constraints, invariants), design decisions (chosen approach and "
+            "why alternatives were rejected), and the next step — never write hollow filler that "
+            "just paraphrases `&status`.\n");
     }
     g_string_append(
         out,
@@ -356,8 +361,10 @@ char *prompt_build(const ProtocolProfile *p) {
         } else {
             g_string_append(out, "Action batch:\n");
             if (p->thoughts == THOUGHTS_REQUIRED) {
-                g_string_append(out,
-                                "&thoughts\nRun the next step and wait for the harness reply.\n");
+                g_string_append(
+                    out,
+                    "&thoughts\nFindings: <key facts/constraints from prior output>. "
+                    "Decision: <chosen approach; rejected X because Y>. Next: <step>.\n");
             }
             if (p->enable_status) {
                 g_string_append(out, "&status Running action\n");
