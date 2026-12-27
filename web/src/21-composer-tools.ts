@@ -226,6 +226,10 @@
     }
     const q = tok.query.toLowerCase();
     ensureWorkspaceFiles(false).then((files) => {
+      if (document.activeElement !== $("composer-input")) {
+        hideMentionMenu();
+        return;
+      }
       const cur = mentionToken();
       if (!cur || cur.start !== tok.start || cur.query !== tok.query) return;
       const matches = files.filter((f) => !q || String(f).toLowerCase().includes(q)).slice(0, 12);

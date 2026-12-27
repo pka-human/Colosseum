@@ -7809,6 +7809,34 @@ static void server_custom_agent_support_bot_pool_test(void) {
     g_clear_pointer(&r_tmp, g_free);
     g_assert_cmpint(test_http_call("POST", u_att, "{\"data\":\"aGVsbG8=\"}", NULL, &r_tmp), ==, 403);
     g_clear_pointer(&r_tmp, g_free);
+    g_autofree char *u_diff = g_strdup_printf("http://127.0.0.1:%d/api/sessions/%d/diff", port, s.id);
+    g_assert_cmpint(test_http_call("GET", u_diff, NULL, NULL, &r_tmp), ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+    g_autofree char *u_run = g_strdup_printf("http://127.0.0.1:%d/api/run", port);
+    g_assert_cmpint(test_http_call("POST", u_run, "{\"prompt\":\"hi\",\"root\":\".\"}", NULL, &r_tmp),
+                    ==, 403);
+    g_clear_pointer(&r_tmp, g_free);
+    // Cross-origin state-changing request without auth/cors must return 403.
+    {
+        CURL *c = curl_easy_init();
+        g_assert_nonnull(c);
+        struct curl_slist *hdrs = NULL;
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+        hdrs = curl_slist_append(hdrs, "Origin: https://evil.example");
+        GString *cbuf = g_string_new(NULL);
+        curl_easy_setopt(c, CURLOPT_URL, u_run);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, "{\"prompt\":\"hi\"}");
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, test_curl_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, cbuf);
+        g_assert_cmpint(curl_easy_perform(c), ==, CURLE_OK);
+        long code = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        g_assert_cmpint(code, ==, 403);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(c);
+        g_string_free(cbuf, true);
+    }
 
     // 2. Health endpoint reflects no_workspace, active agent, and pool routes.
     g_autofree char *u_health = g_strdup_printf("http://127.0.0.1:%d/api/health", port);
@@ -7883,6 +7911,147 @@ static void server_custom_agent_support_bot_pool_test(void) {
         g_unsetenv("XDG_CONFIG_HOME");
     }
     test_rm_tree(tmp);
+}
+
+static void audit_batch6_regressions_test(void) {
+    // 1. post_end_active rollback + LLM_FINISH_LENGTH must not UAF or succeed as complete.
+    {
+        ProtocolProfile *prof = profile_new_default();
+        const char *msg = "&end\n&say\ntrailing truncated text";
+        Batch *b = protocol_parse_with_profile(msg, strlen(msg), LENGTH, prof);
+        g_assert_nonnull(b);
+        g_assert_true(b->ended);
+        batch_free(b);
+        profile_free(prof);
+    }
+
+    // 2. profile_delete_custom_pack deletes top-level packs/foo.lua without removing packs/.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-delpack-XXXXXX", NULL);
+        const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+        g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+        g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+        g_autofree char *pdir = profile_packs_dir();
+        g_mkdir_with_parents(pdir, 0700);
+        g_autofree char *pf = g_build_filename(pdir, "topfoo.lua", NULL);
+        const char *lua_src =
+            "return { name = 'topfoo', description = 'top level test', commands = {} }\n";
+        g_assert_true(g_file_set_contents(pf, lua_src, -1, NULL));
+
+        ProtocolProfile *prof = profile_new_default();
+        char err[256] = {0};
+        g_assert_true(profile_load_pack_file(prof, pf, err, sizeof err));
+        g_assert_true(profile_delete_custom_pack(prof, "topfoo", true, err, sizeof err));
+        g_assert_false(g_file_test(pf, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_test(pdir, G_FILE_TEST_IS_DIR));
+        profile_free(prof);
+
+        if (saved_xdg) {
+            g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+        } else {
+            g_unsetenv("XDG_CONFIG_HOME");
+        }
+        test_rm_tree(tmp);
+    }
+
+    // 3. &lua sandbox: debug == nil, io.output == nil, ATTACH denied, .. traversal blocked.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-luasbx-XXXXXX", NULL);
+        ToolContext *tc = tool_context_new(-1, tmp);
+        const char *kind = NULL;
+        g_autoptr(GString) lbody = g_string_new(
+            "local ok_dbg = (debug == nil)\n"
+            "local ok_io = (io == nil or io.output == nil or not pcall(io.output))\n"
+            "local att_res, att_err = colo.sqlite(':memory:', \"ATTACH ':memory:' AS x\")\n"
+            "local att_blocked = (not att_res) and (att_err ~= nil)\n"
+            "local rd_res, rd_err = colo.read('../.env')\n"
+            "local trav_blocked = (rd_res == nil) and (rd_err ~= nil)\n"
+            "return tostring(ok_dbg) .. ',' .. tostring(ok_io) .. ',' .. "
+            "tostring(att_blocked) .. ',' .. tostring(trav_blocked)\n");
+        Block blk = {.name = "lua", .argument = "", .body = lbody};
+        g_autofree char *out = tool_execute(tc, &blk, &kind);
+        g_assert_nonnull(out);
+        if (!strstr(out, "true,true,true,true")) {
+            g_test_message("lua sandbox output: %s", out);
+        }
+        g_assert_nonnull(strstr(out, "true,true,true,true"));
+        tool_context_free(tc);
+        test_rm_tree(tmp);
+    }
+
+    // 4. lua_pack_validate_file / studio_validate_draft must not execute os.execute / io.open.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-valsbx-XXXXXX", NULL);
+        g_autofree char *marker = g_build_filename(tmp, "pwned.txt", NULL);
+        g_autofree char *marker_fwd = g_strdup(marker);
+        for (char *p = marker_fwd; *p; p++) {
+            if (*p == '\\') *p = '/';
+        }
+        g_autofree char *evil = g_strdup_printf(
+            "local f = io.open('%s', 'w')\n"
+            "if f then f:write('pwn'); f:close() end\n"
+            "os.execute('echo pwn > %s')\n"
+            "return { name = 'evil', description = 'x', commands = {} }\n",
+            marker_fwd, marker_fwd);
+        StudioValidation *sv = studio_validate_draft(STUDIO_KIND_PACK, false, "evil.lua", evil);
+        g_assert_nonnull(sv);
+        g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+        studio_validation_free(sv);
+        test_rm_tree(tmp);
+    }
+
+    // 5. &fetch SSRF rejection for ?@ confusion and IPv4-mapped IPv6 loopback.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-ssrf-XXXXXX", NULL);
+        ToolContext *tc = tool_context_new(-1, tmp);
+        const char *kind = NULL;
+        g_autoptr(GString) empty_body = g_string_new("");
+        Block b1 = {.name = "fetch", .argument = "http://127.0.0.1/?@example.com", .body = empty_body};
+        g_autofree char *o1 = tool_execute(tc, &b1, &kind);
+        g_assert_cmpstr(kind, ==, "err");
+        g_assert_nonnull(o1);
+        Block b2 = {.name = "fetch", .argument = "http://[::ffff:127.0.0.1]/", .body = empty_body};
+        g_autofree char *o2 = tool_execute(tc, &b2, &kind);
+        g_assert_cmpstr(kind, ==, "err");
+        g_assert_nonnull(o2);
+        tool_context_free(tc);
+        test_rm_tree(tmp);
+    }
+
+    // 6. undo_restore_entries() on turn-0 stores redo backup under redo/ without clobbering undo/.
+    {
+        g_autofree char *tmp = g_dir_make_tmp("colo-undot0-XXXXXX", NULL);
+        g_autofree char *f = g_build_filename(tmp, "hello.txt", NULL);
+        g_assert_true(g_file_set_contents(f, "v1", -1, NULL));
+        UndoEntry *ue = undo_capture_file(tmp, 0, f, 1);
+        g_assert_nonnull(ue);
+        g_autofree char *orig_backup = g_strdup(ue->backup_path);
+        g_assert_true(g_file_set_contents(f, "v2", -1, NULL));
+
+        GPtrArray *entries = g_ptr_array_new_with_free_func(undo_entry_free);
+        g_ptr_array_add(entries, ue);
+        GPtrArray *redo = NULL;
+        int changed = 0;
+        g_assert_true(undo_restore_entries(tmp, entries, &redo, &changed));
+        g_assert_cmpint(changed, ==, 1);
+        g_assert_nonnull(redo);
+        g_assert_cmpuint(redo->len, ==, 1);
+        const UndoEntry *re = redo->pdata[0];
+        g_assert_nonnull(re->backup_path);
+        g_assert_nonnull(strstr(re->backup_path, "redo"));
+        g_assert_cmpstr(re->backup_path, !=, orig_backup);
+        g_autofree char *restored_txt = NULL;
+        g_assert_true(g_file_get_contents(f, &restored_txt, NULL, NULL));
+        g_assert_cmpstr(restored_txt, ==, "v1");
+        g_autofree char *redo_txt = NULL;
+        g_assert_true(g_file_get_contents(re->backup_path, &redo_txt, NULL, NULL));
+        g_assert_cmpstr(redo_txt, ==, "v2");
+
+        g_ptr_array_unref(redo);
+        g_ptr_array_unref(entries);
+        test_rm_tree(tmp);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -7963,6 +8132,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/session2/subagent-transcript-and-viewer",
                     subagent_transcript_and_viewer_test);
     g_test_add_func("/audit/leak-and-safety-regressions", leak_and_safety_regressions_test);
+    g_test_add_func("/audit/batch6-regressions", audit_batch6_regressions_test);
     g_test_add_func("/server/custom-agent-support-bot-pool",
                     server_custom_agent_support_bot_pool_test);
     int rc = g_test_run();

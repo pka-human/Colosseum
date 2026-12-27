@@ -314,10 +314,13 @@
     if (state.reconciling || !state.status || !state.status.busy) return;
     const now = Date.now();
     if (!force && (now - state.lastSseAt < 4000 || now - state.lastReconcileAt < 3500)) return;
+    const reqSeq = state.loadSessionSeq || 0;
+    const reqSid = state.activeSession ? state.activeSession.id : 0;
     state.reconciling = true;
     state.lastReconcileAt = now;
     try {
       const st = await api("/api/status");
+      if (reqSeq !== (state.loadSessionSeq || 0)) return;
       const wasBusy = !!(state.status && state.status.busy);
       state.status = st;
       if (wasBusy && !st.busy) {
@@ -328,7 +331,7 @@
         if (st.last_error) showChatError(st.last_error);
         updateBusyUI(false);
         await loadSessions();
-        if (state.activeSession) {
+        if (state.activeSession && state.activeSession.id === reqSid && !state.draftSession) {
           await loadSession(state.activeSession.id);
         }
       } else if (st.busy) {
@@ -336,8 +339,9 @@
           updateBusyUI(true, st.live_status);
         }
         // Sync committed events AND streaming text if SSE missed updates while tab was throttled.
-        if (state.activeSession) {
-          const s = await api(`/api/sessions/${state.activeSession.id}`);
+        if (state.activeSession && state.activeSession.id === reqSid && !state.draftSession) {
+          const s = await api(`/api/sessions/${reqSid}`);
+          if (reqSeq !== (state.loadSessionSeq || 0) || !state.activeSession || state.activeSession.id !== reqSid) return;
           if (!s.busy) {
             state.streamSay = "";
             state.streamReasoning = "";

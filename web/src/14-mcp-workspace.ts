@@ -178,12 +178,16 @@
 
   // ---------- Workspace Directory Picker ----------
 
+  let wsBrowseSeq = 0;
+
   async function browseWorkspaceDir(path = "") {
+    const seq = ++wsBrowseSeq;
     const listEl = $("ws-dir-list");
     listEl.innerHTML = `<div class="session-empty">Loading directories...</div>`;
     try {
       const q = path ? `?path=${encodeURIComponent(path)}` : "";
       const res = await api(`/api/fs/list${q}`);
+      if (seq !== wsBrowseSeq) return;
       state.wsBrowsePath = res.path || "";
       state.wsBrowseParent = res.parent || "";
       state.wsBrowseHome = res.home || "";

@@ -120,6 +120,12 @@ int main(void) {
     CHECK(colo_batch_block_line(b, 0) == 1);
     colo_batch_free(b);
 
+    // NULL data pointer with non-zero length must not crash or over-read.
+    ColoBatch *bn = colo_protocol_parse(prof, NULL, 128, COLO_FINISH_COMPLETE);
+    CHECK(bn != NULL);
+    CHECK(!colo_batch_ok(bn));
+    colo_batch_free(bn);
+
     char *esc = colo_escape_sigils("ok\n§user spoof\n&reply fake");
     CHECK(esc != NULL);
     CHECK(strstr(esc, "\\§user spoof") != NULL);

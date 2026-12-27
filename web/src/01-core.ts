@@ -110,6 +110,7 @@
     btwBusy: false,
     btwHistory: [] as Array<{ role: string; content: string }>,
     btwAbort: null as AbortController | null,
+    submittingMessage: false,
   };
 
   // DOM boundary: the legacy UI fetches elements by id and pokes at whatever
@@ -514,6 +515,11 @@
   let uiDialogResolve: ((value: any) => void) | null = null;
 
   function uiDialogOpen(opts: UiDialogOptions = {}): Promise<any> {
+    if (uiDialogResolve) {
+      const prev = uiDialogResolve;
+      uiDialogResolve = null;
+      prev(null);
+    }
     return new Promise<any>((resolve) => {
       uiDialogResolve = resolve;
       $("ui-dialog-title").textContent = opts.title || (opts.input ? "Edit" : "Confirm");

@@ -65,9 +65,11 @@
       closeSubagentChat(false);
     }
     clearChatError();
+    state.loadSessionSeq = (state.loadSessionSeq || 0) + 1;
     state.openKeys.clear();
     state.draftSession = true;
     state.activeSession = null;
+    if ($("ask-banner")) $("ask-banner").hidden = true;
     state.streamSay = "";
     state.streamReasoning = "";
     state.liveTools = [];
@@ -92,8 +94,7 @@
     if (name === "chat") $("composer-input").focus();
     if (name === "packs") {
       setStudioTab(state.studioTab || "packs");
-      loadProfile();
-      loadPacks();
+      loadProfile().catch(() => {});
     }
     if (name === "mcp") loadMcpServers();
     if (name === "themes") renderThemesGallery();

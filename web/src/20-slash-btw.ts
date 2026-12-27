@@ -627,16 +627,18 @@
       if (answer && !failed) state.btwHistory.push({ role: "assistant", content: answer });
       if (failed) state.btwHistory.pop(); // remove the failed user question from local history
     } catch (e: any) {
-      if (e.name !== "AbortError") {
+      if (state.btwAbort === ctrl && e.name !== "AbortError") {
         if (target) target.textContent = `Error: ${e.message}`;
         toast(e.message, "err");
         state.btwHistory.pop();
       }
     } finally {
-      state.btwBusy = false;
-      state.btwAbort = null;
-      if ($("btw-send")) $("btw-send").disabled = false;
-      if (state.btwOpen) $("btw-input").focus();
+      if (state.btwAbort === ctrl) {
+        state.btwBusy = false;
+        state.btwAbort = null;
+        if ($("btw-send")) $("btw-send").disabled = false;
+        if (state.btwOpen) $("btw-input").focus();
+      }
     }
   }
 

@@ -284,7 +284,6 @@
       const res = await api("/api/profile");
       state.profile = res.profile || null;
       renderProfileStudio();
-      if (state.packs && state.packs.length) await loadPacks();
     } catch (_: any) {}
   }
 

@@ -345,8 +345,7 @@
 
   function buildLookImageUrl(target: string): string {
     if (/^https?:\/\//i.test(target) || /^data:image\//i.test(target)) return target;
-    const tok = (state as any).token;
-    return `/api/look-image?path=${encodeURIComponent(target)}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`;
+    return `/api/look-image?path=${encodeURIComponent(target)}`;
   }
 
   function formatToolSummaryBadge(
@@ -967,9 +966,16 @@
     if (state.viewingSubagent) {
       return;
     }
-    const entry = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : null;
-    const detailEl =
-      blockEl && (qsel(blockEl, ".sb-details") || qsel(blockEl, ".sb-body"));
+    const blockKey = blockEl && blockEl.dataset ? blockEl.dataset.key : "";
+    const entry = blockKey ? state.statusEntries.get(blockKey) : null;
+    const getDetailEl = () => {
+      let el = blockEl && blockEl.isConnected ? blockEl : null;
+      if (!el && blockKey) {
+        el = qs(`details.status-block[data-key="${CSS.escape(blockKey)}"]`);
+      }
+      return el && (qsel(el, ".sb-details") || qsel(el, ".sb-body"));
+    };
+    const detailEl = getDetailEl();
     const missing = turns.filter(
       (t) => !state.activityCache.has(`${sid}:${t}`) && !state.activityLoading.has(`${sid}:${t}`)
     );
@@ -998,14 +1004,16 @@
         }
       }
     } catch (e: any) {
-      if (detailEl) detailEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
+      const liveEl = getDetailEl();
+      if (liveEl) liveEl.innerHTML = `<div class="act-note is-err">${esc(e.message)}</div>`;
       return;
     } finally {
       missing.forEach((t) => state.activityLoading.delete(`${sid}:${t}`));
     }
-    if (detailEl && state.activeSession && state.activeSession.id === sid) {
-      const fresh = blockEl && blockEl.dataset.key ? state.statusEntries.get(blockEl.dataset.key) : entry;
-      detailEl.innerHTML = renderActivityDetails(
+    const liveEl = getDetailEl();
+    if (liveEl && state.activeSession && state.activeSession.id === sid) {
+      const fresh = blockKey ? state.statusEntries.get(blockKey) : entry;
+      liveEl.innerHTML = renderActivityDetails(
         sid,
         fresh || { turns, allTurns: turns, events: [], turnThoughts: new Map() }
       );

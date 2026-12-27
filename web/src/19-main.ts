@@ -289,7 +289,7 @@
         if (tog) {
           const k = tog.dataset.subToggle;
           if (state.openKeys.has(k)) state.openKeys.delete(k);
-          else state.openKeys.add(k);
+          else addOpenKey(k);
           renderInspector();
           renderLiveRegion();
         }
@@ -393,7 +393,7 @@
 
     $("composer-form").addEventListener("submit", async (e: any) => {
       e.preventDefault();
-      if (state.viewingSubagent) return;
+      if (state.viewingSubagent || state.submittingMessage) return;
       if ($("btn-send").dataset.mode === "stop") return;
       clearChatError();
       const rawText = ta.value.trim();
@@ -421,56 +421,61 @@
         toast("Connect a provider to send messages", "err");
         return;
       }
-      // Display keeps the raw @file tags; the model gets normalized paths + attachment block.
-      const text = composeComposerMessage(rawText);
-      const displayText = rawText || "Attached images";
-      if (state.draftSession) {
-        try {
-          const s = await api("/api/sessions", { method: "POST" });
-          state.justAddedSessionId = s.id;
-          await loadSession(s.id);
-        } catch (err: any) {
-          toast(err.message, "err");
-          return;
-        }
-      }
-      if (!state.activeSession) return;
-      const wasBusyBefore = !!(state.status && state.status.busy);
-      ta.value = "";
-      clearComposerAttachments();
-      hideMentionMenu();
-      updateMentionHighlight();
-      if (state.composerFullscreen) setComposerFullscreen(false);
-      syncComposerHeight();
-      syncSendState();
-      if (!wasBusyBefore) {
-        state.liveTools = [];
-        state.streamSay = "";
-        state.streamReasoning = "";
-        state.liveThinkOpen = false;
-        state.lastSseAt = Date.now();
-        if (state.status) state.status.live_status = "Thinking...";
-        updateBusyUI(true, "Thinking...");
-      }
+      state.submittingMessage = true;
       try {
-        const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
-          method: "POST",
-          body: { text: displayText, model_text: text },
-        });
-        if (res.queued) {
-          const ql = res.queue_len || 1;
-          updateQueueUI(ql, res.queued_text || displayText);
-          toast(ql > 1 ? `Added to queued message (${ql} grouped)` : "Queued message to steer active turn");
-        } else {
-          await loadSession(state.activeSession.id, { forceScroll: true });
+        // Display keeps the raw @file tags; the model gets normalized paths + attachment block.
+        const text = composeComposerMessage(rawText);
+        const displayText = rawText || "Attached images";
+        if (state.draftSession) {
+          try {
+            const s = await api("/api/sessions", { method: "POST" });
+            state.justAddedSessionId = s.id;
+            await loadSession(s.id);
+          } catch (err: any) {
+            toast(err.message, "err");
+            return;
+          }
         }
-      } catch (err: any) {
-        if (!wasBusyBefore) updateBusyUI(false);
-        ta.value = rawText;
-        restoreComposerAttachments(pendingAttachments);
+        if (!state.activeSession) return;
+        const wasBusyBefore = !!(state.status && state.status.busy);
+        ta.value = "";
+        clearComposerAttachments();
+        hideMentionMenu();
+        updateMentionHighlight();
+        if (state.composerFullscreen) setComposerFullscreen(false);
         syncComposerHeight();
         syncSendState();
-        toast(err.message, "err");
+        if (!wasBusyBefore) {
+          state.liveTools = [];
+          state.streamSay = "";
+          state.streamReasoning = "";
+          state.liveThinkOpen = false;
+          state.lastSseAt = Date.now();
+          if (state.status) state.status.live_status = "Thinking...";
+          updateBusyUI(true, "Thinking...");
+        }
+        try {
+          const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
+            method: "POST",
+            body: { text: displayText, model_text: text },
+          });
+          if (res.queued) {
+            const ql = res.queue_len || 1;
+            updateQueueUI(ql, res.queued_text || displayText);
+            toast(ql > 1 ? `Added to queued message (${ql} grouped)` : "Queued message to steer active turn");
+          } else {
+            await loadSession(state.activeSession.id, { forceScroll: true });
+          }
+        } catch (err: any) {
+          if (!wasBusyBefore) updateBusyUI(false);
+          ta.value = rawText;
+          restoreComposerAttachments(pendingAttachments);
+          syncComposerHeight();
+          syncSendState();
+          toast(err.message, "err");
+        }
+      } finally {
+        state.submittingMessage = false;
       }
     });
 
@@ -682,7 +687,7 @@
         }
       });
     }
-    const skDrop = $("skill-drop-zone");
+    const skDrop = $("skill-editor-drop-zone");
     if (skDrop) {
       skDrop.addEventListener("dragover", (e: any) => {
         if (state.skillEditorReadonly) return;
@@ -1460,6 +1465,7 @@
       const next = state.pendingLeaveAction;
       $("unsaved-modal").hidden = true;
       state.pendingLeaveAction = null;
+      closeProviderModal();
       resetProviderForm();
       if (state.status) {
         $("slot-main").value = state.status.model || "";
@@ -1467,6 +1473,15 @@
         $("slot-work").value = state.status.model_work || "";
         $("slot-review").value = state.status.model_review || "";
         $("slot-title").value = state.status.model_title || "";
+        if ($("cfg-context-window")) {
+          $("cfg-context-window").value =
+            state.status.context_window_manual && Number(state.status.context_window) > 0
+              ? String(state.status.context_window)
+              : "";
+        }
+        if ($("cfg-user-agent")) {
+          $("cfg-user-agent").value = state.status.user_agent_global || "";
+        }
         syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
         $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
         $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;

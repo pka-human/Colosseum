@@ -562,13 +562,16 @@
     syncJumpBottom();
   }
 
+  let subagentChatSeq = 0;
+
   async function refreshSubagentChat() {
     const vs = state.viewingSubagent;
     if (!vs) return;
+    const seq = ++subagentChatSeq;
     try {
       const q = vs.round > 0 ? `?round=${vs.round}` : "";
       const data = await api(`/api/subagents/${encodeURIComponent(vs.name)}/chat${q}`);
-      if (!state.viewingSubagent || state.viewingSubagent.name !== vs.name) return;
+      if (seq !== subagentChatSeq || !state.viewingSubagent || state.viewingSubagent.name !== vs.name) return;
       state.viewingSubagent.data = data;
       renderSubagentChatView();
     } catch (_: any) {}
@@ -585,9 +588,11 @@
 
   async function openSubagentChat(name: string, round = 0) {
     if (!name) return;
+    const seq = ++subagentChatSeq;
     try {
       const q = round > 0 ? `?round=${round}` : "";
       const data = await api(`/api/subagents/${encodeURIComponent(name)}/chat${q}`);
+      if (seq !== subagentChatSeq) return;
       state.viewingSubagent = {
         name,
         round: Number(round) || (data.subagent && data.subagent.review_round) || 0,
@@ -775,6 +780,10 @@
 
   function renderAskBanner() {
     const banner = $("ask-banner");
+    if (state.draftSession || !state.activeSession) {
+      banner.hidden = true;
+      return;
+    }
     const ask = (state.activeSession && state.activeSession.pending_ask) || (state.status && state.status.pending_ask);
     if (!ask || !ask.question) {
       banner.hidden = true;
@@ -806,15 +815,21 @@
         ${isMulti ? `<button type="button" class="btn-primary ask-submit-multi" disabled>Submit selection</button>` : ""}
       </div>`;
 
+    let askInFlight = false;
     const submitAnswer = async (ans: any) => {
+      if (askInFlight || !state.activeSession) return;
+      askInFlight = true;
+      qselAll(banner, ".ask-opt-btn, .ask-submit-multi").forEach((el) => (el.disabled = true));
       try {
-        await api(`/api/sessions/${state.activeSession!.id}/ask`, {
+        await api(`/api/sessions/${state.activeSession.id}/ask`, {
           method: "POST",
           body: { answer: ans },
         });
         banner.hidden = true;
         updateBusyUI(true, "Resuming after answer...");
       } catch (e: any) {
+        askInFlight = false;
+        qselAll(banner, ".ask-opt-btn, .ask-submit-multi").forEach((el) => (el.disabled = false));
         toast(e.message, "err");
       }
     };

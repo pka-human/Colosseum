@@ -44,24 +44,49 @@
     }, delayMs);
   }
 
+  function parseSseJson(raw: any): any | null {
+    try {
+      const d = JSON.parse(raw || "{}");
+      return d && typeof d === "object" ? d : null;
+    } catch (_: any) {
+      return null;
+    }
+  }
+
+  function isForActiveSession(d: any): boolean {
+    if (!d) return false;
+    if (d.session_key) return false;
+    if (state.draftSession) return false;
+    if (!state.activeSession || !state.activeSession.id) return false;
+    if (typeof d.session_id === "number" && d.session_id > 0 && d.session_id !== state.activeSession.id) {
+      return false;
+    }
+    return true;
+  }
+
+  let watchdogInFlight = false;
+
   function ensureConnWatchdog() {
     if (state.connWatchdogStarted) return;
     state.connWatchdogStarted = true;
+    if (!state.lastSseAt) state.lastSseAt = Date.now();
     window.addEventListener("online", () => connectSSE());
     window.addEventListener("offline", () => {
       state.wasOffline = true;
       setConnState(false, "Offline");
     });
     setInterval(async () => {
-      if (state.restartingForUpdate) return;
+      if (state.restartingForUpdate || watchdogInFlight) return;
       const es = state.sse;
       const stale = !es || es.readyState === EventSource.CLOSED || Date.now() - state.lastSseAt > 35000;
       if (!stale) return;
+      watchdogInFlight = true;
       try {
         const res = await fetch("/api/health", { cache: "no-store" });
         if (res.ok) {
           setConnState(true, "Connected");
-          if (!es || es.readyState === EventSource.CLOSED || Date.now() - state.lastSseAt > 40000) {
+          const curEs = state.sse;
+          if (!curEs || curEs.readyState === EventSource.CLOSED || Date.now() - state.lastSseAt > 40000) {
             connectSSE();
           }
         } else {
@@ -71,6 +96,8 @@
       } catch (_: any) {
         state.wasOffline = true;
         setConnState(false, "Disconnected");
+      } finally {
+        watchdogInFlight = false;
       }
     }, 5000);
   }
@@ -84,23 +111,28 @@
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
     state.sse = es;
+    state.lastSseAt = Date.now();
     es.onopen = () => {
+      if (state.sse !== es) return;
       markSseAlive();
     };
     es.addEventListener("connected", async () => {
+      if (state.sse !== es) return;
       markSseAlive();
       if (state.wasOffline || (state.status && state.status.busy)) {
         state.wasOffline = false;
         try {
           await refreshStatus();
-          if (state.activeSession) await loadSession(state.activeSession.id);
+          if (state.activeSession && !state.draftSession) await loadSession(state.activeSession.id);
         } catch (_: any) {}
       }
     });
     es.addEventListener("ping", () => {
+      if (state.sse !== es) return;
       markSseAlive();
     });
     es.onerror = () => {
+      if (state.sse !== es) return;
       state.wasOffline = true;
       setConnState(false, "Reconnecting...");
       if (es.readyState === EventSource.CLOSED) {
@@ -108,8 +140,10 @@
       }
     };
     es.addEventListener("status", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       syncLiveStepSeq(d.step_seq);
       const txt = d.status || "Working...";
       if (state.status) state.status.live_status = txt;
@@ -117,50 +151,54 @@
       renderLiveRegion();
     });
     es.addEventListener("say", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       state.sseStreamSeq++;
-      const d = JSON.parse(e.data);
       syncLiveStepSeq(d.step_seq);
       state.streamSay = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("reasoning", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       state.sseStreamSeq++;
-      const d = JSON.parse(e.data);
       syncLiveStepSeq(d.step_seq);
       state.streamReasoning = d.text || "";
       renderLiveRegion();
     });
     es.addEventListener("queue", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      try {
-        const d = JSON.parse(e.data);
-        updateQueueUI(d.queue_len || 0, d.queued_text || "");
-      } catch (_: any) {}
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
+      updateQueueUI(d.queue_len || 0, d.queued_text || "");
     });
     es.addEventListener("plan", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
-      if (state.activeSession) {
-        state.activeSession.plan = d.plan || "";
-        renderInspector();
-      }
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
+      state.activeSession!.plan = d.plan || "";
+      renderInspector();
     });
     es.addEventListener("todo", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
-      if (state.activeSession) {
-        state.activeSession.todo = d.todo || "";
-        renderInspector();
-      }
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
+      state.activeSession!.todo = d.todo || "";
+      renderInspector();
     });
     es.addEventListener("subagents", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
-      if (!state.activeSession) return;
-      if (d.session_id && state.activeSession.id && d.session_id !== state.activeSession.id) return;
-      state.activeSession.subagents = Array.isArray(d.subagents) ? d.subagents : [];
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
+      state.activeSession!.subagents = Array.isArray(d.subagents) ? d.subagents : [];
       renderInspector();
       renderSessionsList();
       if (state.viewingSubagent) {
@@ -170,15 +208,19 @@
       }
     });
     es.addEventListener("tool_start", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       syncLiveStepSeq(d.step_seq);
       state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
       renderLiveRegion();
     });
     es.addEventListener("tool_result", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      const d = JSON.parse(e.data);
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       syncLiveStepSeq(d.step_seq);
       const last = state.liveTools[state.liveTools.length - 1];
       if (last && last.name === d.name && !last.output) {
@@ -190,23 +232,24 @@
       renderLiveRegion();
     });
     es.addEventListener("step_done", async (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
+      const d = parseSseJson(e.data);
+      if (!isForActiveSession(d)) return;
       pruneLiveOpenKeys();
-      try {
-        const d = JSON.parse(e.data || "{}");
-        if (typeof d.step_seq === "number" && d.step_seq > state.liveStepSeq) {
-          state.liveStepSeq = d.step_seq;
-        }
-        if (typeof d.queue_len === "number") {
-          updateQueueUI(d.queue_len, d.queued_text || "");
-        }
-      } catch (_: any) {}
+      if (typeof d.step_seq === "number" && d.step_seq > state.liveStepSeq) {
+        state.liveStepSeq = d.step_seq;
+      }
+      if (typeof d.queue_len === "number") {
+        updateQueueUI(d.queue_len, d.queued_text || "");
+      }
       // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
       if (state.activeSession) {
         await loadSession(state.activeSession.id, { fromStepDone: true });
       }
     });
     es.addEventListener("workspace", async () => {
+      if (state.sse !== es) return;
       markSseAlive();
       state.activityCache.clear();
       state.openKeys.clear();
@@ -215,16 +258,24 @@
       await refreshAll();
     });
     es.addEventListener("update", (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
-      try {
-        const u = JSON.parse(e.data);
-        renderUpdateUI(u, false);
-      } catch (_: any) {}
+      const u = parseSseJson(e.data);
+      if (u) renderUpdateUI(u, false);
     });
     es.addEventListener("done", async (e) => {
+      if (state.sse !== es) return;
       markSseAlive();
+      const d = parseSseJson(e.data);
+      if (!d || d.session_key) return;
+      if (!isForActiveSession(d)) {
+        try {
+          await refreshStatus();
+          await loadSessions();
+        } catch (_: any) {}
+        return;
+      }
       pruneLiveOpenKeys();
-      const d = JSON.parse(e.data);
       state.streamSay = "";
       state.streamReasoning = "";
       state.liveTools = [];

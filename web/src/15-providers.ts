@@ -163,6 +163,8 @@
     return false;
   }
 
+  let provFormModelsSeq = 0;
+
   async function fetchModelsForProviderForm(silent = false) {
     const kind = $("prov-kind").value;
     const url = $("prov-url").value.trim();
@@ -172,6 +174,7 @@
       if (!silent) toast("Enter a Base URL first", "err");
       return;
     }
+    const seq = ++provFormModelsSeq;
     state.provModelsLoading = true;
     state.provModelsError = "";
     const st = $("prov-models-status");
@@ -188,6 +191,7 @@
           user_agent: ($("prov-user-agent") && $("prov-user-agent").value.trim()) || undefined,
         },
       });
+      if (seq !== provFormModelsSeq) return;
       if (!res.ok) {
         state.provFormModels = [];
         state.provModelsError = res.error || "Failed to fetch models";
@@ -215,8 +219,10 @@
       if (st) st.textContent = "";
       if (!silent) toast(err.message, "err");
     } finally {
-      state.provModelsLoading = false;
-      renderProvModelMenu();
+      if (seq === provFormModelsSeq) {
+        state.provModelsLoading = false;
+        renderProvModelMenu();
+      }
     }
   }
 
@@ -332,13 +338,15 @@
   }
 
   async function fetchModelsForActive(silent = false) {
+    const targetPid = (state.status && state.status.provider_id) || "";
     try {
       const res = await api("/api/models");
+      if (((state.status && state.status.provider_id) || "") !== targetPid) return;
       const fetched = (res.models || []).map((m: any): string => m.id).filter(Boolean);
       const recent = (res.recent || []).filter(Boolean);
       state.models = [...new Set([...fetched, ...recent])];
       state.recentModels = recent;
-      state.modelsForProvider = (state.status && state.status.provider_id) || "";
+      state.modelsForProvider = targetPid;
       const dl = $("models-datalist");
       if (dl) dl.innerHTML = state.models.map((id) => `<option value="${esc(id)}"></option>`).join("");
       renderProviderPopover();

@@ -382,6 +382,7 @@
 
   function sanitizeHref(url: any) {
     const u = String(url || "").trim();
+    if (/^\/\//.test(u)) return "";
     if (/^(https?:\/\/|mailto:|#|\/)/i.test(u)) return u;
     return "";
   }
@@ -418,13 +419,15 @@
     return out;
   }
 
-  function renderInline(text: any) {
-    const slots: string[] = [];
+  function renderInline(text: any, sharedSlots?: string[]): string {
+    const isTop = !sharedSlots;
+    const slots = sharedSlots || [];
     const stash = (html: string) => {
       slots.push(html);
       return `\u0000${slots.length - 1}\u0000`;
     };
     let s = String(text ?? "");
+    if (isTop) s = s.replace(/\u0000/g, "");
     // 1. Protect double-backtick and single-backtick inline code spans first
     s = s.replace(/``([\s\S]+?)``/g, (_, c) => stash(`<code>${esc(c.trim())}</code>`));
     s = s.replace(/`([^`\n]+)`/g, (_, c) => stash(`<code>${esc(c)}</code>`));
@@ -433,7 +436,7 @@
     // 3. Images ![alt](url)
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, alt, url, title) => {
       const safe = sanitizeImgSrc(url);
-      if (!safe) return esc(alt || url);
+      if (!safe) return stash(esc(alt || url));
       return stash(
         `<img class="md-img" src="${esc(safe)}" alt="${esc(alt)}"${title ? ` title="${esc(title)}"` : ""} loading="lazy">`
       );
@@ -441,10 +444,10 @@
     // 4. Links [label](url) supporting balanced parens in URLs
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+(?:\([^)\s]*\)[^)\s]*)*)(?:\s+"([^"]*)")?\)/g, (_, label, url, title) => {
       const safe = sanitizeHref(url);
-      if (!safe) return esc(label);
+      if (!safe) return stash(esc(label));
       const ext = /^https?:\/\//i.test(safe) ? ' target="_blank" rel="noopener"' : "";
       return stash(
-        `<a href="${esc(safe)}"${ext}${title ? ` title="${esc(title)}"` : ""}>${renderInline(label)}</a>`
+        `<a href="${esc(safe)}"${ext}${title ? ` title="${esc(title)}"` : ""}>${renderInline(label, slots)}</a>`
       );
     });
     // 5. Autolinks <https://...>
@@ -456,6 +459,10 @@
       const token = quoted != null ? `@"${quoted}"` : `@${bare}`;
       return pre + stash(`<span class="md-mention">${esc(token)}</span>`);
     });
+    // 5c. Bare http(s) URLs (before emphasis so underscores inside URLs aren't mangled)
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)\u0000]+[^\s<).,;:!?'"\u0000])/g, (_, pre, url) =>
+      pre + stash(`<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`)
+    );
 
     s = esc(s);
     // 6. Bold + Italic, Bold (** and __), Italic (* and _), Strikethrough (~~)
@@ -466,10 +473,10 @@
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>");
     s = s.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
     s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-    // 7. Bare http(s) URLs
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-    // 8. Restore stashed HTML tokens
-    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
+    // 7. Restore stashed HTML tokens (top-level only so nested slots stay protected)
+    if (isTop) {
+      s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
+    }
     return s;
   }
 
@@ -508,7 +515,7 @@
     let para: string[] = [];
 
     const closePara = () => {
-      if (para.length) html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+      if (para.length) html += `<p>${para.map((l) => renderInline(l)).join("<br>")}</p>`;
       para = [];
     };
     const closeListsTo = (minIndent = -1) => {
