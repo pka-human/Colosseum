@@ -745,6 +745,32 @@ static void tools_suite(void) {
     g_assert_nonnull(ed2_res);
     g_string_free(wr_blk.body, true);
     g_string_free(ed2_blk.body, true);
+
+    // 8b. &edit matches LF &search against CRLF files and preserves CRLF on write.
+    Block crlf_wr = {.name = "write",
+                     .argument = "crlf.txt",
+                     .body = g_string_new("line1\r\nline2\r\nline3\r\n")};
+    g_autofree char *cw = tool_execute(tc, &crlf_wr, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    Block crlf_ed = {.name = "edit",
+                     .argument = "crlf.txt",
+                     .body = g_string_new("&search\nline2\nline3\n&replace\nLINE2\nLINE3")};
+    g_autofree char *ce = tool_execute(tc, &crlf_ed, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_autofree char *crlf_path = g_build_filename(dir, "crlf.txt", NULL);
+    g_autofree char *crlf_out = NULL;
+    g_assert_true(g_file_get_contents(crlf_path, &crlf_out, NULL, NULL));
+    g_assert_cmpstr(crlf_out, ==, "line1\r\nLINE2\r\nLINE3\r\n");
+    // A search containing an explicit CR still fails, with a diagnostic hint.
+    Block crlf_bad = {.name = "edit",
+                      .argument = "crlf.txt",
+                      .body = g_string_new("&search\nLINE2\r\nLINE3\n&replace\nx")};
+    g_autofree char *cb = tool_execute(tc, &crlf_bad, &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(cb, "CRLF"));
+    g_string_free(crlf_wr.body, true);
+    g_string_free(crlf_ed.body, true);
+    g_string_free(crlf_bad.body, true);
 #ifdef _WIN32
     if (g_ascii_isalpha(dir[0]) && dir[1] == ':') {
         g_autofree char *rest_slash = g_strdup(dir + 2);
@@ -3243,6 +3269,102 @@ static void server_http_api_and_web(void) {
     config_free(cfg);
     session_close(&s);
 
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void server_disk_web_assets_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-diskweb-XXXXXX", NULL);
+    g_autofree char *web = g_build_filename(tmp, "web", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(web, 0700), ==, 0);
+    g_autofree char *idx = g_build_filename(web, "index.html", NULL);
+    g_autofree char *js = g_build_filename(web, "app.js", NULL);
+    g_assert_true(g_file_set_contents(idx, "<title>Disk Colosseum</title>", -1, NULL));
+    g_assert_true(g_file_set_contents(js, "console.log('disk-app');", -1, NULL));
+
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    ColoServerConfig opts = {
+        .host = "127.0.0.1", .port = 0, .api_only = false, .web_dir = web};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    g_assert_cmpint(port, >, 0);
+
+    g_autofree char *u_root = g_strdup_printf("http://127.0.0.1:%d/", port);
+    g_autofree char *r_root = NULL;
+    g_assert_cmpint(test_http_call("GET", u_root, NULL, NULL, &r_root), ==, 200);
+    g_assert_nonnull(strstr(r_root, "Disk Colosseum"));
+
+    g_autofree char *u_js = g_strdup_printf("http://127.0.0.1:%d/app.js", port);
+    g_autofree char *r_js = NULL;
+    g_assert_cmpint(test_http_call("GET", u_js, NULL, NULL, &r_js), ==, 200);
+    g_assert_nonnull(strstr(r_js, "disk-app"));
+
+    // ETag from disk mtime/size -> 304 Not Modified
+    struct sockaddr_in addr = {.sin_family = AF_INET,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                               .sin_port = htons((uint16_t)port)};
+    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    const char *req1 = "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    test_sock_write_all(fd, req1, strlen(req1));
+    GString *r1 = g_string_new(NULL);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(r1, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(r1->str, "HTTP/1.1 200 OK"));
+    const char *eh = strstr(r1->str, "\r\nETag: ");
+    g_assert_nonnull(eh);
+    eh += strlen("\r\nETag: ");
+    const char *ee = strstr(eh, "\r\n");
+    g_assert_nonnull(ee);
+    g_autofree char *etag = g_strndup(eh, (size_t)(ee - eh));
+    g_string_free(r1, true);
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_true(fd != TEST_INVALID_SOCK);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof addr), ==, 0);
+    g_autofree char *req2 = g_strdup_printf(
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: %s\r\nConnection: close\r\n\r\n",
+        etag);
+    test_sock_write_all(fd, req2, strlen(req2));
+    GString *r2 = g_string_new(NULL);
+    for (;;) {
+        ssize_t n = test_sock_read_some(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        g_string_append_len(r2, buf, n);
+    }
+    test_sock_close(fd);
+    g_assert_nonnull(strstr(r2->str, "HTTP/1.1 304 Not Modified"));
+    g_string_free(r2, true);
+
+    // Unknown asset -> 404
+    g_autofree char *u_missing = g_strdup_printf("http://127.0.0.1:%d/nope.js", port);
+    g_autofree char *r_missing = NULL;
+    g_assert_cmpint(test_http_call("GET", u_missing, NULL, NULL, &r_missing), ==, 404);
+
+    colo_server_stop(srv);
+    colo_server_free(srv);
+    config_free(cfg);
+    session_close(&s);
+    profile_free(prof);
     if (saved_xdg) {
         g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
     } else {
@@ -8724,6 +8846,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/mcp/http-and-command", mcp_http_and_command_test);
     g_test_add_func("/workspace/switch-directory", workspace_switch_and_api);
     g_test_add_func("/server/http-api-and-web", server_http_api_and_web);
+    g_test_add_func("/server/disk-web-assets", server_disk_web_assets_test);
     g_test_add_func("/agent/smart-batch-abort", smart_batch_abort_test);
     g_test_add_func("/tools/bash-no-workspace-pollution", bash_no_workspace_pollution_test);
     g_test_add_func("/tools/timer-and-grep-fixes", timer_enhancements_test);

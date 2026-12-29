@@ -1,6 +1,6 @@
 # Web UI, Backend Server & Custom Packs
 
-Colosseum (`colo`) ships with a built-in native C23 HTTP/1.1 + SSE server, a self-contained embedded Web UI (zero Node/Python runtime required), a zero-port NDJSON stdio backend, and a dynamic Custom Packs engine.
+Colosseum (`colo`) ships with a built-in native C23 HTTP/1.1 + SSE server, a self-contained Web UI (zero Node/Python runtime required), a zero-port NDJSON stdio backend, and a dynamic Custom Packs engine. Release builds ship the Web UI as plain files in `share/colosseum/web/` next to the install root, so `colo.exe` stays lean and the UI can be inspected or hot-reloaded; dev builds can also embed the assets with `-DCOLOSSEUM_EMBED_WEB=ON`.
 
 ---
 
@@ -15,6 +15,8 @@ colo serve --host 127.0.0.1 --port 4096 --open
 ```
 
 On Windows, double-click **`Colosseum Web UI`** from the Start Menu (after running the Setup installer) or **`colo-web.cmd`** inside the portable ZIP.
+
+Web UI asset lookup order: `--web-dir DIR` → `COLOSSEUM_WEB_DIR` → `<install-root>/share/colosseum/web` (for `bin/colo.exe`) → `<exe-dir>/share/colosseum/web` → `<exe-dir>/web` → embedded fallback (if compiled in). Disk assets are served with an mtime/size ETag and honor `If-None-Match` with `304 Not Modified`.
 
 ### Highlights
 

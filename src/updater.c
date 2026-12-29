@@ -752,6 +752,109 @@ static char *find_extracted_binary_root(const char *stage_dir, const char *bin_n
     return found;
 }
 
+// Release manifest helpers: share/colosseum/manifest.txt lists every file shipped by the
+// distribution (relative to the install root, forward slashes). On update, files that were in
+// the old manifest but are absent from the new one are deleted from managed directories so
+// removed/renamed assets do not linger forever.
+static GHashTable *manifest_read_set(const char *manifest_path) {
+    g_autofree char *data = NULL;
+    if (!manifest_path || !*manifest_path || !g_file_get_contents(manifest_path, &data, NULL, NULL)) {
+        return NULL;
+    }
+    GHashTable *set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_auto(GStrv) lines = g_strsplit(data, "\n", -1);
+    for (char **p = lines; *p; p++) {
+        char *ln = g_strstrip(*p);
+        if (!*ln || ln[0] == '#') {
+            continue;
+        }
+        while (g_str_has_prefix(ln, "./")) {
+            ln += 2;
+        }
+        for (char *q = ln; *q; q++) {
+            if (*q == '\\') {
+                *q = '/';
+            }
+        }
+        if (ln[0] == '/' || strstr(ln, "..") || g_str_equal(ln, "share/colosseum/manifest.txt")) {
+            continue;
+        }
+        g_hash_table_add(set, g_strdup(ln));
+    }
+    return set;
+}
+
+static bool manifest_path_is_managed(const char *rel) {
+    if (!rel || !*rel) {
+        return false;
+    }
+    if (g_str_has_prefix(rel, "bin/") || g_str_has_prefix(rel, "lib/") ||
+        g_str_has_prefix(rel, "share/colosseum/web/")) {
+        return true;
+    }
+    static const char *const extras[] = {"colo",        "colo.exe",    "colo-server",
+                                         "colo-server.exe", "colo.cmd", "colo-web.cmd",
+                                         "install.ps1",  "uninstall.ps1", "README.md",
+                                         "LICENSE"};
+    for (size_t i = 0; i < G_N_ELEMENTS(extras); i++) {
+        if (g_str_equal(rel, extras[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void manifest_prune_empty_parents(const char *dst_root, const char *file_path) {
+    g_autofree char *dir = g_path_get_dirname(file_path);
+    size_t root_len = strlen(dst_root);
+    while (strlen(dir) > root_len && g_str_has_prefix(dir, dst_root)) {
+        g_autofree char *rel = g_strdup(dir + root_len);
+        for (char *q = rel; *q; q++) {
+            if (*q == '\\') {
+                *q = '/';
+            }
+        }
+        char *r = rel;
+        while (*r == '/') {
+            r++;
+        }
+        if (!g_str_has_prefix(r, "share/colosseum") && !g_str_has_prefix(r, "bin") &&
+            !g_str_has_prefix(r, "lib")) {
+            break;
+        }
+        if (g_rmdir(dir) != 0) {
+            break;
+        }
+        g_autofree char *parent = g_path_get_dirname(dir);
+        g_free(dir);
+        dir = g_steal_pointer(&parent);
+    }
+}
+
+static void manifest_prune_stale(const char *dst_root, GHashTable *old_set,
+                                 GHashTable *new_set) {
+    if (!dst_root || !*dst_root || !old_set || !new_set) {
+        return;
+    }
+    GHashTableIter it;
+    gpointer key;
+    g_hash_table_iter_init(&it, old_set);
+    while (g_hash_table_iter_next(&it, &key, NULL)) {
+        const char *rel = key;
+        if (new_set && g_hash_table_contains(new_set, rel)) {
+            continue;
+        }
+        if (!manifest_path_is_managed(rel)) {
+            continue;
+        }
+        g_autofree char *full = g_build_filename(dst_root, rel, NULL);
+        if (g_file_test(full, G_FILE_TEST_IS_REGULAR) || g_file_test(full, G_FILE_TEST_IS_SYMLINK)) {
+            g_unlink(full);
+        }
+        manifest_prune_empty_parents(dst_root, full);
+    }
+}
+
 #ifndef _WIN32
 static bool copy_file_atomic_unix(const char *src, const char *dst, mode_t mode, char **err_out) {
     g_autofree char *data = NULL;
@@ -1064,9 +1167,18 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
     if (cb) {
         cb(UPDATE_INSTALLING, 100, "Installing updated binary...", userdata);
     }
+    g_autofree char *old_manifest =
+        g_build_filename(exe_dir, "share", "colosseum", "manifest.txt", NULL);
+    g_autoptr(GHashTable) old_manifest_set = manifest_read_set(old_manifest);
     if (!copy_tree_atomic_unix(bin_root, exe_dir, err_out)) {
         rm_tree_local(work_dir);
         return false;
+    }
+    g_autofree char *new_manifest =
+        g_build_filename(bin_root, "share", "colosseum", "manifest.txt", NULL);
+    g_autoptr(GHashTable) new_manifest_set = manifest_read_set(new_manifest);
+    if (old_manifest_set && new_manifest_set) {
+        manifest_prune_stale(exe_dir, old_manifest_set, new_manifest_set);
     }
     g_autofree char *new_colo = g_build_filename(exe_dir, COLO_BIN_NAME, NULL);
     chmod(new_colo, 0755);
@@ -1171,6 +1283,34 @@ static void win_delete_dir_recursive_w(const wchar_t *dir) {
     }
     SetFileAttributesW(dir, FILE_ATTRIBUTE_NORMAL);
     RemoveDirectoryW(dir);
+}
+
+static bool win_copy_tree_files(const char *src_dir, const char *dst_dir) {
+    GDir *d = g_dir_open(src_dir, 0, NULL);
+    if (!d) {
+        return false;
+    }
+    bool ok = true;
+    const char *name;
+    while (ok && (name = g_dir_read_name(d)) != NULL) {
+        g_autofree char *sp = g_build_filename(src_dir, name, NULL);
+        g_autofree char *dp = g_build_filename(dst_dir, name, NULL);
+        if (g_file_test(sp, G_FILE_TEST_IS_DIR)) {
+            g_autofree gunichar2 *wdp = g_utf8_to_utf16(dp, -1, NULL, NULL, NULL);
+            if (wdp) {
+                CreateDirectoryW((const wchar_t *)wdp, NULL);
+            }
+            ok = win_copy_tree_files(sp, dp);
+            continue;
+        }
+        g_autofree gunichar2 *wsp = g_utf8_to_utf16(sp, -1, NULL, NULL, NULL);
+        g_autofree gunichar2 *wdp = g_utf8_to_utf16(dp, -1, NULL, NULL, NULL);
+        if (!wsp || !wdp || !CopyFileW((const wchar_t *)wsp, (const wchar_t *)wdp, FALSE)) {
+            ok = false;
+        }
+    }
+    g_dir_close(d);
+    return ok;
 }
 
 void updater_cleanup_old_binaries(void) {
@@ -1374,25 +1514,53 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
     bool standard_bin_layout = g_ascii_strcasecmp(exe_base, "bin") == 0;
     g_autofree char *dst_parent = standard_bin_layout ? g_path_get_dirname(exe_dir) : NULL;
 
+    const char *manifest_root = (standard_bin_layout && dst_parent) ? dst_parent : exe_dir;
+    g_autofree char *old_manifest =
+        g_build_filename(manifest_root, "share", "colosseum", "manifest.txt", NULL);
+    g_autoptr(GHashTable) old_manifest_set = manifest_read_set(old_manifest);
+
     // Swap binaries in place natively using NTFS rename (no PowerShell handoff race!).
     g_autofree char *backup_dir = NULL;
     if (!win_swap_in_update(src_bin, exe_dir, &backup_dir, err_out)) {
         return false;
     }
-    if (standard_bin_layout && dst_parent && src_parent) {
-        static const char *const extras[] = {"colo.cmd",    "colo-web.cmd", "install.ps1",
-                                             "uninstall.ps1", "README.md",  "LICENSE"};
-        for (size_t i = 0; i < G_N_ELEMENTS(extras); i++) {
-            g_autofree char *sp = g_build_filename(src_parent, extras[i], NULL);
-            if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
-                g_autofree char *dp = g_build_filename(dst_parent, extras[i], NULL);
-                g_autofree gunichar2 *wsp = g_utf8_to_utf16(sp, -1, NULL, NULL, NULL);
-                g_autofree gunichar2 *wdp = g_utf8_to_utf16(dp, -1, NULL, NULL, NULL);
-                if (wsp && wdp) {
-                    CopyFileW((const wchar_t *)wsp, (const wchar_t *)wdp, FALSE);
-                }
+    // Extras and share/ live at the distribution root: sibling of bin/ in the standard
+    // installed layout, or next to the executable in portable layouts. Detect source and
+    // destination layouts independently (a portable install may update from a standard archive).
+    g_autofree char *src_bin_base = g_path_get_basename(src_bin);
+    bool src_bin_layout = g_ascii_strcasecmp(src_bin_base, "bin") == 0;
+    g_autofree char *dst_root =
+        (standard_bin_layout && dst_parent) ? g_strdup(dst_parent) : g_strdup(exe_dir);
+    g_autofree char *src_root =
+        (src_bin_layout && src_parent) ? g_strdup(src_parent) : g_strdup(src_bin);
+    static const char *const extras[] = {"colo.cmd",    "colo-web.cmd", "install.ps1",
+                                         "uninstall.ps1", "README.md",  "LICENSE"};
+    for (size_t i = 0; i < G_N_ELEMENTS(extras); i++) {
+        g_autofree char *sp = g_build_filename(src_root, extras[i], NULL);
+        if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
+            g_autofree char *dp = g_build_filename(dst_root, extras[i], NULL);
+            g_autofree gunichar2 *wsp = g_utf8_to_utf16(sp, -1, NULL, NULL, NULL);
+            g_autofree gunichar2 *wdp = g_utf8_to_utf16(dp, -1, NULL, NULL, NULL);
+            if (wsp && wdp) {
+                CopyFileW((const wchar_t *)wsp, (const wchar_t *)wdp, FALSE);
             }
         }
+    }
+    bool share_ok = true;
+    g_autofree char *src_share = g_build_filename(src_root, "share", NULL);
+    if (g_file_test(src_share, G_FILE_TEST_IS_DIR)) {
+        g_autofree char *dst_share = g_build_filename(dst_root, "share", NULL);
+        g_autofree gunichar2 *wdst_share = g_utf8_to_utf16(dst_share, -1, NULL, NULL, NULL);
+        if (wdst_share) {
+            CreateDirectoryW((const wchar_t *)wdst_share, NULL);
+        }
+        share_ok = win_copy_tree_files(src_share, dst_share);
+    }
+    g_autofree char *new_manifest =
+        g_build_filename(src_root, "share", "colosseum", "manifest.txt", NULL);
+    g_autoptr(GHashTable) new_manifest_set = manifest_read_set(new_manifest);
+    if (share_ok && old_manifest_set && new_manifest_set) {
+        manifest_prune_stale(manifest_root, old_manifest_set, new_manifest_set);
     }
     win_update_uninstall_registry(self_exe);
     if (stage_dir && *stage_dir) {

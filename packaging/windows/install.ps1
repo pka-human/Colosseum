@@ -16,10 +16,35 @@ if (-not (Test-Path (Join-Path $BinSrc "colo.exe"))) {
 
 Log "Installing Colosseum to $InstallDir ..."
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$ManifestRel = Join-Path "share\colosseum" "manifest.txt"
+$OldManifestPath = Join-Path $InstallDir $ManifestRel
+$OldFiles = @()
+if (Test-Path -LiteralPath $OldManifestPath) {
+  $OldFiles = Get-Content -LiteralPath $OldManifestPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }
+}
 Copy-Item -Recurse -Force $BinSrc (Join-Path $InstallDir "bin")
+$ShareSrc = Join-Path $SourceDir "share"
+if (Test-Path $ShareSrc) {
+  Copy-Item -Recurse -Force $ShareSrc (Join-Path $InstallDir "share")
+}
 foreach ($f in @("colo.cmd", "colo-web.cmd", "uninstall.ps1", "README.md", "LICENSE")) {
   $p = Join-Path $SourceDir $f
   if (Test-Path $p) { Copy-Item -Force $p (Join-Path $InstallDir $f) }
+}
+$NewManifestPath = Join-Path $SourceDir $ManifestRel
+if ($OldFiles.Count -gt 0 -and (Test-Path -LiteralPath $NewManifestPath)) {
+  $NewSet = @{}
+  Get-Content -LiteralPath $NewManifestPath | ForEach-Object {
+    $l = $_.Trim()
+    if ($l -and -not $l.StartsWith("#")) { $NewSet[$l.Replace('\', '/')] = $true }
+  }
+  foreach ($rel in $OldFiles) {
+    $norm = $rel.Replace('\', '/')
+    if ($NewSet.ContainsKey($norm)) { continue }
+    if (-not ($norm.StartsWith("bin/") -or $norm.StartsWith("lib/") -or $norm.StartsWith("share/colosseum/web/"))) { continue }
+    $full = Join-Path $InstallDir ($norm.Replace('/', '\'))
+    if (Test-Path -LiteralPath $full -PathType Leaf) { Remove-Item -LiteralPath $full -Force }
+  }
 }
 
 $BinDir = Join-Path $InstallDir "bin"

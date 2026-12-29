@@ -35,9 +35,9 @@ Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-ser
     - `server.{h,c}` — Zero-dependency C23 HTTP/1.1 + SSE server, REST API, `--no-workspace` enforcement, and concurrent multi-session pool (`POST /api/event` with `session_id`, `/api/pool/sessions`).
     - `main.c` — CLI modes (TUI, `serve`, `web`, `daemon`, `stdio`, `--prompt`, `--replay`, `pack`, `agent`, `update`, `--no-workspace`, `--max-sessions`).
 - `tui/` — OpenTUI v0.9.9 terminal UI (`terminal.c`, `view.c`, `commands.c`, `chat.c`, `art.c`, `diff.c`, `image.c`, `rich.c`, `selection.c`, `studio.c`, `ui.h`).
-- `web/` — Embedded Web UI (`index.html`, `styles.css`, `src/*.ts` concatenated by `build.mjs` into committed `app.js`).
+- `web/` — Web UI (`index.html`, `styles.css`, `src/*.ts` concatenated by `build.mjs` into committed `app.js`). Release builds install it to `share/colosseum/web/` and load it from disk (`COLOSSEUM_EMBED_WEB=OFF`); embedded mode remains available via `COLOSSEUM_EMBED_WEB=ON`.
 - `packaging/windows/` — Windows installer (`installer/installer.c`), launchers (`colo.cmd`, `colo-web.cmd`), PowerShell scripts, icon/resource.
-- `cmake/` — `OpenTUI.cmake`, `EmbedWebAssets.cmake`, `colo-core.pc.in`.
+- `cmake/` — `OpenTUI.cmake`, `EmbedWebAssets.cmake`, `WriteReleaseManifest.cmake` (generates `share/colosseum/manifest.txt` for updater stale-file pruning), `colo-core.pc.in`.
 - `tests/` — `colo_core_c_api.c` (GLib-free C ABI smoke test), `core_isolated.c` (bare `colo-core` test), `core.c` (full GLib unit & integration test suite), `terminal.py` (PTY end-to-end tests), `clipboard.py`.
 - `docs/` — User and architecture documentation (`colo-core.md`, `addons.md`, `skills.md`, `architecture.md`, `server.md`, etc.).
 - `.github/workflows/` — `ci.yml`, `release.yml`, `pages.yml`.

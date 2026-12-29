@@ -160,7 +160,7 @@ jobs:
           if [ -f "${{ runner.temp }}/opentui-cache/opentui.h" ]; then
             OT_ARGS="-DOPENTUI_ROOT=${{ runner.temp }}/opentui-cache"
           fi
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCOLOSSEUM_EMBED_WEB=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
           if [ ! -f "${{ runner.temp }}/opentui-cache/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
             mkdir -p "${{ runner.temp }}/opentui-cache"
             cp -a build/_deps/opentui_native-src/. "${{ runner.temp }}/opentui-cache/"
@@ -253,6 +253,7 @@ jobs:
           chmod +x "${STAGE}/colo"
           ldd "${STAGE}/colo"
           "${STAGE}/colo" --version
+          cmake -DROOT="${STAGE}" -P cmake/WriteReleaseManifest.cmake
           tar -C dist -czf "dist/colosseum-${TAG}-${TARGET}.tar.gz" "colosseum-${TAG}-${TARGET}"
 
           # Lightweight server-only bundle (no WebUI, no TUI, no libopentui, no libcmark)
@@ -430,7 +431,7 @@ jobs:
           if [ -f "${{ runner.temp }}/opentui-cache/opentui.h" ]; then
             OT_ARGS="-DOPENTUI_ROOT=${{ runner.temp }}/opentui-cache"
           fi
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCOLOSSEUM_EMBED_WEB=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
           if [ ! -f "${{ runner.temp }}/opentui-cache/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
             mkdir -p "${{ runner.temp }}/opentui-cache"
             cp -a build/_deps/opentui_native-src/. "${{ runner.temp }}/opentui-cache/"
@@ -547,6 +548,7 @@ jobs:
           chmod +x "${STAGE}/colo"
           otool -L "${STAGE}/colo"
           "${STAGE}/colo" --version
+          cmake -DROOT="${STAGE}" -P cmake/WriteReleaseManifest.cmake
           tar -C dist -czf "dist/colosseum-${TAG}-${TARGET}.tar.gz" "colosseum-${TAG}-${TARGET}"
 
           # Lightweight server-only bundle (no WebUI, no TUI, no libopentui, no libcmark)
@@ -780,7 +782,7 @@ jobs:
           if [ -f "${OT_CACHE}/opentui.h" ]; then
             OT_ARGS="-DOPENTUI_ROOT=${OT_CACHE}"
           fi
-          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCOLOSSEUM_EMBED_WEB=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache ${OT_ARGS}
           if [ ! -f "${OT_CACHE}/opentui.h" ] && [ -f "build/_deps/opentui_native-src/opentui.h" ]; then
             mkdir -p "${OT_CACHE}"
             cp -a build/_deps/opentui_native-src/. "${OT_CACHE}/"
@@ -821,10 +823,15 @@ jobs:
           cp packaging/windows/colo.cmd packaging/windows/colo-web.cmd \
              packaging/windows/install.ps1 packaging/windows/uninstall.ps1 \
              README.md LICENSE "${STAGE}/"
+          if [ -d "${BIN}/share" ]; then
+            mv "${BIN}/share" "${STAGE}/share"
+          fi
 
           # Verify standalone execution without /clang64/bin on PATH.
           env -i SYSTEMROOT="${SYSTEMROOT:-C:/Windows}" WINDIR="${WINDIR:-C:/Windows}" \
             PATH="/c/Windows/System32:/c/Windows" "${BIN}/colo.exe" --version
+
+          cmake -DROOT="${STAGE}" -P cmake/WriteReleaseManifest.cmake
 
           # 1. Portable self-contained ZIP (full)
           (cd dist && zip -r "colosseum-${TAG}-${TARGET}.zip" "colosseum-${TAG}-${TARGET}")

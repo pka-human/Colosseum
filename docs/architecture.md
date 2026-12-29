@@ -13,7 +13,8 @@ include/
 cmake/
   colo-core.pc.in  pkg-config descriptor for colo-core
   OpenTUI.cmake    Pinned OpenTUI v0.9.9 download & SHA-256 verification
-  EmbedWebAssets.cmake  Embeds web/ and docs/{addons,skills}.md into web_assets.h
+  EmbedWebAssets.cmake  Optionally embeds web/ and docs/{addons,skills}.md into web_assets.h (COLOSSEUM_EMBED_WEB)
+  WriteReleaseManifest.cmake  Writes share/colosseum/manifest.txt for updater stale-file pruning
 
 src/
   -- colo-core (bare protocol + prompt + loop + optional HTTP LLM client; zero SQLite/LuaJIT/packs) --
@@ -50,11 +51,11 @@ src/
   arena.h          Umbrella header re-exporting protocol.h, workspace.h, session.h
 
 web/
-  index.html       Embedded single-page Web UI (Chat, Packs Studio, 30-Theme Gallery, Providers, Backend API)
+  index.html       Single-page Web UI (Chat, Packs Studio, 30-Theme Gallery, Providers, Backend API)
   styles.css       Flat, neutral, theme-driven stylesheet
   src/*.ts         TypeScript source parts of the zero-dependency SSE + REST client (concatenated in order)
-  app.js           Generated from src/*.ts (esbuild) and committed; embedded into the binary
-  mark.svg         Colosseum SVG emblem (embedded into binary via cmake/EmbedWebAssets.cmake)
+  app.js           Generated from src/*.ts (esbuild) and committed; shipped in share/colosseum/web/
+  mark.svg         Colosseum SVG emblem (shipped in share/colosseum/web/)
 
 tui/
   ui.h             Shared TUI state, hit-testing actions, selection & image cache structs

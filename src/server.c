@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1921,6 +1924,115 @@ static char *run_git_cmd(const char *cwd, char *const argv[]) {
 
 // ---------- Endpoint Handlers ----------
 
+#ifndef COLOSSEUM_SERVER_ONLY
+static char *server_resolve_exe_path(void) {
+#ifdef _WIN32
+    wchar_t wbuf[4096];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, (DWORD)G_N_ELEMENTS(wbuf));
+    if (n == 0 || n >= G_N_ELEMENTS(wbuf)) {
+        return NULL;
+    }
+    return g_utf16_to_utf8((const gunichar2 *)wbuf, -1, NULL, NULL, NULL);
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(NULL, &sz);
+    if (sz == 0) {
+        return NULL;
+    }
+    g_autofree char *raw = g_malloc(sz + 1);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        return NULL;
+    }
+    char resolved[4096];
+    if (realpath(raw, resolved)) {
+        return g_strdup(resolved);
+    }
+    return g_strdup(raw);
+#else
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0 || (size_t)n >= sizeof buf) {
+        return NULL;
+    }
+    buf[n] = '\0';
+    return g_strdup(buf);
+#endif
+}
+
+static void server_add_web_candidate(GPtrArray *dirs, const char *dir) {
+    if (!dir || !*dir) {
+        return;
+    }
+    for (guint i = 0; i < dirs->len; i++) {
+        if (g_str_equal(dirs->pdata[i], dir)) {
+            return;
+        }
+    }
+    g_ptr_array_add(dirs, g_strdup(dir));
+}
+
+// Locate the external Web UI directory. Search order:
+//   1. --web-dir override (opts->web_dir)
+//   2. COLOSSEUM_WEB_DIR environment variable
+//   3. <install-root>/share/colosseum/web next to the executable
+//   4. <exe-dir>/share/colosseum/web
+//   5. <exe-dir>/web (portable layouts)
+static GPtrArray *server_web_search_dirs(ColoServer *srv) {
+    GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+    if (srv && srv->web_dir && *srv->web_dir) {
+        server_add_web_candidate(dirs, srv->web_dir);
+    }
+    const char *env_dir = g_getenv("COLOSSEUM_WEB_DIR");
+    if (env_dir && *env_dir) {
+        server_add_web_candidate(dirs, env_dir);
+    }
+    g_autofree char *exe = server_resolve_exe_path();
+    if (exe && *exe) {
+        g_autofree char *exe_dir = g_path_get_dirname(exe);
+        g_autofree char *base = g_path_get_basename(exe_dir);
+        if (g_ascii_strcasecmp(base, "bin") == 0) {
+            g_autofree char *root = g_path_get_dirname(exe_dir);
+            g_autofree char *share_web =
+                g_build_filename(root, "share", "colosseum", "web", NULL);
+            server_add_web_candidate(dirs, share_web);
+        }
+        g_autofree char *exe_share =
+            g_build_filename(exe_dir, "share", "colosseum", "web", NULL);
+        server_add_web_candidate(dirs, exe_share);
+        g_autofree char *exe_web = g_build_filename(exe_dir, "web", NULL);
+        server_add_web_candidate(dirs, exe_web);
+    }
+    return dirs;
+}
+
+static char *server_load_disk_asset(ColoServer *srv, const char *asset_name, gsize *len_out,
+                                    char **etag_out) {
+    g_autoptr(GPtrArray) dirs = server_web_search_dirs(srv);
+    for (guint i = 0; i < dirs->len; i++) {
+        g_autofree char *fpath = g_build_filename(dirs->pdata[i], asset_name, NULL);
+        g_autofree char *data = NULL;
+        gsize len = 0;
+        if (!g_file_get_contents(fpath, &data, &len, NULL)) {
+            continue;
+        }
+        if (etag_out) {
+            GStatBuf st;
+            if (g_stat(fpath, &st) == 0) {
+                *etag_out = g_strdup_printf("\"%" G_GINT64_FORMAT "-%" G_GINT64_FORMAT "\"",
+                                            (gint64)st.st_mtime, (gint64)st.st_size);
+            } else {
+                *etag_out = NULL;
+            }
+        }
+        if (len_out) {
+            *len_out = len;
+        }
+        return g_steal_pointer(&data);
+    }
+    return NULL;
+}
+#endif
+
 static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 #ifdef COLOSSEUM_SERVER_ONLY
     (void)req;
@@ -2035,14 +2147,21 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         return;
     }
 
-    if (srv->web_dir && *srv->web_dir) {
-        g_autofree char *fpath = g_build_filename(srv->web_dir, asset_name, NULL);
-        g_autofree char *disk = NULL;
-        gsize dlen = 0;
-        if (g_file_get_contents(fpath, &disk, &dlen, NULL)) {
-            send_response(srv, fd, 200, ctype, disk, dlen);
+    gsize dlen = 0;
+    g_autofree char *disk_etag = NULL;
+    g_autofree char *disk = server_load_disk_asset(srv, asset_name, &dlen, &disk_etag);
+    if (disk) {
+        const char *dinm = req->headers ? g_hash_table_lookup(req->headers, "if-none-match") : NULL;
+        if (dinm && disk_etag && *disk_etag && strstr(dinm, disk_etag) != NULL) {
+            send_response_etag(srv, fd, 304, ctype, disk_etag, NULL, 0);
             return;
         }
+        send_response_etag(srv, fd, 200, ctype, disk_etag, disk, dlen);
+        return;
+    }
+    if (!embedded || embedded_size == 0) {
+        send_json_error(srv, fd, 404, "Not found");
+        return;
     }
     const char *inm = req->headers ? g_hash_table_lookup(req->headers, "if-none-match") : NULL;
     if (inm && embedded_etag && *embedded_etag && strstr(inm, embedded_etag) != NULL) {

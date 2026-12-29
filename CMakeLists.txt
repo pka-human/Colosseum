@@ -8,6 +8,7 @@ option(COLO_CORE_SHARED "Build colo-core as a shared library (OFF for static)" O
 option(COLO_ONLY_CORE "Build ONLY standalone colo-core library and its tests" OFF)
 option(COLOSSEUM_BUILD_SERVER "Build lightweight headless colo-server binary (no WebUI, no TUI)" ON)
 option(COLOSSEUM_ONLY_SERVER "Build ONLY colo-server without OpenTUI, libcmark, or embedded WebUI" OFF)
+option(COLOSSEUM_EMBED_WEB "Embed Web UI assets into colo.exe (OFF loads them from share/colosseum/web)" ON)
 
 # Scope COLOSSEUM_VERSION only to translation units that reference it so version bumps
 # preserve ccache hits across the rest of the codebase.
@@ -176,14 +177,19 @@ if(NOT COLO_ONLY_CORE)
 
   if(NOT COLOSSEUM_ONLY_SERVER)
     set(WEB_ASSETS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.h")
+    set(EMBED_WEB_FLAG "${CMAKE_CURRENT_BINARY_DIR}/generated/embed_web.flag")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    file(GENERATE OUTPUT "${EMBED_WEB_FLAG}" CONTENT "${COLOSSEUM_EMBED_WEB}\n")
     add_custom_command(
       OUTPUT "${WEB_ASSETS_HEADER}"
       COMMAND ${CMAKE_COMMAND}
         -DWEB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/web
         -DDOCS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/docs
+        -DEMBED_WEB=${COLOSSEUM_EMBED_WEB}
         -DOUT_HEADER=${WEB_ASSETS_HEADER}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedWebAssets.cmake
       DEPENDS
+        "${EMBED_WEB_FLAG}"
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedWebAssets.cmake
         ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html
         ${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css
@@ -251,8 +257,26 @@ if(NOT COLO_ONLY_CORE)
         "$<TARGET_FILE_DIR:colo>"
       COMMENT "Copying OpenTUI runtime library next to colo")
 
+    add_custom_command(TARGET colo POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:colo>/share/colosseum/web"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html"
+        "${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/web/app.js"
+        "${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg"
+        "$<TARGET_FILE_DIR:colo>/share/colosseum/web"
+      COMMENT "Copying Web UI assets into share/colosseum/web next to colo")
+
     install(TARGETS colo RUNTIME DESTINATION . COMPONENT full)
     install(FILES "${OPENTUI_RUNTIME_LIB}" DESTINATION . COMPONENT full)
+    install(FILES
+      "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html"
+      "${CMAKE_CURRENT_SOURCE_DIR}/web/styles.css"
+      "${CMAKE_CURRENT_SOURCE_DIR}/web/app.js"
+      "${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg"
+      DESTINATION share/colosseum/web
+      COMPONENT full)
   endif()
 
   if(COLOSSEUM_BUILD_SERVER OR COLOSSEUM_ONLY_SERVER)

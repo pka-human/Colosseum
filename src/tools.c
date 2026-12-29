@@ -1721,6 +1721,29 @@ static size_t count_occurrences(const char *hay, const char *needle) {
     return count;
 }
 
+// Normalize CRLF -> LF for matching, and restore CRLF on write when the original file used it.
+static char *normalize_newlines_lf(const char *s) {
+    GString *out = g_string_new(NULL);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\r' && p[1] == '\n') {
+            continue;
+        }
+        g_string_append_c(out, *p);
+    }
+    return g_string_free(out, false);
+}
+
+static char *restore_crlf(const char *s) {
+    GString *out = g_string_new(NULL);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n' && (p == s || p[-1] != '\r')) {
+            g_string_append_c(out, '\r');
+        }
+        g_string_append_c(out, *p);
+    }
+    return g_string_free(out, false);
+}
+
 static char *replace_occurrences(const char *hay, const char *needle, const char *repl,
                                  bool all) {
     size_t nlen = strlen(needle);
@@ -1817,7 +1840,9 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
         *kind = "err";
         return g_strdup_printf("edit io: %s", key);
     }
-    g_autofree char *updated = g_strdup(content);
+    bool crlf_file = strstr(content, "\r\n") != NULL;
+    g_autofree char *normalized = crlf_file ? normalize_newlines_lf(content) : g_strdup(content);
+    g_autofree char *updated = g_strdup(normalized);
     g_autoptr(GString) loc = g_string_new(NULL);
     for (guint i = 0; i < pairs->len; i++) {
         EditPair *p = pairs->pdata[i];
@@ -1828,7 +1853,13 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
         size_t cnt = count_occurrences(updated, p->search->str);
         if (cnt == 0) {
             *kind = "err";
-            return g_strdup_printf("edit nomatch: pair %u not found in %s", i + 1, key);
+            const char *hint = "";
+            if (crlf_file) {
+                hint = strchr(p->search->str, '\r')
+                           ? " (file uses CRLF; &search contained CR — use LF-only lines)"
+                           : " (file uses CRLF; line endings are normalized — check whitespace/content)";
+            }
+            return g_strdup_printf("edit nomatch: pair %u not found in %s%s", i + 1, key, hint);
         }
         if (cnt > 1 && !replace_all) {
             *kind = "err";
@@ -1853,9 +1884,10 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
         updated = next;
     }
 
+    g_autofree char *final_content = crlf_file ? restore_crlf(updated) : g_strdup(updated);
     notify_before_mutate(tc, abs);
     const char *wkind = NULL;
-    g_autofree char *wres = workspace_write(tc->root_fd, key, updated, &wkind);
+    g_autofree char *wres = workspace_write(tc->root_fd, key, final_content, &wkind);
     if (!g_str_equal(wkind, "out")) {
         *kind = "err";
         return g_strdup_printf("edit io: %s", wres);

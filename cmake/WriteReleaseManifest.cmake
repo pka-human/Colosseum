@@ -1,0 +1,25 @@
+# Write share/colosseum/manifest.txt listing every file shipped in a release stage.
+# Usage: cmake -DROOT=<stage-root> -P cmake/WriteReleaseManifest.cmake
+
+if(NOT DEFINED ROOT)
+  message(FATAL_ERROR "ROOT must be defined")
+endif()
+get_filename_component(ROOT_ABS "${ROOT}" ABSOLUTE)
+set(OUT "${ROOT_ABS}/share/colosseum/manifest.txt")
+file(MAKE_DIRECTORY "${ROOT_ABS}/share/colosseum")
+
+file(GLOB_RECURSE FILES LIST_DIRECTORIES false RELATIVE "${ROOT_ABS}" "${ROOT_ABS}/*")
+list(SORT FILES)
+set(LINES "# Colosseum release manifest (relative paths, forward slashes)\n")
+foreach(F IN LISTS FILES)
+  string(REPLACE "\\" "/" F "${F}")
+  if(F STREQUAL "share/colosseum/manifest.txt")
+    continue()
+  endif()
+  if(F MATCHES "(^|/)\\.DS_Store$" OR F MATCHES "(^|/)Uninstall\\.exe$")
+    continue()
+  endif()
+  string(APPEND LINES "${F}\n")
+endforeach()
+file(WRITE "${OUT}" "${LINES}")
+message(STATUS "Wrote release manifest: ${OUT}")

@@ -1528,6 +1528,160 @@ static void register_uninstall_entry(const wchar_t *dest_dir) {
     RegCloseKey(hk);
 }
 
+// ---------- Release Manifest Pruning ----------
+// share/colosseum/manifest.txt lists every file shipped by the release (relative to the
+// install root). On update, managed files present in the previous release but absent from
+// the new one are deleted so renamed/removed assets do not linger forever.
+
+typedef struct {
+    wchar_t **items;
+    size_t count;
+    size_t cap;
+} ManifestList;
+
+static void manifest_free(ManifestList *m) {
+    if (!m) return;
+    for (size_t i = 0; i < m->count; i++) {
+        free(m->items[i]);
+    }
+    free(m->items);
+    memset(m, 0, sizeof *m);
+}
+
+static void manifest_append(ManifestList *m, const wchar_t *item) {
+    if (!m || !item || !*item) return;
+    if (m->count == m->cap) {
+        size_t ncap = m->cap ? m->cap * 2 : 64;
+        wchar_t **ni = (wchar_t **)realloc(m->items, ncap * sizeof *ni);
+        if (!ni) return;
+        m->items = ni;
+        m->cap = ncap;
+    }
+    size_t len = wcslen(item);
+    wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof *copy);
+    if (!copy) return;
+    memcpy(copy, item, (len + 1) * sizeof *copy);
+    m->items[m->count++] = copy;
+}
+
+static bool manifest_read_file(const wchar_t *path, ManifestList *out) {
+    memset(out, 0, sizeof *out);
+    if (!path || !*path) return false;
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(hf);
+        return false;
+    }
+    size_t want = (size_t)fsz.QuadPart;
+    char *buf = (char *)malloc(want + 1);
+    if (!buf) {
+        CloseHandle(hf);
+        return false;
+    }
+    DWORD got = 0;
+    bool read_ok = ReadFile(hf, buf, (DWORD)want, &got, NULL) && got == want;
+    CloseHandle(hf);
+    if (!read_ok) {
+        free(buf);
+        return false;
+    }
+    buf[want] = '\0';
+    char *p = buf;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+        p += 3;
+    }
+    while (*p) {
+        char *line = p;
+        while (*p && *p != '\n' && *p != '\r') p++;
+        if (*p) {
+            *p++ = '\0';
+            while (*p == '\n' || *p == '\r') p++;
+        }
+        while (*line == ' ' || *line == '\t') line++;
+        size_t llen = strlen(line);
+        while (llen > 0 && (line[llen - 1] == ' ' || line[llen - 1] == '\t')) {
+            line[--llen] = '\0';
+        }
+        while (line[0] == '.' && line[1] == '/') line += 2;
+        if (!*line || line[0] == '#') continue;
+        if (strstr(line, "..")) continue;
+        if (line[0] == '/' || line[0] == '\\') continue;
+        if (strcmp(line, "share/colosseum/manifest.txt") == 0) continue;
+        for (char *q = line; *q; q++) {
+            if (*q == '\\') *q = '/';
+        }
+        wchar_t wline[MAX_PATH];
+        if (!utf8_to_wide(line, wline, MAX_PATH)) continue;
+        manifest_append(out, wline);
+    }
+    free(buf);
+    return true;
+}
+
+static bool manifest_contains(const ManifestList *m, const wchar_t *item) {
+    if (!m || !item) return false;
+    for (size_t i = 0; i < m->count; i++) {
+        if (wcscmp(m->items[i], item) == 0) return true;
+    }
+    return false;
+}
+
+static bool manifest_is_managed_path(const wchar_t *rel) {
+    if (!rel || !*rel) return false;
+    if (wcsncmp(rel, L"bin/", 4) == 0 || wcsncmp(rel, L"lib/", 4) == 0 ||
+        wcsncmp(rel, L"share/colosseum/web/", 20) == 0) {
+        return true;
+    }
+    static const wchar_t *const extras[] = {L"colo",       L"colo.exe",     L"colo-server",
+                                            L"colo-server.exe", L"colo.cmd", L"colo-web.cmd",
+                                            L"install.ps1", L"uninstall.ps1", L"README.md",
+                                            L"LICENSE"};
+    for (size_t i = 0; i < sizeof extras / sizeof extras[0]; i++) {
+        if (wcscmp(rel, extras[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void manifest_prune_stale(const wchar_t *install_dir, const ManifestList *oldm,
+                                 const ManifestList *newm) {
+    if (!install_dir || !*install_dir || !oldm || !newm) return;
+    size_t root_len = wcslen(install_dir);
+    for (size_t i = 0; i < oldm->count; i++) {
+        const wchar_t *rel = oldm->items[i];
+        if (manifest_contains(newm, rel)) continue;
+        if (!manifest_is_managed_path(rel)) continue;
+        wchar_t full[MAX_PATH];
+        if (!wfmt(full, MAX_PATH, L"%ls\\%ls", install_dir, rel)) continue;
+        for (wchar_t *q = full; *q; q++) {
+            if (*q == L'/') *q = L'\\';
+        }
+        DWORD attr = GetFileAttributesW(full);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        SetFileAttributesW(full, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(full);
+
+        wchar_t dir[MAX_PATH];
+        wcsncpy(dir, full, MAX_PATH - 1);
+        dir[MAX_PATH - 1] = L'\0';
+        for (;;) {
+            wchar_t *bs = wcsrchr(dir, L'\\');
+            if (!bs) break;
+            *bs = L'\0';
+            if (wcslen(dir) <= root_len) break;
+            const wchar_t *rel_dir = dir + root_len;
+            while (*rel_dir == L'\\') rel_dir++;
+            if (wcsncmp(rel_dir, L"bin", 3) != 0 && wcsncmp(rel_dir, L"lib", 3) != 0 &&
+                wcsncmp(rel_dir, L"share\\colosseum", 15) != 0) {
+                break;
+            }
+            if (!RemoveDirectoryW(dir)) break;
+        }
+    }
+}
+
 // ---------- Install / Update / Uninstall Execution ----------
 
 static bool run_install_or_update(wchar_t *err, int err_cap) {
@@ -1535,14 +1689,21 @@ static bool run_install_or_update(wchar_t *err, int err_cap) {
     set_progress(2, L"Checking running Colosseum processes...");
     stop_running_colo_in_dir(g_app.install_dir);
 
+    wchar_t manifest_path[MAX_PATH];
+    wfmt(manifest_path, MAX_PATH, L"%ls\\share\\colosseum\\manifest.txt", g_app.install_dir);
+    ManifestList old_manifest;
+    manifest_read_file(manifest_path, &old_manifest);
+
     if (g_app.override_zip[0]) {
         if (!extract_zip_range(g_app.override_zip, 0, 0, 8, 84, g_app.install_dir, err, err_cap)) {
+            manifest_free(&old_manifest);
             CoUninitialize();
             return false;
         }
     } else if (g_app.has_payload) {
         if (!extract_zip_range(g_app.exe_path, g_app.payload_offset, g_app.payload_size, 8, 84,
                                g_app.install_dir, err, err_cap)) {
+            manifest_free(&old_manifest);
             CoUninitialize();
             return false;
         }
@@ -1569,6 +1730,7 @@ static bool run_install_or_update(wchar_t *err, int err_cap) {
                 set_progress(4, L"Fetching latest release info from GitHub...");
                 if (!resolve_latest_release(rver, 64, zurl, 1024, zname, 256, surl, 1024, err,
                                             err_cap)) {
+                    manifest_free(&old_manifest);
                     CoUninitialize();
                     return false;
                 }
@@ -1586,6 +1748,7 @@ static bool run_install_or_update(wchar_t *err, int err_cap) {
 
         char sha256_hex[65] = {0};
         if (!winhttp_download_file_sha256(zurl, tmp_zip, rver, 6, 62, sha256_hex, err, err_cap)) {
+            manifest_free(&old_manifest);
             CoUninitialize();
             return false;
         }
@@ -1593,6 +1756,7 @@ static bool run_install_or_update(wchar_t *err, int err_cap) {
             set_progress(63, L"Verifying SHA-256 checksum...");
             if (!verify_sha256_against_sums(surl, zname, sha256_hex, err, err_cap)) {
                 DeleteFileW(tmp_zip);
+                manifest_free(&old_manifest);
                 CoUninitialize();
                 return false;
             }
@@ -1601,10 +1765,21 @@ static bool run_install_or_update(wchar_t *err, int err_cap) {
             extract_zip_range(tmp_zip, 0, 0, 65, 84, g_app.install_dir, err, err_cap);
         DeleteFileW(tmp_zip);
         if (!ext_ok) {
+            manifest_free(&old_manifest);
             CoUninitialize();
             return false;
         }
     }
+
+    // Remove files that belonged to the previous release but are absent from the new one.
+    if (old_manifest.count > 0) {
+        ManifestList new_manifest;
+        if (manifest_read_file(manifest_path, &new_manifest)) {
+            manifest_prune_stale(g_app.install_dir, &old_manifest, &new_manifest);
+            manifest_free(&new_manifest);
+        }
+    }
+    manifest_free(&old_manifest);
 
     set_progress(86, L"Installing uninstaller...");
     write_uninstaller_stub(g_app.install_dir);
