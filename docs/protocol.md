@@ -19,8 +19,8 @@ verify_token
 The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
-- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&plan`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
-- **No silent thinking bloat:** Provider `reasoning_content` streams natively into the UI (hidden by default; toggleable via `/thinking`), while protocol `&thoughts` is off by default (`--with-thoughts` enables it).
+- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
+- **Persistent `&thoughts` vs. hidden reasoning:** Provider `reasoning_content` is NOT preserved across turns and streams natively into the UI (hidden by default; toggleable via `/reasoning`). Protocol `&thoughts` is **enabled by default** (`thoughts_protocol = true`, toggleable via `/thoughts` or `--no-thoughts`) and serves as the agent's only cross-turn working memory (2–4 concise lines on routine steps; thorough structured blueprint with decisions, invariants, micro-plan, and brief code sketches on complex work).
 
 ---
 
@@ -31,11 +31,10 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | Command | Summary |
 | --- | --- |
 | `&status <≤8 words>` | Live progress label shown in the chat timeline. At most one per message. |
-| `&plan` | Concise working plan (English), sent at kickoff of non-trivial work and when scope changes. |
 | `&todo` | Checklist rendered in the sidebar (`[ ]`, `[~]`, `[x]` — updated as each milestone completes). |
 | `&say` | User-facing message (Markdown). |
 | `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. Questions are the last blocks before `&end`; up to 4 per message are shown one at a time. |
-| `&thoughts` | Optional protocol-level reasoning block (disabled by default). |
+| `&thoughts` | Persistent cross-turn working memory block (English, enabled by default). |
 | `&end` | Mandatory closing delimiter for every turn. |
 
 ### Filesystem (`fs`)
@@ -46,8 +45,7 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&find <glob> [in=<dir>] [n=100] [ignored]` | Sorted glob search respecting `.gitignore` unless `ignored` is passed. |
 | `&grep <path> [n=100] [ctx=0] [mode=lines\|files\|count] [glob=<g>] [ci] [lit]` | Ripgrep-style search over workspace files. |
 | `&write <path>` | Write full file contents (auto-creates parent dirs; enforces read-before-overwrite on existing files). |
-| `&edit <path> [all]` | Atomic multi-pair `&search` / `&replace` edits with stale-read protection. |
-| `&patch <path>` | Apply unified diff patches. |
+| `&edit <path> [all]` | Atomic multi-pair `&search` / `&replace` edits with stale-read protection (no closing `&end` per edit). |
 | `&mv <src> <dst>`, `&rm <path>` | Move/rename files or move a file to `.colosseum/trash/`. |
 
 ### Execution & Async (`exec`)

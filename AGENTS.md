@@ -4,7 +4,7 @@ Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-ser
 
 ## Repository Map
 
-- `include/colo-core.h` — GLib-free public C ABI header for standalone `colo-core` (`COLO_CORE_ABI_VERSION`, opaque handles, `colo_strdup`/`colo_free`).
+- `include/colo-core.h` — GLib-free public C ABI header for standalone `colo-core` (`COLO_CORE_ABI_VERSION` = 2, opaque handles, `colo_strdup`/`colo_free`).
 - `cmake/colo-core.pc.in` — `pkg-config` template for `colo-core`.
 - `src/` — Layered C23 libraries (`colo-core` → `colo-llm` → `colo-packs` → `colo-runtime` → `colo-runtime-ui`) and CLI entrypoint:
   - **Bare core (`colo-core`, shared by default, optional static, network-free / GLib only):**
@@ -25,7 +25,7 @@ Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-ser
     - `workspace.{h,c}` — Workspace directory access & secret policy.
     - `snapshot.{h,c}` — Copy-on-write per-file backups under `<state>/colosseum/undo/` and `redo/`.
   - **Runtime (`colo-runtime`):**
-    - `session.{h,c}` — SQLite WAL journal, activity grouping, redo archive.
+    - `session.{h,c}` — SQLite WAL journal, `session_stats` persistence across restarts/session switches, activity grouping, redo archive.
     - `gladius.{h,c}` — Arena.ai stateful session client registered via `gladius_register_llm_backend()` with `GladiusResponseMeta`.
     - `agent.{h,c}` — Full `Agent` orchestrator, `colo_runtime_init()`, KV-cache epochs, `§env` (`no_workspace`-aware), subagents (`&sub`, `&submsg`, `&subfree`, `&substatus`, `&wait`), timers, compaction, `/undo` & `/redo`.
   - **UI / Server (`colo-runtime-ui` & executables):**
@@ -89,6 +89,9 @@ ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-asan --output-on-failure
 - **Protocol `&` / `§` & KV-cache stability:**
   - Never mutate the system prompt or epoch prefix mid-epoch (preserve KV-cache hits). `&pack_save`, `&pack_enable`, `&mcp_save`, and `&mcp_enable` must NOT call `agent_refresh_system_prompt()` mid-epoch; return a runtime delta note in the tool reply instead. `&pack_enable` persists custom pack toggles to the pack manifest on disk (and supports `list`); `§env` lists custom packs including disabled ones.
   - Escape all tool/external output with `tools_escape_sigils()` before appending to harness replies so external data cannot forge `§` markers.
+  - Leaked XML/DSML tool-call markup triggers early stream abort (non-Gladius), writes a sanitized placeholder instead of raw markup into LLM history, and rolls back the rejected pair once the next step parses cleanly. Mid-batch `&end` lines are stripped from LLM history.
+  - Config keys are unified across C, `config.ini`, and REST API without legacy fallbacks: `[ui] show_reasoning` (`/reasoning`) controls UI visibility of reasoning & `&thoughts`, while `[protocol] thoughts_protocol` (`/thoughts`, default `true`) controls the protocol `&thoughts` block.
+  - `&plan` and `&patch` have been removed cleanly (`COLO_CORE_ABI_VERSION` = 2, no `on_plan_stream`).
   - Never append consecutive `user` messages to LLM history; merge tool outputs, steering `§user` / `§parent` messages, and notes into one harness reply.
   - Subagent `make_subagent_profile()` inherits enabled packs while disabling commands marked `CMD_EFFECT_NO_SUBAGENT`.
 - **Built-in packs:** When adding a built-in pack, add `src/packs/pack_<name>.c`, register it in `src/packs/packs_registry.c` (`colo_packs_init()`), update `PACK_*` / `PACK_ALL` in `src/profile.h`, wire tool dispatch via `colo_packs_register_command()`, and add its prompt hook via `profile_register_pack_prompt_hook()`.

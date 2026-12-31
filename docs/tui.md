@@ -24,15 +24,15 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write snapshots under the Colosseum state directory), and return the prompt to the composer. `force` keeps a pinned Gladius frontier session and sends a §undo notice. |
 | `/redo` | Redo the most recently undone turn: restore its conversation turns and workspace files. |
 | `/compact [new\|fast]` | Compact into a fresh KV-cache epoch. `new` forces a separate stateless summary; `fast` skips all model calls and builds the new epoch programmatically (recommended for Gladius overflow recovery). |
-| `/thinking`, `/thoughts [on\|hidden\|protocol]` | Show or hide model reasoning/thoughts in chat (`thoughts:on/hidden` in the top bar), or toggle protocol `&thoughts`. |
+| `/reasoning [on\|off]` | Show or hide model reasoning & `&thoughts` blocks in chat (`reasoning:on/hidden` in the top bar). |
+| `/thoughts [on\|off]` | Enable or disable protocol `&thoughts` working memory (always forced ON for Gladius). |
 | `/copy` | Copy the latest assistant reply to the desktop clipboard (Wayland/X11 native service with OSC 52 fallback). |
 | `/export [path]` | Export the current session transcript to Markdown (default: `.colosseum/sketchpad/session-NNN.md`). |
 | `/rename <title>` | Set a custom title for the current session (overrides auto-titling). |
-| `/status` | Display active provider, model, effort, thoughts state, epoch, token counts, and KV-cache hit rate. |
+| `/status` | Display active provider, model, effort, reasoning/`&thoughts` state, epoch, token counts, and KV-cache hit rate. |
 | `/stats` | Open the compact Stats table (model/runtime, context & auto-compact threshold, token totals, cache hit rate, Gladius session details). |
 | `/read <path>[:from-to]` | Inspect a file or directory directly from the composer. |
-| `/plan` | Open the agent's detailed execution plan overlay (`T` switches to `/todo`). |
-| `/todo` | Open the current task checklist overlay (`P` switches to `/plan`). |
+| `/todo` | Open the current task checklist overlay. |
 | `/activity` | Expand or collapse the latest activity status trace. |
 | `/diff` | Inspect workspace Git changes (excludes `.env*` and `.colosseum/**`). |
 
@@ -93,7 +93,7 @@ All `Ctrl+...` and modal letter shortcuts work identically in both English and R
 | `/providers` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `Enter` select · `A`/`+` add · `E` edit · `M` models · `D`/`Del` delete · `Esc` close. |
 | `/model` | `Alt+1..5` (or `←`/`→` on empty filter) switch role tab (`Main`/`Explore`/`Work`/`Review`/`Title`) · Type to filter or enter custom ID · `↑`/`↓` select · `PageUp`/`PageDown` page · `Tab` switch provider · `Ctrl+C` clear filter · `Enter` confirm. |
 | `/sessions`, `/theme`, `/effort` | `↑`/`↓` or `j`/`k` navigate · `Home`/`End` jump · `D`/`Del` delete session · `Enter` confirm · `Esc` cancel. |
-| `/plan`, `/todo`, `/diff` | `↑`/`↓` or `j`/`k` scroll · `PageUp`/`PageDown` page · `Home`/`End` jump · `P`/`T` switch plan/todo · `Esc` close. |
+| `/todo`, `/diff` | `↑`/`↓` or `j`/`k` scroll · `PageUp`/`PageDown` page · `Home`/`End` jump · `Esc` close. |
 | Delete confirmation | `Y` or `Enter` confirm · `N` or `Esc` cancel. |
 | `&ask` dock | `1`–`6` pick option · `↑`/`↓` move · `Space` toggle multi-select · type or `Ctrl+V` for custom answer · `Enter` submit · `Esc` dismiss. |
 
