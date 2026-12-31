@@ -1545,9 +1545,8 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
             } else if (g_str_equal(block->name, "status")) {
                 ok = ok && event(s, turn, "status", block->argument);
                 status_id = (int)sqlite3_last_insert_rowid(s->db);
-            } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "plan") ||
-                       g_str_equal(block->name, "todo") || g_str_equal(block->name, "say") ||
-                       g_str_equal(block->name, "final")) {
+            } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "todo") ||
+                       g_str_equal(block->name, "say") || g_str_equal(block->name, "final")) {
                 const char *ekind = g_str_equal(block->name, "final") ? "say" : block->name;
                 ok = event(s, turn, ekind, block->body->str);
             }
@@ -1743,7 +1742,7 @@ static bool is_valid_cmd_slug(const char *s, size_t len) {
     return true;
 }
 static bool is_meta_cmd_name(const char *name) {
-    static const char *const metas[] = {"thoughts", "status", "plan", "todo", "say",
+    static const char *const metas[] = {"thoughts", "status", "todo", "say",
                                         "final",    "ask",    "end",  "report"};
     for (size_t i = 0; i < G_N_ELEMENTS(metas); i++) {
         if (!strcmp(name, metas[i])) {
@@ -1775,10 +1774,10 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd,
         return false;
     }
     static const char *const cmds[] = {
-        "thoughts", "status", "plan",  "todo",   "say",     "final",  "ask",    "end",
-        "read",     "write",  "edit",  "patch",  "find",    "grep",   "mv",     "rm",
-        "bash",     "bg",     "bglog", "bgkill", "timer",   "wait",   "web",    "fetch",
-        "look",     "digest", "skill", "sub",    "submsg",  "subfree","report",
+        "thoughts", "status", "todo",   "say",     "final",  "ask",     "end",
+        "read",     "write",  "edit",   "find",    "grep",   "mv",      "rm",
+        "bash",     "bg",     "bglog",  "bgkill",  "timer",  "wait",    "web",    "fetch",
+        "look",     "digest", "skill",  "sub",     "submsg", "subfree", "report",
         "mcp"};
     for (size_t i = 0; i < G_N_ELEMENTS(cmds); i++) {
         if (!strcmp(name, cmds[i])) {

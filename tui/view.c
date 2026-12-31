@@ -1449,7 +1449,6 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                     g_str_has_prefix(head, "&write") || g_str_has_prefix(head, "&append");
                 bool is_lua = g_str_has_prefix(head, "&lua");
                 bool is_edit = g_str_has_prefix(head, "&edit");
-                bool is_patch = g_str_has_prefix(head, "&patch");
                 // &write and long blocks (>12 lines) start folded with click-to-expand;
                 // short blocks (<=12 lines, e.g. &bash/&edit/&lua) start expanded and can fold.
                 bool default_open = !is_file_write && blines <= 12;
@@ -1478,9 +1477,6 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
                                                    ? next->body
                                                    : NULL;
                         formatted_edit_rows(rows, body + 1, width, p ? p + 1 : NULL, res_head);
-                    } else if (is_patch) {
-                        const char *p = strchr(head, ' ');
-                        patch_rows_lang(rows, body + 1, width, false, p ? p + 1 : NULL);
                     } else {
                         formatted(rows, body + 1, width, (Style){.indent = 2, .selectable = true},
                                   false);
@@ -1650,7 +1646,7 @@ static void welcome(UI *u, int x, int y, int w, int h, gint64 now, bool empty) {
         {"/effort", "Set reasoning effort (model-aware: off..max)"},
         {"/compact", "Compact conversation context into a new epoch"},
         {"/sessions", "Resume or manage workspace sessions"},
-        {"/help", "Controls, /plan, @files, paste & shortcuts"},
+        {"/help", "Controls, /todo, @files, paste & shortcuts"},
     };
     bool stacked = w < 88;
     int left = x + (stacked ? 1 : MAX(2, w / 16));
@@ -2491,7 +2487,7 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
 
     help_section(rows, "Workspace & Agent Tools", width);
     help_item(rows, "/cd <dir>", "Change active workspace directory", width);
-    help_item(rows, "/plan  ·  /todo", "View agent execution blueprint or task list", width);
+    help_item(rows, "/todo", "View agent task list", width);
     help_item(rows, "/diff  ·  /activity", "Inspect Git diff or latest tool outputs", width);
     help_item(rows, "/studio  ·  /packs", "Tile hub for Packs, Agents, Skills & MCP + Lua/INI editor", width);
     help_item(rows, "/agents  ·  /skills", "Open Studio directly on Agents or Skills tab", width);
@@ -2683,7 +2679,7 @@ static void modal(UI *u, gint64 now) {
                 : (is_gladius_models || u->page == CONNECT ? 96
                    : (u->page == GLADIUS
                           ? 94
-                          : (u->page == SUBAGENTS || u->page == PLAN || u->page == HELP
+                          : (u->page == SUBAGENTS || u->page == HELP
                                  ? 92
                                  : (u->page == PACKS || u->page == UPDATE
                                         ? 86
@@ -2807,15 +2803,6 @@ static void modal(UI *u, gint64 now) {
             if (u->page == TODO) {
                 todo_rows(u, u->rows, body, true);
             }
-            if (u->page == PLAN) {
-                if (u->plan && *u->plan) {
-                    formatted(u->rows, u->plan, body, (Style){.selectable = true}, true);
-                } else {
-                    wrap(u->rows,
-                         "No plan yet. The agent creates a detailed plan for multi-step tasks.",
-                         body, (Style){.color = MUTED});
-                }
-            }
             if (u->page == HELP) {
                 help_modal_rows(u, u->rows, body);
             }
@@ -2851,10 +2838,7 @@ static void modal(UI *u, gint64 now) {
         count = (int)u->rows->len + (u->page == UPDATE ? 2 : 0);
         if (u->page == TODO) {
             heading = g_strdup_printf("Todo   %d/%d", u->done_count, u->todo_count);
-            hint = "↑↓/PgUp/PgDn scroll   P plan   Esc close";
-        } else if (u->page == PLAN) {
-            heading = g_strdup("Plan");
-            hint = "↑↓/PgUp/PgDn scroll   T todo   Esc close";
+            hint = "↑↓/PgUp/PgDn scroll   Esc close";
         } else if (u->page == HELP) {
             heading = g_strdup("Help · Controls, Shortcuts & Commands");
             hint = "↑↓/PgUp/PgDn scroll   Home/End jump   Esc close";
@@ -3880,17 +3864,8 @@ static void sidebar(UI *u, int x, int y, int w, int h, bool compact, gint64 now)
                       hovered(u, x + inset, title_y + 2, inner), now);
     }
     g_autofree char *progress = g_strdup_printf("Todo  %d/%d", u->done_count, u->todo_count);
-    bool show_plan_btn = !compact && u->plan && *u->plan && inner >= 20;
-    int plan_btn_w = show_plan_btn ? 6 : 0;
-    add_hit(u, x, heading, compact ? 14 : w - (show_plan_btn ? plan_btn_w + inset : 0),
-            HIT_OPEN_PAGE, TODO, NULL, true, false);
-    label(c, x + inset, heading, inner - plan_btn_w, ACCENT, true, progress);
-    if (show_plan_btn) {
-        int px = x + inset + inner - plan_btn_w;
-        bool phov = hovered(u, px, heading, plan_btn_w);
-        add_hit(u, px, heading, plan_btn_w, HIT_OPEN_PAGE, PLAN, NULL, true, false);
-        label(c, px, heading, plan_btn_w, phov ? ACCENT : MUTED, phov, "[Plan]");
-    }
+    add_hit(u, x, heading, compact ? 14 : w, HIT_OPEN_PAGE, TODO, NULL, true, false);
+    label(c, x + inset, heading, inner, ACCENT, true, progress);
     int first_y = heading + 2, item_x = x + inset, item_w = inner;
     if (compact) {
         first_y = heading;

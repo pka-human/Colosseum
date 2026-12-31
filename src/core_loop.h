@@ -85,7 +85,6 @@ typedef enum {
 typedef struct {
     void (*on_status)(const char *status, void *userdata);
     void (*on_say_stream)(const char *say_text, void *userdata);
-    void (*on_plan_stream)(const char *plan_text, void *userdata);
     void (*on_todo_stream)(const char *todo_text, void *userdata);
     void (*on_reasoning_stream)(const char *reasoning_text, void *userdata);
     void (*on_tool_start)(const char *name, const char *argument, const char *body, void *userdata);

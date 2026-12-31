@@ -40,7 +40,6 @@ const Command commands[] = {
     {"/thoughts", "Show or hide model thinking & thoughts", false},
     {"/thinking", "Show or hide model thinking & thoughts", false},
     {"/read", "Read a file or directory", true},
-    {"/plan", "View the agent's detailed plan", false},
     {"/todo", "Open the current checklist", false},
     {"/activity", "Inspect the latest commands and results", false},
     {"/diff", "Review workspace Git changes", false},
@@ -450,20 +449,6 @@ static void refresh_todo(UI *u) {
     ui_set_todo(u, latest);
 }
 
-static void ui_set_plan(UI *u, const char *plan_text) {
-    const char *next = plan_text ? plan_text : "";
-    if (u->plan && g_str_equal(u->plan, next)) {
-        return;
-    }
-    g_free(u->plan);
-    u->plan = g_strdup(next);
-}
-
-static void refresh_plan(UI *u) {
-    g_autofree char *latest = session_latest(u->session, "plan");
-    ui_set_plan(u, latest);
-}
-
 void refresh(UI *u) {
     int previous_question = u->question ? u->question->id : 0;
     u->question = NULL;
@@ -521,7 +506,6 @@ void refresh(UI *u) {
     chat_project(u, same);
     refresh_subagents(u);
     refresh_todo(u);
-    refresh_plan(u);
     if (!same) {
         u->todo_progress = u->todo_count ? (double)u->done_count / u->todo_count : 0.0;
     }
@@ -556,7 +540,6 @@ struct TurnWork {
     Batch *batch;
     char *live_status;
     char *live_say;
-    char *live_plan;
     char *live_todo;
     char *live_reasoning;
     char *summary;
@@ -623,14 +606,6 @@ static void cb_on_say(const char *say, void *userdata) {
     g_mutex_unlock(&w->lock);
 }
 
-static void cb_on_plan(const char *plan, void *userdata) {
-    TurnWork *w = userdata;
-    g_mutex_lock(&w->lock);
-    g_free(w->live_plan);
-    w->live_plan = g_strdup(plan);
-    g_mutex_unlock(&w->lock);
-}
-
 static void cb_on_todo(const char *todo, void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
@@ -651,7 +626,6 @@ static void cb_on_step_done(void *userdata) {
     TurnWork *w = userdata;
     g_mutex_lock(&w->lock);
     g_clear_pointer(&w->live_say, g_free);
-    g_clear_pointer(&w->live_plan, g_free);
     g_clear_pointer(&w->live_todo, g_free);
     g_clear_pointer(&w->live_reasoning, g_free);
     g_free(w->live_status);
@@ -665,7 +639,6 @@ static gpointer run_work_thread(gpointer data) {
     AgentCallbacks cb = {
         .on_status = cb_on_status,
         .on_say_stream = cb_on_say,
-        .on_plan_stream = cb_on_plan,
         .on_todo_stream = cb_on_todo,
         .on_reasoning_stream = cb_on_reasoning,
         .on_step_done = cb_on_step_done,
@@ -1662,9 +1635,7 @@ void work_tick(UI *u, gint64 now) {
     bool need_refresh = false;
     bool stream_changed = false;
     bool todo_changed = false;
-    bool plan_changed = false;
     bool reset_todo = false;
-    bool reset_plan = false;
     g_mutex_lock(&u->work->lock);
     if (u->work->live_status && g_strcmp0(u->status, u->work->live_status)) {
         g_free(u->status);
@@ -1675,18 +1646,6 @@ void work_tick(UI *u, gint64 now) {
         g_free(u->live_say);
         u->live_say = g_strdup(u->work->live_say);
         stream_changed = true;
-    }
-    if (u->work->live_plan) {
-        if (*u->work->live_plan) {
-            if (g_strcmp0(u->plan, u->work->live_plan)) {
-                ui_set_plan(u, u->work->live_plan);
-                plan_changed = true;
-            }
-        } else {
-            g_clear_pointer(&u->work->live_plan, g_free);
-            reset_plan = true;
-            plan_changed = true;
-        }
     }
     if (u->work->live_todo) {
         if (*u->work->live_todo) {
@@ -1713,14 +1672,11 @@ void work_tick(UI *u, gint64 now) {
 
     if (need_refresh) {
         refresh(u);
-    } else if (stream_changed || todo_changed || plan_changed) {
+    } else if (stream_changed || todo_changed) {
         if (reset_todo) {
             refresh_todo(u);
         }
-        if (reset_plan) {
-            refresh_plan(u);
-        }
-        if ((todo_changed && u->page == TODO) || (plan_changed && u->page == PLAN)) {
+        if (todo_changed && u->page == TODO) {
             g_clear_pointer(&u->rows, g_ptr_array_unref);
         }
         if (stream_changed) {
@@ -1755,7 +1711,6 @@ void finish_work(UI *u) {
     g_free(work->ask_title);
     g_free(work->live_status);
     g_free(work->live_say);
-    g_free(work->live_plan);
     g_free(work->live_todo);
     g_free(work->live_reasoning);
     if (work->batch) {
@@ -1946,8 +1901,6 @@ static void open_page(UI *u, Page page) {
                 break;
             }
         }
-    } else if (page == PLAN) {
-        refresh_plan(u);
     } else if (page == SUBAGENTS) {
         u->subagent_detail_idx = -1;
         refresh_subagents(u);
@@ -3460,8 +3413,6 @@ void submit(UI *u) {
             notice(u, "Unexpected argument. Type / to browse commands.");
         } else if (!strcmp(copy, "/todo")) {
             open_page(u, TODO);
-        } else if (!strcmp(copy, "/plan")) {
-            open_page(u, PLAN);
         } else if (!strcmp(copy, "/activity")) {
             if (!toggle_activity(u, 0, -1)) {
                 notice(u, "No recorded activity yet.");
@@ -4486,14 +4437,6 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             update_check_start(u, true);
             return;
         }
-    }
-    if (u->page == PLAN && lkey == 't') {
-        open_page(u, TODO);
-        return;
-    }
-    if (u->page == TODO && lkey == 'p') {
-        open_page(u, PLAN);
-        return;
     }
     if (u->page == GLADIUS) {
         if (lkey == 'm') {

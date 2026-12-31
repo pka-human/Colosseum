@@ -78,7 +78,7 @@ static const char *validate_ask(char **arg, GString *body, bool lenient) {
 
 static const ColoBuiltinPackDef dialog_pack = {
     "core",
-    "Core protocol blocks (&thoughts, &status, &plan, &todo, &say, &ask, &end)",
+    "Core protocol blocks (&thoughts, &status, &todo, &say, &final, &ask, &end)",
     PACK_CORE,
 };
 
@@ -95,12 +95,6 @@ static const ColoBuiltinCmdDef dialog_cmds[] = {
      CMD_GROUP_STATUS, PACK_CORE, "core", true, false,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
      .partial_preview = true, .validate_fn = validate_status},
-    {"plan", "&plan",
-     "Detailed technical execution plan for the agent (ALWAYS English). Send at kickoff of "
-     "non-trivial "
-     "tasks and update when scope changes.",
-     CMD_GROUP_PLAN, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"todo", "&todo",
      "Body: full replacement task list, one item per line starting with [ ] (pending), [~] "
      "(in progress, max one), or [x] (done) — no - or * bullets.",

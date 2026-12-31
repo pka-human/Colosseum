@@ -67,7 +67,7 @@ static char *exec_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, voi
                          "`colo.write`, undo-safe)"
                        : "",
                 has_sub ? " or spawning subagents" : "",
-                has_fs ? " Keep `&edit`/`&patch`/`&write` for normal targeted code edits — only "
+                has_fs ? " Keep `&edit`/`&write` for normal targeted code edits — only "
                          "edit via `&lua` for uniform bulk transforms."
                        : "",
                 has_skills ? " Load `&skill lua-runtime` for exact `colo.*` signatures, return "

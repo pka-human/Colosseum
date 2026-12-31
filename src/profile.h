@@ -6,7 +6,6 @@
 typedef enum {
     CMD_GROUP_THOUGHTS = 0,
     CMD_GROUP_STATUS,
-    CMD_GROUP_PLAN,
     CMD_GROUP_TODO,
     CMD_GROUP_SAY,
     CMD_GROUP_ACTION,
@@ -43,7 +42,7 @@ typedef enum { PARSE_STRICT = 0, PARSE_LENIENT } ParseMode;
 
 typedef enum {
     CMD_ROLE_ACTION = 0, // executable command (continues turn unless ends_turn_on_ok)
-    CMD_ROLE_PASSIVE,    // host-observed metadata/note (&thoughts, &status, &plan, &todo, &say)
+    CMD_ROLE_PASSIVE,    // host-observed metadata/note (&thoughts, &status, &todo, &say)
     CMD_ROLE_PAUSE,      // pauses turn waiting for host input (&ask or custom pause command)
     CMD_ROLE_TERMINAL,   // ends turn when not paired with unfinished actions (&final, &report, &done)
     CMD_ROLE_END         // frame delimiter (&end)
@@ -147,7 +146,6 @@ typedef struct {
     bool enable_status;
     bool enable_say;
     bool require_final_say;
-    bool enable_plan;
     bool enable_todo;
     bool enable_ask;
     bool enable_scratch;
@@ -183,7 +181,6 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
 void profile_set_thoughts(ProtocolProfile *p, ThoughtsMode mode);
 void profile_set_status(ProtocolProfile *p, bool enabled);
 void profile_set_say(ProtocolProfile *p, bool enabled, bool require_final);
-void profile_set_plan(ProtocolProfile *p, bool enabled);
 void profile_set_todo(ProtocolProfile *p, bool enabled);
 void profile_set_vision(ProtocolProfile *p, VisionMode mode);
 

@@ -11,10 +11,6 @@ static void append_order_list(GString *out, const ProtocolProfile *p) {
         g_string_append_printf(out, "%s`&status` (on action turns)", any ? ", " : "");
         any = true;
     }
-    if (p->enable_plan) {
-        g_string_append_printf(out, "%s`&plan`", any ? ", " : "");
-        any = true;
-    }
     if (p->enable_todo) {
         g_string_append_printf(out, "%s`&todo`", any ? ", " : "");
         any = true;
@@ -106,9 +102,7 @@ char *prompt_build(const ProtocolProfile *p) {
         out,
         "- **Turn handoff:** After `&end`, the harness executes your batch in order and replies in "
         "the next message. Keep this exact plain-text `&` format on every turn%s.\n\n",
-        (p->enable_plan || p->enable_todo)
-            ? " — including immediately after a long `&plan` or `&todo` block"
-            : "");
+        p->enable_todo ? " — including immediately after a long `&todo` block" : "");
 
     // # Hard rules
     g_string_append(
@@ -139,7 +133,7 @@ char *prompt_build(const ProtocolProfile *p) {
     if (p->enable_say || p->enable_status || p->enable_todo || p->enable_ask) {
         g_string_append(out, "- **Languages (strict):** Internal blocks (");
         bool first_en = true;
-        const char *en_cmds[] = {"thoughts", "plan", "report", "sub", "submsg"};
+        const char *en_cmds[] = {"thoughts", "report", "sub", "submsg"};
         for (size_t i = 0; i < G_N_ELEMENTS(en_cmds); i++) {
             if (profile_has_command(p, en_cmds[i])) {
                 g_string_append_printf(out, "%s`&%s`", first_en ? "" : ", ", en_cmds[i]);
@@ -308,23 +302,17 @@ char *prompt_build(const ProtocolProfile *p) {
         }
     }
 
-    // # Planning
-    if (p->enable_plan || p->enable_todo) {
+    // # Todo
+    if (p->enable_todo) {
         g_string_append_printf(
             out,
-            "# Planning\n"
+            "# Todo\n"
             "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
             "including a new follow-up request in the same session after an older `[x]` list), "
-            "inspect first with read-only commands if needed, then batch `&plan`/`&todo` with the "
-            "first actions in one kickoff message. Write `&plan` in English as a **concise, "
-            "actionable execution blueprint** (it guides your work and carries into "
-            "compaction summaries): specify the goal and design approach, key files and symbols "
-            "to inspect or modify, ordered concrete implementation steps, key invariants/edge "
-            "cases to preserve, and exact verification/test commands to run. Update `&plan` "
-            "whenever major discoveries change the approach. Keep `&todo` concise in the user's "
-            "language with at most one `[~]` item, update `&todo` in the same batch "
-            "whenever a step finishes and the next begins so live progress stays accurate, and "
-            "mark all items `[x]` %s.\n\n",
+            "inspect first with read-only commands if needed, then batch `&todo` with the first "
+            "actions in one kickoff message. Keep `&todo` concise in the user's language with at "
+            "most one `[~]` item, update `&todo` in the same batch whenever a step finishes and "
+            "the next begins so live progress stays accurate, and mark all items `[x]` %s.\n\n",
             has_final ? "before `&final`" : "before ending your turn");
     }
 

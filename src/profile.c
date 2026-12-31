@@ -424,9 +424,6 @@ static void sync_flags(ProtocolProfile *p) {
     if ((c = find_mut(p, "final"))) {
         c->enabled = p->enable_say && p->require_final_say;
     }
-    if ((c = find_mut(p, "plan"))) {
-        c->enabled = p->enable_plan;
-    }
     if ((c = find_mut(p, "todo"))) {
         c->enabled = p->enable_todo;
     }
@@ -460,7 +457,6 @@ ProtocolProfile *profile_new_default(void) {
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = true;
-    p->enable_plan = true;
     p->enable_todo = true;
     p->enable_ask = true;
     p->enable_scratch = true;
@@ -469,8 +465,6 @@ ProtocolProfile *profile_new_default(void) {
     p->end_required = true;
     p->warn_trailing = true;
     profile_set_packs(p, PACK_ALL);
-    // Keep patch off by default in prompt unless explicitly enabled (edit/write preferred).
-    profile_set_command_enabled(p, "patch", false);
     return p;
 }
 
@@ -480,7 +474,6 @@ ProtocolProfile *profile_new_local(void) {
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = false;
-    p->enable_plan = true;
     p->enable_todo = true;
     p->enable_ask = true;
     p->enable_scratch = true;
@@ -488,7 +481,7 @@ ProtocolProfile *profile_new_local(void) {
     p->parse_mode = PARSE_STRICT;
     p->end_required = false;
     p->warn_trailing = false;
-    const char *local_cmds[] = {"thoughts", "status", "plan", "todo", "say",
+    const char *local_cmds[] = {"thoughts", "status", "todo", "say",
                                 "final",    "read",   "ask",  "end"};
     for (size_t i = 0; i < G_N_ELEMENTS(local_cmds); i++) {
         CommandSpec *c = find_mut(p, local_cmds[i]);
@@ -508,7 +501,6 @@ ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_de
     p->enable_status = false;
     p->enable_say = false;
     p->require_final_say = false;
-    p->enable_plan = false;
     p->enable_todo = false;
     p->enable_ask = false;
     p->enable_scratch = false;
@@ -535,7 +527,6 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
     p->enable_status = src->enable_status;
     p->enable_say = src->enable_say;
     p->require_final_say = src->require_final_say;
-    p->enable_plan = src->enable_plan;
     p->enable_todo = src->enable_todo;
     p->enable_ask = src->enable_ask;
     p->enable_scratch = src->enable_scratch;
@@ -826,7 +817,6 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
         p->enable_status = true;
         p->enable_say = true;
         p->require_final_say = true;
-        p->enable_plan = true;
         p->enable_todo = true;
         p->enable_ask = true;
         p->enable_scratch = true;
@@ -835,7 +825,6 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
         p->allow_empty_end = false;
         p->no_workspace = false;
         profile_set_packs(p, PACK_ALL);
-        profile_set_command_enabled(p, "patch", true);
         profile_set_command_enabled(p, "report", false);
         return true;
     }
@@ -869,13 +858,11 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
             p->enable_status = true;
             p->enable_say = true;
             p->require_final_say = true;
-            p->enable_plan = true;
             p->enable_todo = true;
             p->enable_ask = true;
             p->enable_scratch = true;
             p->vision = VISION_NATIVE;
             profile_set_packs(p, PACK_ALL);
-            profile_set_command_enabled(p, "patch", false);
             profile_set_command_enabled(p, "report", false);
         }
         return true;
@@ -905,7 +892,6 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = true;
-    p->enable_plan = true;
     p->enable_todo = true;
     p->enable_ask = true;
     p->vision = VISION_NATIVE;
@@ -913,7 +899,6 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
     p->allow_empty_end = false;
     p->no_workspace = false;
     profile_set_packs(p, PACK_ALL);
-    profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
 
     // Apply agent identity & system prompt.
@@ -979,15 +964,12 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
         p->enable_status = false;
         p->enable_say = false;
         p->require_final_say = false;
-        p->enable_plan = false;
         p->enable_todo = false;
         p->enable_ask = false;
-    } else if (!p->enable_status && !p->enable_say && !p->enable_plan && !p->enable_todo &&
-               !p->enable_ask) {
+    } else if (!p->enable_status && !p->enable_say && !p->enable_todo && !p->enable_ask) {
         p->enable_status = true;
         p->enable_say = true;
         p->require_final_say = true;
-        p->enable_plan = true;
         p->enable_todo = true;
         p->enable_ask = true;
     }
@@ -1013,7 +995,6 @@ bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool en
             p->enable_status = enabled;
             p->enable_say = enabled;
             p->require_final_say = enabled;
-            p->enable_plan = enabled;
             p->enable_todo = enabled;
             p->enable_ask = enabled;
             if (!enabled) {
@@ -1028,10 +1009,9 @@ bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool en
             if (!c->custom && (c->pack & pk->builtin_bit)) {
                 if (g_str_equal(c->name, "end")) {
                     c->enabled = true;
-                } else if ((g_str_equal(c->name, "patch") || g_str_equal(c->name, "report")) &&
-                           enabled) {
-                    // Keep patch off by default when toggling fs on; &report is subagents-only
-                    // (depth >= 1 always enables it explicitly in make_subagent_profile).
+                } else if (g_str_equal(c->name, "report") && enabled) {
+                    // &report is subagents-only (depth >= 1 always enables it explicitly in
+                    // make_subagent_profile).
                     c->enabled = false;
                 } else {
                     c->enabled = enabled;
@@ -1069,8 +1049,6 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
         if (enabled) {
             p->enable_say = true;
         }
-    } else if (g_str_equal(name, "plan")) {
-        p->enable_plan = enabled;
     } else if (g_str_equal(name, "todo")) {
         p->enable_todo = enabled;
     } else if (g_str_equal(name, "ask")) {
@@ -1102,11 +1080,6 @@ void profile_set_status(ProtocolProfile *p, bool enabled) {
 void profile_set_say(ProtocolProfile *p, bool enabled, bool require_final) {
     p->enable_say = enabled;
     p->require_final_say = enabled && require_final;
-    sync_flags(p);
-}
-
-void profile_set_plan(ProtocolProfile *p, bool enabled) {
-    p->enable_plan = enabled;
     sync_flags(p);
 }
 
@@ -2897,9 +2870,6 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
         } else if (g_key_file_has_key(kf, "profile", "require_final_say", NULL)) {
             profile_set_say(p, p->enable_say,
                             g_key_file_get_boolean(kf, "profile", "require_final_say", NULL));
-        }
-        if (g_key_file_has_key(kf, "profile", "plan", NULL)) {
-            profile_set_plan(p, g_key_file_get_boolean(kf, "profile", "plan", NULL));
         }
         if (g_key_file_has_key(kf, "profile", "todo", NULL)) {
             profile_set_todo(p, g_key_file_get_boolean(kf, "profile", "todo", NULL));

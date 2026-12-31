@@ -177,14 +177,6 @@
       if (!isForActiveSession(d)) return;
       updateQueueUI(d.queue_len || 0, d.queued_text || "");
     });
-    es.addEventListener("plan", (e) => {
-      if (state.sse !== es) return;
-      markSseAlive();
-      const d = parseSseJson(e.data);
-      if (!isForActiveSession(d)) return;
-      state.activeSession!.plan = d.plan || "";
-      renderInspector();
-    });
     es.addEventListener("todo", (e) => {
       if (state.sse !== es) return;
       markSseAlive();

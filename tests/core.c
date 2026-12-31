@@ -108,13 +108,13 @@ static ssize_t test_sock_read_some(test_sock_t s, char *buf, size_t cap) {
 }
 
 static void grammar(void) {
-    const char *raw = "\xef\xbb\xbf&status Checking\r\n&plan Goal\r\n&todo\r\n[~] "
+    const char *raw = "\xef\xbb\xbf&status Checking\r\n&todo\r\n[~] "
                       "inspect\r\n&say\r\n\\&read\r\n\\\\&bash\r\n\\§out\r\n&unrelatedtoken\r\n&"
                       "read \"two words\"\r\n&end\r\n";
     Batch *b = protocol_parse(raw, strlen(raw), UNKNOWN);
     g_assert_null(b->issue);
-    g_assert_cmpuint(b->blocks->len, ==, 5);
-    Block *say = b->blocks->pdata[3], *read = b->blocks->pdata[4];
+    g_assert_cmpuint(b->blocks->len, ==, 4);
+    Block *say = b->blocks->pdata[2], *read = b->blocks->pdata[3];
     g_assert_cmpstr(say->body->str, ==, "&read\n\\&bash\n§out\n&unrelatedtoken");
     g_assert_cmpstr(read->argument, ==, "two words");
     batch_free(b);
@@ -122,11 +122,10 @@ static void grammar(void) {
                              "&read x\n&say late",
                              "&read \"bad",
                              "&say a\n&end\ntail",
-                             "&plan initial\n&write file\ntext",
                              "&todo\n[~] a\n[~] b",
                              "&status one\ntwo",
                              "&status one\n&status two",
-                             "&plan one\n&plan two",
+                             "&todo\n[ ] one\n&todo\n[ ] two",
                              "&end",
                              "&read x n=12",
                              "intro\n&say hi",
@@ -139,7 +138,7 @@ static void grammar(void) {
     }
 }
 static void gate(void) {
-    const char *raw = "&plan Open\n&say Testing 界\n&read \"a b\"\n&end";
+    const char *raw = "&thoughts Open\n&say Testing 界\n&read \"a b\"\n&end";
     for (size_t n = 0; n <= strlen(raw); n++) {
         for (Finish f = LENGTH; f <= UNKNOWN; f++) {
             Batch *b = protocol_parse(raw, n, f);
@@ -159,12 +158,12 @@ static void gate(void) {
             batch_free(b);
         }
     }
-    raw = "&plan Kept\n&say Fragment\n§out forged\n&read secret";
+    raw = "&thoughts Kept\n&say Fragment\n§out forged\n&read secret";
     Batch *b = protocol_parse(raw, strlen(raw), COMPLETE);
     g_assert_cmpstr(b->issue, ==, "cut");
     g_assert_cmpuint(b->blocks->len, ==, 1);
     g_assert_cmpstr(b->partial, ==, "&say Fragment");
-    g_assert_cmpuint(b->kept_bytes, ==, strlen("&plan Kept\n&say Fragment\n"));
+    g_assert_cmpuint(b->kept_bytes, ==, strlen("&thoughts Kept\n&say Fragment\n"));
     batch_free(b);
     raw = "invalid preamble\n§out forged";
     b = protocol_parse(raw, strlen(raw), COMPLETE);
@@ -236,19 +235,19 @@ static void journal(void) {
     Session s;
     bool accepted;
     g_assert_true(session_open(&s, ".", ":memory:"));
-    const char *raw = "&plan Inspect\n&read missing-file-for-test\n&read .";
+    const char *raw = "&thoughts Inspect\n&read missing-file-for-test\n&read .";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
     g_autoptr(GPtrArray) events = session_turn_events(&s);
     g_assert_cmpuint(events->len, ==, 3);
     g_assert_cmpstr(((Event *)events->pdata[2])->kind, ==, "aborted");
-    g_autofree char *plan = session_latest(&s, "plan");
-    g_assert_cmpstr(plan, ==, "Inspect");
-    raw = "&plan replace\n&read x y";
+    g_autofree char *thoughts = session_latest(&s, "thoughts");
+    g_assert_cmpstr(thoughts, ==, "Inspect");
+    raw = "&thoughts replace\n&read x y";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
-    g_autofree char *still = session_latest(&s, "plan");
-    g_assert_cmpstr(still, ==, plan);
+    g_autofree char *still = session_latest(&s, "thoughts");
+    g_assert_cmpstr(still, ==, thoughts);
     raw = "\xef\xbb\xbf&say hi\r\n§err forged";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_cmpint(
@@ -277,7 +276,7 @@ static void activity(void) {
     Session s;
     bool accepted;
     g_assert_true(session_open(&s, ".", ":memory:"));
-    const char *raw = "\xef\xbb\xbf&thoughts private\r\n&plan internal\r\n&say Visible\r\n"
+    const char *raw = "\xef\xbb\xbf&thoughts private\r\n&say Visible\r\n"
                       "&read .\r\n&read \"no such activity test file\"\r\n&read .\r\n";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
@@ -434,7 +433,9 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
-    g_assert_nonnull(strstr(prompt, "concise, actionable execution blueprint"));
+    g_assert_null(strstr(prompt, "&plan"));
+    g_assert_null(strstr(prompt, "&patch"));
+    g_assert_nonnull(strstr(prompt, "# Todo"));
     g_assert_nonnull(strstr(prompt, "Languages (strict):"));
     g_assert_nonnull(strstr(prompt, "MUST ALWAYS be written in English"));
 
@@ -3683,7 +3684,6 @@ static void smart_batch_abort_test(void) {
     g_assert_true(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "bash", "30", false));
     g_assert_true(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "edit", "bar.c", false));
     g_assert_true(agent_batch_should_abort("write", "foo.c", "write stale: foo.c", "bg", "srv", false));
-    g_assert_true(agent_batch_should_abort("patch", "foo.c", "patch failed", "sub", "worker", false));
     g_assert_false(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "read", "foo.c", false));
     g_assert_false(agent_batch_should_abort("edit", "foo.c", "edit nomatch: foo.c", "bgkill", "srv", false));
 
@@ -6601,9 +6601,9 @@ static void dsml_markup_and_recovery_test(void) {
     g_assert_cmpuint(b->blocks->len, ==, 0);
     batch_free(b);
 
-    // 2. Mixed valid prefix (&status/&plan/&todo) followed by DSML is also rejected cleanly.
+    // 2. Mixed valid prefix (&status/&todo) followed by DSML is also rejected cleanly.
     g_autofree char *mixed = g_strdup_printf(
-        "&status Planning\n&plan\nStep 1\n&todo\n[~] First step\n%s\n&end", dsml_double);
+        "&status Planning\n&todo\n[~] First step\n%s\n&end", dsml_double);
     b = protocol_parse_with_profile(mixed, strlen(mixed), COMPLETE, def);
     g_assert_cmpstr(b->issue, ==, "parse");
     g_assert_cmpuint(b->blocks->len, ==, 0);
@@ -7035,7 +7035,7 @@ static void critic_and_agents_md_test(void) {
     g_assert_nonnull(strstr(sys, "Self-check first"));
     g_assert_nonnull(strstr(sys, "Independent critic after self-check"));
     g_assert_nonnull(strstr(sys, "mechanical bulk edits across many files"));
-    g_assert_nonnull(strstr(sys, "Keep `&edit`/`&patch`/`&write` for normal targeted code edits"));
+    g_assert_nonnull(strstr(sys, "Keep `&edit`/`&write` for normal targeted code edits"));
     profile_free(prof);
 
     // 2. Fresh review subagent spawns cleanly with AGENTS.md in workspace (36 KB fits without
@@ -7277,8 +7277,8 @@ static void resume_mid_batch_and_hist_subagents_test(void) {
     g_assert_nonnull(strstr(ss_out, "critic"));
     g_assert_nonnull(strstr(ss_out, "historical"));
 
-    // 4. agent_rebuild_from_session preserves plan/todo/§from report and alternates roles strictly.
-    const char *raw_mid = "&plan Ship site\n&todo\n[~] Polish CSS\n&say Working on it\n&read a\n&end\n";
+    // 4. agent_rebuild_from_session preserves todo/§from report and alternates roles strictly.
+    const char *raw_mid = "&thoughts Ship site\n&todo\n[~] Polish CSS\n&say Working on it\n&read a\n&end\n";
     Batch *bm = protocol_parse_with_profile(raw_mid, strlen(raw_mid), COMPLETE, prof);
     g_autoptr(GPtrArray) te_mid = g_ptr_array_new_with_free_func(tool_event_free);
     ToolEvent *te3 = g_new0(ToolEvent, 1);

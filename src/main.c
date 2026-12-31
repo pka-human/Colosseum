@@ -926,7 +926,7 @@ static ProtocolProfile *build_profile_from_cli(
     const char *cli_system_prompt, int replace_prompt_opt, const char *packs_csv,
     const char *enable_packs_csv, const char *disable_packs_csv, const char *enable_csv,
     const char *disable_csv, int thoughts_opt, int status_opt, int say_opt, int ask_opt,
-    int plan_opt, int todo_opt, int scratch_opt, char *err, size_t err_size) {
+    int todo_opt, int scratch_opt, char *err, size_t err_size) {
     ProtocolProfile *prof = for_print_prompt ? profile_new_default() : agent_default_profile(cfg);
     if (load_default_packs) {
         profile_load_default_packs(prof, workspace_root);
@@ -1052,9 +1052,6 @@ static ProtocolProfile *build_profile_from_cli(
     }
     if (ask_opt == 0) {
         profile_set_command_enabled(prof, "ask", false);
-    }
-    if (plan_opt == 0) {
-        profile_set_plan(prof, false);
     }
     if (todo_opt == 0) {
         profile_set_todo(prof, false);
@@ -1248,7 +1245,7 @@ int main(int argc, char **argv) {
     const char *wake_prompt = NULL;
 
     int thoughts_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
-    int ask_opt = -1, plan_opt = -1, todo_opt = -1, scratch_opt = -1, replace_prompt_opt = -1;
+    int ask_opt = -1, todo_opt = -1, scratch_opt = -1, replace_prompt_opt = -1;
     g_autoptr(GPtrArray) prompts = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_files = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_dirs = g_ptr_array_new();
@@ -1491,7 +1488,6 @@ int main(int argc, char **argv) {
         OPT_SYSTEM_PROMPT,
         OPT_REPLACE_PROMPT,
         OPT_NO_ASK,
-        OPT_NO_PLAN,
         OPT_NO_TODO,
         OPT_NO_SCRATCH,
         OPT_WAKE_EVERY,
@@ -1567,7 +1563,6 @@ int main(int argc, char **argv) {
         {"no-status", 0, NULL, OPT_NO_STATUS},
         {"no-say", 0, NULL, OPT_NO_SAY},
         {"no-ask", 0, NULL, OPT_NO_ASK},
-        {"no-plan", 0, NULL, OPT_NO_PLAN},
         {"no-todo", 0, NULL, OPT_NO_TODO},
         {"no-scratch", 0, NULL, OPT_NO_SCRATCH},
         {"wake-every", 1, NULL, OPT_WAKE_EVERY},
@@ -1752,9 +1747,6 @@ int main(int argc, char **argv) {
         case OPT_NO_ASK:
             ask_opt = 0;
             break;
-        case OPT_NO_PLAN:
-            plan_opt = 0;
-            break;
         case OPT_NO_TODO:
             todo_opt = 0;
             break;
@@ -1869,7 +1861,7 @@ int main(int argc, char **argv) {
                  "              [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
                  "              [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
                  "              [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts]\n"
-                 "              [--no-status] [--no-say] [--no-ask] [--no-plan] [--no-todo] [--no-scratch]\n\n"
+                 "              [--no-status] [--no-say] [--no-ask] [--no-todo] [--no-scratch]\n\n"
                  "Environment:\n"
                  "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)\n"
                  "  COLOSSEUM_USER_AGENT                           Default HTTP User-Agent for LLM requests\n"
@@ -1910,8 +1902,8 @@ int main(int argc, char **argv) {
                  "       [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
                  "       [--name NAME] [--role ROLE] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "       [--no-thoughts|--with-thoughts] [--no-status] [--no-say] [--no-ask]\n"
-                 "       [--no-plan] [--no-todo] [--no-scratch]\n\n"
-                 "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp, /plan,\n"
+                 "       [--no-todo] [--no-scratch]\n\n"
+                 "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp,\n"
                  "/todo, /theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
 #endif
             return 0;
@@ -2103,7 +2095,7 @@ int main(int argc, char **argv) {
         cfg, print_prompt, no_workspace_opt ? NULL : root, load_default_packs, pack_dirs,
         pack_files, profile_path, cli_agent, agent_name, agent_role, cli_system_prompt,
         replace_prompt_opt, packs_csv, enable_packs_csv, disable_packs_csv, enable_csv, disable_csv,
-        thoughts_opt, status_opt, say_opt, ask_opt, plan_opt, todo_opt, scratch_opt, perr,
+        thoughts_opt, status_opt, say_opt, ask_opt, todo_opt, scratch_opt, perr,
         sizeof perr);
     if (!prof) {
         fprintf(stderr, "colo: profile error: %s\n", perr);

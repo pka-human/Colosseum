@@ -62,12 +62,6 @@ static char *cmd_edit(ToolContext *tc, const ProtocolProfile *prof, const Block 
     (void)ud;
     return tools_exec_edit(tc, b->argument ? b->argument : "", b->body ? b->body->str : "", kind);
 }
-static char *cmd_patch(ToolContext *tc, const ProtocolProfile *prof, const Block *b,
-                       const char **kind, void *ud) {
-    (void)prof;
-    (void)ud;
-    return tools_exec_patch(tc, b->argument ? b->argument : "", b->body ? b->body->str : "", kind);
-}
 static char *cmd_find(ToolContext *tc, const ProtocolProfile *prof, const Block *b,
                       const char **kind, void *ud) {
     (void)prof;
@@ -198,7 +192,7 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
                      : "");
         return g_string_free(out, false);
     }
-    if (slot == PROMPT_SLOT_EXAMPLE_KICKOFF && has_exec && (p->enable_plan || p->enable_todo)) {
+    if (slot == PROMPT_SLOT_EXAMPLE_KICKOFF && has_exec && p->enable_todo) {
         GString *out = g_string_new(NULL);
         g_string_append(
             out,
@@ -211,11 +205,6 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
         }
         if (p->enable_status) {
             g_string_append(out, "&status Inspecting workspace and tooling\n");
-        }
-        if (p->enable_plan) {
-            g_string_append(out, "&plan\nGoal: build feature X.\n"
-                                 "1. Inspect workspace and load needed skills.\n"
-                                 "2. Implement core files, then verify.\n");
         }
         if (p->enable_todo) {
             g_string_append(out, "&todo\n[~] Inspect workspace\n"
@@ -253,7 +242,7 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
 
 static const ColoBuiltinPackDef fs_pack = {
     "fs",
-    "Workspace filesystem tools (&read, &find, &grep, &write, &edit, &patch, &mv, &rm)",
+    "Workspace filesystem tools (&read, &find, &grep, &write, &edit, &mv, &rm)",
     PACK_FS,
 };
 
@@ -283,9 +272,6 @@ static const ColoBuiltinCmdDef fs_cmds[] = {
      "unique unless all is passed to replace every occurrence).",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
-    {"patch", "&patch <path>", "Body: unified diff patch for an existing file.", CMD_GROUP_ACTION,
-     PACK_FS, "fs", true, true,
-     .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
     {"mv", "&mv <src> <dst>", "Move or rename a path.", CMD_GROUP_ACTION, PACK_FS, "fs", true,
      false, .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE},
     {"rm", "&rm <path>", "Move a file to trash (no recursive directory delete).", CMD_GROUP_ACTION,
@@ -299,7 +285,6 @@ void colo_pack_fs_register(void) {
     colo_packs_register_command("read", cmd_read, NULL);
     colo_packs_register_command("write", cmd_write, NULL);
     colo_packs_register_command("edit", cmd_edit, NULL);
-    colo_packs_register_command("patch", cmd_patch, NULL);
     colo_packs_register_command("find", cmd_find, NULL);
     colo_packs_register_command("grep", cmd_grep, NULL);
     colo_packs_register_command("mv", cmd_mv, NULL);

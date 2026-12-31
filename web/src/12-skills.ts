@@ -1026,7 +1026,7 @@ return {
   -- replace_prompt = true,
   -- packs = { "web", "skills" },
   -- enable = { "timer", "wait", "say", "final" },
-  -- disable = { "status", "ask", "plan", "todo" },
+  -- disable = { "status", "ask", "todo" },
   -- wake_interval = 300,
   -- watch_interval = 30,
   -- watch = function(ctx) return nil end,

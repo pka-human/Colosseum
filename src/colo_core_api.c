@@ -431,12 +431,6 @@ static void cb_say(const char *s, void *ud) {
         w->inner->on_say_stream(s, w->inner->userdata);
     }
 }
-static void cb_plan(const char *s, void *ud) {
-    CoreCbWrap *w = ud;
-    if (w->inner && w->inner->on_plan_stream) {
-        w->inner->on_plan_stream(s, w->inner->userdata);
-    }
-}
 static void cb_todo(const char *s, void *ud) {
     CoreCbWrap *w = ud;
     if (w->inner && w->inner->on_todo_stream) {
@@ -475,7 +469,6 @@ static ColoCoreCallbacks make_core_cbs(CoreCbWrap *wrap, const ColoCallbacks *cb
     ColoCoreCallbacks out = {
         .on_status = cb_status,
         .on_say_stream = cb_say,
-        .on_plan_stream = cb_plan,
         .on_todo_stream = cb_todo,
         .on_reasoning_stream = cb_reason,
         .on_tool_start = cb_tool_start,

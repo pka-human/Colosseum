@@ -350,11 +350,9 @@ typedef struct {
     const ColoCoreCallbacks *cb;
     GString *line_buf;
     GString *say_buf;
-    GString *plan_buf;
     GString *todo_buf;
     GString *reasoning_buf;
     bool in_say;
-    bool in_plan;
     bool in_todo;
     bool saw_reasoning;
     bool saw_content;
@@ -369,12 +367,6 @@ static void live_flush_atomic(CoreLiveParse *lp) {
         lp->in_todo = false;
         if (lp->todo_buf->len > 0 && lp->cb->on_todo_stream) {
             lp->cb->on_todo_stream(lp->todo_buf->str, lp->cb->userdata);
-        }
-    }
-    if (lp->in_plan) {
-        lp->in_plan = false;
-        if (lp->plan_buf->len > 0 && lp->cb->on_plan_stream) {
-            lp->cb->on_plan_stream(lp->plan_buf->str, lp->cb->userdata);
         }
     }
 }
@@ -397,12 +389,6 @@ static void live_handle_line(CoreLiveParse *lp, const char *line) {
                 g_autofree char *st = g_strchomp(g_strdup(tail));
                 lp->has_explicit_status = true;
                 lp->cb->on_status(st, lp->cb->userdata);
-            } else if (sp->group == CMD_GROUP_PLAN) {
-                lp->in_plan = true;
-                g_string_set_size(lp->plan_buf, 0);
-                if (*tail) {
-                    g_string_append(lp->plan_buf, tail);
-                }
             } else if (sp->group == CMD_GROUP_TODO) {
                 lp->in_todo = true;
                 g_string_set_size(lp->todo_buf, 0);
@@ -425,12 +411,7 @@ static void live_handle_line(CoreLiveParse *lp, const char *line) {
             return;
         }
     }
-    if (lp->in_plan) {
-        if (lp->plan_buf->len) {
-            g_string_append_c(lp->plan_buf, '\n');
-        }
-        g_string_append(lp->plan_buf, line);
-    } else if (lp->in_todo) {
+    if (lp->in_todo) {
         const char *item = line;
         while (*item == ' ' || *item == '\t') {
             item++;
@@ -510,11 +491,9 @@ static void live_on_reset(const char *reason, void *ud) {
     CoreLiveParse *lp = ud;
     g_string_set_size(lp->line_buf, 0);
     g_string_set_size(lp->say_buf, 0);
-    g_string_set_size(lp->plan_buf, 0);
     g_string_set_size(lp->todo_buf, 0);
     g_string_set_size(lp->reasoning_buf, 0);
     lp->in_say = false;
-    lp->in_plan = false;
     lp->in_todo = false;
     lp->saw_reasoning = false;
     lp->saw_content = false;
@@ -563,7 +542,6 @@ static ColoCoreOutcome run_plain_chat(ColoCoreEngine *eng, const ColoCoreCallbac
         .cb = cb,
         .line_buf = g_string_new(NULL),
         .say_buf = g_string_new(NULL),
-        .plan_buf = g_string_new(NULL),
         .todo_buf = g_string_new(NULL),
         .reasoning_buf = g_string_new(NULL),
     };
@@ -579,7 +557,6 @@ static ColoCoreOutcome run_plain_chat(ColoCoreEngine *eng, const ColoCoreCallbac
     gint64 elapsed = MAX(1, g_get_monotonic_time() - t0);
     g_string_free(lp.line_buf, true);
     g_string_free(lp.say_buf, true);
-    g_string_free(lp.plan_buf, true);
     g_string_free(lp.todo_buf, true);
     g_string_free(lp.reasoning_buf, true);
 
@@ -634,7 +611,6 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
             .cb = cb,
             .line_buf = g_string_new(NULL),
             .say_buf = g_string_new(NULL),
-            .plan_buf = g_string_new(NULL),
             .todo_buf = g_string_new(NULL),
             .reasoning_buf = g_string_new(NULL),
         };
@@ -657,7 +633,6 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
         live_flush_atomic(&lp);
         g_string_free(lp.line_buf, true);
         g_string_free(lp.say_buf, true);
-        g_string_free(lp.plan_buf, true);
         g_string_free(lp.todo_buf, true);
         g_string_free(lp.reasoning_buf, true);
 

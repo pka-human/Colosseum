@@ -680,7 +680,6 @@ int run_tui(Session *session, ColoConfig *config, ProtocolProfile *profile, bool
     g_free(u.pack_detail_name);
     g_byte_array_unref(u.paste);
     g_free(u.todo);
-    g_free(u.plan);
     g_free(u.status);
     g_free(u.live_say);
     g_free(u.live_reasoning);

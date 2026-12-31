@@ -291,7 +291,6 @@ ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
         profile_set_thoughts(p, THOUGHTS_OFF);
     }
     // Depth-0 main agent enables all real implemented spec commands; &report is for depth >= 1.
-    profile_set_command_enabled(p, "patch", true);
     profile_set_command_enabled(p, "report", false);
     // Gladius Arena.ai chat does not use native vision by default; users can still re-enable it.
     if (cfg && config_is_gladius(cfg)) {
@@ -400,7 +399,6 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     }
     profile_set_status(p, false);
     profile_set_say(p, false, false);
-    profile_set_plan(p, false);
     profile_set_todo(p, false);
     // Disable all commands marked CMD_EFFECT_NO_SUBAGENT (self-authoring, recursion, timers, wait,
     // ask, substatus, subfree) so subagents cannot mutate the main profile or spawn nested agents.
@@ -410,21 +408,17 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
             c->enabled = false;
         }
     }
-    if (profile_has_pack_enabled(p, PACK_FS)) {
-        profile_set_command_enabled(p, "patch", true);
-    }
     profile_set_command_enabled(p, "report", true);
 
     if (g_str_equal(role, "explore")) {
-        const char *deny[] = {"write", "edit", "patch", "mv", "rm", "bash", "bg", "bgkill",
-                              "browser"};
+        const char *deny[] = {"write", "edit", "mv", "rm", "bash", "bg", "bgkill", "browser"};
         for (size_t i = 0; i < G_N_ELEMENTS(deny); i++) {
             profile_set_command_enabled(p, deny[i], false);
         }
     } else if (g_str_equal(role, "review")) {
         // Spec §7.2: review can read, run bash/scripts (writing temp scripts to .colosseum/tmp),
         // inspect screenshots with &look, use &digest/&skill, and finish with &report verdict=...
-        const char *deny[] = {"edit", "patch", "mv", "rm", "bg", "bgkill"};
+        const char *deny[] = {"edit", "mv", "rm", "bg", "bgkill"};
         for (size_t i = 0; i < G_N_ELEMENTS(deny); i++) {
             profile_set_command_enabled(p, deny[i], false);
         }
@@ -1197,12 +1191,6 @@ void agent_rebuild_from_session(Agent *a) {
                 g_autofree char *c_esc = tools_escape_sigils(c_trunc);
                 g_string_append_printf(pre, "summary:\n%s\n", c_esc);
             }
-        }
-        g_autofree char *latest_plan = session_latest(a->session, "plan");
-        if (latest_plan && *latest_plan) {
-            g_autofree char *p_trunc = g_strndup(latest_plan, 1500);
-            g_autofree char *p_esc = tools_escape_sigils(p_trunc);
-            g_string_append_printf(pre, "active plan:\n%s\n", p_esc);
         }
         g_autofree char *latest_todo = session_latest(a->session, "todo");
         if (latest_todo && *latest_todo) {
@@ -2225,8 +2213,8 @@ static CoreEffectClass classify_command_effect_for(const ProtocolProfile *prof, 
         g_str_equal(cmd, "substatus")) {
         return CORE_EFFECT_READ;
     }
-    if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "patch") ||
-        g_str_equal(cmd, "mv") || g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
+    if (g_str_equal(cmd, "write") || g_str_equal(cmd, "edit") || g_str_equal(cmd, "mv") ||
+        g_str_equal(cmd, "rm") || g_str_equal(cmd, "skill_save") ||
         g_str_equal(cmd, "skill_delete") || g_str_equal(cmd, "pack_save") ||
         g_str_equal(cmd, "pack_enable") || g_str_equal(cmd, "agent_save") ||
         g_str_equal(cmd, "mcp_save") || g_str_equal(cmd, "mcp_enable")) {
@@ -5111,11 +5099,9 @@ typedef struct {
     const AgentCallbacks *cb;
     GString *line_buf;
     GString *say_buf;
-    GString *plan_buf;
     GString *todo_buf;
     GString *reasoning_buf;
     bool in_say;
-    bool in_plan;
     bool in_todo;
     bool saw_reasoning;
     bool saw_content;
@@ -5130,12 +5116,6 @@ static void live_flush_atomic_blocks(LiveParse *lp) {
         lp->in_todo = false;
         if (lp->todo_buf->len > 0 && lp->cb->on_todo_stream) {
             lp->cb->on_todo_stream(lp->todo_buf->str, lp->cb->userdata);
-        }
-    }
-    if (lp->in_plan) {
-        lp->in_plan = false;
-        if (lp->plan_buf->len > 0 && lp->cb->on_plan_stream) {
-            lp->cb->on_plan_stream(lp->plan_buf->str, lp->cb->userdata);
         }
     }
 }
@@ -5158,12 +5138,6 @@ static void live_handle_line(LiveParse *lp, const char *line) {
                 g_autofree char *st = g_strchomp(g_strdup(tail));
                 lp->has_explicit_status = true;
                 lp->cb->on_status(st, lp->cb->userdata);
-            } else if (g_str_equal(sp->name, "plan")) {
-                lp->in_plan = true;
-                g_string_set_size(lp->plan_buf, 0);
-                if (*tail) {
-                    g_string_append(lp->plan_buf, tail);
-                }
             } else if (g_str_equal(sp->name, "todo")) {
                 lp->in_todo = true;
                 g_string_set_size(lp->todo_buf, 0);
@@ -5185,13 +5159,6 @@ static void live_handle_line(LiveParse *lp, const char *line) {
             }
             return;
         }
-    }
-    if (lp->in_plan) {
-        if (lp->plan_buf->len) {
-            g_string_append_c(lp->plan_buf, '\n');
-        }
-        g_string_append(lp->plan_buf, line);
-        return;
     }
     if (lp->in_todo) {
         const char *item = line;
@@ -5275,11 +5242,9 @@ static void live_on_reset(const char *reason, void *userdata) {
     LiveParse *lp = userdata;
     g_string_set_size(lp->line_buf, 0);
     g_string_set_size(lp->say_buf, 0);
-    g_string_set_size(lp->plan_buf, 0);
     g_string_set_size(lp->todo_buf, 0);
     g_string_set_size(lp->reasoning_buf, 0);
     lp->in_say = false;
-    lp->in_plan = false;
     lp->in_todo = false;
     lp->saw_reasoning = false;
     lp->saw_content = false;
@@ -5289,9 +5254,6 @@ static void live_on_reset(const char *reason, void *userdata) {
     }
     if (lp->cb->on_say_stream) {
         lp->cb->on_say_stream("", lp->cb->userdata);
-    }
-    if (lp->cb->on_plan_stream) {
-        lp->cb->on_plan_stream("", lp->cb->userdata);
     }
     if (lp->cb->on_todo_stream) {
         lp->cb->on_todo_stream("", lp->cb->userdata);
@@ -5603,10 +5565,9 @@ static char *compress_transcript_entry(const char *tag, const char *text, int pa
             }
             continue;
         }
-        // Shorten older &write / &edit / &patch bodies at pass >= 2 (keep head+tail 4 lines).
+        // Shorten older &write / &edit bodies at pass >= 2 (keep head+tail 4 lines).
         if (pass >= 2 && g_str_equal(tag, "ASSISTANT") &&
-            (g_str_has_prefix(ln, "&write ") || g_str_has_prefix(ln, "&edit ") ||
-             g_str_has_prefix(ln, "&patch "))) {
+            (g_str_has_prefix(ln, "&write ") || g_str_has_prefix(ln, "&edit "))) {
             g_string_append_printf(out, "%s\n", ln);
             int start = i + 1;
             int j = start;
@@ -5758,8 +5719,8 @@ static GPtrArray *build_transcript_items(Agent *a, guint prefix_end) {
             const char *body = g_hash_table_lookup(model_texts, GINT_TO_POINTER(e->turn));
             it->role_tag = g_strdup("USER");
             it->text = g_strdup_printf("§user\n%s", (body && *body) ? body : e->body);
-        } else if (g_str_equal(e->kind, "say") || g_str_equal(e->kind, "plan") ||
-                   g_str_equal(e->kind, "todo") || g_str_equal(e->kind, "cmd")) {
+        } else if (g_str_equal(e->kind, "say") || g_str_equal(e->kind, "todo") ||
+                   g_str_equal(e->kind, "cmd")) {
             it->role_tag = g_strdup("ASSISTANT");
             it->text = g_strdup_printf("[%s]\n%s", e->kind, e->body);
         } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "thoughts")) {
@@ -5954,7 +5915,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             "the next model now. Reply with plain Markdown only: no & commands, no tool\n"
             "calls, no preamble.\n\n"
             "The summary is what another AI model will have besides the user's requests,\n"
-            "the latest &plan and &todo, the file registry and the last few steps. That\n"
+            "the latest &todo and &thoughts, the file registry and the last few steps. That\n"
             "model has the same tools and rules as you and no memory of this session.\n"
             "Write it so it can continue the work seamlessly. English, dense, at most\n"
             "1500 words, with these exact 7 sections:\n\n"
@@ -5972,7 +5933,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             "## Open questions\nAnything the user still has to decide.\n\n"
             "If a previous summary is visible at the top of this conversation, merge it\n"
             "into yours: keep what is still true, drop what is obsolete, never just append.\n"
-            "Do not repeat the latest &plan, &todo, file registry or recent &thoughts: the\n"
+            "Do not repeat the latest &todo, file registry or recent &thoughts: the\n"
             "harness keeps them.\n";
         append_message_to(probe, "user", compact_prompt, NULL);
 
@@ -6165,15 +6126,10 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         }
     }
 
-    g_autofree char *plan = session_latest(a->session, "plan");
-    if (plan && *plan) {
-        g_autofree char *ep = tools_escape_sigils(plan);
-        g_string_append_printf(ho, "\n## B. Plan\n%s\n", ep);
-    }
     g_autofree char *todo = session_latest(a->session, "todo");
     if (todo && *todo) {
         g_autofree char *et = tools_escape_sigils(todo);
-        g_string_append_printf(ho, "\n## C. Todo\n%s\n", et);
+        g_string_append_printf(ho, "\n## B. Todo\n%s\n", et);
     }
 
     g_string_append_printf(ho, "\n## D. Agents\n%s\n", agents_sec ? agents_sec : "subs: none");
@@ -6323,8 +6279,7 @@ static bool has_line_start_section_sigil(const char *raw) {
 
 static bool is_meta_command(const char *name) {
     return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
-           g_str_equal(name, "plan") || g_str_equal(name, "todo") ||
-           g_str_equal(name, "say") || g_str_equal(name, "final") || g_str_equal(name, "ask") ||
+           g_str_equal(name, "todo") || g_str_equal(name, "say") || g_str_equal(name, "final") || g_str_equal(name, "ask") ||
            g_str_equal(name, "report") ||
            g_str_equal(name, "end");
 }
@@ -6412,7 +6367,6 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             .cb = cb,
             .line_buf = g_string_new(NULL),
             .say_buf = g_string_new(NULL),
-            .plan_buf = g_string_new(NULL),
             .todo_buf = g_string_new(NULL),
             .reasoning_buf = g_string_new(NULL),
         };
@@ -6458,7 +6412,6 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         live_flush_atomic_blocks(&lp);
         g_string_free(lp.line_buf, true);
         g_string_free(lp.say_buf, true);
-        g_string_free(lp.plan_buf, true);
         g_string_free(lp.todo_buf, true);
         g_string_free(lp.reasoning_buf, true);
 

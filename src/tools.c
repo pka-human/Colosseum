@@ -287,7 +287,7 @@ static const char *const BUILTIN_LUA_RUNTIME_SKILL_PART2 =
     "   return colo.sqlite('data.db', 'SELECT id, name FROM items WHERE active = ?', {1})\n"
     "   ```\n"
     "4. **Mechanical bulk edit across many files** (only for uniform/repetitive transforms — "
-    "keep `&edit`/`&patch` for normal targeted code edits; `colo.write` triggers `/undo` "
+    "keep `&edit` for normal targeted code edits; `colo.write` triggers `/undo` "
     "snapshots automatically):\n"
     "   ```lua\n"
     "   local changed = colo.json_array()\n"
@@ -1907,76 +1907,6 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
     }
     return g_strdup_printf("edit %s: %u pair%s applied", key, pairs->len,
                            pairs->len == 1 ? "" : "s");
-}
-
-static char *do_patch(ToolContext *tc, const char *arg, const char *body, const char **kind) {
-    g_autoptr(GPtrArray) toks = tools_tokenize(arg);
-    if (!toks->len) {
-        *kind = "err";
-        return g_strdup("patch parse: missing path");
-    }
-    g_autofree char *abs = NULL;
-    const char *reason = NULL;
-    g_autofree char *key = resolve_tool_path(tc, toks->pdata[0], true, false, &abs, &reason);
-    if (!key) {
-        *kind = "err";
-        return g_strdup_printf("patch %s: %s", reason, (const char *)toks->pdata[0]);
-    }
-    struct stat st;
-    if (stat(abs, &st) < 0 || !S_ISREG(st.st_mode)) {
-        *kind = "err";
-        return g_strdup_printf("patch notfound: %s", key);
-    }
-    g_autofree char *cur_hash = sha256_file(abs);
-    g_autofree char *known = hash_get(tc, key);
-    if (!known || !cur_hash || !g_str_equal(known, cur_hash)) {
-        *kind = "err";
-        return g_strdup_printf("patch stale: %s: read it with &read before patching", key);
-    }
-    g_autofree char *patch_bin = g_find_program_in_path("patch");
-    if (!patch_bin) {
-        *kind = "err";
-        return g_strdup(
-            "patch unavailable: 'patch' utility is not installed on this system — use &edit instead");
-    }
-    notify_before_mutate(tc, abs);
-    g_autofree char *tmp_path = NULL;
-    int tfd = g_file_open_tmp("colo-patch-XXXXXX", &tmp_path, NULL);
-    if (tfd < 0) {
-        *kind = "err";
-        return g_strdup("patch io: failed to allocate temp file");
-    }
-    size_t blen = body ? strlen(body) : 0;
-    if (blen) {
-        ssize_t ignored = write(tfd, body, blen);
-        (void)ignored;
-        if (body[blen - 1] != '\n') {
-            ignored = write(tfd, "\n", 1);
-            (void)ignored;
-        }
-    }
-    close(tfd);
-    char *argv[] = {"patch", "--no-backup-if-mismatch", "-s", "-N", abs, tmp_path, NULL};
-    g_autofree char *stdout_s = NULL;
-    g_autofree char *stderr_s = NULL;
-    int exit_status = 0;
-    bool spawned = g_spawn_sync(tc->root_path, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
-                                &stdout_s, &stderr_s, &exit_status, NULL);
-    unlink(tmp_path);
-    if (!spawned || !g_spawn_check_wait_status(exit_status, NULL)) {
-        *kind = "err";
-        const char *msg = (stderr_s && *stderr_s) ? stderr_s : (stdout_s ? stdout_s : "patch failed");
-        g_autofree char *clean = g_strstrip(g_strdup(msg));
-        return g_strdup_printf("patch failed: %s", clean);
-    }
-    record_change(tc, "patch", key);
-    g_autofree char *new_hash = sha256_file(abs);
-    if (new_hash) {
-        hash_set(tc, key, new_hash);
-        invalidate_ranges_for(tc, key);
-    }
-    *kind = "out";
-    return g_strdup_printf("patch %s: applied", key);
 }
 
 static bool is_ignored_dir(const char *name) {
@@ -5216,9 +5146,6 @@ char *tools_exec_write(ToolContext *tc, const char *arg, const char *body, const
 }
 char *tools_exec_edit(ToolContext *tc, const char *arg, const char *body, const char **kind) {
     return do_edit(tc, arg, body, kind);
-}
-char *tools_exec_patch(ToolContext *tc, const char *arg, const char *body, const char **kind) {
-    return do_patch(tc, arg, body, kind);
 }
 char *tools_exec_find(ToolContext *tc, const char *arg, const char **kind) {
     return do_find(tc, arg, kind);

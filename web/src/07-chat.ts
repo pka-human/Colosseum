@@ -576,23 +576,6 @@
       } else if (!isErr && resHead) {
         parts.push(`<div class="act-note">${esc(resHead)}</div>`);
       }
-    } else if (cmdName === "&patch") {
-      if (cmdBody) {
-        const lc = countLines(cmdBody);
-        parts.push(
-          renderToolPanel({
-            label: filePathArg ? `Patch · ${filePathArg}` : "Patch",
-            meta: `${lc} line${lc === 1 ? "" : "s"}`,
-            bodyHtml: `<div class="act-diff">${renderDiffLines(trimStr(cmdBody, 20000), filePathArg)}</div>`,
-            copyText: cmdBody,
-          })
-        );
-      }
-      if (isErr && resBody) {
-        pushOutPanel("Error", resBody);
-      } else if (!isErr && resHead) {
-        parts.push(`<div class="act-note">${esc(resHead)}</div>`);
-      }
     } else if (cmdName === "&bash" || cmdName === "&bg") {
       if (cmdBody.trim()) {
         const lc = countLines(cmdBody);

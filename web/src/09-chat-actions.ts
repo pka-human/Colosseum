@@ -458,12 +458,6 @@
           .join("")}`;
     }
 
-    // Plan
-    const planRaw = (sess && sess.plan) || "";
-    $("insp-plan").innerHTML = planRaw
-      ? `<div class="msg-body">${renderMarkdown(planRaw)}</div>`
-      : `<p class="muted-text">No active plan yet. Non-trivial tasks record their technical blueprint here via <code>&amp;plan</code>.</p>`;
-
     // Subagents
     const subs = (sess && sess.subagents) || [];
     const workingCount = subs.filter((s: any) => s.state === "working").length;

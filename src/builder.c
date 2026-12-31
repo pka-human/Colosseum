@@ -664,7 +664,6 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     profile_set_say(prof, true, true);
     profile_set_status(prof, true);
     prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
-    prof->enable_plan = false;
     prof->enable_todo = false;
     prof->enable_ask = true;
     prof->enable_scratch = false;

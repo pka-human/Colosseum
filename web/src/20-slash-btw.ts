@@ -17,7 +17,6 @@
     { name: "/status", hint: "Quick provider / model / context status" },
     { name: "/diff", hint: "Open the workspace diff file list" },
     { name: "/todo", hint: "Open the todo checklist" },
-    { name: "/plan", hint: "Open the agent plan" },
     { name: "/agents", hint: "Open subagents" },
     { name: "/subagents", hint: "Open subagents" },
     { name: "/undo", hint: "Undo the last turn and restore edited files" },
@@ -146,9 +145,6 @@
         return;
       case "/todo":
         openInspectorTab("todo");
-        return;
-      case "/plan":
-        openInspectorTab("plan");
         return;
       case "/agents":
       case "/subagents":

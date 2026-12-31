@@ -20,7 +20,6 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(RichText, rich_free)
 typedef enum {
     CHAT,
     TODO,
-    PLAN,
     ACTIVITY,
     DIFF,
     SESSIONS,
@@ -230,7 +229,7 @@ typedef struct {
     bool host_clipboard, clipboard_serving, clipboard_reading;
     ot_handle clipboard_op, clipboard_read_op;
     char *clipboard_text, *clipboard_next;
-    char *todo, *plan, *status, *notice, *project, *draft, *title;
+    char *todo, *status, *notice, *project, *draft, *title;
     char *live_say, *live_reasoning;
     Page page;
     GPtrArray *subagents;       // SubAgentSnapshot* (live + archived + session history)

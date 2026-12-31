@@ -4,7 +4,6 @@
 char *tools_exec_read(ToolContext *tc, const char *arg, const char **kind);
 char *tools_exec_write(ToolContext *tc, const char *arg, const char *body, const char **kind);
 char *tools_exec_edit(ToolContext *tc, const char *arg, const char *body, const char **kind);
-char *tools_exec_patch(ToolContext *tc, const char *arg, const char *body, const char **kind);
 char *tools_exec_find(ToolContext *tc, const char *arg, const char **kind);
 char *tools_exec_grep(ToolContext *tc, const char *arg, const char *body, const char **kind);
 char *tools_exec_mv(ToolContext *tc, const char *arg, const char **kind);

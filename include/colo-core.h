@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define COLO_CORE_ABI_VERSION 1
+#define COLO_CORE_ABI_VERSION 2
 
 #if defined(COLO_CORE_STATIC)
 #define COLO_CORE_API
@@ -195,7 +195,6 @@ typedef char *(*ColoToolFn)(const ColoBlockView *block, ColoToolContext *ctx, bo
 typedef struct {
     void (*on_status)(const char *status, void *userdata);
     void (*on_say_stream)(const char *say_text, void *userdata);
-    void (*on_plan_stream)(const char *plan_text, void *userdata);
     void (*on_todo_stream)(const char *todo_text, void *userdata);
     void (*on_reasoning_stream)(const char *reasoning_text, void *userdata);
     void (*on_tool_start)(const char *name, const char *argument, const char *body, void *userdata);

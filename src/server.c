@@ -761,8 +761,6 @@ static void json_add_profile_obj(JsonBuilder *b, const ProtocolProfile *prof) {
     json_builder_add_boolean_value(b, prof ? prof->enable_say : true);
     json_builder_set_member_name(b, "require_final_say");
     json_builder_add_boolean_value(b, prof ? prof->require_final_say : true);
-    json_builder_set_member_name(b, "enable_plan");
-    json_builder_add_boolean_value(b, prof ? prof->enable_plan : true);
     json_builder_set_member_name(b, "enable_todo");
     json_builder_add_boolean_value(b, prof ? prof->enable_todo : true);
     json_builder_set_member_name(b, "enable_ask");
@@ -940,17 +938,6 @@ static void cb_on_reasoning_stream(const char *r, void *ud) {
     g_autofree char *js = json_build_to_string(b);
     broadcast_sse_locked(srv, sid, "reasoning", js);
     g_mutex_unlock(&srv->lock);
-}
-
-static void cb_on_plan_stream(const char *plan, void *ud) {
-    ColoServer *srv = ud;
-    g_autoptr(JsonBuilder) b = json_builder_new();
-    json_builder_begin_object(b);
-    json_builder_set_member_name(b, "plan");
-    json_builder_add_string_value(b, plan ? plan : "");
-    json_builder_end_object(b);
-    g_autofree char *js = json_build_to_string(b);
-    broadcast_sse(srv, srv->session->id, "plan", js);
 }
 
 static void cb_on_todo_stream(const char *todo, void *ud) {
@@ -1198,7 +1185,6 @@ static gpointer run_turn_thread(gpointer data) {
     AgentCallbacks cb = {
         .on_status = cb_on_status,
         .on_say_stream = cb_on_say_stream,
-        .on_plan_stream = cb_on_plan_stream,
         .on_todo_stream = cb_on_todo_stream,
         .on_reasoning_stream = cb_on_reasoning_stream,
         .on_tool_start = cb_on_tool_start,
@@ -2685,7 +2671,6 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
     g_autoptr(GPtrArray) events = session_events(srv->session, 400);
     g_autoptr(GHashTable) model_texts = session_model_texts(events);
-    g_autofree char *plan = session_latest(srv->session, "plan");
     g_autofree char *todo = session_latest(srv->session, "todo");
 
     int budget = CLAMP((int)((gint64)win * 55 / 100), 3000, 80000);
@@ -2733,10 +2718,6 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     int used = 0;
     bool truncated = false;
     g_autoptr(GString) context = g_string_new(NULL);
-    if (plan && *plan) {
-        btw_append_context_block(context, "CURRENT PLAN", plan, 4000, &used, context_budget,
-                                 &truncated);
-    }
     if (todo && *todo) {
         btw_append_context_block(context, "CURRENT TODO", todo, 2500, &used, context_budget,
                                  &truncated);
@@ -2764,7 +2745,7 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             role = g_str_equal(e->kind, "err") ? "TOOL ERROR" : "TOOL RESULT";
             max_chars = 1200;
         } else {
-            continue; // status/plan/todo/thoughts/reasoning are noise for a side-channel Q&A
+            continue; // status/todo/thoughts/reasoning are noise for a side-channel Q&A
         }
         const char *body = e->body;
         if (g_str_equal(e->kind, "user")) {
@@ -2895,7 +2876,6 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     }
 
     g_autofree char *title = session_title(srv->session);
-    g_autofree char *plan = session_latest(srv->session, "plan");
     g_autofree char *todo = session_latest(srv->session, "todo");
     g_autoptr(GPtrArray) events = session_chat_ex(srv->session, 400, true);
     g_autoptr(GPtrArray) subs = agent_snapshot_subagents_full(srv->agent, srv->session);
@@ -2925,8 +2905,6 @@ static void handle_api_session_detail(ColoServer *srv, srv_sock_t fd, int sid) {
     g_autofree char *sess_qtxt = agent_queue_peek_grouped(srv->agent);
     json_builder_set_member_name(b, "queued_text");
     json_builder_add_string_value(b, sess_qtxt ? sess_qtxt : "");
-    json_builder_set_member_name(b, "plan");
-    json_builder_add_string_value(b, plan ? plan : "");
     json_builder_set_member_name(b, "todo");
     json_builder_add_string_value(b, todo ? todo : "");
     json_builder_set_member_name(b, "stats");
@@ -3777,7 +3755,6 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     profile_set_say(prof, true, true);
     profile_set_status(prof, true);
     prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
-    prof->enable_plan = false;
     prof->enable_todo = false;
     prof->enable_ask = true;
     prof->enable_scratch = false;
@@ -5036,7 +5013,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                             json_object_has_member(obj, "role") || json_object_has_member(obj, "system_prompt") ||
                             json_object_has_member(obj, "replace_system_prompt") || json_object_has_member(obj, "replace_prompt") ||
                             json_object_has_member(obj, "enable_status") || json_object_has_member(obj, "enable_say") ||
-                            json_object_has_member(obj, "require_final_say") || json_object_has_member(obj, "enable_plan") ||
+                            json_object_has_member(obj, "require_final_say") ||
                             json_object_has_member(obj, "enable_todo") || json_object_has_member(obj, "enable_ask") ||
                             json_object_has_member(obj, "enable_scratch");
         bool editable = srv->prof->plain_chat || g_str_equal(srv->prof->active_agent, "custom");
@@ -5080,9 +5057,6 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 bool rf = jbool(obj, "require_final_say", srv->prof->require_final_say);
                 profile_set_say(srv->prof, sy, rf);
             }
-            if (json_object_has_member(obj, "enable_plan")) {
-                profile_set_plan(srv->prof, jbool(obj, "enable_plan", srv->prof->enable_plan));
-            }
             if (json_object_has_member(obj, "enable_todo")) {
                 profile_set_todo(srv->prof, jbool(obj, "enable_todo", srv->prof->enable_todo));
             }
@@ -5099,11 +5073,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 (json_object_has_member(obj, "enable_status") ||
                  json_object_has_member(obj, "enable_say") ||
                  json_object_has_member(obj, "require_final_say") ||
-                 json_object_has_member(obj, "enable_plan") ||
                  json_object_has_member(obj, "enable_todo") ||
                  json_object_has_member(obj, "enable_ask"))) {
                 g_autoptr(GString) dis = g_string_new(NULL);
-                const char *core_cmds[] = {"status", "plan", "todo", "ask", "say", "final"};
+                const char *core_cmds[] = {"status", "todo", "ask", "say", "final"};
                 for (size_t i = 0; i < G_N_ELEMENTS(core_cmds); i++) {
                     if (!profile_has_command(srv->prof, core_cmds[i])) {
                         g_string_append_printf(dis, "%s%s", dis->len ? "," : "", core_cmds[i]);
@@ -6835,10 +6808,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                             }
                             PackInfo *cpk = profile_find_pack(srv->prof, cs->pack_name);
                             bool pack_on = cpk ? cpk->enabled : true;
-                            if (pack_on && !cs->enabled && !g_str_equal(cs->name, "patch")) {
+                            if (pack_on && !cs->enabled) {
                                 g_string_append_printf(dis, "%s%s", dis->len ? "," : "", cs->name);
-                            } else if ((!pack_on || g_str_equal(cs->name, "patch")) &&
-                                       cs->enabled) {
+                            } else if (!pack_on && cs->enabled) {
                                 g_string_append_printf(ena, "%s%s", ena->len ? "," : "", cs->name);
                             }
                         }
