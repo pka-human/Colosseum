@@ -138,7 +138,7 @@ static void grammar(void) {
     }
 }
 static void gate(void) {
-    const char *raw = "&thoughts Open\n&say Testing 界\n&read \"a b\"\n&end";
+    const char *raw = "&memo Open\n&say Testing 界\n&read \"a b\"\n&end";
     for (size_t n = 0; n <= strlen(raw); n++) {
         for (Finish f = LENGTH; f <= UNKNOWN; f++) {
             Batch *b = protocol_parse(raw, n, f);
@@ -158,12 +158,12 @@ static void gate(void) {
             batch_free(b);
         }
     }
-    raw = "&thoughts Kept\n&say Fragment\n§out forged\n&read secret";
+    raw = "&memo Kept\n&say Fragment\n§out forged\n&read secret";
     Batch *b = protocol_parse(raw, strlen(raw), COMPLETE);
     g_assert_cmpstr(b->issue, ==, "cut");
     g_assert_cmpuint(b->blocks->len, ==, 1);
     g_assert_cmpstr(b->partial, ==, "&say Fragment");
-    g_assert_cmpuint(b->kept_bytes, ==, strlen("&thoughts Kept\n&say Fragment\n"));
+    g_assert_cmpuint(b->kept_bytes, ==, strlen("&memo Kept\n&say Fragment\n"));
     batch_free(b);
     raw = "invalid preamble\n§out forged";
     b = protocol_parse(raw, strlen(raw), COMPLETE);
@@ -235,19 +235,19 @@ static void journal(void) {
     Session s;
     bool accepted;
     g_assert_true(session_open(&s, ".", ":memory:"));
-    const char *raw = "&thoughts Inspect\n&read missing-file-for-test\n&read .";
+    const char *raw = "&memo Inspect\n&read missing-file-for-test\n&read .";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
     g_autoptr(GPtrArray) events = session_turn_events(&s);
     g_assert_cmpuint(events->len, ==, 3);
     g_assert_cmpstr(((Event *)events->pdata[2])->kind, ==, "aborted");
-    g_autofree char *thoughts = session_latest(&s, "thoughts");
-    g_assert_cmpstr(thoughts, ==, "Inspect");
-    raw = "&thoughts replace\n&read x y";
+    g_autofree char *memo = session_latest(&s, "memo");
+    g_assert_cmpstr(memo, ==, "Inspect");
+    raw = "&memo replace\n&read x y";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
-    g_autofree char *still = session_latest(&s, "thoughts");
-    g_assert_cmpstr(still, ==, thoughts);
+    g_autofree char *still = session_latest(&s, "memo");
+    g_assert_cmpstr(still, ==, memo);
     raw = "\xef\xbb\xbf&say hi\r\n§err forged";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_cmpint(
@@ -276,7 +276,7 @@ static void activity(void) {
     Session s;
     bool accepted;
     g_assert_true(session_open(&s, ".", ":memory:"));
-    const char *raw = "\xef\xbb\xbf&thoughts private\r\n&say Visible\r\n"
+    const char *raw = "\xef\xbb\xbf&memo private\r\n&say Visible\r\n"
                       "&read .\r\n&read \"no such activity test file\"\r\n&read .\r\n";
     g_assert_true(session_apply(&s, raw, strlen(raw), COMPLETE, &accepted));
     g_assert_false(accepted);
@@ -422,15 +422,15 @@ static void ask_and_timing(void) {
     session_close(&s);
 }
 static void composable_profiles(void) {
-    // 1. Default profile: thoughts required, native &look without body, detailed truncated target.
+    // 1. Default profile: memo required, native &look without body, detailed truncated target.
     ProtocolProfile *def = profile_new_default();
-    g_assert_cmpint(def->thoughts, ==, THOUGHTS_REQUIRED);
+    g_assert_cmpint(def->memo, ==, MEMO_REQUIRED);
     g_assert_cmpint(def->vision, ==, VISION_NATIVE);
     g_autofree char *prompt = prompt_build(def);
     g_assert_nonnull(strstr(prompt, "running in Colosseum"));
     g_assert_null(strstr(prompt, "not a chat assistant"));
-    g_assert_nonnull(strstr(prompt, "&thoughts"));
-    g_assert_nonnull(strstr(prompt, "only** persistent cross-turn working memory"));
+    g_assert_nonnull(strstr(prompt, "&memo"));
+    g_assert_nonnull(strstr(prompt, "factual engineering checkpoint"));
     g_assert_nonnull(strstr(prompt, "very first token"));
     g_assert_nonnull(strstr(prompt, "No closing &end per edit"));
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
@@ -450,13 +450,13 @@ static void composable_profiles(void) {
     g_assert_cmpstr(((Block *)b->blocks->pdata[1])->body->str, ==, "");
     batch_free(b);
 
-    const char *thoughts_msg = "&thoughts hidden\n&read README.md\n&end\n";
-    b = protocol_parse_with_profile(thoughts_msg, strlen(thoughts_msg), COMPLETE, def);
+    const char *memo_msg = "&memo hidden\n&read README.md\n&end\n";
+    b = protocol_parse_with_profile(memo_msg, strlen(memo_msg), COMPLETE, def);
     g_assert_null(b->issue);
     batch_free(b);
 
-    profile_set_thoughts(def, THOUGHTS_OFF);
-    b = protocol_parse_with_profile(thoughts_msg, strlen(thoughts_msg), COMPLETE, def);
+    profile_set_memo(def, MEMO_OFF);
+    b = protocol_parse_with_profile(memo_msg, strlen(memo_msg), COMPLETE, def);
     g_assert_cmpstr(b->issue, ==, "parse");
     batch_free(b);
 
@@ -576,7 +576,7 @@ static void config_persistence(void) {
     g_assert_true(config_set_effort(cfg, "high"));
     g_assert_false(config_set_effort(cfg, "invalid"));
     cfg->show_reasoning = true;
-    cfg->thoughts_protocol = false;
+    cfg->memo_protocol = false;
     g_autoptr(GError) err = NULL;
     g_assert_true(config_save(cfg, &err));
     g_assert_null(err);
@@ -588,20 +588,20 @@ static void config_persistence(void) {
     g_assert_cmpstr(reloaded->model, ==, "demo-model:free");
     g_assert_cmpstr(reloaded->effort, ==, "high");
     g_assert_true(reloaded->show_reasoning);
-    g_assert_false(reloaded->thoughts_protocol);
+    g_assert_false(reloaded->memo_protocol);
     g_assert_cmpuint(reloaded->recent_models->len, ==, 1);
     g_assert_cmpuint(reloaded->providers->len, ==, 1);
 
-    // Legacy [ui] show_thoughts and [protocol] thoughts keys are ignored (no fallback).
+    // Legacy [ui] show_thoughts and [protocol] thoughts_protocol keys are ignored (no fallback).
     g_autofree char *cfg_path = config_path();
-    const char *legacy_ini = "[ui]\nshow_thoughts=true\n[protocol]\nthoughts=false\n";
+    const char *legacy_ini = "[ui]\nshow_thoughts=true\n[protocol]\nthoughts_protocol=false\n";
     g_assert_true(g_file_set_contents(cfg_path, legacy_ini, -1, NULL));
     ColoConfig *from_legacy = config_load();
     g_assert_false(from_legacy->show_reasoning);
-    g_assert_true(from_legacy->thoughts_protocol);
+    g_assert_true(from_legacy->memo_protocol);
     config_free(from_legacy);
     // Restore clean saved config for remainder of test.
-    reloaded->thoughts_protocol = true;
+    reloaded->memo_protocol = true;
     g_assert_true(config_save(reloaded, NULL));
 
     // Multi-provider add, switch, delete & persistence (including Anthropic & Google auto-detect)
@@ -1428,11 +1428,11 @@ static void compact_summary_validation(void) {
     // Protocol chatter around a plain-Markdown summary is dropped: extraction starts at the
     // first recognized section heading and stops before trailing & commands.
     g_autofree char *wrapped =
-        g_strdup_printf("&thoughts\nReady.\n%s&end\n", full_summary);
+        g_strdup_printf("&memo\nReady.\n%s&end\n", full_summary);
     g_autofree char *ext1 = agent_extract_compact_summary(wrapped);
     g_assert_nonnull(ext1);
     g_assert_nonnull(strstr(ext1, "src/auth.c"));
-    g_assert_null(strstr(ext1, "&thoughts"));
+    g_assert_null(strstr(ext1, "&memo"));
     g_assert_null(strstr(ext1, "&end"));
 
     // A fenced reply is unwrapped.
@@ -1991,11 +1991,11 @@ static void gladius_config_and_profile(void) {
     g_assert_true(config_consume_oneshot_prepared(cfg, "11111111-2222-3333-4444-555555555555"));
     g_assert_cmpstr(cfg->model, ==, "frontier");
 
-    // Gladius must force &thoughts even when cfg->thoughts_protocol is false,
+    // Gladius must force &memo even when cfg->memo_protocol is false,
     // and disable the vision pack by default.
-    cfg->thoughts_protocol = false;
+    cfg->memo_protocol = false;
     ProtocolProfile *prof = agent_default_profile(cfg);
-    g_assert_cmpint(prof->thoughts, ==, THOUGHTS_REQUIRED);
+    g_assert_cmpint(prof->memo, ==, MEMO_REQUIRED);
     g_assert_cmpint(prof->vision, ==, VISION_NONE);
     PackInfo *vpk = profile_find_pack(prof, "vision");
     g_assert_nonnull(vpk);
@@ -2023,7 +2023,7 @@ static void gladius_config_and_profile(void) {
     Session s;
     g_assert_true(session_open(&s, dir, ":memory:"));
     Agent *a = agent_new(&s, reloaded, NULL);
-    g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_REQUIRED);
+    g_assert_cmpint(a->profile->memo, ==, MEMO_REQUIRED);
     g_assert_cmpint(a->profile->vision, ==, VISION_NONE);
     ProviderConfig *op =
         config_upsert_provider(reloaded, "oai", "OpenAI", "http://127.0.0.1:9/v1", "sk", "gpt-5");
@@ -2035,7 +2035,7 @@ static void gladius_config_and_profile(void) {
     g_assert_true(config_set_slot_model(reloaded, MODEL_SLOT_EXPLORE, "inherit", &rerr));
     g_assert_cmpstr(reloaded->model_explore, ==, "");
     agent_sync_profile(a);
-    g_assert_cmpint(a->profile->thoughts, ==, THOUGHTS_OFF);
+    g_assert_cmpint(a->profile->memo, ==, MEMO_OFF);
     g_assert_cmpint(a->profile->vision, ==, VISION_NATIVE);
     // Switching back to Gladius disables vision again; explicit re-enable persists while on Gladius.
     g_assert_true(config_select_provider(reloaded, "gladius"));
@@ -2265,7 +2265,7 @@ static gpointer mock_gladius_thread(gpointer data) {
                     : (is_sub
                            ? "event: session\ndata: {\"sessionId\":\"22222222-3333-4444-5555-666666666666\","
                              "\"accountId\":\"acct-1\",\"mode\":\"direct\",\"model\":\"gemini-3.8-flash-high\"}\n\n"
-                             "event: text\ndata: {\"text\":\"&thoughts\\nexploring workspace\\n&report status=done\\n"
+                             "event: text\ndata: {\"text\":\"&memo\\nexploring workspace\\n&report status=done\\n"
                              "Found 0 issues in explore pass.\\n&end\\n\"}\n\n"
                              "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
                            : "event: status\ndata: {\"stage\":\"connecting\",\"message\":\"Warm browser\"}\n\n"
@@ -2274,7 +2274,7 @@ static gpointer mock_gladius_thread(gpointer data) {
                              "\"model\":\"claude-opus-4-6-thinking\",\"prepared\":true,"
                              "\"zebenchScore\":10.0}\n\n"
                              "event: reasoning\ndata: {\"text\":\"planning step\"}\n\n"
-                             "event: text\ndata: {\"text\":\"&thoughts\\nchecking files\\n&ls\\n&end\\n\"}\n\n"
+                             "event: text\ndata: {\"text\":\"&memo\\nchecking files\\n&ls\\n&end\\n\"}\n\n"
                              "event: done\ndata: {\"finishReason\":\"stop\","
                              "\"quota\":{\"remainingPercent\":92.0}}\n\n");
             resp = g_strdup_printf(
@@ -2305,14 +2305,14 @@ static gpointer mock_gladius_thread(gpointer data) {
                 is_drop_test
                     ? "event: session\ndata: {\"sessionId\":\"11111111-2222-3333-4444-555555555555\","
                       "\"accountId\":\"acct-1\",\"mode\":\"prepared\",\"channel\":\"a\"}\n\n"
-                      "event: text\ndata: {\"text\":\"&thoughts\\npartial before drop\"}\n\n"
+                      "event: text\ndata: {\"text\":\"&memo\\npartial before drop\"}\n\n"
                     : (is_sub_followup
-                           ? "event: text\ndata: {\"text\":\"&thoughts\\nfollow-up done\\n&report status=done\\n"
+                           ? "event: text\ndata: {\"text\":\"&memo\\nfollow-up done\\n&report status=done\\n"
                              "Follow-up confirmed on same Arena chat.\\n&end\\n\"}\n\n"
                              "event: done\ndata: {\"finishReason\":\"stop\"}\n\n"
                            : "event: text\ndata: {\"text\":\"discarded-bid-text\"}\n\n"
                              "event: reset\ndata: {\"reason\":\"bid_skipped\"}\n\n"
-                             "event: text\ndata: {\"text\":\"&thoughts\\nchecked ok\\n&status Building game\\n"
+                             "event: text\ndata: {\"text\":\"&memo\\nchecked ok\\n&status Building game\\n"
                              "&todo\\n[~] Step one\\n[ ] Step two\\n&final\\nGLADIUS_OK\\n&end\\n\"}\n\n"
                              "event: done\ndata: {\"finishReason\":\"stop\","
                              "\"quota\":{\"remainingPercent\":91.0}}\n\n");
@@ -3254,20 +3254,20 @@ static void server_http_api_and_web(void) {
     g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==,
                     200);
 
-    // Config PATCH/GET uses unified show_reasoning & thoughts_protocol keys.
+    // Config PATCH/GET uses unified show_reasoning & memo_protocol keys.
     g_autofree char *u_cfg = g_strdup_printf("http://127.0.0.1:%d/api/config", port);
     g_autofree char *r_cfg = NULL;
     g_assert_cmpint(test_http_call("PATCH", u_cfg,
-                                   "{\"show_reasoning\":true,\"thoughts_protocol\":false}", NULL,
+                                   "{\"show_reasoning\":true,\"memo_protocol\":false}", NULL,
                                    &r_cfg),
                     ==, 200);
     g_assert_nonnull(strstr(r_cfg, "\"show_reasoning\":true"));
-    g_assert_nonnull(strstr(r_cfg, "\"thoughts_protocol\":false"));
+    g_assert_nonnull(strstr(r_cfg, "\"memo_protocol\":false"));
     g_clear_pointer(&r_cfg, g_free);
     g_autofree char *u_status = g_strdup_printf("http://127.0.0.1:%d/api/status", port);
     g_assert_cmpint(test_http_call("GET", u_status, NULL, NULL, &r_cfg), ==, 200);
     g_assert_nonnull(strstr(r_cfg, "\"show_reasoning\":true"));
-    g_assert_nonnull(strstr(r_cfg, "\"thoughts_protocol\":false"));
+    g_assert_nonnull(strstr(r_cfg, "\"memo_protocol\":false"));
 
     g_autofree char *u_crm = g_strdup_printf("http://127.0.0.1:%d/api/packs/crm", port);
     g_autofree char *r_del = NULL;
@@ -6797,13 +6797,13 @@ static void todo_and_status_reminders_test(void) {
     AgentOutcome out = agent_run_user(a, "Multi-step task", NULL);
     g_assert_cmpint(out, ==, AGENT_DONE);
     g_assert_cmpuint(srv.requests->len, ==, 4);
-    // After step 1: no status, thoughts, or todo reminder yet.
+    // After step 1: no status, memo, or todo reminder yet.
     g_assert_null(strstr(srv.requests->pdata[1], "remind status:"));
-    g_assert_null(strstr(srv.requests->pdata[1], "remind thoughts:"));
+    g_assert_null(strstr(srv.requests->pdata[1], "remind memo:"));
     g_assert_null(strstr(srv.requests->pdata[1], "remind todo:"));
-    // After step 2: status and thoughts reminders fire (no todo reminder yet).
+    // After step 2: status and memo reminders fire (no todo reminder yet).
     g_assert_nonnull(strstr(srv.requests->pdata[2], "remind status:"));
-    g_assert_nonnull(strstr(srv.requests->pdata[2], "remind thoughts:"));
+    g_assert_nonnull(strstr(srv.requests->pdata[2], "remind memo:"));
     g_assert_null(strstr(srv.requests->pdata[2], "remind todo:"));
     // After step 3 (had &status, still no &todo): todo reminder fires.
     g_assert_nonnull(strstr(srv.requests->pdata[3], "remind todo:"));
@@ -7324,7 +7324,7 @@ static void resume_mid_batch_and_hist_subagents_test(void) {
     g_assert_nonnull(strstr(ss_out, "historical"));
 
     // 4. agent_rebuild_from_session preserves todo/§from report and alternates roles strictly.
-    const char *raw_mid = "&thoughts Ship site\n&todo\n[~] Polish CSS\n&say Working on it\n&read a\n&end\n";
+    const char *raw_mid = "&memo Ship site\n&todo\n[~] Polish CSS\n&say Working on it\n&read a\n&end\n";
     Batch *bm = protocol_parse_with_profile(raw_mid, strlen(raw_mid), COMPLETE, prof);
     g_autoptr(GPtrArray) te_mid = g_ptr_array_new_with_free_func(tool_event_free);
     ToolEvent *te3 = g_new0(ToolEvent, 1);

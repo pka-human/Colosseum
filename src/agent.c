@@ -139,7 +139,7 @@ static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
     const char *src_ua = config_effective_user_agent(src);
     c->user_agent = g_strdup(src_ua ? src_ua : "");
     c->show_reasoning = false;
-    c->thoughts_protocol = (src ? src->thoughts_protocol : true) || config_is_gladius(c);
+    c->memo_protocol = (src ? src->memo_protocol : true) || config_is_gladius(c);
     c->use_primer = src ? src->use_primer : true;
     c->auto_title = false;
     c->recent_models = g_ptr_array_new_with_free_func(g_free);
@@ -282,13 +282,13 @@ void colo_runtime_init(void) {
 ProtocolProfile *agent_default_profile(const ColoConfig *cfg) {
     colo_runtime_init();
     ProtocolProfile *p = profile_new_default();
-    // Protocol &thoughts stays enabled by default so concise working notes survive across turns
-    // without resending hidden reasoning_content or busting KV cache; users can opt out via
-    // --no-thoughts or /thoughts protocol (Gladius always forces it ON).
-    if (!cfg || cfg->thoughts_protocol || config_is_gladius(cfg)) {
-        profile_set_thoughts(p, THOUGHTS_REQUIRED);
+    // Protocol &memo stays enabled by default so concise engineering checkpoints survive across
+    // turns without busting KV cache; users can opt out via --no-memo or /memo (Gladius always
+    // forces it ON).
+    if (!cfg || cfg->memo_protocol || config_is_gladius(cfg)) {
+        profile_set_memo(p, MEMO_REQUIRED);
     } else {
-        profile_set_thoughts(p, THOUGHTS_OFF);
+        profile_set_memo(p, MEMO_OFF);
     }
     // Depth-0 main agent enables all real implemented spec commands; &report is for depth >= 1.
     profile_set_command_enabled(p, "report", false);
@@ -392,7 +392,7 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     profile_set_system_prompt(p, "", false);
     profile_set_identity(p, "Colosseum", "a subagent worker");
     if (parent && parent->profile) {
-        profile_set_thoughts(p, parent->profile->thoughts);
+        profile_set_memo(p, parent->profile->memo);
         if (parent->profile->vision == VISION_NONE) {
             profile_set_pack_enabled(p, "vision", false);
         }
@@ -480,7 +480,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
     if (cfg && cfg->use_primer && profile_has_command(prof, "read") &&
         (for_subagent || (profile_has_command(prof, "edit") && profile_has_command(prof, "bash")))) {
-        bool th = prof->thoughts == THOUGHTS_REQUIRED;
+        bool th = prof->memo == MEMO_REQUIRED;
         bool st = prof->enable_status;
         bool sy = prof->enable_say;
 
@@ -491,12 +491,12 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
                 NULL);
             g_autofree char *a1 = g_strdup_printf(
                 "%s&read version.txt\n&end",
-                th ? "&thoughts\nNeed current contents of version.txt before reporting.\n" : "");
+                th ? "&memo\nNeed current contents of version.txt before reporting.\n" : "");
             append_message_to(history, "assistant", a1, NULL);
             append_message_to(history, "user", "§out read version.txt lines=1-1/1\n1\t1", NULL);
             g_autofree char *a2 = g_strdup_printf(
                 "%s&report status=done\nversion.txt contains 1.\n&end",
-                th ? "&thoughts\nFound version 1; send final report.\n" : "");
+                th ? "&memo\nFound version 1; send final report.\n" : "");
             append_message_to(history, "assistant", a2, NULL);
             return;
         }
@@ -509,7 +509,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a1 = g_strdup_printf(
             "%s%s&read version.txt\n&end",
-            th ? "&thoughts\nNeed to inspect version.txt first to confirm its current value and "
+            th ? "&memo\nNeed to inspect version.txt first to confirm its current value and "
                  "format before editing.\n"
                : "",
             st ? "&status Checking version.txt\n" : "");
@@ -519,7 +519,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a2 = g_strdup_printf(
             "%s%s&edit version.txt\n&search\n1\n&replace\n2\n&bash 30\ncat version.txt\n&end",
-            th ? "&thoughts\nFindings: version.txt:1 currently holds '1' (single line). Decision: "
+            th ? "&memo\nFindings: version.txt:1 currently holds '1' (single line). Decision: "
                  "use &edit to bump 1 -> 2 rather than overwriting the file, then verify with "
                  "cat.\n"
                : "",
@@ -789,7 +789,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->history = g_ptr_array_new_with_free_func(llm_message_free);
     a->user_requests = g_ptr_array_new_with_free_func(g_free);
     a->recent_actions = g_ptr_array_new_with_free_func(g_free);
-    a->recent_thoughts = g_ptr_array_new_with_free_func(g_free);
+    a->recent_memos = g_ptr_array_new_with_free_func(g_free);
     a->stats.epoch = 1;
     a->gladius_active = config_is_gladius(config);
     a->gladius_zebench_score = -1.0;
@@ -845,7 +845,7 @@ void agent_free(Agent *a) {
     g_ptr_array_unref(a->history);
     g_ptr_array_unref(a->user_requests);
     g_ptr_array_unref(a->recent_actions);
-    g_ptr_array_unref(a->recent_thoughts);
+    g_ptr_array_unref(a->recent_memos);
     g_hash_table_unref(a->undo_seen);
     g_cond_clear(&a->async_cond);
     g_ptr_array_unref(a->queued_users);
@@ -1069,7 +1069,7 @@ void agent_reset(Agent *a) {
     tool_context_reset_epoch(a->tools);
     g_ptr_array_set_size(a->user_requests, 0);
     g_ptr_array_set_size(a->recent_actions, 0);
-    g_ptr_array_set_size(a->recent_thoughts, 0);
+    g_ptr_array_set_size(a->recent_memos, 0);
     g_mutex_lock(&a->undo_lock);
     g_hash_table_remove_all(a->undo_seen);
     a->current_user_turn = 0;
@@ -1653,11 +1653,11 @@ void agent_sync_profile(Agent *a) {
     }
     bool changed = false;
     bool now_gladius = config_is_gladius(a->config);
-    ThoughtsMode want = (a->config->thoughts_protocol || now_gladius)
-                            ? THOUGHTS_REQUIRED
-                            : THOUGHTS_OFF;
-    if (a->profile->thoughts != want) {
-        profile_set_thoughts(a->profile, want);
+    MemoMode want = (a->config->memo_protocol || now_gladius)
+                        ? MEMO_REQUIRED
+                        : MEMO_OFF;
+    if (a->profile->memo != want) {
+        profile_set_memo(a->profile, want);
         changed = true;
     }
     if (now_gladius != a->gladius_active) {
@@ -2636,7 +2636,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 g_string_append(
                     reply,
                     "§err parse: native XML/DSML tool-call markup is not supported and nothing "
-                    "ran. Start at column 0 with &thoughts (when enabled) or your first &<name> "
+                    "ran. Start at column 0 with &memo (when enabled) or your first &<name> "
                     "line (e.g. &read, &grep, &edit, &bash, &report status=done) ending with &end "
                     "on the last line.\n");
             } else {
@@ -5720,8 +5720,8 @@ static char *compress_transcript_entry(const char *tag, const char *text, int pa
             i = j - 1;
             continue;
         }
-        // Shorten older &thoughts / [reasoning] at pass >= 3.
-        if (pass >= 3 && (g_str_has_prefix(ln, "&thoughts") || g_str_has_prefix(ln, "[reasoning]"))) {
+        // Shorten older &memo / [reasoning] at pass >= 3.
+        if (pass >= 3 && (g_str_has_prefix(ln, "&memo") || g_str_has_prefix(ln, "[reasoning]"))) {
             g_string_append_printf(out, "%s\n", ln);
             size_t chars = 0;
             int skipped = 0;
@@ -5852,7 +5852,7 @@ static GPtrArray *build_transcript_items(Agent *a, guint prefix_end) {
                    g_str_equal(e->kind, "cmd")) {
             it->role_tag = g_strdup("ASSISTANT");
             it->text = g_strdup_printf("[%s]\n%s", e->kind, e->body);
-        } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "thoughts")) {
+        } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "memo")) {
             it->role_tag = g_strdup("ASSISTANT");
             it->text = g_strdup_printf("[reasoning]\n%s", e->body);
         } else {
@@ -6044,7 +6044,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             "the next model now. Reply with plain Markdown only: no & commands, no tool\n"
             "calls, no preamble.\n\n"
             "The summary is what another AI model will have besides the user's requests,\n"
-            "the latest &todo and &thoughts, the file registry and the last few steps. That\n"
+            "the latest &todo and &memo, the file registry and the last few steps. That\n"
             "model has the same tools and rules as you and no memory of this session.\n"
             "Write it so it can continue the work seamlessly. English, dense, at most\n"
             "1500 words, with these exact 7 sections:\n\n"
@@ -6062,7 +6062,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             "## Open questions\nAnything the user still has to decide.\n\n"
             "If a previous summary is visible at the top of this conversation, merge it\n"
             "into yours: keep what is still true, drop what is obsolete, never just append.\n"
-            "Do not repeat the latest &todo, file registry or recent &thoughts: the\n"
+            "Do not repeat the latest &todo, file registry or recent &memo entries: the\n"
             "harness keeps them.\n";
         append_message_to(probe, "user", compact_prompt, NULL);
 
@@ -6306,18 +6306,18 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     } else {
         g_string_append(ho, "\n## G. Compact summary (mechanical fallback)\n"
                             "Previous transcript was compacted mechanically; rely on the workspace "
-                            "state, todo, recent thoughts, and tail below.\n");
+                            "state, todo, recent memos, and tail below.\n");
     }
 
-    if (a->recent_thoughts->len > 0) {
-        g_string_append(ho, "\n## H. Recent thoughts\n");
+    if (a->recent_memos->len > 0) {
+        g_string_append(ho, "\n## H. Recent memos\n");
         const guint total_budget = 8192;
         guint used = 0;
-        guint start = a->recent_thoughts->len;
+        guint start = a->recent_memos->len;
         guint count = 0;
         // Walk backwards from newest to oldest to prioritize recent architectural blueprints.
         while (start > 0 && count < 5 && used < total_budget) {
-            guint len = (guint)strlen((const char *)a->recent_thoughts->pdata[start - 1]);
+            guint len = (guint)strlen((const char *)a->recent_memos->pdata[start - 1]);
             guint take = MIN(len, (guint)3500);
             if (used + take > total_budget && count > 0) {
                 break;
@@ -6326,8 +6326,8 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             start--;
             count++;
         }
-        for (guint i = start; i < a->recent_thoughts->len; i++) {
-            g_autofree char *th = g_strndup(a->recent_thoughts->pdata[i], 3500);
+        for (guint i = start; i < a->recent_memos->len; i++) {
+            g_autofree char *th = g_strndup(a->recent_memos->pdata[i], 3500);
             g_autofree char *eth = tools_escape_sigils(th);
             g_string_append_printf(ho, "- %s\n", eth);
         }
@@ -6422,7 +6422,7 @@ static bool has_line_start_section_sigil(const char *raw) {
 }
 
 static bool is_meta_command(const char *name) {
-    return g_str_equal(name, "thoughts") || g_str_equal(name, "status") ||
+    return g_str_equal(name, "memo") || g_str_equal(name, "status") ||
            g_str_equal(name, "todo") || g_str_equal(name, "say") || g_str_equal(name, "final") || g_str_equal(name, "ask") ||
            g_str_equal(name, "report") ||
            g_str_equal(name, "end");
@@ -6489,7 +6489,7 @@ static char *first_pending_todo_line(const char *todo) {
 static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
     int parse_errors = 0, empty_errors = 0, cut_errors = 0, nosay_errors = 0, say_only_nudges = 0;
     int action_steps_since_todo = 0, action_steps_since_status = 0,
-        action_steps_since_thoughts = 0;
+        action_steps_since_memo = 0;
     bool cycle_had_actions = false, cycle_final = false, todo_nudged = false;
     bool overflow_retried = false, media_retried = false;
     bool has_pending_leaked = false;
@@ -6742,7 +6742,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         bool had_actions = false, had_non_cleanup_actions = false, has_say = false,
              has_final = false, has_terminal = false, ended_by_action = false,
              had_failure_or_skip = false, has_ask = false, has_todo = false, has_status = false,
-             has_thoughts = false;
+             has_memo = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
@@ -6751,8 +6751,8 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     reply,
                     "§err parse: native XML/DSML tool-call markup is not supported and nothing "
                     "ran. No native function-calling API is attached here. Start at column 0 with "
-                    "&thoughts (when enabled) or &status and resend your batch using ONLY "
-                    "plain-text &<name> lines (e.g. &thoughts, &status ..., &read ..., &edit ..., "
+                    "&memo (when enabled) or &status and resend your batch using ONLY "
+                    "plain-text &<name> lines (e.g. &memo, &status ..., &read ..., &edit ..., "
                     "&bash <sec> with script on following lines, &write <path>, &final) ending "
                     "with &end on the last line.\n");
             } else {
@@ -6777,12 +6777,12 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             g_autoptr(GString) skipped = g_string_new(NULL);
             for (guint i = 0; i < batch->blocks->len; i++) {
                 Block *blk = batch->blocks->pdata[i];
-                if (g_str_equal(blk->name, "thoughts") && blk->body->len > 0) {
-                    has_thoughts = true;
-                    if (a->recent_thoughts->len >= 16) {
-                        g_ptr_array_remove_index(a->recent_thoughts, 0);
+                if (g_str_equal(blk->name, "memo") && blk->body->len > 0) {
+                    has_memo = true;
+                    if (a->recent_memos->len >= 16) {
+                        g_ptr_array_remove_index(a->recent_memos, 0);
                     }
-                    g_ptr_array_add(a->recent_thoughts, g_strdup(blk->body->str));
+                    g_ptr_array_add(a->recent_memos, g_strdup(blk->body->str));
                     continue;
                 }
                 if (g_str_equal(blk->name, "status")) {
@@ -7070,20 +7070,20 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 }
             }
         }
-        if (has_thoughts) {
-            action_steps_since_thoughts = 0;
+        if (has_memo) {
+            action_steps_since_memo = 0;
         } else if (had_non_cleanup_actions) {
-            action_steps_since_thoughts++;
-            if (a->profile->thoughts == THOUGHTS_REQUIRED && !has_ask && !has_final &&
+            action_steps_since_memo++;
+            if (a->profile->memo == MEMO_REQUIRED && !has_ask && !has_final &&
                 !turn_ended_by_terminal &&
-                (action_steps_since_thoughts == 2 ||
-                 (action_steps_since_thoughts > 2 && (action_steps_since_thoughts - 2) % 4 == 0))) {
+                (action_steps_since_memo == 2 ||
+                 (action_steps_since_memo > 2 && (action_steps_since_memo - 2) % 4 == 0))) {
                 g_string_append_printf(
                     reply,
-                    "§remind thoughts: %d action steps without &thoughts. Hidden reasoning is not "
-                    "preserved between turns — start your next action batch with &thoughts "
-                    "(English) to record findings, design decisions, and next steps.\n",
-                    action_steps_since_thoughts);
+                    "§remind memo: %d action steps without &memo. Start your next action batch "
+                    "with &memo (English) recording verified findings, design decisions, and next "
+                    "steps.\n",
+                    action_steps_since_memo);
             }
         }
         if (has_status) {

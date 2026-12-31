@@ -402,7 +402,7 @@ ColoConfig *config_load(void) {
     cfg->no_models_db = false;
     cfg->model_overrides = g_ptr_array_new_with_free_func(model_override_free);
     cfg->show_reasoning = false;
-    cfg->thoughts_protocol = true;
+    cfg->memo_protocol = true;
     cfg->use_primer = true;
     cfg->auto_title = true;
     cfg->disabled_packs = g_strdup("");
@@ -635,9 +635,9 @@ ColoConfig *config_load(void) {
             cfg->show_reasoning = sr;
         }
         g_clear_error(&err);
-        bool tp = g_key_file_get_boolean(kf, "protocol", "thoughts_protocol", &err);
+        bool mp = g_key_file_get_boolean(kf, "protocol", "memo_protocol", &err);
         if (!err) {
-            cfg->thoughts_protocol = tp;
+            cfg->memo_protocol = mp;
         }
         g_clear_error(&err);
         bool up = g_key_file_get_boolean(kf, "protocol", "primer", &err);
@@ -828,7 +828,7 @@ bool config_save(const ColoConfig *cfg, GError **err) {
     }
     g_key_file_set_boolean(kf, "ui", "show_reasoning", cfg->show_reasoning);
     g_key_file_set_boolean(kf, "ui", "auto_title", cfg->auto_title);
-    g_key_file_set_boolean(kf, "protocol", "thoughts_protocol", cfg->thoughts_protocol);
+    g_key_file_set_boolean(kf, "protocol", "memo_protocol", cfg->memo_protocol);
     g_key_file_set_boolean(kf, "protocol", "primer", cfg->use_primer);
     if (cfg->disabled_packs && *cfg->disabled_packs) {
         g_key_file_set_string(kf, "protocol", "disabled_packs", cfg->disabled_packs);

@@ -465,7 +465,7 @@
         <div class="think think-live editor-ai-think" data-sk-live-think hidden>
           <button type="button" class="think-head" data-sk-think-toggle>
             <span class="step-dot run" data-sk-think-dot aria-hidden="true"></span>
-            <span class="think-title shimmer" data-sk-think-title>Thoughts</span>
+            <span class="think-title shimmer" data-sk-think-title>Reasoning</span>
             <span class="think-meta" data-sk-think-meta></span>
             <span class="think-mode-hint" data-sk-think-hint></span>
             <span class="chev" aria-hidden="true"></span>

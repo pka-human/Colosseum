@@ -37,7 +37,7 @@
         continue;
       }
       const e = entry.event;
-      if (e.kind === "reasoning" || e.kind === "thoughts") {
+      if (e.kind === "reasoning" || e.kind === "memo") {
         if (e.body && e.body.trim()) {
           pushRailItem(`th-${e.id}`, { kind: "thought", html: renderThoughtRow(e) });
         }
@@ -472,7 +472,7 @@
         continue;
       }
       const e = entry.event;
-      if (e.kind === "reasoning" || e.kind === "thoughts") {
+      if (e.kind === "reasoning" || e.kind === "memo") {
         if (e.body && e.body.trim()) {
           pushRailItem(`sth-${e.id}`, { kind: "thought", html: renderThoughtRow({ ...e, id: `sub-${e.id}` }) });
         }

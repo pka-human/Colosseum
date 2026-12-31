@@ -369,12 +369,12 @@ static void subagent_chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                 wrap(rows, e->body ? e->body : "", width,
                      (Style){.color = TEXT, .indent = 3, .user = true, .selectable = true});
                 i++;
-            } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "thoughts")) {
+            } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "memo")) {
                 if (u->config && !u->config->show_reasoning) {
                     i++;
                     continue;
                 }
-                const char *heading = g_str_equal(e->kind, "reasoning") ? "Reasoning" : "Thoughts";
+                const char *heading = g_str_equal(e->kind, "reasoning") ? "Reasoning" : "Memo";
                 const char *body = e->body ? e->body : "";
                 bool long_body = strlen(body) > 420;
                 int th_key = 0x40000000 | ((e->id ^ 0x05555555) & 0x0fffffff);
@@ -532,8 +532,8 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                     wrap(rows, e->body, width,
                          (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
                 }
-            } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "thoughts")) {
-                const char *heading = !strcmp(e->kind, "reasoning") ? "Reasoning" : "Thoughts";
+            } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "memo")) {
+                const char *heading = !strcmp(e->kind, "reasoning") ? "Reasoning" : "Memo";
                 size_t blen = strlen(e->body);
                 bool long_body = blen > 420;
                 int th_key = 0x40000000 | (e->id & 0x3fffffff);
@@ -2288,7 +2288,7 @@ static void gladius_dashboard_rows(UI *u, GPtrArray *rows, int width, gint64 now
     }
 
     g_autofree char *cfg_line = g_strdup_printf(
-        "active provider: %s  ·  model: %s  ·  account: %s  ·  &thoughts: ON (forced)",
+        "active provider: %s  ·  model: %s  ·  account: %s  ·  &memo: ON (forced)",
         config_is_gladius(u->config) ? "Gladius" : "(not selected — click Frontier/Battle/Models)",
         (u->config->model && *u->config->model) ? u->config->model : "frontier",
         (u->config->gladius_account && *u->config->gladius_account) ? u->config->gladius_account
@@ -2502,8 +2502,8 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/compact [new|fast]", "Compact into a new epoch (fast = mechanical, no LLM summary)", width);
     help_item(rows, "/stats  ·  /status", "Open the compact stats table or quick status notice", width);
     help_item(rows, "/reset confirm", "Delete all sessions & every SQLite session file", width);
-    help_item(rows, "/reasoning [on|off]", "Toggle UI visibility of reasoning & &thoughts", width);
-    help_item(rows, "/thoughts [on|off]", "Enable or disable protocol &thoughts block", width);
+    help_item(rows, "/reasoning [on|off]", "Toggle UI visibility of reasoning & &memo", width);
+    help_item(rows, "/memo [on|off]", "Enable or disable protocol &memo checkpoint", width);
     help_item(rows, "/theme", "Live-preview & switch built-in or custom themes", width);
     help_item(rows, "/copy  ·  /export", "Copy last reply or export session to Markdown", width);
     help_item(rows, "/update", "Check GitHub releases, update & restart", width);
@@ -3291,12 +3291,12 @@ static void modal(UI *u, gint64 now) {
                                   "the selected frontier channel.");
             } else if (sel_info && sel_info->kind == LLM_MODEL_DIRECT) {
                 detail = g_strdup_printf(
-                    "Direct Arena chat · org: %s · caps: %s · &thoughts forced ON",
+                    "Direct Arena chat · org: %s · caps: %s · &memo forced ON",
                     sel_info->owned_by ? sel_info->owned_by : "arena",
                     (sel_info->capabilities && *sel_info->capabilities) ? sel_info->capabilities
                                                                         : "text");
             } else {
-                detail = g_strdup_printf("Gladius target: %s · &thoughts forced ON", sid);
+                detail = g_strdup_printf("Gladius target: %s · &memo forced ON", sid);
             }
             label(c, x + 3, dy, body, MUTED, false, detail);
         }

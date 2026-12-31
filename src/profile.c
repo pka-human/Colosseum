@@ -409,8 +409,8 @@ static ProtocolProfile *alloc_base(const char *name, const char *role) {
 
 static void sync_flags(ProtocolProfile *p) {
     CommandSpec *c;
-    if ((c = find_mut(p, "thoughts"))) {
-        c->enabled = p->thoughts != THOUGHTS_OFF;
+    if ((c = find_mut(p, "memo"))) {
+        c->enabled = p->memo != MEMO_OFF;
     }
     if ((c = find_mut(p, "status"))) {
         c->enabled = p->enable_status;
@@ -453,7 +453,7 @@ static void sync_flags(ProtocolProfile *p) {
 
 ProtocolProfile *profile_new_default(void) {
     ProtocolProfile *p = alloc_base("Colosseum", "a coding agent harness");
-    p->thoughts = THOUGHTS_REQUIRED;
+    p->memo = MEMO_REQUIRED;
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = true;
@@ -470,7 +470,7 @@ ProtocolProfile *profile_new_default(void) {
 
 ProtocolProfile *profile_new_local(void) {
     ProtocolProfile *p = alloc_base("Colosseum", "a local protocol workbench");
-    p->thoughts = THOUGHTS_OPTIONAL;
+    p->memo = MEMO_OPTIONAL;
     p->enable_status = true;
     p->enable_say = true;
     p->require_final_say = false;
@@ -481,8 +481,8 @@ ProtocolProfile *profile_new_local(void) {
     p->parse_mode = PARSE_STRICT;
     p->end_required = false;
     p->warn_trailing = false;
-    const char *local_cmds[] = {"thoughts", "status", "todo", "say",
-                                "final",    "read",   "ask",  "end"};
+    const char *local_cmds[] = {"memo",  "status", "todo", "say",
+                                "final", "read",   "ask",  "end"};
     for (size_t i = 0; i < G_N_ELEMENTS(local_cmds); i++) {
         CommandSpec *c = find_mut(p, local_cmds[i]);
         if (c) {
@@ -497,7 +497,7 @@ ProtocolProfile *profile_new_minimal(const char *agent_name, const char *role_de
     ProtocolProfile *p = alloc_base(agent_name, role_description ? role_description : "an AI agent");
     g_free(p->active_agent);
     p->active_agent = g_strdup("custom");
-    p->thoughts = THOUGHTS_OFF;
+    p->memo = MEMO_OFF;
     p->enable_status = false;
     p->enable_say = false;
     p->require_final_say = false;
@@ -523,7 +523,7 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
     p->role_description = g_strdup(src->role_description ? src->role_description : "a coding agent harness");
     p->custom_system_prompt = g_strdup(src->custom_system_prompt ? src->custom_system_prompt : "");
     p->replace_system_prompt = src->replace_system_prompt;
-    p->thoughts = src->thoughts;
+    p->memo = src->memo;
     p->enable_status = src->enable_status;
     p->enable_say = src->enable_say;
     p->require_final_say = src->require_final_say;
@@ -960,7 +960,7 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
         }
     }
     if (!(pack_mask & PACK_CORE)) {
-        p->thoughts = THOUGHTS_OFF;
+        p->memo = MEMO_OFF;
         p->enable_status = false;
         p->enable_say = false;
         p->require_final_say = false;
@@ -998,7 +998,7 @@ bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool en
             p->enable_todo = enabled;
             p->enable_ask = enabled;
             if (!enabled) {
-                p->thoughts = THOUGHTS_OFF;
+                p->memo = MEMO_OFF;
             }
         } else if (pk->builtin_bit == PACK_VISION) {
             p->vision = enabled ? (p->vision == VISION_NONE ? VISION_NATIVE : p->vision)
@@ -1035,8 +1035,8 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
     if (!c) {
         return false;
     }
-    if (g_str_equal(name, "thoughts")) {
-        p->thoughts = enabled ? THOUGHTS_REQUIRED : THOUGHTS_OFF;
+    if (g_str_equal(name, "memo")) {
+        p->memo = enabled ? MEMO_REQUIRED : MEMO_OFF;
     } else if (g_str_equal(name, "status")) {
         p->enable_status = enabled;
     } else if (g_str_equal(name, "say")) {
@@ -1067,8 +1067,8 @@ bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enab
     return true;
 }
 
-void profile_set_thoughts(ProtocolProfile *p, ThoughtsMode mode) {
-    p->thoughts = mode;
+void profile_set_memo(ProtocolProfile *p, MemoMode mode) {
+    p->memo = mode;
     sync_flags(p);
 }
 
@@ -2848,14 +2848,14 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
             profile_set_packs(p, mask);
         }
 
-        g_autofree char *thoughts = g_key_file_get_string(kf, "profile", "thoughts", NULL);
-        if (thoughts) {
-            if (g_str_equal(thoughts, "off")) {
-                profile_set_thoughts(p, THOUGHTS_OFF);
-            } else if (g_str_equal(thoughts, "optional")) {
-                profile_set_thoughts(p, THOUGHTS_OPTIONAL);
-            } else if (g_str_equal(thoughts, "required")) {
-                profile_set_thoughts(p, THOUGHTS_REQUIRED);
+        g_autofree char *memo = g_key_file_get_string(kf, "profile", "memo", NULL);
+        if (memo) {
+            if (g_str_equal(memo, "off")) {
+                profile_set_memo(p, MEMO_OFF);
+            } else if (g_str_equal(memo, "optional")) {
+                profile_set_memo(p, MEMO_OPTIONAL);
+            } else if (g_str_equal(memo, "required")) {
+                profile_set_memo(p, MEMO_REQUIRED);
             }
         }
         if (g_key_file_has_key(kf, "profile", "status", NULL)) {

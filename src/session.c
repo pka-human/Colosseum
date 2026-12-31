@@ -1558,7 +1558,7 @@ bool session_commit_agent_turn(Session *s, const char *raw, const Batch *b, Fini
             } else if (g_str_equal(block->name, "status")) {
                 ok = ok && event(s, turn, "status", block->argument);
                 status_id = (int)sqlite3_last_insert_rowid(s->db);
-            } else if (g_str_equal(block->name, "thoughts") || g_str_equal(block->name, "todo") ||
+            } else if (g_str_equal(block->name, "memo") || g_str_equal(block->name, "todo") ||
                        g_str_equal(block->name, "say") || g_str_equal(block->name, "final")) {
                 const char *ekind = g_str_equal(block->name, "final") ? "say" : block->name;
                 ok = event(s, turn, ekind, block->body->str);
@@ -1660,21 +1660,21 @@ GPtrArray *session_events(Session *s, int limit) {
     g_mutex_unlock(&s->lock);
     return out;
 }
-GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
+GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_memo) {
     if (!s || !s->db) {
         return g_ptr_array_new_with_free_func(free_event);
     }
     const char *q =
-        include_thoughts
+        include_memo
             ? "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
-              "('say','user','partial','status','ask','compact','thoughts','reasoning') THEN body "
+              "('say','user','partial','status','ask','compact','memo','reasoning') THEN body "
               "WHEN body LIKE 'wait:%' OR body LIKE '§from %' THEN substr(body,1,240) "
               "WHEN instr(body,char(10))>0 THEN substr(body,1,min(160,instr(body,char(10))-1)) "
               "ELSE substr(body,1,160) END,coalesce(st.elapsed,tm.elapsed),tm.cycle,a.answer FROM "
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
-              "('plan','todo','user_model') "
+              "('todo','user_model') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id"
             : "SELECT e.id,e.turn,kind,CASE WHEN kind IN "
               "('say','user','partial','status','ask','compact') THEN body "
@@ -1684,7 +1684,7 @@ GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts) {
               "events e LEFT JOIN timing tm ON tm.turn=e.turn LEFT JOIN status_time st ON "
               "st.status=e.id LEFT JOIN ask_answers a ON a.question=e.id WHERE e.turn IN (SELECT "
               "id FROM turns WHERE sid=? ORDER BY id DESC LIMIT ?) AND kind NOT IN "
-              "('thoughts','reasoning','plan','todo','user_model') "
+              "('memo','reasoning','todo','user_model') "
               "AND NOT(kind='out' AND body LIKE 'ask: %') ORDER BY e.turn,e.id";
     g_mutex_lock(&s->lock);
     GPtrArray *out = collect(s, q, s->id, turn_limit);
@@ -1755,7 +1755,7 @@ static bool is_valid_cmd_slug(const char *s, size_t len) {
     return true;
 }
 static bool is_meta_cmd_name(const char *name) {
-    static const char *const metas[] = {"thoughts", "status", "todo", "say",
+    static const char *const metas[] = {"memo", "status", "todo", "say",
                                         "final",    "ask",    "end",  "report"};
     for (size_t i = 0; i < G_N_ELEMENTS(metas); i++) {
         if (!strcmp(name, metas[i])) {
@@ -1787,7 +1787,7 @@ static bool is_known_header_line_for(const char *line, const char *parent_cmd,
         return false;
     }
     static const char *const cmds[] = {
-        "thoughts", "status", "todo",   "say",     "final",  "ask",     "end",
+        "memo", "status", "todo",   "say",     "final",  "ask",     "end",
         "read",     "write",  "edit",   "find",    "grep",   "mv",      "rm",
         "bash",     "bg",     "bglog",  "bgkill",  "timer",  "wait",    "web",    "fetch",
         "look",     "digest", "skill",  "sub",     "submsg", "subfree", "report",

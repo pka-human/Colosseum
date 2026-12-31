@@ -220,7 +220,7 @@ static void leaked_markup_detection_and_sanitization(void) {
     g_assert_true(protocol_line_starts_with_leaked_tool_markup("<tool_call>"));
     g_assert_true(protocol_line_starts_with_leaked_tool_markup("<function_calls>"));
     g_assert_true(protocol_line_starts_with_leaked_tool_markup("<invoke name=\"bash\">"));
-    g_assert_false(protocol_line_starts_with_leaked_tool_markup("&thoughts\nhello"));
+    g_assert_false(protocol_line_starts_with_leaked_tool_markup("&memo\nhello"));
     g_assert_false(protocol_line_starts_with_leaked_tool_markup("<b>bold</b>"));
 
     ProtocolProfile *p = profile_new_minimal("TestBot", "a test bot");

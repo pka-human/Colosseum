@@ -34,8 +34,8 @@
     { name: "/cd", hint: "Change workspace directory", arg: true },
     { name: "/dir", hint: "Change workspace directory", arg: true },
     { name: "/agent", hint: "Switch active agent (or open Agents tab)", arg: true },
-    { name: "/reasoning", hint: "Toggle reasoning & &thoughts display in UI", arg: true },
-    { name: "/thoughts", hint: "Enable or disable protocol &thoughts block", arg: true },
+    { name: "/reasoning", hint: "Toggle reasoning & &memo display in UI", arg: true },
+    { name: "/memo", hint: "Enable or disable protocol &memo checkpoint", arg: true },
     { name: "/stop", hint: "Stop the active turn" },
     { name: "/reset", hint: "Reset all sessions (requires confirm)", arg: true },
     { name: "/gladius", hint: "Open Gladius provider controls (only when installed)" },
@@ -272,13 +272,13 @@
         await setConfig({ show_reasoning: next }, next ? "Reasoning shown" : "Reasoning hidden");
         return;
       }
-      case "/thoughts": {
+      case "/memo": {
         const next = arg
           ? /^(on|true|enable)$/i.test(arg)
-          : !(state.status && state.status.thoughts_protocol);
+          : !(state.status && state.status.memo_protocol);
         await setConfig(
-          { thoughts_protocol: next },
-          `Protocol &thoughts ${next ? "enabled" : "disabled"}`
+          { memo_protocol: next },
+          `Protocol &memo ${next ? "enabled" : "disabled"}`
         );
         return;
       }

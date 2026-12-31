@@ -3,8 +3,8 @@
 
 static void append_order_list(GString *out, const ProtocolProfile *p) {
     bool any = false;
-    if (p->thoughts != THOUGHTS_OFF) {
-        g_string_append(out, "`&thoughts`");
+    if (p->memo != MEMO_OFF) {
+        g_string_append(out, "`&memo`");
         any = true;
     }
     if (p->enable_status) {
@@ -77,23 +77,23 @@ char *prompt_build(const ProtocolProfile *p) {
     append_order_list(out, p);
     g_string_append(out, ". Nothing comes before the first `&` command — no greeting, no "
                          "narration, no markup.\n");
-    if (p->thoughts == THOUGHTS_REQUIRED) {
+    if (p->memo == MEMO_REQUIRED) {
         g_string_append(
             out,
-            "- **First line (`&thoughts`):** Hidden provider reasoning is NOT kept across turns — "
-            "it is discarded after each response. `&thoughts` is your **only** persistent "
-            "cross-turn working memory. Start EVERY action message at column 0 with `&thoughts` "
-            "(ALWAYS English regardless of the user's language) — and after hidden reasoning ends, "
-            "emit `&thoughts` (or `&status`) as your very first token, NEVER jumping straight into "
-            "`<...>` / XML / DSML / JSON tool-call tags even when batching multiple commands (just "
-            "write sequential `&<cmd>` blocks ending with a single `&end`). Use two scales:\n"
-            "  - *Routine step:* 2-4 concise lines recording the key finding and exact next action.\n"
-            "  - *Design, architecture, refactoring, or complex debugging:* a thorough structured "
-            "blueprint (~200-600 words as needed) covering the goal, chosen design and why "
-            "alternatives were rejected, exact files/symbols/line ranges and invariants/edge cases, "
-            "an ordered micro-plan of edits, key struct/function signatures or short tricky logic "
-            "sketches (5-15 lines — never dump whole files), and exact verification commands. "
-            "Never write hollow filler that just paraphrases `&status`.\n");
+            "- **First line (`&memo`):** Every action message MUST start at column 0 with `&memo` "
+            "(ALWAYS English regardless of the user's language) — emit `&memo` (or `&status`) as "
+            "your very first token, NEVER jumping straight into `<...>` / XML / DSML / JSON "
+            "tool-call tags even when batching multiple commands (just write sequential `&<cmd>` "
+            "blocks ending with a single `&end`). `&memo` is a **factual engineering checkpoint** "
+            "persisted in the transcript for subsequent turns — NOT a chain-of-thought or reasoning "
+            "trace. Use two scales:\n"
+            "  - *Routine step:* 2-4 concise lines with the verified finding and next action.\n"
+            "  - *Design, architecture, refactoring, or complex debugging:* a structured blueprint "
+            "(~150-500 words as needed) covering the goal, chosen design vs rejected alternatives, "
+            "exact files/symbols/line ranges and invariants/edge cases, an ordered micro-plan of "
+            "edits, key struct/function signatures or short tricky logic sketches (5-15 lines — "
+            "never dump whole files), and exact verification commands. Never write hollow filler "
+            "that just paraphrases `&status`.\n");
     } else {
         g_string_append_printf(
             out,
@@ -147,7 +147,7 @@ char *prompt_build(const ProtocolProfile *p) {
     if (p->enable_say || p->enable_status || p->enable_todo || p->enable_ask) {
         g_string_append(out, "- **Languages (strict):** Internal blocks (");
         bool first_en = true;
-        const char *en_cmds[] = {"thoughts", "report", "sub", "submsg"};
+        const char *en_cmds[] = {"memo", "report", "sub", "submsg"};
         for (size_t i = 0; i < G_N_ELEMENTS(en_cmds); i++) {
             if (profile_has_command(p, en_cmds[i])) {
                 g_string_append_printf(out, "%s`&%s`", first_en ? "" : ", ", en_cmds[i]);
@@ -364,10 +364,10 @@ char *prompt_build(const ProtocolProfile *p) {
             g_string_append(out, ex_kick->str);
         } else {
             g_string_append(out, "Action batch:\n");
-            if (p->thoughts == THOUGHTS_REQUIRED) {
+            if (p->memo == MEMO_REQUIRED) {
                 g_string_append(
                     out,
-                    "&thoughts\nFindings: <key facts/constraints from prior output>. "
+                    "&memo\nFindings: <key facts/constraints from prior output>. "
                     "Decision: <chosen approach; rejected X because Y>. Next: <step>.\n");
             }
             if (p->enable_status) {

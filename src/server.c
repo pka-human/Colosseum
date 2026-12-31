@@ -767,12 +767,12 @@ static void json_add_profile_obj(JsonBuilder *b, const ProtocolProfile *prof) {
     json_builder_add_boolean_value(b, prof ? prof->enable_ask : true);
     json_builder_set_member_name(b, "enable_scratch");
     json_builder_add_boolean_value(b, prof ? prof->enable_scratch : true);
-    json_builder_set_member_name(b, "thoughts");
+    json_builder_set_member_name(b, "memo");
     json_builder_add_string_value(
         b, !prof ? "off"
-                 : (prof->thoughts == THOUGHTS_REQUIRED
+                 : (prof->memo == MEMO_REQUIRED
                         ? "required"
-                        : (prof->thoughts == THOUGHTS_OPTIONAL ? "optional" : "off")));
+                        : (prof->memo == MEMO_OPTIONAL ? "optional" : "off")));
     json_builder_set_member_name(b, "agents");
     json_add_agents_array(b, prof);
     json_builder_end_object(b);
@@ -2530,8 +2530,8 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_int_value(b, eff_cw);
     json_builder_set_member_name(b, "show_reasoning");
     json_builder_add_boolean_value(b, srv->cfg->show_reasoning);
-    json_builder_set_member_name(b, "thoughts_protocol");
-    json_builder_add_boolean_value(b, srv->cfg->thoughts_protocol);
+    json_builder_set_member_name(b, "memo_protocol");
+    json_builder_add_boolean_value(b, srv->cfg->memo_protocol);
     json_builder_set_member_name(b, "auto_title");
     json_builder_add_boolean_value(b, srv->cfg->auto_title);
 #ifndef COLOSSEUM_SERVER_ONLY
@@ -2660,7 +2660,7 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     run_cfg.context_window_manual = srv->cfg->context_window_manual;
     run_cfg.max_tokens = srv->cfg->max_tokens > 0 ? MIN(srv->cfg->max_tokens, 4096) : 4096;
     run_cfg.use_primer = false;
-    run_cfg.thoughts_protocol = false;
+    run_cfg.memo_protocol = false;
     run_cfg.active_provider = g_strdup("");
     ProviderConfig *ap = config_active_provider(srv->cfg);
     g_autofree char *prov_label =
@@ -2745,7 +2745,7 @@ static void handle_api_btw(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             role = g_str_equal(e->kind, "err") ? "TOOL ERROR" : "TOOL RESULT";
             max_chars = 1200;
         } else {
-            continue; // status/todo/thoughts/reasoning are noise for a side-channel Q&A
+            continue; // status/todo/memo/reasoning are noise for a side-channel Q&A
         }
         const char *body = e->body;
         if (g_str_equal(e->kind, "user")) {
@@ -3695,7 +3695,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     run_cfg.max_tokens = srv->cfg->max_tokens;
     run_cfg.max_tokens_manual = srv->cfg->max_tokens_manual;
     run_cfg.use_primer = srv->cfg->use_primer;
-    run_cfg.thoughts_protocol = srv->cfg->thoughts_protocol;
+    run_cfg.memo_protocol = srv->cfg->memo_protocol;
     run_cfg.active_provider = g_strdup("");
     ProviderConfig *ap = config_active_provider(srv->cfg);
     g_autofree char *prov_label = g_strdup(ap && ap->name ? ap->name : (srv->cfg->provider_kind ? srv->cfg->provider_kind : ""));
@@ -3754,7 +3754,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
                  : "a sandboxed Lua/INI pack and agent builder assistant");
     profile_set_say(prof, true, true);
     profile_set_status(prof, true);
-    prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
+    prof->memo = run_cfg.memo_protocol ? MEMO_OPTIONAL : MEMO_OFF;
     prof->enable_todo = false;
     prof->enable_ask = true;
     prof->enable_scratch = false;
@@ -3845,10 +3845,10 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
             "6. Never run HTTP calls, shell commands, or file I/O at top-level of a `.lua` file — "
             "top-level code must only define local helpers and return the manifest table. Put all "
             "runtime logic inside `commands.<name>.run(ctx)` or `watch(ctx)`.\n"
-            "7. Never collide with built-in command names (`read`, `write`, `edit`, `patch`, `find`, "
+            "7. Never collide with built-in command names (`read`, `write`, `edit`, `find`, "
             "`grep`, `mv`, `rm`, `bash`, `bg`, `bglog`, `bgkill`, `timer`, `wait`, `web`, `fetch`, "
             "`look`, `digest`, `skill`, `mcp`, `sub`, `submsg`, `subfree`, `report`, `say`, `final`, "
-            "`status`, `plan`, `todo`, `ask`, `thoughts`, `end`).\n"
+            "`status`, `todo`, `ask`, `memo`, `end`).\n"
             "8. Packs and Agents are separate concepts:\n"
             "   - A **Pack** (`agent = false` or omitted) provides reusable `&commands`, optional "
             "`instructions`, and optional `skills`.\n"
@@ -4349,7 +4349,7 @@ static ColoConfig *clone_server_config_locked(const ColoConfig *src) {
     c->models_file = g_strdup(src->models_file ? src->models_file : "");
     c->no_models_db = src->no_models_db;
     c->show_reasoning = src->show_reasoning;
-    c->thoughts_protocol = src->thoughts_protocol;
+    c->memo_protocol = src->memo_protocol;
     c->use_primer = src->use_primer;
     c->auto_title = src->auto_title;
     c->disabled_packs = g_strdup(src->disabled_packs ? src->disabled_packs : "");
@@ -7254,9 +7254,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if (json_object_has_member(obj, "show_reasoning")) {
             srv->cfg->show_reasoning = jbool(obj, "show_reasoning", srv->cfg->show_reasoning);
         }
-        if (json_object_has_member(obj, "thoughts_protocol")) {
-            srv->cfg->thoughts_protocol =
-                jbool(obj, "thoughts_protocol", srv->cfg->thoughts_protocol);
+        if (json_object_has_member(obj, "memo_protocol")) {
+            srv->cfg->memo_protocol =
+                jbool(obj, "memo_protocol", srv->cfg->memo_protocol);
             agent_sync_profile(srv->agent);
         }
         if (json_object_has_member(obj, "auto_title")) {

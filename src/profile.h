@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 typedef enum {
-    CMD_GROUP_THOUGHTS = 0,
+    CMD_GROUP_MEMO = 0,
     CMD_GROUP_STATUS,
     CMD_GROUP_TODO,
     CMD_GROUP_SAY,
@@ -36,13 +36,13 @@ typedef enum {
     CMD_HANDLER_EVENT
 } CustomCommandHandler;
 
-typedef enum { THOUGHTS_OFF = 0, THOUGHTS_OPTIONAL, THOUGHTS_REQUIRED } ThoughtsMode;
+typedef enum { MEMO_OFF = 0, MEMO_OPTIONAL, MEMO_REQUIRED } MemoMode;
 typedef enum { VISION_NATIVE = 0, VISION_PROXY, VISION_NONE } VisionMode;
 typedef enum { PARSE_STRICT = 0, PARSE_LENIENT } ParseMode;
 
 typedef enum {
     CMD_ROLE_ACTION = 0, // executable command (continues turn unless ends_turn_on_ok)
-    CMD_ROLE_PASSIVE,    // host-observed metadata/note (&thoughts, &status, &todo, &say)
+    CMD_ROLE_PASSIVE,    // host-observed metadata/note (&memo, &status, &todo, &say)
     CMD_ROLE_PAUSE,      // pauses turn waiting for host input (&ask or custom pause command)
     CMD_ROLE_TERMINAL,   // ends turn when not paired with unfinished actions (&final, &report, &done)
     CMD_ROLE_END         // frame delimiter (&end)
@@ -142,7 +142,7 @@ typedef struct {
     char *role_description;
     char *custom_system_prompt;  // Optional custom system prompt (appended or replacing defaults)
     bool replace_system_prompt;  // true = replace default coding harness opening/identity/style
-    ThoughtsMode thoughts;
+    MemoMode memo;
     bool enable_status;
     bool enable_say;
     bool require_final_say;
@@ -161,7 +161,7 @@ typedef struct {
     GPtrArray *addon_skills; // AddonSkill* (bundled skills from installed addons)
 } ProtocolProfile;
 
-// Full customizable coding profile (thoughts=off, vision=native, scratch=on, lenient).
+// Full customizable coding profile (memo=required, vision=native, scratch=on, lenient).
 ProtocolProfile *profile_new_default(void);
 // Strict local workbench profile matching the original v4 local grammar.
 ProtocolProfile *profile_new_local(void);
@@ -178,7 +178,7 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask);
 bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool enabled);
 PackInfo *profile_find_pack(const ProtocolProfile *p, const char *pack_name);
 bool profile_set_command_enabled(ProtocolProfile *p, const char *name, bool enabled);
-void profile_set_thoughts(ProtocolProfile *p, ThoughtsMode mode);
+void profile_set_memo(ProtocolProfile *p, MemoMode mode);
 void profile_set_status(ProtocolProfile *p, bool enabled);
 void profile_set_say(ProtocolProfile *p, bool enabled, bool require_final);
 void profile_set_todo(ProtocolProfile *p, bool enabled);

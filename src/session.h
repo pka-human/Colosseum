@@ -85,7 +85,7 @@ bool session_compact_note(Session *s, const char *summary);
 bool session_answer(Session *s, int question, const char *answer);
 GPtrArray *session_events(Session *s, int limit);
 GPtrArray *session_chat(Session *s, int turn_limit);
-GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_thoughts);
+GPtrArray *session_chat_ex(Session *s, int turn_limit, bool include_memo);
 GPtrArray *session_turn_events(Session *s);
 GPtrArray *session_activity(Session *s, int turn);
 char *activity_summary(GPtrArray *events, guint first, guint end, bool group_tools);

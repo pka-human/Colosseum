@@ -343,7 +343,7 @@ void chat_project(UI *u, bool same_conversation) {
             }
             if (!strcmp(e->kind, "say") || !strcmp(e->kind, "user") ||
                 !strcmp(e->kind, "partial") || !strcmp(e->kind, "compact") ||
-                !strcmp(e->kind, "thoughts") || !strcmp(e->kind, "reasoning")) {
+                !strcmp(e->kind, "memo") || !strcmp(e->kind, "reasoning")) {
                 ChatEntry message = {.message = e};
                 g_array_append_val(u->entries, message);
                 group_idx = -1;

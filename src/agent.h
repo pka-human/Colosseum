@@ -94,7 +94,7 @@ typedef struct {
     GPtrArray *history;        // LlmMessage* (append-only inside an epoch)
     GPtrArray *user_requests;  // char* (for §compact section A)
     GPtrArray *recent_actions; // char* (for §compact section E)
-    GPtrArray *recent_thoughts;// char* (for §compact section G)
+    GPtrArray *recent_memos;   // char* (for §compact section H)
     char *last_compact_summary; // previous LLM summary (for merging on repeat compact)
     char *cache_key;
     bool epoch_started;
@@ -163,7 +163,7 @@ char *agent_queue_pop_all(Agent *a);
 bool agent_queue_pop_all_ex(Agent *a, char **display_out, char **model_out);
 void agent_queue_clear(Agent *a);
 
-// Sync profile flags (e.g. after toggling protocol &thoughts or switching model).
+// Sync profile flags (e.g. after toggling protocol &memo or switching model).
 void agent_sync_profile(Agent *a);
 
 // Refresh the active system prompt after packs or commands change.

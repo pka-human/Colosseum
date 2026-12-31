@@ -29,7 +29,7 @@
       context_window: $("cfg-context-window") ? $("cfg-context-window").value.trim() : "",
       user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
       show_reasoning: $("cfg-show-reasoning").checked,
-      thoughts_protocol: $("cfg-thoughts-protocol").checked,
+      memo_protocol: $("cfg-memo-protocol").checked,
       auto_title: $("cfg-auto-title").checked,
     });
   }
@@ -529,7 +529,7 @@
         $("cfg-user-agent").value = state.status.user_agent || "";
       }
       $("cfg-show-reasoning").checked = !!state.status.show_reasoning;
-      $("cfg-thoughts-protocol").checked = !!state.status.thoughts_protocol;
+      $("cfg-memo-protocol").checked = !!state.status.memo_protocol;
       $("cfg-auto-title").checked = !!state.status.auto_title;
     }
     if (state.provSnapshot === null) {

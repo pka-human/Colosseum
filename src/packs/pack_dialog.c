@@ -78,18 +78,18 @@ static const char *validate_ask(char **arg, GString *body, bool lenient) {
 
 static const ColoBuiltinPackDef dialog_pack = {
     "core",
-    "Core protocol blocks (&thoughts, &status, &todo, &say, &final, &ask, &end)",
+    "Core protocol blocks (&memo, &status, &todo, &say, &final, &ask, &end)",
     PACK_CORE,
 };
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
-    {"thoughts", "&thoughts",
-     "Only persistent working memory across turns (hidden reasoning is discarded; ALWAYS English). "
-     "2-4 concise lines on routine steps; thorough blueprint (~200-600 words as needed) when "
-     "designing, refactoring, or debugging: goal, chosen approach vs rejected alternatives, exact "
-     "files/symbols/invariants, ordered micro-plan, key signatures/5-15 line sketches (never full "
-     "files), and verification commands.",
-     CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
+    {"memo", "&memo",
+     "Factual English engineering checkpoint persisted for subsequent turns (NOT a reasoning "
+     "trace). 2-4 concise lines on routine steps; structured blueprint (~150-500 words) for "
+     "design/refactoring/debugging: goal, chosen approach vs rejected alternatives, files/symbols/"
+     "invariants, micro-plan, key signatures or 5-15 line sketches (never full files), and "
+     "verification commands.",
+     CMD_GROUP_MEMO, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"status", "&status <at most 8 words>",
      "Live progress indicator shown to the user (at most one per message; skip in final report).",

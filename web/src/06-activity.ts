@@ -241,7 +241,7 @@
 
       for (let i = first; i < end; i++) {
         const e = events[i];
-        if (e.kind === "thoughts" || e.kind === "reasoning") {
+        if (e.kind === "memo" || e.kind === "reasoning") {
           if (e.body && e.body.trim()) {
             if (hasWorkInTurn && !hasSayInTurn) {
               pendingThoughts.push(e);

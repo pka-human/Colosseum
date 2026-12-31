@@ -222,7 +222,7 @@ static ColoConfig *cfg_copy_snapshot(const ColoConfig *src) {
     c->context_window_manual = src->context_window_manual;
     c->max_tokens = src->max_tokens;
     c->use_primer = src->use_primer;
-    c->thoughts_protocol = src->thoughts_protocol;
+    c->memo_protocol = src->memo_protocol;
     c->active_provider = g_strdup("");
     return c;
 }

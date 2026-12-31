@@ -197,10 +197,10 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
         g_string_append(
             out,
             "Multi-step kickoff batch (plain `&` lines straight through, ending with `&end`):\n");
-        if (p->thoughts == THOUGHTS_REQUIRED) {
+        if (p->memo == MEMO_REQUIRED) {
             g_string_append(
                 out,
-                "&thoughts\nGoal: build feature X. Need to inspect repo layout and toolchain first "
+                "&memo\nGoal: build feature X. Need to inspect repo layout and toolchain first "
                 "to locate entrypoints and test setup before choosing an implementation approach.\n");
         }
         if (p->enable_status) {

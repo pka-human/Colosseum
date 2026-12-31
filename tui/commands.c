@@ -37,8 +37,8 @@ const Command commands[] = {
     {"/rename", "Rename the current session", true},
     {"/status", "Show provider, model, tokens & cache hit rate", false},
     {"/stats", "Open the compact stats table (context, cache, tokens)", false},
-    {"/reasoning", "Show or hide model reasoning & &thoughts in UI", false},
-    {"/thoughts", "Enable or disable protocol &thoughts block", false},
+    {"/reasoning", "Show or hide model reasoning & &memo in UI", false},
+    {"/memo", "Enable or disable protocol &memo checkpoint", false},
     {"/read", "Read a file or directory", true},
     {"/todo", "Open the current checklist", false},
     {"/activity", "Inspect the latest commands and results", false},
@@ -2068,7 +2068,7 @@ static void show_status_notice(UI *u) {
             "Model:     %s   Account: %s\n"
             "%s"
             "Arena:     %s\n"
-            "Reasoning: display=%s   &thoughts=on (forced)   Auto-title: %s\n"
+            "Reasoning: display=%s   &memo=on (forced)   Auto-title: %s\n"
             "Epoch:     %d (compactions: %d, steps: %d)\n"
             "Tokens:    ~in %" G_GINT64_FORMAT " · ~out %" G_GINT64_FORMAT "\n"
             "Workspace: %s",
@@ -2101,7 +2101,7 @@ static void show_status_notice(UI *u) {
         "Context:   %d tokens (%s, auto-compact @ 85%% · last prompt: %d / %d%%)\n"
         "%s"
         "%s"
-        "Reasoning: display=%s   &thoughts=%s   Auto-title: %s\n"
+        "Reasoning: display=%s   &memo=%s   Auto-title: %s\n"
         "Epoch:     %d (compactions: %d, steps: %d)\n"
         "Tokens:    in %" G_GINT64_FORMAT " · out %" G_GINT64_FORMAT " · cached %" G_GINT64_FORMAT
         " (%d%%)\n"
@@ -2111,7 +2111,7 @@ static void show_status_notice(UI *u) {
         *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort, eff_cw,
         cw_auto ? "auto" : "manual", st->last_prompt_tokens, ctx_pct, ua_line, roles_line,
         u->config->show_reasoning ? "on" : "hidden",
-        u->config->thoughts_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
+        u->config->memo_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
         st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
         st->total_cached_tokens, hit_pct, u->session->path);
     notice(u, msg);
@@ -2302,7 +2302,7 @@ void submit(UI *u) {
                         agent_clear_gladius_session(u->agent);
                         agent_sync_profile(u->agent);
                         g_autofree char *ok = g_strdup_printf(
-                            "Connected Gladius (%s · &thoughts forced ON)",
+                            "Connected Gladius (%s · &memo forced ON)",
                             auto_start ? "auto-managed local gladius serve" : p->base_url);
                         save_config_with_notice(u, ok);
                         open_page(u, MODELS);
@@ -2622,7 +2622,7 @@ void submit(UI *u) {
                         agent_clear_gladius_session(u->agent);
                         agent_sync_profile(u->agent);
                         save_config_with_notice(
-                            u, "Connected Gladius (Arena.ai native API · &thoughts forced ON)");
+                            u, "Connected Gladius (Arena.ai native API · &memo forced ON)");
                         open_page(u, MODELS);
                     }
                 } else {
@@ -2977,21 +2977,21 @@ void submit(UI *u) {
             save_config_with_notice(u, u->config->show_reasoning ? "Reasoning display enabled"
                                                                 : "Reasoning display hidden");
             refresh(u);
-        } else if (!strcmp(copy, "/thoughts")) {
+        } else if (!strcmp(copy, "/memo")) {
             if (config_is_gladius(u->config)) {
                 agent_sync_profile(u->agent);
-                notice(u, "Protocol &thoughts is always forced ON for Gladius stateful chats.");
+                notice(u, "Protocol &memo is always forced ON for Gladius stateful chats.");
             } else {
                 if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "off"))) {
-                    u->config->thoughts_protocol = g_str_equal(arg, "on");
+                    u->config->memo_protocol = g_str_equal(arg, "on");
                 } else {
-                    u->config->thoughts_protocol = !u->config->thoughts_protocol;
+                    u->config->memo_protocol = !u->config->memo_protocol;
                 }
                 agent_sync_profile(u->agent);
                 save_config_with_notice(
-                    u, u->config->thoughts_protocol
-                           ? "Protocol &thoughts enabled (applies to new epochs)"
-                           : "Protocol &thoughts disabled (applies to new epochs)");
+                    u, u->config->memo_protocol
+                           ? "Protocol &memo enabled (applies to new epochs)"
+                           : "Protocol &memo disabled (applies to new epochs)");
             }
         } else if (!strcmp(copy, "/cd") || !strcmp(copy, "/dir")) {
             if (u->work) {
@@ -4037,7 +4037,7 @@ static void connect_apply_preset(UI *u, int idx) {
             agent_clear_gladius_session(u->agent);
             agent_sync_profile(u->agent);
             save_config_with_notice(
-                u, "Connected Gladius (Arena.ai native API · &thoughts forced ON)");
+                u, "Connected Gladius (Arena.ai native API · &memo forced ON)");
             open_page(u, MODELS);
         }
         return;

@@ -56,7 +56,7 @@ static int replay(Session *s, const char *path, Finish finish, bool verbose) {
     for (guint i = 0; i < events->len; i++) {
         Event *e = events->pdata[i];
         const char *kind = e->kind, *body = e->body;
-        if (!strcmp(kind, "thoughts") || !strcmp(kind, "reasoning")) {
+        if (!strcmp(kind, "memo") || !strcmp(kind, "reasoning")) {
             continue;
         }
         bool section = !strcmp(kind, "err") || !strcmp(kind, "aborted") || !strcmp(kind, "out");
@@ -925,7 +925,7 @@ static ProtocolProfile *build_profile_from_cli(
     const char *cli_agent, const char *agent_name, const char *agent_role,
     const char *cli_system_prompt, int replace_prompt_opt, const char *packs_csv,
     const char *enable_packs_csv, const char *disable_packs_csv, const char *enable_csv,
-    const char *disable_csv, int thoughts_opt, int status_opt, int say_opt, int ask_opt,
+    const char *disable_csv, int memo_opt, int status_opt, int say_opt, int ask_opt,
     int todo_opt, int scratch_opt, char *err, size_t err_size) {
     ProtocolProfile *prof = for_print_prompt ? profile_new_default() : agent_default_profile(cfg);
     if (load_default_packs) {
@@ -1041,8 +1041,8 @@ static ProtocolProfile *build_profile_from_cli(
             }
         }
     }
-    if (thoughts_opt >= 0) {
-        profile_set_thoughts(prof, (ThoughtsMode)thoughts_opt);
+    if (memo_opt >= 0) {
+        profile_set_memo(prof, (MemoMode)memo_opt);
     }
     if (status_opt == 0) {
         profile_set_status(prof, false);
@@ -1244,7 +1244,7 @@ int main(int argc, char **argv) {
     int wake_interval_sec = 0;
     const char *wake_prompt = NULL;
 
-    int thoughts_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
+    int memo_opt = -1, status_opt = -1, say_opt = -1, auto_title_opt = -1;
     int ask_opt = -1, todo_opt = -1, scratch_opt = -1, replace_prompt_opt = -1;
     g_autoptr(GPtrArray) prompts = g_ptr_array_new();
     g_autoptr(GPtrArray) pack_files = g_ptr_array_new();
@@ -1442,8 +1442,8 @@ int main(int argc, char **argv) {
         OPT_NO_DEFAULT_PACKS,
         OPT_ENABLE,
         OPT_DISABLE,
-        OPT_NO_THOUGHTS,
-        OPT_WITH_THOUGHTS,
+        OPT_NO_MEMO,
+        OPT_WITH_MEMO,
         OPT_NO_STATUS,
         OPT_NO_SAY,
         OPT_NO_AUTO_TITLE,
@@ -1558,8 +1558,8 @@ int main(int argc, char **argv) {
         {"no-default-packs", 0, NULL, OPT_NO_DEFAULT_PACKS},
         {"enable", 1, NULL, OPT_ENABLE},
         {"disable", 1, NULL, OPT_DISABLE},
-        {"no-thoughts", 0, NULL, OPT_NO_THOUGHTS},
-        {"with-thoughts", 0, NULL, OPT_WITH_THOUGHTS},
+        {"no-memo", 0, NULL, OPT_NO_MEMO},
+        {"with-memo", 0, NULL, OPT_WITH_MEMO},
         {"no-status", 0, NULL, OPT_NO_STATUS},
         {"no-say", 0, NULL, OPT_NO_SAY},
         {"no-ask", 0, NULL, OPT_NO_ASK},
@@ -1801,11 +1801,11 @@ int main(int argc, char **argv) {
         case OPT_DISABLE:
             disable_csv = optarg;
             break;
-        case OPT_NO_THOUGHTS:
-            thoughts_opt = THOUGHTS_OFF;
+        case OPT_NO_MEMO:
+            memo_opt = MEMO_OFF;
             break;
-        case OPT_WITH_THOUGHTS:
-            thoughts_opt = THOUGHTS_REQUIRED;
+        case OPT_WITH_MEMO:
+            memo_opt = MEMO_REQUIRED;
             break;
         case OPT_NO_STATUS:
             status_opt = 0;
@@ -1860,7 +1860,7 @@ int main(int argc, char **argv) {
                  "              [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
                  "              [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
                  "              [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
-                 "              [--name NAME] [--role ROLE] [--no-thoughts|--with-thoughts]\n"
+                 "              [--name NAME] [--role ROLE] [--no-memo|--with-memo]\n"
                  "              [--no-status] [--no-say] [--no-ask] [--no-todo] [--no-scratch]\n\n"
                  "Environment:\n"
                  "  COLOSSEUM_SERVER_TOKEN / COLOSSEUM_ACCESS_KEY  Comma-separated access key(s)\n"
@@ -1901,7 +1901,7 @@ int main(int argc, char **argv) {
                  "       [--enable-pack NAME,...] [--disable-pack NAME,...]\n"
                  "       [--enable CMD,...] [--disable CMD,...] [--print-prompt]\n"
                  "       [--name NAME] [--role ROLE] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
-                 "       [--no-thoughts|--with-thoughts] [--no-status] [--no-say] [--no-ask]\n"
+                 "       [--no-memo|--with-memo] [--no-status] [--no-say] [--no-ask]\n"
                  "       [--no-todo] [--no-scratch]\n\n"
                  "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp,\n"
                  "/todo, /theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
@@ -2079,10 +2079,10 @@ int main(int argc, char **argv) {
         }
         models_db_refresh_async(cfg->model);
     }
-    if (thoughts_opt == THOUGHTS_REQUIRED) {
-        cfg->thoughts_protocol = true;
-    } else if (thoughts_opt == THOUGHTS_OFF) {
-        cfg->thoughts_protocol = false;
+    if (memo_opt == MEMO_REQUIRED) {
+        cfg->memo_protocol = true;
+    } else if (memo_opt == MEMO_OFF) {
+        cfg->memo_protocol = false;
     }
     if (auto_title_opt == 0) {
         cfg->auto_title = false;
@@ -2095,7 +2095,7 @@ int main(int argc, char **argv) {
         cfg, print_prompt, no_workspace_opt ? NULL : root, load_default_packs, pack_dirs,
         pack_files, profile_path, cli_agent, agent_name, agent_role, cli_system_prompt,
         replace_prompt_opt, packs_csv, enable_packs_csv, disable_packs_csv, enable_csv, disable_csv,
-        thoughts_opt, status_opt, say_opt, ask_opt, todo_opt, scratch_opt, perr,
+        memo_opt, status_opt, say_opt, ask_opt, todo_opt, scratch_opt, perr,
         sizeof perr);
     if (!prof) {
         fprintf(stderr, "colo: profile error: %s\n", perr);

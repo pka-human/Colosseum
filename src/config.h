@@ -60,7 +60,7 @@ typedef struct ColoConfig {
     bool no_models_db;        // true = disable automatic models.dev fetching/lookup
     GPtrArray *model_overrides; // ModelOverrideConfig*
     bool show_reasoning;
-    bool thoughts_protocol;
+    bool memo_protocol;
     bool use_primer;
     bool auto_title;
     char *disabled_packs;     // CSV of pack names disabled by default (e.g. "web,vision")

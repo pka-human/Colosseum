@@ -622,7 +622,7 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     run_cfg.max_tokens = cfg->max_tokens;
     run_cfg.max_tokens_manual = cfg->max_tokens_manual;
     run_cfg.use_primer = cfg->use_primer;
-    run_cfg.thoughts_protocol = cfg->thoughts_protocol;
+    run_cfg.memo_protocol = cfg->memo_protocol;
     run_cfg.active_provider = g_strdup("");
 
     g_autoptr(GString) inst = g_string_new(NULL);
@@ -663,7 +663,7 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
         "a sandboxed authoring assistant");
     profile_set_say(prof, true, true);
     profile_set_status(prof, true);
-    prof->thoughts = run_cfg.thoughts_protocol ? THOUGHTS_OPTIONAL : THOUGHTS_OFF;
+    prof->memo = run_cfg.memo_protocol ? MEMO_OPTIONAL : MEMO_OFF;
     prof->enable_todo = false;
     prof->enable_ask = true;
     prof->enable_scratch = false;
