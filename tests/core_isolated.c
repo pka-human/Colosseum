@@ -7,6 +7,7 @@ typedef struct {
     int count;
     int calls;
     GPtrArray *seen_last_user; // char*
+    GPtrArray *seen_asst;      // char*
 } MockTransport;
 
 static LlmResponse *mock_chat(GPtrArray *messages, const char *cache_key, const LlmCallbacks *cb,
@@ -18,6 +19,14 @@ static LlmResponse *mock_chat(GPtrArray *messages, const char *cache_key, const 
         const LlmMessage *last = messages->pdata[messages->len - 1];
         if (last && last->role && g_str_equal(last->role, "user")) {
             g_ptr_array_add(mt->seen_last_user, g_strdup(last->content ? last->content : ""));
+        }
+    }
+    if (mt->seen_asst && messages) {
+        for (guint i = 0; i < messages->len; i++) {
+            const LlmMessage *m = messages->pdata[i];
+            if (m && m->role && g_str_equal(m->role, "assistant") && m->content) {
+                g_ptr_array_add(mt->seen_asst, g_strdup(m->content));
+            }
         }
     }
     LlmResponse *r = g_new0(LlmResponse, 1);
@@ -198,11 +207,56 @@ static void terminal_pause_and_steering(void) {
     g_assert_cmpint(colo_core_engine_run_user(eng2, "Check 99", NULL), ==, COLO_OUTCOME_DONE);
     g_assert_cmpint(mt2.calls, ==, 2);
     g_assert_nonnull(strstr(mt2.seen_last_user->pdata[1], "§out order 99: shipped"));
-    g_assert_nonnull(
-        strstr(mt2.seen_last_user->pdata[1], "§user\nCustomer added: expedite shipping"));
+    g_assert_nonnull(strstr(mt2.seen_last_user->pdata[1],
+                            "§user\nCustomer added: expedite shipping"));
     g_ptr_array_unref(mt2.seen_last_user);
     colo_core_engine_free(eng2);
     profile_free(p2);
+}
+
+static void leaked_markup_detection_and_sanitization(void) {
+    g_assert_true(protocol_line_starts_with_leaked_tool_markup("<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls>"));
+    g_assert_true(protocol_line_starts_with_leaked_tool_markup("  <|DSML|calls>"));
+    g_assert_true(protocol_line_starts_with_leaked_tool_markup("<tool_call>"));
+    g_assert_true(protocol_line_starts_with_leaked_tool_markup("<function_calls>"));
+    g_assert_true(protocol_line_starts_with_leaked_tool_markup("<invoke name=\"bash\">"));
+    g_assert_false(protocol_line_starts_with_leaked_tool_markup("&thoughts\nhello"));
+    g_assert_false(protocol_line_starts_with_leaked_tool_markup("<b>bold</b>"));
+
+    ProtocolProfile *p = profile_new_minimal("TestBot", "a test bot");
+    profile_add_custom_command(p, "done", "&done", "Finish.", false, true);
+    profile_set_command_control(p, "done", CMD_ROLE_TERMINAL, false, true, false, CMD_EFFECT_NONE);
+
+    const char *raw_dsml = "<\xef\xbd\x9c\xef\xbd\x9c" "DSML\xef\xbd\x9c\xef\xbd\x9c calls><invoke name=\"x\"></invoke>";
+    const char *replies[] = {
+        raw_dsml,
+        "&done\nOK\n&end\n",
+    };
+    MockTransport mt = {
+        .replies = replies,
+        .count = (int)G_N_ELEMENTS(replies),
+        .seen_last_user = g_ptr_array_new_with_free_func(g_free),
+        .seen_asst = g_ptr_array_new_with_free_func(g_free),
+    };
+    MockDispatch md = {0};
+    ColoLlmTransport tr = {.chat_stream = mock_chat, .userdata = &mt};
+    ColoCoreEngine *eng = colo_core_engine_new(p, &tr, NULL, mock_dispatch, &md);
+    g_assert_cmpint(colo_core_engine_run_user(eng, "Run task", NULL), ==, COLO_OUTCOME_DONE);
+    g_assert_cmpint(mt.calls, ==, 2);
+    // Assistant history passed on retry must hold the sanitized placeholder, not raw DSML markup.
+    bool saw_placeholder = false;
+    for (guint i = 0; i < mt.seen_asst->len; i++) {
+        const char *c = mt.seen_asst->pdata[i];
+        g_assert_null(strstr(c, "\xef\xbd\x9c" "DSML\xef\xbd\x9c"));
+        if (strstr(c, "[rejected: response used unsupported native tool-call markup")) {
+            saw_placeholder = true;
+        }
+    }
+    g_assert_true(saw_placeholder);
+    g_ptr_array_unref(mt.seen_asst);
+    g_ptr_array_unref(mt.seen_last_user);
+    colo_core_engine_free(eng);
+    profile_free(p);
 }
 
 int main(int argc, char **argv) {
@@ -210,5 +264,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/colo-core/minimal-profile", minimal_profile_has_only_end);
     g_test_add_func("/colo-core/support-bot-ends-turn", support_bot_ends_turn_and_recovers);
     g_test_add_func("/colo-core/terminal-pause-steering", terminal_pause_and_steering);
+    g_test_add_func("/colo-core/leaked-markup-sanitization",
+                    leaked_markup_detection_and_sanitization);
     return g_test_run();
 }

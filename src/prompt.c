@@ -80,14 +80,28 @@ char *prompt_build(const ProtocolProfile *p) {
     if (p->thoughts == THOUGHTS_REQUIRED) {
         g_string_append(
             out,
-            "- **First line (`&thoughts`):** Every message with action commands MUST start with "
-            "`&thoughts` at column 0 (ALWAYS English regardless of the user's language; tight on "
-            "trivial steps, up to ~250 words during "
-            "multi-step design/debugging). Hidden provider reasoning is NOT kept across turns, so "
-            "`&thoughts` is your persistent working memory: record concrete findings (exact "
-            "symbols, line/file constraints, invariants), design decisions (chosen approach and "
-            "why alternatives were rejected), and the next step — never write hollow filler that "
-            "just paraphrases `&status`.\n");
+            "- **First line (`&thoughts`):** Hidden provider reasoning is NOT kept across turns — "
+            "it is discarded after each response. `&thoughts` is your **only** persistent "
+            "cross-turn working memory. Start EVERY action message at column 0 with `&thoughts` "
+            "(ALWAYS English regardless of the user's language) — and after hidden reasoning ends, "
+            "emit `&thoughts` (or `&status`) as your very first token, NEVER jumping straight into "
+            "`<...>` / XML / DSML / JSON tool-call tags even when batching multiple commands (just "
+            "write sequential `&<cmd>` blocks ending with a single `&end`). Use two scales:\n"
+            "  - *Routine step:* 2-4 concise lines recording the key finding and exact next action.\n"
+            "  - *Design, architecture, refactoring, or complex debugging:* a thorough structured "
+            "blueprint (~200-600 words as needed) covering the goal, chosen design and why "
+            "alternatives were rejected, exact files/symbols/line ranges and invariants/edge cases, "
+            "an ordered micro-plan of edits, key struct/function signatures or short tricky logic "
+            "sketches (5-15 lines — never dump whole files), and exact verification commands. "
+            "Never write hollow filler that just paraphrases `&status`.\n");
+    } else {
+        g_string_append_printf(
+            out,
+            "- **Post-reasoning anchor:** After hidden reasoning finishes, start your very first "
+            "token at column 0 with `&` (%s). NEVER jump straight from reasoning into `<...>` / "
+            "XML / DSML / JSON tool-call tags even when batching multiple commands — just write "
+            "sequential `&<cmd>` blocks ending with one `&end`.\n",
+            p->enable_status ? "e.g. `&status` or your first `&<cmd>`" : "your first `&<cmd>`");
     }
     g_string_append(
         out,

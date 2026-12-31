@@ -430,6 +430,9 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "running in Colosseum"));
     g_assert_null(strstr(prompt, "not a chat assistant"));
     g_assert_nonnull(strstr(prompt, "&thoughts"));
+    g_assert_nonnull(strstr(prompt, "only** persistent cross-turn working memory"));
+    g_assert_nonnull(strstr(prompt, "very first token"));
+    g_assert_nonnull(strstr(prompt, "No closing &end per edit"));
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));
     g_assert_nonnull(strstr(prompt, ".colosseum/sketchpad/"));
     g_assert_nonnull(strstr(prompt, ".colosseum/tmp/"));
@@ -6701,9 +6704,23 @@ static void dsml_markup_and_recovery_test(void) {
     g_assert_cmpuint(srv.requests->len, ==, 2);
     const char *req2 = srv.requests->pdata[1];
     g_assert_nonnull(strstr(req2, "DSML tool-call markup is not supported"));
+    g_assert_nonnull(strstr(req2, "[rejected: response used unsupported native tool-call markup"));
+    g_assert_null(strstr(req2, "\xef\xbd\x9c" "DSML\xef\xbd\x9c"));
     g_assert_nonnull(strstr(req2, "plain-text"));
     g_autofree char *latest_say = session_latest(&s, "say");
     g_assert_cmpstr(latest_say, ==, "Recovered cleanly.");
+    // After recovery, the rejected DSML pair is rolled back from live LLM history.
+    for (guint i = 0; i < a->history->len; i++) {
+        const LlmMessage *m = a->history->pdata[i];
+        if (i > 0) {
+            const LlmMessage *prev = a->history->pdata[i - 1];
+            g_assert_false(g_str_equal(prev->role, "user") && g_str_equal(m->role, "user"));
+        }
+        if (m->content) {
+            g_assert_null(strstr(m->content, "[rejected: response used unsupported native tool-call markup"));
+            g_assert_null(strstr(m->content, "DSML tool-call markup is not supported"));
+        }
+    }
 
     // Inline §env in plain prose must still wrap cleanly as &final without a parse retry.
     AgentOutcome out2 = agent_run_user(a, "How many skills?", NULL);
@@ -6780,11 +6797,13 @@ static void todo_and_status_reminders_test(void) {
     AgentOutcome out = agent_run_user(a, "Multi-step task", NULL);
     g_assert_cmpint(out, ==, AGENT_DONE);
     g_assert_cmpuint(srv.requests->len, ==, 4);
-    // After step 1: no status or todo reminder yet.
+    // After step 1: no status, thoughts, or todo reminder yet.
     g_assert_null(strstr(srv.requests->pdata[1], "remind status:"));
+    g_assert_null(strstr(srv.requests->pdata[1], "remind thoughts:"));
     g_assert_null(strstr(srv.requests->pdata[1], "remind todo:"));
-    // After step 2: status reminder fires (no todo reminder yet).
+    // After step 2: status and thoughts reminders fire (no todo reminder yet).
     g_assert_nonnull(strstr(srv.requests->pdata[2], "remind status:"));
+    g_assert_nonnull(strstr(srv.requests->pdata[2], "remind thoughts:"));
     g_assert_null(strstr(srv.requests->pdata[2], "remind todo:"));
     // After step 3 (had &status, still no &todo): todo reminder fires.
     g_assert_nonnull(strstr(srv.requests->pdata[3], "remind todo:"));

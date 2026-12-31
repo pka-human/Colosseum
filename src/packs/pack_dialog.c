@@ -84,10 +84,11 @@ static const ColoBuiltinPackDef dialog_pack = {
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
     {"thoughts", "&thoughts",
-     "Persistent working notes visible across turns (ALWAYS English regardless of user language; "
-     "up to ~250 words when designing/"
-     "debugging; concise on trivial steps). Record findings (symbols/files/constraints), "
-     "decisions & why alternatives were rejected, and the next step — never just repeat &status.",
+     "Only persistent working memory across turns (hidden reasoning is discarded; ALWAYS English). "
+     "2-4 concise lines on routine steps; thorough blueprint (~200-600 words as needed) when "
+     "designing, refactoring, or debugging: goal, chosen approach vs rejected alternatives, exact "
+     "files/symbols/invariants, ordered micro-plan, key signatures/5-15 line sketches (never full "
+     "files), and verification commands.",
      CMD_GROUP_THOUGHTS, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"status", "&status <at most 8 words>",

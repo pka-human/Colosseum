@@ -269,7 +269,8 @@ static const ColoBuiltinCmdDef fs_cmds[] = {
      .validate_fn = validate_write},
     {"edit", "&edit <path> [all]",
      "Body: one or more &search / &replace pairs (exact verbatim match; each &search must be "
-     "unique unless all is passed to replace every occurrence).",
+     "unique unless all is passed to replace every occurrence). No closing &end per edit — &end "
+     "appears only once at the end of the message.",
      CMD_GROUP_ACTION, PACK_FS, "fs", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_MUTATE, .raw_body = true},
     {"mv", "&mv <src> <dst>", "Move or rename a path.", CMD_GROUP_ACTION, PACK_FS, "fs", true,

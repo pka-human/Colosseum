@@ -37,6 +37,7 @@ void tool_image_free(gpointer data);
 Batch *protocol_parse(const char *data, size_t size, Finish finish);
 Batch *protocol_parse_with_profile(const char *data, size_t size, Finish finish,
                                    const ProtocolProfile *profile);
+bool protocol_line_starts_with_leaked_tool_markup(const char *line);
 bool protocol_has_leaked_tool_markup(const char *raw);
 void batch_free(Batch *batch);
 const char *finish_name(Finish finish);

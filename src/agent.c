@@ -1268,6 +1268,10 @@ void agent_rebuild_from_session(Agent *a) {
             last_was_user = true;
         } else if ((g_str_equal(e->kind, "out") || g_str_equal(e->kind, "err")) && have_any &&
                    e->body && *e->body) {
+            if (g_str_equal(e->kind, "err") &&
+                strstr(e->body, "native XML/DSML tool-call markup") != NULL) {
+                continue;
+            }
             bool is_from = g_str_has_prefix(e->body, "§from ") || strstr(e->body, "\n§from ") != NULL;
             size_t cap = is_from ? 2400 : 320;
             g_autofree char *snippet = g_strndup(e->body, cap);
@@ -2364,9 +2368,45 @@ static char *format_sub_command_body(const Block *blk) {
     return g_string_free(s, false);
 }
 
+static const char *const LEAKED_MARKUP_PLACEHOLDER =
+    "[rejected: response used unsupported native tool-call markup instead of plain-text & "
+    "commands]";
+
+// When lenient mode accepted valid commands after an early &end, strip intermediate standalone
+// &end lines before storing in LLM history so the model does not mimic mid-batch &end lines.
+static char *strip_mid_batch_ends(const char *raw, size_t len) {
+    if (!raw || !len) {
+        return g_strdup("");
+    }
+    g_autofree char *slice = g_strndup(raw, len);
+    g_auto(GStrv) lines = g_strsplit(slice, "\n", -1);
+    int n = (int)g_strv_length(lines);
+    int last_end = -1;
+    for (int i = 0; i < n; i++) {
+        g_autofree char *t = g_strstrip(g_strdup(lines[i]));
+        if (g_str_equal(t, "&end")) {
+            last_end = i;
+        }
+    }
+    GString *out = g_string_sized_new(len);
+    for (int i = 0; i < n; i++) {
+        g_autofree char *t = g_strstrip(g_strdup(lines[i]));
+        if (g_str_equal(t, "&end") && i != last_end) {
+            continue;
+        }
+        if (out->len > 0) {
+            g_string_append_c(out, '\n');
+        }
+        g_string_append(out, lines[i]);
+    }
+    return g_string_free(out, false);
+}
+
 static gpointer subagent_thread_run(SubAgent *sub) {
     int noreport_nudges = 0, empty_report_nudges = 0, parse_errors = 0, empty_errors = 0;
     bool overflow_retried = false, media_retried = false;
+    bool has_pending_leaked = false;
+    guint pending_leaked_idx = 0;
     const int max_steps = 40;
 
     for (int step = 0; step < max_steps; step++) {
@@ -2559,9 +2599,27 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         Batch *batch = protocol_parse_with_profile(raw, strlen(raw), resp->finish, sub->profile);
         llm_response_free(resp);
-        if (batch->kept_bytes > 0) {
-            g_autofree char *kept = g_strndup(raw, batch->kept_bytes);
-            append_message_to(sub->history, "assistant", kept, NULL);
+        bool sub_leaked = batch->issue && g_str_equal(batch->issue, "parse") &&
+                          protocol_has_leaked_tool_markup(raw);
+        if (sub_leaked) {
+            if (!has_pending_leaked) {
+                pending_leaked_idx = sub->history->len;
+                has_pending_leaked = true;
+            }
+            append_message_to(sub->history, "assistant", LEAKED_MARKUP_PLACEHOLDER, NULL);
+        } else {
+            if (has_pending_leaked && !(batch->issue && g_str_equal(batch->issue, "parse")) &&
+                pending_leaked_idx < sub->history->len) {
+                g_ptr_array_remove_range(sub->history, pending_leaked_idx,
+                                         sub->history->len - pending_leaked_idx);
+                has_pending_leaked = false;
+            }
+            if (batch->kept_bytes > 0) {
+                g_autofree char *kept =
+                    batch->mid_batch_end ? strip_mid_batch_ends(raw, batch->kept_bytes)
+                                         : g_strndup(raw, batch->kept_bytes);
+                append_message_to(sub->history, "assistant", kept, NULL);
+            }
         }
 
         g_autoptr(GString) reply = g_string_new(NULL);
@@ -2570,12 +2628,13 @@ static gpointer subagent_thread_run(SubAgent *sub) {
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
-            if (protocol_has_leaked_tool_markup(raw)) {
+            if (sub_leaked) {
                 g_string_append(
                     reply,
                     "§err parse: native XML/DSML tool-call markup is not supported and nothing "
-                    "ran. Use ONLY plain-text &<name> lines at column 0 (e.g. &read, &grep, &edit, "
-                    "&bash, &report status=done) ending with &end.\n");
+                    "ran. Start at column 0 with &thoughts (when enabled) or your first &<name> "
+                    "line (e.g. &read, &grep, &edit, &bash, &report status=done) ending with &end "
+                    "on the last line.\n");
             } else {
                 g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
             }
@@ -5106,6 +5165,8 @@ typedef struct {
     bool saw_reasoning;
     bool saw_content;
     bool has_explicit_status;
+    bool first_nonempty_checked;
+    bool aborted_leaked_markup;
 } LiveParse;
 
 static void live_flush_atomic_blocks(LiveParse *lp) {
@@ -5212,6 +5273,24 @@ static void live_on_content(const char *delta, size_t len, void *userdata) {
         }
     }
     g_string_append_len(lp->line_buf, delta, (gssize)len);
+    if (!lp->first_nonempty_checked && !config_is_gladius(lp->agent->config)) {
+        const char *t = lp->line_buf->str;
+        while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') {
+            t++;
+        }
+        if (*t == '<') {
+            if (protocol_line_starts_with_leaked_tool_markup(t)) {
+                lp->aborted_leaked_markup = true;
+                lp->first_nonempty_checked = true;
+                return;
+            }
+            if (strchr(t, '\n') != NULL || strlen(t) >= 40) {
+                lp->first_nonempty_checked = true;
+            }
+        } else if (*t != '\0') {
+            lp->first_nonempty_checked = true;
+        }
+    }
     char *nl;
     while ((nl = strchr(lp->line_buf->str, '\n')) != NULL) {
         size_t l = (size_t)(nl - lp->line_buf->str);
@@ -5249,6 +5328,8 @@ static void live_on_reset(const char *reason, void *userdata) {
     lp->saw_reasoning = false;
     lp->saw_content = false;
     lp->has_explicit_status = false;
+    lp->first_nonempty_checked = false;
+    lp->aborted_leaked_markup = false;
     if (!lp->cb) {
         return;
     }
@@ -5288,7 +5369,7 @@ static void live_on_retry(int attempt, int max_attempts, int delay_ms, const cha
 
 static bool live_should_cancel(void *userdata) {
     LiveParse *lp = userdata;
-    return g_atomic_int_get(&lp->agent->cancel) != 0;
+    return g_atomic_int_get(&lp->agent->cancel) != 0 || lp->aborted_leaked_markup;
 }
 
 static bool agent_should_cancel(void *userdata) {
@@ -6177,14 +6258,28 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
     } else {
         g_string_append(ho, "\n## G. Compact summary (mechanical fallback)\n"
                             "Previous transcript was compacted mechanically; rely on the workspace "
-                            "state, plan, todo, and recent tail below.\n");
+                            "state, todo, recent thoughts, and tail below.\n");
     }
 
     if (a->recent_thoughts->len > 0) {
         g_string_append(ho, "\n## H. Recent thoughts\n");
-        guint start = a->recent_thoughts->len > 5 ? a->recent_thoughts->len - 5 : 0;
+        const guint total_budget = 8192;
+        guint used = 0;
+        guint start = a->recent_thoughts->len;
+        guint count = 0;
+        // Walk backwards from newest to oldest to prioritize recent architectural blueprints.
+        while (start > 0 && count < 5 && used < total_budget) {
+            guint len = (guint)strlen((const char *)a->recent_thoughts->pdata[start - 1]);
+            guint take = MIN(len, (guint)3500);
+            if (used + take > total_budget && count > 0) {
+                break;
+            }
+            used += take;
+            start--;
+            count++;
+        }
         for (guint i = start; i < a->recent_thoughts->len; i++) {
-            g_autofree char *th = g_strndup(a->recent_thoughts->pdata[i], 800);
+            g_autofree char *th = g_strndup(a->recent_thoughts->pdata[i], 3500);
             g_autofree char *eth = tools_escape_sigils(th);
             g_string_append_printf(ho, "- %s\n", eth);
         }
@@ -6344,9 +6439,12 @@ static char *first_pending_todo_line(const char *todo) {
 
 static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
     int parse_errors = 0, empty_errors = 0, cut_errors = 0, nosay_errors = 0, say_only_nudges = 0;
-    int action_steps_since_todo = 0, action_steps_since_status = 0;
+    int action_steps_since_todo = 0, action_steps_since_status = 0,
+        action_steps_since_thoughts = 0;
     bool cycle_had_actions = false, cycle_final = false, todo_nudged = false;
     bool overflow_retried = false, media_retried = false;
+    bool has_pending_leaked = false;
+    guint pending_leaked_idx = 0;
 
     for (;;) {
         if (g_atomic_int_get(&a->cancel)) {
@@ -6419,6 +6517,11 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             g_free(a->last_error);
             a->last_error = g_strdup("Unexpected null LLM response");
             return AGENT_ERROR;
+        }
+        if (lp.aborted_leaked_markup && resp && !g_atomic_int_get(&a->cancel)) {
+            resp->cancelled = false;
+            resp->finish = COMPLETE;
+            g_clear_pointer(&resp->error, g_free);
         }
         if (resp->cancelled || g_atomic_int_get(&a->cancel)) {
             if (config_is_gladius(a->config)) {
@@ -6561,17 +6664,35 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             continue;
         }
 
-        // Only append kept_bytes to LLM history so forged § content never poisons context.
-        if (batch->kept_bytes > 0) {
-            g_autofree char *kept = g_strndup(raw, batch->kept_bytes);
-            append_message(a, "assistant", kept, NULL);
+        // Only append kept_bytes to LLM history so forged § content or raw DSML never poisons
+        // context. Roll back any prior rejected DSML pair once a valid non-parse-error step runs.
+        if (leaked_markup) {
+            if (!has_pending_leaked) {
+                pending_leaked_idx = a->history->len;
+                has_pending_leaked = true;
+            }
+            append_message(a, "assistant", LEAKED_MARKUP_PLACEHOLDER, NULL);
+        } else {
+            if (has_pending_leaked && !(batch->issue && g_str_equal(batch->issue, "parse")) &&
+                pending_leaked_idx < a->history->len) {
+                g_ptr_array_remove_range(a->history, pending_leaked_idx,
+                                         a->history->len - pending_leaked_idx);
+                has_pending_leaked = false;
+            }
+            if (batch->kept_bytes > 0) {
+                g_autofree char *kept =
+                    batch->mid_batch_end ? strip_mid_batch_ends(raw, batch->kept_bytes)
+                                         : g_strndup(raw, batch->kept_bytes);
+                append_message(a, "assistant", kept, NULL);
+            }
         }
 
         g_autoptr(GPtrArray) tool_events = g_ptr_array_new_with_free_func(tool_event_free);
         g_autoptr(GString) reply = g_string_new(NULL);
         bool had_actions = false, had_non_cleanup_actions = false, has_say = false,
              has_final = false, has_terminal = false, ended_by_action = false,
-             had_failure_or_skip = false, has_ask = false, has_todo = false, has_status = false;
+             had_failure_or_skip = false, has_ask = false, has_todo = false, has_status = false,
+             has_thoughts = false;
 
         if (batch->issue && g_str_equal(batch->issue, "parse")) {
             parse_errors++;
@@ -6579,10 +6700,11 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 g_string_append(
                     reply,
                     "§err parse: native XML/DSML tool-call markup is not supported and nothing "
-                    "ran. No native function-calling API is attached here. Resend your batch "
-                    "using ONLY plain-text &<name> lines at column 0 (e.g. &status ..., &skill "
-                    "..., &read ..., &bash <sec> with script on following lines, &write <path>, "
-                    "&final) ending with &end on the last line.\n");
+                    "ran. No native function-calling API is attached here. Start at column 0 with "
+                    "&thoughts (when enabled) or &status and resend your batch using ONLY "
+                    "plain-text &<name> lines (e.g. &thoughts, &status ..., &read ..., &edit ..., "
+                    "&bash <sec> with script on following lines, &write <path>, &final) ending "
+                    "with &end on the last line.\n");
             } else {
                 g_string_append_printf(reply, "§err parse: %s\n", batch->detail);
             }
@@ -6606,6 +6728,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             for (guint i = 0; i < batch->blocks->len; i++) {
                 Block *blk = batch->blocks->pdata[i];
                 if (g_str_equal(blk->name, "thoughts") && blk->body->len > 0) {
+                    has_thoughts = true;
                     if (a->recent_thoughts->len >= 16) {
                         g_ptr_array_remove_index(a->recent_thoughts, 0);
                     }
@@ -6873,15 +6996,15 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     g_string_append_printf(
                         reply,
                         "§remind todo: %d steps since last &todo update (still active: `%s`). "
-                        "Update &todo in your next action batch (mark finished items [x] and "
-                        "advance [~]).\n",
+                        "Update &todo in your next action batch (keep &todo items in the user's "
+                        "language; mark finished items [x] and advance [~]).\n",
                         action_steps_since_todo, active_item);
                 } else if (pending_item) {
                     g_string_append_printf(
                         reply,
                         "§remind todo: %d steps since last &todo update (no active [~] item; next "
-                        "pending: `%s`). Update &todo in your next action batch (mark current item "
-                        "[~] and completed items [x]).\n",
+                        "pending: `%s`). Update &todo in your next action batch (keep &todo items "
+                        "in the user's language; mark current item [~] and completed items [x]).\n",
                         action_steps_since_todo, pending_item);
                 } else if (!*cur_todo) {
                     g_string_append(
@@ -6892,8 +7015,25 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                     g_string_append(
                         reply,
                         "§remind todo: the stored &todo is from an earlier task (all [x]). "
-                        "Send a fresh &todo for the current multi-step task in your next batch.\n");
+                        "Send a fresh &todo (in the user's language) for the current multi-step "
+                        "task in your next batch.\n");
                 }
+            }
+        }
+        if (has_thoughts) {
+            action_steps_since_thoughts = 0;
+        } else if (had_non_cleanup_actions) {
+            action_steps_since_thoughts++;
+            if (a->profile->thoughts == THOUGHTS_REQUIRED && !has_ask && !has_final &&
+                !turn_ended_by_terminal &&
+                (action_steps_since_thoughts == 2 ||
+                 (action_steps_since_thoughts > 2 && (action_steps_since_thoughts - 2) % 4 == 0))) {
+                g_string_append_printf(
+                    reply,
+                    "§remind thoughts: %d action steps without &thoughts. Hidden reasoning is not "
+                    "preserved between turns — start your next action batch with &thoughts "
+                    "(English) to record findings, design decisions, and next steps.\n",
+                    action_steps_since_thoughts);
             }
         }
         if (has_status) {
@@ -6905,9 +7045,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                  (action_steps_since_status > 2 && (action_steps_since_status - 2) % 4 == 0))) {
                 g_string_append_printf(
                     reply,
-                    "§remind status: %d action steps without a &status line. Include a brief "
-                    "&status (<8 words, user's language) in your next action batch so the user "
-                    "can follow live progress.\n",
+                    "§remind status: %d action steps without a &status line. Write &status in the "
+                    "user's language (<8 words) in your next action batch so the user can follow "
+                    "live progress.\n",
                     action_steps_since_status);
             }
         }
@@ -6919,6 +7059,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         if (!will_pause_ask && !will_stop_err && !will_cancel) {
             if (drain_queued_users(a, reply) > 0) {
                 had_queued_user = true;
+                if (leaked_markup) {
+                    has_pending_leaked = false;
+                }
             }
         }
 

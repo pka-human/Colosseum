@@ -714,7 +714,12 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
                     return COLO_OUTCOME_ERROR;
                 }
             }
-            append_message(eng, "assistant", raw, NULL);
+            const char *hist_asst =
+                protocol_has_leaked_tool_markup(raw)
+                    ? "[rejected: response used unsupported native tool-call markup instead of "
+                      "plain-text & commands]"
+                    : raw;
+            append_message(eng, "assistant", hist_asst, NULL);
             g_autofree char *esc_detail = tools_escape_sigils(batch->detail ? batch->detail : "");
             g_string_append_printf(reply, "§err %s: %s\n", batch->issue, esc_detail);
             drain_queued_users(eng, reply);

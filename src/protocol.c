@@ -123,7 +123,7 @@ static const CommandSpec *keyword(const ProtocolProfile *profile, const char *p)
     size_t n = word_length(p);
     return profile_find_command(profile, p, n);
 }
-static bool line_starts_with_leaked_tool_markup(const char *line) {
+bool protocol_line_starts_with_leaked_tool_markup(const char *line) {
     if (!line) {
         return false;
     }
@@ -455,7 +455,8 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                 diagnostic(b, "parse", line, "possible misspelled command");
                 return b;
             }
-            if (!in_code_body && !partial_line && line_starts_with_leaked_tool_markup(text)) {
+            if (!in_code_body && !partial_line &&
+                protocol_line_starts_with_leaked_tool_markup(text)) {
                 if (post_end_active) {
                     while (b->blocks->len > post_end_start) {
                         g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
