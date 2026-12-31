@@ -63,7 +63,7 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 | `--enable-pack <csv>` / `--disable-pack <csv>` | Selectively enable or disable built-in or custom packs by name. |
 | `--pack-file <path.ini>` / `--pack-dir <dir>` | Load custom pack `.ini` files (repeatable); auto-loads `$XDG_CONFIG_HOME/colosseum/packs/*.ini` and `.colosseum/packs/*.ini` unless `--no-default-packs` is set. |
 | `--enable <csv>` / `--disable <csv>` | Toggle individual commands (e.g. `--disable web,fetch --enable read`). |
-| `--no-thoughts` / `--with-thoughts` | Disable (default) or enable protocol `&thoughts`. |
+| `--no-memo` / `--with-memo` | Disable or enable (default) protocol `&memo` checkpoint. |
 | `--no-status`, `--no-say` | Disable `&status` progress markers or `&say` user reporting (ideal for silent autonomous workers). |
 
 ---
@@ -77,7 +77,7 @@ Create any `.ini` file to define a stripped-down or domain-specific agent and in
 name = SupportBot
 role = a customer-support triage agent
 packs = none
-thoughts = off
+memo = off
 status = false
 say = true
 require_final_say = true
@@ -107,14 +107,14 @@ Preview the generated prompt:
 ./build/colo --profile support.ini --print-prompt
 ```
 
-For a silent background automation agent (no `&say`, no `&status`, no `&thoughts`):
+For a silent background automation agent (no `&say`, no `&status`, no `&memo`):
 
 ```sh
 ./build/colo --print-prompt \
   --name TradeBot \
   --role "an automated execution agent" \
   --packs none \
-  --no-thoughts --no-status --no-say
+  --no-memo --no-status --no-say
 ```
 
 ---

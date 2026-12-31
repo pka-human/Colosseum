@@ -24,12 +24,12 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | `/undo [force]` | Roll back the last turn, restore or remove files touched by that turn (copy-on-write snapshots under the Colosseum state directory), and return the prompt to the composer. `force` keeps a pinned Gladius frontier session and sends a §undo notice. |
 | `/redo` | Redo the most recently undone turn: restore its conversation turns and workspace files. |
 | `/compact [new\|fast]` | Compact into a fresh KV-cache epoch. `new` forces a separate stateless summary; `fast` skips all model calls and builds the new epoch programmatically (recommended for Gladius overflow recovery). |
-| `/reasoning [on\|off]` | Show or hide model reasoning & `&thoughts` blocks in chat (`reasoning:on/hidden` in the top bar). |
-| `/thoughts [on\|off]` | Enable or disable protocol `&thoughts` working memory (always forced ON for Gladius). |
+| `/reasoning [on\|off]` | Show or hide model reasoning & `&memo` blocks in chat (`reasoning:on/hidden` in the top bar). |
+| `/memo [on\|off]` | Enable or disable protocol `&memo` checkpoint (always forced ON for Gladius). |
 | `/copy` | Copy the latest assistant reply to the desktop clipboard (Wayland/X11 native service with OSC 52 fallback). |
 | `/export [path]` | Export the current session transcript to Markdown (default: `.colosseum/sketchpad/session-NNN.md`). |
 | `/rename <title>` | Set a custom title for the current session (overrides auto-titling). |
-| `/status` | Display active provider, model, effort, reasoning/`&thoughts` state, epoch, token counts, and KV-cache hit rate. |
+| `/status` | Display active provider, model, effort, reasoning/`&memo` state, epoch, token counts, and KV-cache hit rate. |
 | `/stats` | Open the compact Stats table (model/runtime, context & auto-compact threshold, token totals, cache hit rate, Gladius session details). |
 | `/read <path>[:from-to]` | Inspect a file or directory directly from the composer. |
 | `/todo` | Open the current task checklist overlay. |
@@ -104,5 +104,5 @@ All `Ctrl+...` and modal letter shortcuts work identically in both English and R
 - **Scroll preservation:** Reading earlier messages while the model streams or commits steps keeps your exact viewport pinned; a floating **`↓ Bottom`** (or **`↓ New output`**) button appears at the bottom-right.
 - **Expandable traces & numbered `&write`:** Click any status row (even mid-turn) to expand its commands. Clicking `&write` / `&append` reveals syntax-highlighted code with muted line numbers (` 1 │ ...`) excluded from drag-to-copy selection.
 - **Inline `&look` image previews:** Clicking `&look` inside an expanded status decodes and renders a compact thumbnail natively via OpenTUI (`OT_IMAGE_PROTOCOL_AUTO`: Kitty Graphics, Sixel, or truecolor Unicode half-blocks). Thumbnails are downscaled immediately (`≤480×300`) and evicted from memory on the very frame they are collapsed, scrolled offscreen, or covered by a modal.
-- **Expandable thinking blocks:** Long `Thinking` / `Thoughts` blocks render with UTF-8-safe previews and expand/collapse on click.
+- **Expandable reasoning blocks:** Long `Reasoning` / `Memo` blocks render with UTF-8-safe previews and expand/collapse on click.
 - **Content-only selection:** Dragging, double-clicking (word), or triple-clicking (line) only selects actual message/code content — never UI chrome, line numbers, or clickable headers — and copies automatically.

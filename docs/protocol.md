@@ -19,8 +19,8 @@ verify_token
 The harness executes the batch in order and replies with `§` sections (`§out`, `§err`, `§aborted`, `§subdone`, `§bgexit`, `§timer`, `§remind`, `§compact`).
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
-- **Single-instance blocks:** each message may contain at most one `&thoughts`, `&status`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
-- **Persistent `&thoughts` vs. hidden reasoning:** Provider `reasoning_content` is NOT preserved across turns and streams natively into the UI (hidden by default; toggleable via `/reasoning`). Protocol `&thoughts` is **enabled by default** (`thoughts_protocol = true`, toggleable via `/thoughts` or `--no-thoughts`) and serves as the agent's only cross-turn working memory (2–4 concise lines on routine steps; thorough structured blueprint with decisions, invariants, micro-plan, and brief code sketches on complex work).
+- **Single-instance blocks:** each message may contain at most one `&memo`, `&status`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
+- **Persistent `&memo` vs. hidden reasoning:** Provider `reasoning_content` is NOT preserved across turns and streams natively into the UI (hidden by default; toggleable via `/reasoning`). Protocol `&memo` is **enabled by default** (`memo_protocol = true`, toggleable via `/memo` or `--no-memo`) and serves as a **factual English engineering checkpoint** (NOT a reasoning trace) persisted across turns (2–4 concise lines on routine steps; structured blueprint with decisions, invariants, micro-plan, and brief code sketches on complex work). The composed default system prompt stays compact (`< 15 KB`).
 
 ---
 
@@ -34,7 +34,7 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 | `&todo` | Checklist rendered in the sidebar (`[ ]`, `[~]`, `[x]` — updated as each milestone completes). |
 | `&say` | User-facing message (Markdown). |
 | `&ask <question> [multi]` | Interactive 2–5 choice prompt (`label \| explanation`) pausing the loop for user input. Questions are the last blocks before `&end`; up to 4 per message are shown one at a time. |
-| `&thoughts` | Persistent cross-turn working memory block (English, enabled by default). |
+| `&memo` | Persistent factual English engineering checkpoint for later turns (enabled by default). |
 | `&end` | Mandatory closing delimiter for every turn. |
 
 ### Filesystem (`fs`)
@@ -97,7 +97,9 @@ Colosseum keeps the prefix strictly append-only across each epoch:
 
 Two dedicated directories inside `.colosseum/` are writable by the agent (and by `role=work` subagents regardless of `owns=`) without cluttering the project repository, `/diff`, or `/undo` backups:
 
-- **`.colosseum/tmp/`** — temporary scratch scripts, smoke tests, screenshots, and throwaway artifacts.
+- **`.colosseum/tmp/`** — temporary scratch scripts, smoke tests, screenshots, and throwaway artifacts (auto-pruned after 24h via `COLOSSEUM_TMP_MAX_AGE_HOURS`).
 - **`.colosseum/sketchpad/`** — persistent working notes, architecture sketches, and findings kept across turns and compactions (also the default output folder for `/export`).
+
+All three local scratch directories (`.colosseum/tmp/`, `.colosseum/sketchpad/`, `.colosseum/reports/`) are automatically excluded in `.git/info/exclude` without modifying your tracked `.gitignore`.
 
 All other `.colosseum/` internals (`undo/`, `trash/`, `out/`, `run/`, `reports/`) plus `.git`, `.env`, and `.env.*` remain protected from agent writes.

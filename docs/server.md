@@ -21,7 +21,7 @@ Web UI asset lookup order: `--web-dir DIR` → `COLOSSEUM_WEB_DIR` → `<install
 ### Highlights
 
 - **30 bundled themes** (dark & light — including Aura, Colosseum, Colosseum Marble, OpenCode, Catppuccin / Macchiato / Latte, Dracula, Tokyo Night, Nord, Gruvbox / Light, One Dark, Rose Pine / Dawn, Kanagawa, Everforest, Monokai, Ayu Dark, Night Owl, Palenight, Cobalt2, Synthwave84, Vesper, GitHub Dark / Light, Solarized / Light, Zenburn, Matrix), saved to `$XDG_CONFIG_HOME/colosseum/theme` and shared 1:1 with the terminal TUI.
-- **Streaming Chat + Inspector**: Real-time SSE streaming of `&say`, reasoning/thoughts, grouped tool execution cards, interactive `&ask` prompts, mid-turn steering queue, plus live `Todo`, `Plan`, `Diff`, `Agents`, and `Stats` (KV-cache hit rate & token accounting) tabs.
+- **Streaming Chat + Inspector**: Real-time SSE streaming of `&say`, reasoning/`&memo`, grouped tool execution cards, interactive `&ask` prompts, mid-turn steering queue, plus live `Todo`, `Diff`, `Agents`, and `Stats` (KV-cache hit rate & token accounting) tabs.
 - **Packs Studio**: Toggle built-in packs (`core`, `fs`, `exec`, `web`, `vision`, `subagents`, `skills`), toggle individual `&` commands, create/edit/delete custom packs, and preview the live dynamically composed system prompt with token count.
 - **Providers & Per-Role Routing**: Configure OpenAI, Anthropic, Google Gemini, or custom OpenAI-compatible endpoints and assign models per role (`Main`, `Explore`, `Work`, `Review`, `Title`).
 
@@ -69,7 +69,7 @@ cmake --build build-server --parallel
 | --- | --- |
 | `GET /api/health` | Server health, version, workspace root, uptime, connection state. |
 | `GET /api/status` | Active provider, model slots, effort, theme, busy state, stats, pending `&ask`. |
-| `GET /api/config` · `PATCH /api/config` | Read or update model slots, effort, thoughts & auto-title settings. |
+| `GET /api/config` · `PATCH /api/config` | Read or update model slots, effort, memo protocol, reasoning visibility & auto-title settings. |
 | `GET /api/providers` · `POST /api/providers` | List, add/update, select (`POST /api/providers/:id/select`), or delete providers. |
 | `GET /api/models` | Fetch available models from the active provider + recent models. |
 | `GET /api/themes` · `POST /api/theme` | List all 30 themes with RGB hex palettes and switch active theme. |

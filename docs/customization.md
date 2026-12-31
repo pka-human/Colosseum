@@ -84,7 +84,7 @@ In `chat` mode:
 In **`custom`** mode (or via CLI flags / `.ini` profile files), you control every individual pack and command:
 
 ### Built-in Packs
-- `core` — `&thoughts`, `&status`, `&todo`, `&say`, `&final`, `&ask`, `&end`
+- `core` — `&memo`, `&status`, `&todo`, `&say`, `&final`, `&ask`, `&end`
 - `fs` — `&read`, `&find`, `&grep`, `&write`, `&edit`, `&mv`, `&rm`
 - `exec` — `&bash`, `&bg`, `&bglog`, `&bgkill`, `&timer`, `&wait`
 - `web` — `&web`, `&fetch`
