@@ -3,6 +3,7 @@
 #include "mcp.h"
 #include "packs/packs.h"
 #include "snapshot.h"
+#include "workspace.h"
 #include <ctype.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
@@ -1984,6 +1985,7 @@ static void deliver_subagent_report(SubAgent *sub, const char *report_arg,
     // Spec §7.6 & §7.8: persist non-empty review reports (and any report > 4000 chars);
     // never create 0-byte files or overwrite an earlier round report on &submsg follow-ups.
     if (*body && (is_review || strlen(body) > 4000)) {
+        workspace_ensure_git_exclude(parent->session->path);
         g_autofree char *rep_dir =
             g_build_filename(parent->session->path, ".colosseum", "reports", NULL);
         if (g_mkdir_with_parents(rep_dir, 0700) == 0) {

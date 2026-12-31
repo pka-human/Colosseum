@@ -651,3 +651,112 @@ char *workspace_write(int root, const char *argument, const char *body, const ch
     return g_strdup_printf("write %s: %s, %lu lines", argument, existed ? "updated" : "created",
                            lines);
 }
+
+static bool matches_exclude_entry(const char *line, const char *rel_dir) {
+    // Match rel_dir (without trailing slash) with optional leading/trailing '/'.
+    if (!line || !*line || !rel_dir || !*rel_dir) {
+        return false;
+    }
+    if (line[0] == '/') {
+        line++;
+    }
+    size_t rlen = strlen(rel_dir);
+    if (strncmp(line, rel_dir, rlen) != 0) {
+        return false;
+    }
+    return line[rlen] == '\0' || (line[rlen] == '/' && line[rlen + 1] == '\0');
+}
+
+void workspace_ensure_git_exclude(const char *workspace_root) {
+    static GMutex lock;
+    static const char *const header = "# Colosseum local scratch (auto-added)";
+    static const char *const dirs[] = {".colosseum/tmp", ".colosseum/sketchpad",
+                                       ".colosseum/reports"};
+
+    if (!workspace_root || !*workspace_root) {
+        return;
+    }
+    g_autofree char *dot_git = g_build_filename(workspace_root, ".git", NULL);
+    g_autofree char *git_dir = NULL;
+    if (g_file_test(dot_git, G_FILE_TEST_IS_DIR)) {
+        git_dir = g_steal_pointer(&dot_git);
+    } else if (g_file_test(dot_git, G_FILE_TEST_IS_REGULAR)) {
+        g_autofree char *contents = NULL;
+        if (!g_file_get_contents(dot_git, &contents, NULL, NULL) || !contents) {
+            return;
+        }
+        g_auto(GStrv) lines = g_strsplit(contents, "\n", -1);
+        for (guint i = 0; lines && lines[i]; i++) {
+            char *trimmed = g_strstrip(lines[i]);
+            if (g_ascii_strncasecmp(trimmed, "gitdir:", 7) == 0) {
+                char *gd = g_strstrip(trimmed + 7);
+                if (*gd) {
+                    git_dir = is_abs_path(gd) ? g_strdup(gd)
+                                              : g_build_filename(workspace_root, gd, NULL);
+                }
+                break;
+            }
+        }
+        if (!git_dir || !g_file_test(git_dir, G_FILE_TEST_IS_DIR)) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    g_mutex_lock(&lock);
+    g_autofree char *info_dir = g_build_filename(git_dir, "info", NULL);
+    if (g_mkdir_with_parents(info_dir, 0755) != 0) {
+        g_mutex_unlock(&lock);
+        return;
+    }
+    g_autofree char *exclude_path = g_build_filename(info_dir, "exclude", NULL);
+    g_autofree char *existing = NULL;
+    gsize existing_len = 0;
+    (void)g_file_get_contents(exclude_path, &existing, &existing_len, NULL);
+
+    bool has_header = false;
+    bool has_dir[G_N_ELEMENTS(dirs)] = {false, false, false};
+    bool all_excluded = false;
+    if (existing && *existing) {
+        g_auto(GStrv) lines = g_strsplit(existing, "\n", -1);
+        for (guint i = 0; lines && lines[i]; i++) {
+            char *trimmed = g_strstrip(lines[i]);
+            if (!*trimmed) {
+                continue;
+            }
+            if (strcmp(trimmed, header) == 0) {
+                has_header = true;
+                continue;
+            }
+            if (matches_exclude_entry(trimmed, ".colosseum")) {
+                all_excluded = true;
+                break;
+            }
+            for (size_t d = 0; d < G_N_ELEMENTS(dirs); d++) {
+                if (matches_exclude_entry(trimmed, dirs[d])) {
+                    has_dir[d] = true;
+                }
+            }
+        }
+    }
+    if (all_excluded || (has_dir[0] && has_dir[1] && has_dir[2])) {
+        g_mutex_unlock(&lock);
+        return;
+    }
+
+    g_autoptr(GString) out = g_string_new(existing ? existing : "");
+    if (out->len > 0 && out->str[out->len - 1] != '\n') {
+        g_string_append_c(out, '\n');
+    }
+    if (!has_header) {
+        g_string_append_printf(out, "%s\n", header);
+    }
+    for (size_t d = 0; d < G_N_ELEMENTS(dirs); d++) {
+        if (!has_dir[d]) {
+            g_string_append_printf(out, "%s/\n", dirs[d]);
+        }
+    }
+    (void)g_file_set_contents(exclude_path, out->str, (gssize)out->len, NULL);
+    g_mutex_unlock(&lock);
+}

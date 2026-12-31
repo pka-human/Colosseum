@@ -13,6 +13,7 @@
 #include "themes.h"
 #include "tools.h"
 #include "updater.h"
+#include "workspace.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -7267,6 +7268,69 @@ static void prompt_pack_isolation_and_agent_test(void) {
     profile_free(p);
 }
 
+static void workspace_git_exclude_test(void) {
+    // 1. Standard .git/ directory: adds all 3 scratch dirs, creates no .gitignore, idempotent.
+    g_autofree char *repo = g_dir_make_tmp("colo-git-excl-XXXXXX", NULL);
+    g_assert_nonnull(repo);
+    g_autofree char *git_dir = g_build_filename(repo, ".git", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(git_dir, 0755), ==, 0);
+    g_autofree char *info_dir = g_build_filename(git_dir, "info", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(info_dir, 0755), ==, 0);
+    g_autofree char *exclude_path = g_build_filename(info_dir, "exclude", NULL);
+    g_assert_true(g_file_set_contents(exclude_path, "*.log", -1, NULL));
+
+    workspace_ensure_git_exclude(repo);
+    g_autofree char *c1 = NULL;
+    g_assert_true(g_file_get_contents(exclude_path, &c1, NULL, NULL));
+    g_assert_nonnull(strstr(c1, "*.log\n# Colosseum local scratch (auto-added)\n"));
+    g_assert_nonnull(strstr(c1, ".colosseum/tmp/\n"));
+    g_assert_nonnull(strstr(c1, ".colosseum/sketchpad/\n"));
+    g_assert_nonnull(strstr(c1, ".colosseum/reports/\n"));
+    g_autofree char *gitignore_path = g_build_filename(repo, ".gitignore", NULL);
+    g_assert_false(g_file_test(gitignore_path, G_FILE_TEST_EXISTS));
+
+    // Idempotent second call.
+    workspace_ensure_git_exclude(repo);
+    g_autofree char *c2 = NULL;
+    g_assert_true(g_file_get_contents(exclude_path, &c2, NULL, NULL));
+    g_assert_cmpstr(c1, ==, c2);
+
+    // 2. .git file with relative gitdir: pointer (worktree / submodule).
+    g_autofree char *wt = g_dir_make_tmp("colo-git-wt-XXXXXX", NULL);
+    g_assert_nonnull(wt);
+    g_autofree char *real_git = g_build_filename(wt, "real-git-dir", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(real_git, 0755), ==, 0);
+    g_autofree char *wt_dot_git = g_build_filename(wt, ".git", NULL);
+    g_assert_true(g_file_set_contents(wt_dot_git, "gitdir: real-git-dir\n", -1, NULL));
+    workspace_ensure_git_exclude(wt);
+    g_autofree char *wt_excl = g_build_filename(real_git, "info", "exclude", NULL);
+    g_autofree char *wt_c = NULL;
+    g_assert_true(g_file_get_contents(wt_excl, &wt_c, NULL, NULL));
+    g_assert_nonnull(strstr(wt_c, ".colosseum/tmp/\n"));
+    g_assert_nonnull(strstr(wt_c, ".colosseum/sketchpad/\n"));
+    g_assert_nonnull(strstr(wt_c, ".colosseum/reports/\n"));
+
+    // 3. Pre-existing .colosseum/ entry is left completely untouched.
+    g_autofree char *already = g_dir_make_tmp("colo-git-all-XXXXXX", NULL);
+    g_assert_nonnull(already);
+    g_autofree char *a_info = g_build_filename(already, ".git", "info", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(a_info, 0755), ==, 0);
+    g_autofree char *a_excl = g_build_filename(a_info, "exclude", NULL);
+    const char *orig = "# custom\n.colosseum/\n";
+    g_assert_true(g_file_set_contents(a_excl, orig, -1, NULL));
+    workspace_ensure_git_exclude(already);
+    g_autofree char *a_c = NULL;
+    g_assert_true(g_file_get_contents(a_excl, &a_c, NULL, NULL));
+    g_assert_cmpstr(a_c, ==, orig);
+
+    // 4. Non-git directory is a no-op.
+    g_autofree char *nongit = g_dir_make_tmp("colo-nongit-XXXXXX", NULL);
+    g_assert_nonnull(nongit);
+    workspace_ensure_git_exclude(nongit);
+    g_autofree char *ng_git = g_build_filename(nongit, ".git", NULL);
+    g_assert_false(g_file_test(ng_git, G_FILE_TEST_EXISTS));
+}
+
 static void resume_mid_batch_and_hist_subagents_test(void) {
     Session s;
     g_assert_true(session_open(&s, ".", ":memory:"));
@@ -8930,6 +8994,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/protocol/sub-brief-lenient", sub_brief_lenient);
     g_test_add_func("/workspace/read", reader);
     g_test_add_func("/workspace/scratch-and-sketchpad", scratch_and_sketchpad);
+    g_test_add_func("/workspace/git-exclude", workspace_git_exclude_test);
     g_test_add_func("/config/persistence", config_persistence);
     g_test_add_func("/llm/context-window-inference", context_window_inference_test);
     g_test_add_func("/llm/error-classification", llm_error_classification);

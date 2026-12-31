@@ -4,6 +4,7 @@
 #include "mcp.h"
 #include "snapshot.h"
 #include "updater.h"
+#include "workspace.h"
 #ifndef COLOSSEUM_SERVER_ONLY
 #include "themes.h"
 #include "web_assets.h"
@@ -5651,6 +5652,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_mutex_lock(&srv->lock);
         g_autofree char *root = g_strdup(srv->session->path ? srv->session->path : ".");
         g_mutex_unlock(&srv->lock);
+        workspace_ensure_git_exclude(root);
         g_autofree char *dir = g_build_filename(root, ".colosseum", "tmp", "attachments", NULL);
         if (g_mkdir_with_parents(dir, 0700) < 0) {
             g_clear_object(&parser);

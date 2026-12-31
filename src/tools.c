@@ -1582,6 +1582,9 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
                 return NULL;
             }
         }
+        if (is_scratch_tmp || is_scratch_pad) {
+            workspace_ensure_git_exclude(tc->root_path);
+        }
     }
 
     if (abs_out) {

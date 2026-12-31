@@ -2,6 +2,7 @@
 #include "llm.h"
 #include "tools.h"
 #include "win_spawn.h"
+#include "workspace.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -602,6 +603,9 @@ static int l_colo_write(lua_State *L) {
             g_autofree char *norm = lua_norm_slashes(full);
             ctx->tc->on_before_mutate(norm, ctx->tc->mutate_userdata);
         }
+    }
+    if (ctx && ctx->root_path && (strstr(full, "/.colosseum/") || strstr(full, "\\.colosseum\\"))) {
+        workspace_ensure_git_exclude(ctx->root_path);
     }
     g_autofree char *dir = g_path_get_dirname(full);
     if (dir && *dir) {

@@ -1,5 +1,6 @@
 #include "browser.h"
 #include "llm.h"
+#include "workspace.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -2771,6 +2772,9 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             if (blocked) {
                 g_free(png);
                 return g_strdup("browser shot: save= denied by workspace policy");
+            }
+            if (in_col_tmp || in_col_sketch) {
+                workspace_ensure_git_exclude(tc->root_path);
             }
             if (tc->on_before_mutate && !col) {
                 tc->on_before_mutate(norm, tc->mutate_userdata);
