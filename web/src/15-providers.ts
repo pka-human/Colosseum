@@ -28,8 +28,8 @@
       effort: $("cfg-effort").value,
       context_window: $("cfg-context-window") ? $("cfg-context-window").value.trim() : "",
       user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
-      show_thoughts: $("cfg-show-thoughts").checked,
-      thoughts_proto: $("cfg-thoughts-proto").checked,
+      show_reasoning: $("cfg-show-reasoning").checked,
+      thoughts_protocol: $("cfg-thoughts-protocol").checked,
       auto_title: $("cfg-auto-title").checked,
     });
   }
@@ -528,8 +528,8 @@
       if ($("cfg-user-agent")) {
         $("cfg-user-agent").value = state.status.user_agent || "";
       }
-      $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
-      $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
+      $("cfg-show-reasoning").checked = !!state.status.show_reasoning;
+      $("cfg-thoughts-protocol").checked = !!state.status.thoughts_protocol;
       $("cfg-auto-title").checked = !!state.status.auto_title;
     }
     if (state.provSnapshot === null) {

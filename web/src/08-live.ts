@@ -206,7 +206,7 @@
           <button type="button" class="think-head" data-live-think>
             <span class="spinner accent" data-live-think-spin aria-hidden="true"></span>
             <span class="step-dot ok" data-live-think-dot aria-hidden="true" hidden></span>
-            <span class="think-title" data-live-think-title>Thinking</span>
+            <span class="think-title" data-live-think-title>Reasoning</span>
             <span class="think-meta" data-live-think-meta></span>
             <span class="think-mode-hint" data-live-think-hint></span>
             <span class="chev" aria-hidden="true"></span>
@@ -542,7 +542,7 @@
                     ? `<span class="spinner accent" aria-hidden="true"></span>`
                     : `<span class="step-dot ok" aria-hidden="true"></span>`
                 }
-                <span class="think-title${thinkOnly ? " shimmer" : ""}">${thinkOnly ? "Thinking" : "Thought"}</span>
+                <span class="think-title${thinkOnly ? " shimmer" : ""}">Reasoning</span>
                 <span class="think-meta">${fmtChars(String(data.live_reasoning).length)} chars</span>
               </div>
               <div class="think-window">${esc(data.live_reasoning)}</div>
@@ -703,7 +703,7 @@
         if (tSpin) tSpin.hidden = thinkDone;
         if (tDot) tDot.hidden = !thinkDone;
         if (tTitle) {
-          tTitle.textContent = thinkDone ? "Thought" : "Thinking";
+          tTitle.textContent = "Reasoning";
           tTitle.classList.toggle("shimmer", !thinkDone);
         }
         const metaStr = `${fmtChars(state.streamReasoning.length)} chars`;

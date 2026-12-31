@@ -59,7 +59,7 @@ typedef struct ColoConfig {
     char *models_file;        // optional offline models catalog path (JSON or TSV)
     bool no_models_db;        // true = disable automatic models.dev fetching/lookup
     GPtrArray *model_overrides; // ModelOverrideConfig*
-    bool show_thoughts;
+    bool show_reasoning;
     bool thoughts_protocol;
     bool use_primer;
     bool auto_title;

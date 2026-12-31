@@ -1394,8 +1394,8 @@
           effort: $("cfg-effort").value,
           context_window: cwVal,
           user_agent: $("cfg-user-agent") ? $("cfg-user-agent").value.trim() : "",
-          show_thoughts: $("cfg-show-thoughts").checked,
-          thoughts_protocol: $("cfg-thoughts-proto").checked,
+          show_reasoning: $("cfg-show-reasoning").checked,
+          thoughts_protocol: $("cfg-thoughts-protocol").checked,
           auto_title: $("cfg-auto-title").checked,
         },
       });
@@ -1423,7 +1423,7 @@
     if ($("prov-user-agent")) {
       $("prov-user-agent").addEventListener("input", syncProvidersUnsavedUI);
     }
-    ["cfg-effort", "cfg-show-thoughts", "cfg-thoughts-proto", "cfg-auto-title"].forEach((id) => {
+    ["cfg-effort", "cfg-show-reasoning", "cfg-thoughts-protocol", "cfg-auto-title"].forEach((id) => {
       $(id).addEventListener("change", syncProvidersUnsavedUI);
     });
 
@@ -1468,8 +1468,8 @@
           $("cfg-user-agent").value = state.status.user_agent_global || "";
         }
         syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
-        $("cfg-show-thoughts").checked = !!state.status.show_thoughts;
-        $("cfg-thoughts-proto").checked = !!state.status.thoughts_protocol;
+        $("cfg-show-reasoning").checked = !!state.status.show_reasoning;
+        $("cfg-thoughts-protocol").checked = !!state.status.thoughts_protocol;
         $("cfg-auto-title").checked = !!state.status.auto_title;
       }
       state.routingSnapshot = captureRoutingFormState();

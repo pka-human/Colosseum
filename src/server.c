@@ -2528,8 +2528,8 @@ static void handle_api_status(ColoServer *srv, srv_sock_t fd) {
     json_builder_add_boolean_value(b, cw_auto);
     json_builder_set_member_name(b, "effective_context_window");
     json_builder_add_int_value(b, eff_cw);
-    json_builder_set_member_name(b, "show_thoughts");
-    json_builder_add_boolean_value(b, srv->cfg->show_thoughts);
+    json_builder_set_member_name(b, "show_reasoning");
+    json_builder_add_boolean_value(b, srv->cfg->show_reasoning);
     json_builder_set_member_name(b, "thoughts_protocol");
     json_builder_add_boolean_value(b, srv->cfg->thoughts_protocol);
     json_builder_set_member_name(b, "auto_title");
@@ -4348,7 +4348,7 @@ static ColoConfig *clone_server_config_locked(const ColoConfig *src) {
     c->context_window_manual = src->context_window_manual;
     c->models_file = g_strdup(src->models_file ? src->models_file : "");
     c->no_models_db = src->no_models_db;
-    c->show_thoughts = src->show_thoughts;
+    c->show_reasoning = src->show_reasoning;
     c->thoughts_protocol = src->thoughts_protocol;
     c->use_primer = src->use_primer;
     c->auto_title = src->auto_title;
@@ -7251,8 +7251,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             }
             config_set_context_window(srv->cfg, cw_val);
         }
-        if (json_object_has_member(obj, "show_thoughts")) {
-            srv->cfg->show_thoughts = jbool(obj, "show_thoughts", srv->cfg->show_thoughts);
+        if (json_object_has_member(obj, "show_reasoning")) {
+            srv->cfg->show_reasoning = jbool(obj, "show_reasoning", srv->cfg->show_reasoning);
         }
         if (json_object_has_member(obj, "thoughts_protocol")) {
             srv->cfg->thoughts_protocol =

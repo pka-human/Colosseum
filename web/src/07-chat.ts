@@ -1009,7 +1009,7 @@
     const open = state.openKeys.has(key);
     const text = (ev.body || "").trim();
     const preview = lastNonEmptyLine(text);
-    const heading = ev.kind === "thoughts" ? "Thoughts" : "Thought";
+    const heading = ev.kind === "thoughts" ? "Thoughts" : "Reasoning";
     return `
       <details class="think" data-key="${key}"${open ? " open" : ""}>
         <summary class="think-head">

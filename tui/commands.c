@@ -37,8 +37,8 @@ const Command commands[] = {
     {"/rename", "Rename the current session", true},
     {"/status", "Show provider, model, tokens & cache hit rate", false},
     {"/stats", "Open the compact stats table (context, cache, tokens)", false},
-    {"/thoughts", "Show or hide model thinking & thoughts", false},
-    {"/thinking", "Show or hide model thinking & thoughts", false},
+    {"/reasoning", "Show or hide model reasoning & &thoughts in UI", false},
+    {"/thoughts", "Enable or disable protocol &thoughts block", false},
     {"/read", "Read a file or directory", true},
     {"/todo", "Open the current checklist", false},
     {"/activity", "Inspect the latest commands and results", false},
@@ -476,7 +476,7 @@ void refresh(UI *u) {
         image_cache_clear(u);
     }
     u->conversation = conversation;
-    bool show_th = u->config && u->config->show_thoughts;
+    bool show_th = u->config && u->config->show_reasoning;
     u->events = session_chat_ex(u->session, 120, show_th);
     for (guint i = 0; i < u->events->len; i++) {
         Event *e = u->events->pdata[i];
@@ -2068,7 +2068,7 @@ static void show_status_notice(UI *u) {
             "Model:     %s   Account: %s\n"
             "%s"
             "Arena:     %s\n"
-            "Thoughts:  display=%s   &thoughts=on (forced)   Auto-title: %s\n"
+            "Reasoning: display=%s   &thoughts=on (forced)   Auto-title: %s\n"
             "Epoch:     %d (compactions: %d, steps: %d)\n"
             "Tokens:    ~in %" G_GINT64_FORMAT " · ~out %" G_GINT64_FORMAT "\n"
             "Workspace: %s",
@@ -2076,7 +2076,7 @@ static void show_status_notice(UI *u) {
             *u->config->model ? u->config->model : "frontier",
             (u->config->gladius_account && *u->config->gladius_account) ? u->config->gladius_account
                                                                         : "auto (round-robin)",
-            roles_line, arena_line, u->config->show_thoughts ? "on" : "hidden", title_str, st->epoch,
+            roles_line, arena_line, u->config->show_reasoning ? "on" : "hidden", title_str, st->epoch,
             st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
             u->session->path);
         notice(u, msg);
@@ -2101,7 +2101,7 @@ static void show_status_notice(UI *u) {
         "Context:   %d tokens (%s, auto-compact @ 85%% · last prompt: %d / %d%%)\n"
         "%s"
         "%s"
-        "Thoughts:  display=%s   &thoughts=%s   Auto-title: %s\n"
+        "Reasoning: display=%s   &thoughts=%s   Auto-title: %s\n"
         "Epoch:     %d (compactions: %d, steps: %d)\n"
         "Tokens:    in %" G_GINT64_FORMAT " · out %" G_GINT64_FORMAT " · cached %" G_GINT64_FORMAT
         " (%d%%)\n"
@@ -2110,7 +2110,7 @@ static void show_status_notice(UI *u) {
         *u->config->base_url ? u->config->base_url : "not connected",
         *u->config->model ? u->config->model : "(not set — run /model)", u->config->effort, eff_cw,
         cw_auto ? "auto" : "manual", st->last_prompt_tokens, ctx_pct, ua_line, roles_line,
-        u->config->show_thoughts ? "on" : "hidden",
+        u->config->show_reasoning ? "on" : "hidden",
         u->config->thoughts_protocol ? "on" : "off", u->config->auto_title ? "on" : "off",
         st->epoch, st->compactions, st->steps, st->total_prompt_tokens, st->total_completion_tokens,
         st->total_cached_tokens, hit_pct, u->session->path);
@@ -2966,31 +2966,32 @@ void submit(UI *u) {
                     save_config_with_notice(u, m);
                 }
             }
-        } else if (!strcmp(copy, "/thoughts") || !strcmp(copy, "/thinking")) {
-            if (arg && g_str_equal(arg, "protocol")) {
-                if (config_is_gladius(u->config)) {
-                    agent_sync_profile(u->agent);
-                    notice(u, "Protocol &thoughts is always forced ON for Gladius stateful chats.");
+        } else if (!strcmp(copy, "/reasoning")) {
+            if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "show") ||
+                        g_str_equal(arg, "off") || g_str_equal(arg, "hide") ||
+                        g_str_equal(arg, "hidden"))) {
+                u->config->show_reasoning = g_str_equal(arg, "on") || g_str_equal(arg, "show");
+            } else {
+                u->config->show_reasoning = !u->config->show_reasoning;
+            }
+            save_config_with_notice(u, u->config->show_reasoning ? "Reasoning display enabled"
+                                                                : "Reasoning display hidden");
+            refresh(u);
+        } else if (!strcmp(copy, "/thoughts")) {
+            if (config_is_gladius(u->config)) {
+                agent_sync_profile(u->agent);
+                notice(u, "Protocol &thoughts is always forced ON for Gladius stateful chats.");
+            } else {
+                if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "off"))) {
+                    u->config->thoughts_protocol = g_str_equal(arg, "on");
                 } else {
                     u->config->thoughts_protocol = !u->config->thoughts_protocol;
-                    agent_sync_profile(u->agent);
-                    save_config_with_notice(
-                        u, u->config->thoughts_protocol
-                               ? "Protocol &thoughts enabled (default, applies to new epochs)"
-                               : "Protocol &thoughts disabled (applies to new epochs)");
                 }
-            } else if (arg && (g_str_equal(arg, "on") || g_str_equal(arg, "show") ||
-                               g_str_equal(arg, "off") || g_str_equal(arg, "hide") ||
-                               g_str_equal(arg, "hidden"))) {
-                u->config->show_thoughts = g_str_equal(arg, "on") || g_str_equal(arg, "show");
-                save_config_with_notice(u, u->config->show_thoughts ? "Thoughts display enabled"
-                                                                    : "Thoughts display hidden");
-                refresh(u);
-            } else {
-                u->config->show_thoughts = !u->config->show_thoughts;
-                save_config_with_notice(u, u->config->show_thoughts ? "Thoughts display enabled"
-                                                                    : "Thoughts display hidden");
-                refresh(u);
+                agent_sync_profile(u->agent);
+                save_config_with_notice(
+                    u, u->config->thoughts_protocol
+                           ? "Protocol &thoughts enabled (applies to new epochs)"
+                           : "Protocol &thoughts disabled (applies to new epochs)");
             }
         } else if (!strcmp(copy, "/cd") || !strcmp(copy, "/dir")) {
             if (u->work) {
@@ -4576,9 +4577,9 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             return;
         }
         if (lkey == 't') {
-            u->config->show_thoughts = !u->config->show_thoughts;
-            save_config_with_notice(u, u->config->show_thoughts ? "Thoughts shown."
-                                                                : "Thoughts hidden.");
+            u->config->show_reasoning = !u->config->show_reasoning;
+            save_config_with_notice(u, u->config->show_reasoning ? "Reasoning shown."
+                                                                 : "Reasoning hidden.");
             return;
         }
         if (lkey == 'a' || code == '+') {
@@ -4996,8 +4997,8 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         u->anchor_turn = 0;
                         u->anchor_cmd = 0;
                         break;
-                    case HIT_TOGGLE_THOUGHTS:
-                        u->config->show_thoughts = !u->config->show_thoughts;
+                    case HIT_TOGGLE_REASONING:
+                        u->config->show_reasoning = !u->config->show_reasoning;
                         config_save(u->config, NULL);
                         refresh(u);
                         break;
@@ -5116,10 +5117,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         }
                         u->prov_edit_cursor = u->prov_edit_buf->len;
                         break;
-                    case HIT_PROV_THOUGHTS:
-                        u->config->show_thoughts = !u->config->show_thoughts;
-                        save_config_with_notice(u, u->config->show_thoughts ? "Thoughts shown."
-                                                                            : "Thoughts hidden.");
+                    case HIT_PROV_REASONING:
+                        u->config->show_reasoning = !u->config->show_reasoning;
+                        save_config_with_notice(u, u->config->show_reasoning ? "Reasoning shown."
+                                                                             : "Reasoning hidden.");
                         break;
                     case HIT_PROV_AUTOTITLE:
                         u->config->auto_title = !u->config->auto_title;

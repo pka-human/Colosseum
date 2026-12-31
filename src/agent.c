@@ -138,7 +138,7 @@ static ColoConfig *clone_config_for_sub(const ColoConfig *src, const char *role,
     c->context_window_manual = src ? src->context_window_manual : false;
     const char *src_ua = config_effective_user_agent(src);
     c->user_agent = g_strdup(src_ua ? src_ua : "");
-    c->show_thoughts = false;
+    c->show_reasoning = false;
     c->thoughts_protocol = (src ? src->thoughts_protocol : true) || config_is_gladius(c);
     c->use_primer = src ? src->use_primer : true;
     c->auto_title = false;

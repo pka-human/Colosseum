@@ -34,8 +34,8 @@
     { name: "/cd", hint: "Change workspace directory", arg: true },
     { name: "/dir", hint: "Change workspace directory", arg: true },
     { name: "/agent", hint: "Switch active agent (or open Agents tab)", arg: true },
-    { name: "/thoughts", hint: "Toggle thoughts visibility", arg: true },
-    { name: "/thinking", hint: "Toggle thoughts visibility", arg: true },
+    { name: "/reasoning", hint: "Toggle reasoning & &thoughts display in UI", arg: true },
+    { name: "/thoughts", hint: "Enable or disable protocol &thoughts block", arg: true },
     { name: "/stop", hint: "Stop the active turn" },
     { name: "/reset", hint: "Reset all sessions (requires confirm)", arg: true },
     { name: "/gladius", hint: "Open Gladius provider controls (only when installed)" },
@@ -267,15 +267,19 @@
           }
         }
         return;
-      case "/thoughts":
-      case "/thinking": {
-        if (arg.toLowerCase() === "protocol") {
-          const next = !(state.status && state.status.thoughts_protocol);
-          await setConfig({ thoughts_protocol: next }, `Protocol &thoughts ${next ? "enabled" : "disabled"}`);
-        } else {
-          const next = arg ? /^(on|show|true)$/i.test(arg) : !(state.status && state.status.show_thoughts);
-          await setConfig({ show_thoughts: next }, next ? "Thoughts shown" : "Thoughts hidden");
-        }
+      case "/reasoning": {
+        const next = arg ? /^(on|show|true)$/i.test(arg) : !(state.status && state.status.show_reasoning);
+        await setConfig({ show_reasoning: next }, next ? "Reasoning shown" : "Reasoning hidden");
+        return;
+      }
+      case "/thoughts": {
+        const next = arg
+          ? /^(on|true|enable)$/i.test(arg)
+          : !(state.status && state.status.thoughts_protocol);
+        await setConfig(
+          { thoughts_protocol: next },
+          `Protocol &thoughts ${next ? "enabled" : "disabled"}`
+        );
         return;
       }
       case "/stop":

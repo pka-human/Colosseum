@@ -322,7 +322,7 @@
         <div class="think think-live editor-ai-think" data-ai-live-think hidden>
           <button type="button" class="think-head" data-ai-think-toggle>
             <span class="step-dot run" data-ai-think-dot aria-hidden="true"></span>
-            <span class="think-title shimmer" data-ai-think-title>Thoughts</span>
+            <span class="think-title shimmer" data-ai-think-title>Reasoning</span>
             <span class="think-meta" data-ai-think-meta></span>
             <span class="think-mode-hint" data-ai-think-hint></span>
             <span class="chev" aria-hidden="true"></span>

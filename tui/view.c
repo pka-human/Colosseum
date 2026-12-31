@@ -370,11 +370,11 @@ static void subagent_chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                      (Style){.color = TEXT, .indent = 3, .user = true, .selectable = true});
                 i++;
             } else if (g_str_equal(e->kind, "reasoning") || g_str_equal(e->kind, "thoughts")) {
-                if (u->config && !u->config->show_thoughts) {
+                if (u->config && !u->config->show_reasoning) {
                     i++;
                     continue;
                 }
-                const char *heading = g_str_equal(e->kind, "reasoning") ? "Thinking" : "Thoughts";
+                const char *heading = g_str_equal(e->kind, "reasoning") ? "Reasoning" : "Thoughts";
                 const char *body = e->body ? e->body : "";
                 bool long_body = strlen(body) > 420;
                 int th_key = 0x40000000 | ((e->id ^ 0x05555555) & 0x0fffffff);
@@ -478,8 +478,8 @@ static void subagent_chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
              (Style){.color = MUTED, .indent = 3});
     }
     if (working) {
-        if (u->config && u->config->show_thoughts && cv->live_reasoning && *cv->live_reasoning) {
-            wrap(rows, "Thinking", width,
+        if (u->config && u->config->show_reasoning && cv->live_reasoning && *cv->live_reasoning) {
+            wrap(rows, "Reasoning", width,
                  (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
             wrap(rows, cv->live_reasoning, width,
                  (Style){.color = MUTED, .indent = 5, .selectable = true});
@@ -533,7 +533,7 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
                          (Style){.mark = "⟳", .color = ACCENT, .ink = ACCENT, .indent = 3, .bold = true});
                 }
             } else if (!strcmp(e->kind, "reasoning") || !strcmp(e->kind, "thoughts")) {
-                const char *heading = !strcmp(e->kind, "reasoning") ? "Thinking" : "Thoughts";
+                const char *heading = !strcmp(e->kind, "reasoning") ? "Reasoning" : "Thoughts";
                 size_t blen = strlen(e->body);
                 bool long_body = blen > 420;
                 int th_key = 0x40000000 | (e->id & 0x3fffffff);
@@ -622,8 +622,8 @@ static void chat_rows(UI *u, GPtrArray *rows, int width, gint64 now) {
         }
     }
     if (u->work) {
-        if (u->config && u->config->show_thoughts && u->live_reasoning && *u->live_reasoning) {
-            wrap(rows, "Thinking", width,
+        if (u->config && u->config->show_reasoning && u->live_reasoning && *u->live_reasoning) {
+            wrap(rows, "Reasoning", width,
                  (Style){.mark = "◇", .color = MUTED, .ink = ACCENT, .indent = 3, .bold = true});
             wrap(rows, u->live_reasoning, width,
                  (Style){.color = MUTED, .indent = 5, .selectable = true});
@@ -2502,7 +2502,8 @@ static void help_modal_rows(UI *u, GPtrArray *rows, int width) {
     help_item(rows, "/compact [new|fast]", "Compact into a new epoch (fast = mechanical, no LLM summary)", width);
     help_item(rows, "/stats  ·  /status", "Open the compact stats table or quick status notice", width);
     help_item(rows, "/reset confirm", "Delete all sessions & every SQLite session file", width);
-    help_item(rows, "/thinking", "Toggle visibility of model reasoning & thoughts", width);
+    help_item(rows, "/reasoning [on|off]", "Toggle UI visibility of reasoning & &thoughts", width);
+    help_item(rows, "/thoughts [on|off]", "Enable or disable protocol &thoughts block", width);
     help_item(rows, "/theme", "Live-preview & switch built-in or custom themes", width);
     help_item(rows, "/copy  ·  /export", "Copy last reply or export session to Markdown", width);
     help_item(rows, "/update", "Check GitHub releases, update & restart", width);
@@ -2738,7 +2739,7 @@ static void modal(UI *u, gint64 now) {
         title = "Providers";
         hint = u->prov_inline_edit
                    ? "Type value   Enter save   Esc cancel"
-                   : "Click/Enter use   A add   E edit   M models   1..5 role   U UA   X ctx   F effort   T thoughts   D del";
+                   : "Click/Enter use   A add   E edit   M models   1..5 role   U UA   X ctx   F effort   T reasoning   D del";
     } else if (u->page == PACKS) {
         ProtocolProfile *prof = u->agent ? u->agent->profile : NULL;
         if (u->pack_detail_name && prof) {
@@ -3495,7 +3496,7 @@ static void modal(UI *u, gint64 now) {
                 g_autofree char *b_eff = g_strdup_printf(" Effort:%s [F] ", eff);
                 g_autofree char *b_ua = g_strdup_printf(" UA:%s [U] ", ua_short);
                 g_autofree char *b_ctx = g_strdup_printf(" Ctx:%s [X] ", cw_txt);
-                g_autofree char *b_th = g_strdup_printf(" Thoughts:%s [T] ", u->config->show_thoughts ? "on" : "off");
+                g_autofree char *b_th = g_strdup_printf(" Reasoning:%s [T] ", u->config->show_reasoning ? "on" : "off");
                 g_autofree char *b_at = g_strdup_printf(" Title:%s ", u->config->auto_title ? "on" : "off");
                 struct {
                     const char *t;
@@ -3505,7 +3506,7 @@ static void modal(UI *u, gint64 now) {
                     {b_eff, HIT_PROV_EFFORT, ACCENT},
                     {b_ua, HIT_PROV_UA, TEXT},
                     {b_ctx, HIT_PROV_CTX, TEXT},
-                    {b_th, HIT_PROV_THOUGHTS, u->config->show_thoughts ? ADDED : MUTED},
+                    {b_th, HIT_PROV_REASONING, u->config->show_reasoning ? ADDED : MUTED},
                     {b_at, HIT_PROV_AUTOTITLE, u->config->auto_title ? ADDED : MUTED},
                 };
                 for (size_t pi = 0; pi < G_N_ELEMENTS(pills); pi++) {
@@ -4051,11 +4052,11 @@ void view(UI *u, gint64 now) {
         right_x -= 2;
     }
     if (width >= 86) {
-        const char *th_lbl = u->config->show_thoughts ? "thoughts:on" : "thoughts:hidden";
+        const char *th_lbl = u->config->show_reasoning ? "reasoning:on" : "reasoning:hidden";
         int tw = (int)strlen(th_lbl);
         right_x -= tw;
-        add_hit(u, right_x, 0, tw, HIT_TOGGLE_THOUGHTS, 0, NULL, true, false);
-        label(c, right_x, 0, tw, u->config->show_thoughts ? ACCENT : MUTED, false, th_lbl);
+        add_hit(u, right_x, 0, tw, HIT_TOGGLE_REASONING, 0, NULL, true, false);
+        label(c, right_x, 0, tw, u->config->show_reasoning ? ACCENT : MUTED, false, th_lbl);
         right_x -= 2;
     }
     if (width >= 108 && u->agent && u->agent->profile && u->agent->profile->packs) {

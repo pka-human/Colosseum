@@ -572,8 +572,8 @@ static void config_persistence(void) {
     g_assert_cmpstr(cfg->effort, ==, "off");
     g_assert_true(config_set_effort(cfg, "high"));
     g_assert_false(config_set_effort(cfg, "invalid"));
-    cfg->show_thoughts = true;
-    cfg->thoughts_protocol = true;
+    cfg->show_reasoning = true;
+    cfg->thoughts_protocol = false;
     g_autoptr(GError) err = NULL;
     g_assert_true(config_save(cfg, &err));
     g_assert_null(err);
@@ -584,10 +584,22 @@ static void config_persistence(void) {
     g_assert_cmpstr(reloaded->api_key, ==, "sk-test-123456");
     g_assert_cmpstr(reloaded->model, ==, "demo-model:free");
     g_assert_cmpstr(reloaded->effort, ==, "high");
-    g_assert_true(reloaded->show_thoughts);
-    g_assert_true(reloaded->thoughts_protocol);
+    g_assert_true(reloaded->show_reasoning);
+    g_assert_false(reloaded->thoughts_protocol);
     g_assert_cmpuint(reloaded->recent_models->len, ==, 1);
     g_assert_cmpuint(reloaded->providers->len, ==, 1);
+
+    // Legacy [ui] show_thoughts and [protocol] thoughts keys are ignored (no fallback).
+    g_autofree char *cfg_path = config_path();
+    const char *legacy_ini = "[ui]\nshow_thoughts=true\n[protocol]\nthoughts=false\n";
+    g_assert_true(g_file_set_contents(cfg_path, legacy_ini, -1, NULL));
+    ColoConfig *from_legacy = config_load();
+    g_assert_false(from_legacy->show_reasoning);
+    g_assert_true(from_legacy->thoughts_protocol);
+    config_free(from_legacy);
+    // Restore clean saved config for remainder of test.
+    reloaded->thoughts_protocol = true;
+    g_assert_true(config_save(reloaded, NULL));
 
     // Multi-provider add, switch, delete & persistence (including Anthropic & Google auto-detect)
     ProviderConfig *p2 = config_upsert_provider(reloaded, NULL, NULL,
@@ -3238,6 +3250,21 @@ static void server_http_api_and_web(void) {
     g_clear_pointer(&r_prof_edit, g_free);
     g_assert_cmpint(test_http_call("PATCH", u_web_pack, "{\"enabled\":false}", NULL, &r_toggle), ==,
                     200);
+
+    // Config PATCH/GET uses unified show_reasoning & thoughts_protocol keys.
+    g_autofree char *u_cfg = g_strdup_printf("http://127.0.0.1:%d/api/config", port);
+    g_autofree char *r_cfg = NULL;
+    g_assert_cmpint(test_http_call("PATCH", u_cfg,
+                                   "{\"show_reasoning\":true,\"thoughts_protocol\":false}", NULL,
+                                   &r_cfg),
+                    ==, 200);
+    g_assert_nonnull(strstr(r_cfg, "\"show_reasoning\":true"));
+    g_assert_nonnull(strstr(r_cfg, "\"thoughts_protocol\":false"));
+    g_clear_pointer(&r_cfg, g_free);
+    g_autofree char *u_status = g_strdup_printf("http://127.0.0.1:%d/api/status", port);
+    g_assert_cmpint(test_http_call("GET", u_status, NULL, NULL, &r_cfg), ==, 200);
+    g_assert_nonnull(strstr(r_cfg, "\"show_reasoning\":true"));
+    g_assert_nonnull(strstr(r_cfg, "\"thoughts_protocol\":false"));
 
     g_autofree char *u_crm = g_strdup_printf("http://127.0.0.1:%d/api/packs/crm", port);
     g_autofree char *r_del = NULL;
