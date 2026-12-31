@@ -16,13 +16,9 @@ static char *browser_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, 
         bool has_skills = profile_has_command(p, "skill");
         return g_strdup_printf(
             "# Browser\n"
-            "- **Built-in browser (`&browser`):** Headless system Edge/Chrome/Chromium over CDP "
-            "(zero Node/Playwright) with a full JS console (`eval`/`js`), auto-wait, save-only "
-            "`shot` (%s), and automatic cleanup.%s\n\n",
-            has_look ? "pair with `&look <path>` to inspect visually" : "saves PNGs to disk",
-            has_skills ? " Load `&skill browser` before first use for exact subcommands, flags, "
-                         "and JS console recipes."
-                       : "");
+            "- Headless Chromium CDP (`shot` %s).%s\n\n",
+            has_look ? "saves PNG; pair with `&look <path>`" : "saves PNG to disk",
+            has_skills ? " Load `&skill browser` before first use." : "");
     }
     return NULL;
 }
@@ -37,8 +33,7 @@ static const ColoBuiltinCmdDef browser_cmds[] = {
     {"browser",
      "&browser <open|shot|wait|snapshot|click|hover|select|type|key|scroll|back|forward|reload|"
      "resize|eval|js|console|status|close> [args]",
-     "Built-in zero-dependency headless Edge/Chrome/Chromium CDP browser with JS console "
-     "(`eval`/`js`), auto-wait, screenshots (`shot` saves PNG to disk), and auto-cleanup.",
+     "Headless Edge/Chrome/Chromium CDP browser (`shot` saves PNG to disk).",
      CMD_GROUP_ACTION, PACK_BROWSER, "browser", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
 };

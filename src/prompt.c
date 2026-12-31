@@ -8,7 +8,7 @@ static void append_order_list(GString *out, const ProtocolProfile *p) {
         any = true;
     }
     if (p->enable_status) {
-        g_string_append_printf(out, "%s`&status` (on action turns)", any ? ", " : "");
+        g_string_append_printf(out, "%s`&status`", any ? ", " : "");
         any = true;
     }
     if (p->enable_todo) {
@@ -17,10 +17,9 @@ static void append_order_list(GString *out, const ProtocolProfile *p) {
     }
     if (p->enable_say) {
         if (p->require_final_say) {
-            g_string_append_printf(out, "%s`&say` (mid-task note) or `&final` (final answer)",
-                                   any ? ", " : "");
+            g_string_append_printf(out, "%s`&say` or `&final`", any ? ", " : "");
         } else {
-            g_string_append_printf(out, "%s`&say` (if speaking to the user)", any ? ", " : "");
+            g_string_append_printf(out, "%s`&say`", any ? ", " : "");
         }
         any = true;
     }
@@ -57,93 +56,52 @@ char *prompt_build(const ProtocolProfile *p) {
     } else {
         g_string_append_printf(
             out,
-            "You are an AI agent running in %s, %s. Help the user accomplish their goals using "
-            "plain-text `&` commands executed by the harness.\n\n",
+            "You are an AI agent running in %s, %s. Act using plain-text `&` commands.\n\n",
             p->agent_name, p->role_description);
     }
 
-    // # Message format
-    g_string_append(out, "# Message format\n");
+    // # Format & hard rules (single authoritative block, strong anti-XML/DSML anchor)
+    g_string_append(out, "# Format & hard rules\n");
     g_string_append(
         out,
-        "- **Plain-text `&` protocol ONLY (no native tool-calling API):** No JSON/XML/tag-based "
-        "function-calling runtime is attached to this conversation. Commands execute ONLY when "
-        "written as raw plain-text lines starting with `&<name>` at column 0 in your normal "
-        "assistant response. Any XML/tag/JSON tool-call syntax will NOT execute and is rejected as "
-        "a syntax error.\n");
-    g_string_append(out, "- Every message is a sequence of `&` command blocks ending with `&end` "
-                         "on its own line.\n");
+        "- **Plain-text `&` ONLY — NO XML/DSML/JSON tool calls:** No native function-calling API "
+        "is attached. Commands execute ONLY as raw lines starting with `&<name>` at column 0. "
+        "NEVER output XML, DSML, HTML, or JSON tool-call syntax (DSML/XML/HTML/JSON tags such as "
+        "`<invoke>`, `<parameter>`, `<tool_call>`, `<function_calls>`, closing tags, or JSON "
+        "tool objects) — "
+        "any markup fails to execute and is rejected.\n");
     g_string_append(out, "- **Order:** ");
     append_order_list(out, p);
-    g_string_append(out, ". Nothing comes before the first `&` command — no greeting, no "
-                         "narration, no markup.\n");
+    g_string_append(out, ". Start line 1 at column 0 with `&` — zero preamble, greeting, fences, "
+                         "or narration between commands.\n");
     if (p->memo == MEMO_REQUIRED) {
         g_string_append(
             out,
-            "- **First line (`&memo`):** Every action message MUST start at column 0 with `&memo` "
-            "(ALWAYS English regardless of the user's language) — emit `&memo` (or `&status`) as "
-            "your very first token, NEVER jumping straight into `<...>` / XML / DSML / JSON "
-            "tool-call tags even when batching multiple commands (just write sequential `&<cmd>` "
-            "blocks ending with a single `&end`). `&memo` is a **factual engineering checkpoint** "
-            "persisted in the transcript for subsequent turns — NOT a chain-of-thought or reasoning "
-            "trace. Use two scales:\n"
-            "  - *Routine step:* 2-4 concise lines with the verified finding and next action.\n"
-            "  - *Design, architecture, refactoring, or complex debugging:* a structured blueprint "
-            "(~150-500 words as needed) covering the goal, chosen design vs rejected alternatives, "
-            "exact files/symbols/line ranges and invariants/edge cases, an ordered micro-plan of "
-            "edits, key struct/function signatures or short tricky logic sketches (5-15 lines — "
-            "never dump whole files), and exact verification commands. Never write hollow filler "
-            "that just paraphrases `&status`.\n");
+            "- **First line (`&memo`):** Emit `&memo` (or `&status`) as your very first token on "
+            "every action turn — NEVER jump straight into `<...>` tags even for parallel batches. "
+            "`&memo` is a **factual engineering checkpoint** persisted in the transcript for later "
+            "turns (English, NOT a reasoning trace): 2-4 concise lines on routine steps; structured "
+            "blueprint (~150-500 words) for design/refactoring/debugging (goal, chosen design vs "
+            "rejected alternatives, files/symbols/invariants, micro-plan, key signatures or 5-15 "
+            "line sketches — never full files — and verification commands). Never repeat `&status`.\n");
     } else {
         g_string_append_printf(
             out,
-            "- **Post-reasoning anchor:** After hidden reasoning finishes, start your very first "
-            "token at column 0 with `&` (%s). NEVER jump straight from reasoning into `<...>` / "
-            "XML / DSML / JSON tool-call tags even when batching multiple commands — just write "
-            "sequential `&<cmd>` blocks ending with one `&end`.\n",
+            "- **First token:** Start at column 0 with `&` (%s). NEVER emit `<...>` / XML / DSML "
+            "tags even for parallel batches — write sequential `&<cmd>` blocks ending with one "
+            "`&end`.\n",
             p->enable_status ? "e.g. `&status` or your first `&<cmd>`" : "your first `&<cmd>`");
     }
     g_string_append(
         out,
-        "- **Hard stop (`&end`):** Put `&end` **only once**, on the very last line of the entire "
-        "message. `&end` is NOT a block closer — never place `&end` between action commands; a "
-        "block ends automatically at the next `&` command. Stop generating immediately after "
-        "`&end`, with zero characters after it.\n"
-        "- **Batching:** One message is one batch. Combine independent commands in a single turn "
-        "to minimize round-trips.\n");
+        "- **Single `&end`:** Place `&end` **once** on the very last line (NOT between blocks; "
+        "blocks end at the next `&` line). Stop immediately after `&end` with zero trailing "
+        "characters.\n"
+        "- **Sigils & no simulation:** `§` belongs exclusively to the harness. Never write lines "
+        "starting with `§` (`§out`, `§err`, `§state`, `§user`) or predict command output. Escape "
+        "body lines starting with a known `&<cmd>` or `§` with `\\`.\n"
+        "- **Batching:** Combine independent commands into one turn.\n");
     profile_append_pack_prompt_hooks(p, PROMPT_SLOT_MESSAGE_FORMAT, out);
-    g_string_append_printf(
-        out,
-        "- **Turn handoff:** After `&end`, the harness executes your batch in order and replies in "
-        "the next message. Keep this exact plain-text `&` format on every turn%s.\n\n",
-        p->enable_todo ? " — including immediately after a long `&todo` block" : "");
-
-    // # Hard rules
-    g_string_append(
-        out,
-        "# Hard rules\n"
-        "- **Sigils:** Every block header starts with `&` at column 0. Never write a line starting "
-        "with `§` — `§` belongs exclusively to the harness.\n"
-        "- **No harness simulation:** Never write `§out`, `§err`, `§state`, `§user`, or predicted "
-        "command output before the harness returns it.\n"
-        "- **No XML, markup, or closing tags:** Blocks end automatically at the next `&` command "
-        "or `&end`. Never wrap commands, arguments, or bodies in XML/HTML/DSML/JSON tool-call "
-        "tags, invoke/parameter tags, or closing tags.\n"
-        "- **No preamble or narration between commands:** Never write bare prose before the first "
-        "`&` command — start immediately on line 1 with `&` at column 0. Text after a command line "
-        "becomes part of its body.");
-    if (p->enable_say) {
-        if (p->require_final_say) {
-            g_string_append(out, " Text for the user goes only in `&say` (mid-task, before action "
-                                 "commands) or `&final` (final answer that ends your turn).\n");
-        } else {
-            g_string_append(out, " Text for the user goes only in `&say` before action commands.\n");
-        }
-    } else {
-        g_string_append(out, "\n");
-    }
-
-    // Languages line (adaptive)
     if (p->enable_say || p->enable_status || p->enable_todo || p->enable_ask) {
         g_string_append(out, "- **Languages (strict):** Internal blocks (");
         bool first_en = true;
@@ -157,8 +115,7 @@ char *prompt_build(const ProtocolProfile *p) {
         if (first_en) {
             g_string_append(out, "internal notes");
         }
-        g_string_append(out, ") MUST ALWAYS be written in English — even when the user writes in "
-                             "another language. User-facing blocks (");
+        g_string_append(out, ") MUST ALWAYS be written in English. User-facing blocks (");
         bool first_u = true;
         const char *u_cmds[] = {"say", "final", "todo", "ask", "status"};
         for (size_t i = 0; i < G_N_ELEMENTS(u_cmds); i++) {
@@ -176,68 +133,50 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append_printf(
             out,
             "# Identity\n"
-            "Your harness name is %s (keep it untranslated). If asked who you are, answer briefly: "
-            "your name, the active model from `§env` (never guess it), and your capabilities from "
-            "the command list below. Do not claim capabilities not present here.\n\n",
+            "Name: %s (untranslated). If asked who you are, state name, active model from `§env` "
+            "(never guess), and capabilities from `# Commands`.\n\n",
             p->agent_name);
         if (has_custom_prompt) {
             g_string_append_printf(out, "# System instructions\n%s\n\n", p->custom_system_prompt);
         }
     }
 
-    // # Communication & work style
+    // # Style & workflow
     if (!replace_prompt) {
         g_autoptr(GString) hook_comm = g_string_new(NULL);
         bool has_comm_hook =
             profile_append_pack_prompt_hooks(p, PROMPT_SLOT_COMM_STYLE, hook_comm);
         if (p->enable_say || p->enable_status || p->enable_ask || has_comm_hook) {
-            g_string_append(out, "# Communication & work style\n");
-            if (p->enable_say) {
-                g_string_append(
+            g_string_append(out, "# Style\n");
+            if (p->enable_say && p->require_final_say) {
+                g_string_append_printf(
                     out,
-                    "- **Concise and direct:** Lead final answers with the outcome, not a "
-                    "step-by-step log.\n");
-                if (p->require_final_say) {
-                    g_string_append_printf(
-                        out,
-                        "- **Progress vs. Final (`&say` vs. `&final`):** %sSend `&say` mid-task "
-                        "only for real discoveries, tradeoffs, or blockers, and pair it with your "
-                        "next action commands — `&say` NEVER ends your turn. Use `&final` only "
-                        "once the entire request is genuinely complete.\n",
-                        p->enable_status
-                            ? "Include a concise `&status` (<8 words, user's language) on action "
-                              "turns whenever starting a step or changing focus so the user sees "
-                              "live progress (skip `&status` in `&final`). "
-                            : "");
-                }
+                    "- Lead final answers with the outcome. %s`&say` is mid-task only (pair with "
+                    "actions; never ends turn); `&final` (no actions) ends turn once complete.\n",
+                    p->enable_status ? "Add `&status` (<8 words) on action turns (skip in "
+                                       "`&final`). "
+                                     : "");
+            } else if (p->enable_say) {
+                g_string_append(out, "- Concise, outcome-first replies via `&say`.\n");
             }
             if (p->enable_ask) {
                 g_string_append(
                     out,
-                    "- **Clarify missing details (`&ask`):** When important requirements, "
-                    "parameters, or design choices are missing and the user has not explicitly "
-                    "given you permission to decide or pick the best defaults yourself, use `&ask` "
-                    "to clarify before guessing or implementing.\n");
+                    "- Use `&ask` when critical requirements or design choices are missing and "
+                    "user did not tell you to decide.\n");
             }
             if (has_comm_hook) {
                 g_string_append(out, hook_comm->str);
             }
             g_string_append(
                 out,
-                "- **Mid-task steering:** Treat new user messages during ongoing work as steering "
-                "the active task unless they clearly cancel or replace it.\n"
-                "- **Verify honestly:** Run available checks and report observed results. Never "
-                "claim a result you did not observe.\n\n");
+                "- Treat mid-task user messages as steering unless cancelling. Verify with checks "
+                "and report only observed results.\n\n");
         }
     }
 
-    // # Protocol
-    g_string_append(
-        out,
-        "# Protocol\n"
-        "- A command starts with `&<name>` at column 0; everything until the next `&` command or "
-        "`&end` is its body. Escape body lines starting with a known `&<cmd>` or `§` with a "
-        "leading backslash (`\\&<cmd>`, `\\§`).\n");
+    // # Protocol & errors
+    g_string_append(out, "# Protocol\n");
     {
         g_autoptr(GString) abort_hooks = g_string_new(NULL);
         if (profile_append_pack_prompt_hooks(p, PROMPT_SLOT_PROTOCOL_ABORT, abort_hooks)) {
@@ -245,15 +184,14 @@ char *prompt_build(const ProtocolProfile *p) {
         } else {
             g_string_append(
                 out,
-                "- Commands run in order; failed commands may abort dependent later commands "
-                "(`§aborted`). Header options are `key=value`; quote values with spaces.\n");
+                "- Commands run in order; failures may abort later dependent commands "
+                "(`§aborted`). Options use `key=value` (quote spaces).\n");
         }
     }
     g_string_append(
         out,
-        "- On `§err parse`, nothing ran: fix the named line and resend. On `§err truncated`, "
-        "earlier commands in the batch already succeeded (see `§out`) — do not re-check them; "
-        "resend only the named dropped command in a smaller batch.\n");
+        "- `§err parse`: nothing ran; fix the named line and resend. `§err truncated`: earlier "
+        "commands ran — resend only the dropped command in a smaller batch.\n");
     {
         g_autoptr(GString) sing = g_string_new(NULL);
         for (guint i = 0; p->commands && i < p->commands->len; i++) {
@@ -263,32 +201,13 @@ char *prompt_build(const ProtocolProfile *p) {
             }
         }
         if (sing->len > 0) {
-            g_string_append_printf(
-                out,
-                "- **Single-instance blocks:** every message may contain at most ONE of each of "
-                "%s. Repeating any of them is a protocol error and the whole message is rejected. "
-                "Batch multiple ACTION commands in one message instead of repeating "
-                "single-instance blocks.\n",
-                sing->str);
+            g_string_append_printf(out, "- At most ONE per message: %s.\n", sing->str);
         }
     }
-    g_string_append(out, "\n");
+    g_string_append_c(out, '\n');
 
-    // # Final report / Turn completion
-    if (p->enable_say && p->require_final_say) {
-        g_string_append_printf(
-            out,
-            "# Final report\n"
-            "Only `&final` (with no action commands) ends your turn at depth 0. Never send an "
-            "actionless `&say` intending to continue later — pair progress notes with your next "
-            "commands, or run the commands directly. Once the entire request is finished, "
-            "send `&final` followed by `&end`, stating concisely: the outcome, "
-            "checks actually run and their results, and any caveats or questions.%s\n\n",
-            p->enable_todo
-                ? " If you created a `&todo`, include the updated `&todo` with all completed items "
-                  "marked `[x]` right before `&final`."
-                : "");
-    } else if (!p->enable_say) {
+    // # Turn completion (when &say / &final are disabled)
+    if (!p->enable_say) {
         g_autoptr(GString) term_list = g_string_new(NULL);
         for (guint i = 0; p->commands && i < p->commands->len; i++) {
             const CommandSpec *c = p->commands->pdata[i];
@@ -321,13 +240,9 @@ char *prompt_build(const ProtocolProfile *p) {
         g_string_append_printf(
             out,
             "# Todo\n"
-            "No modes: act directly on trivial 1-2 step tasks. For any multi-step task (3+ steps, "
-            "including a new follow-up request in the same session after an older `[x]` list), "
-            "inspect first with read-only commands if needed, then batch `&todo` with the first "
-            "actions in one kickoff message. Keep `&todo` concise in the user's language with at "
-            "most one `[~]` item, update `&todo` in the same batch whenever a step finishes and "
-            "the next begins so live progress stays accurate, and mark all items `[x]` %s.\n\n",
-            has_final ? "before `&final`" : "before ending your turn");
+            "Skip for 1-2 step tasks. For 3+ steps, batch `&todo` (user's language, max one `[~]`) "
+            "with your first actions, update as steps change, and mark all `[x]` %s.\n\n",
+            has_final ? "right before `&final`" : "before ending your turn");
     }
 
     // # Commands
@@ -337,9 +252,9 @@ char *prompt_build(const ProtocolProfile *p) {
         if (!c->enabled) {
             continue;
         }
-        g_string_append_printf(out, "%s      %s\n", c->signature, c->description);
+        g_string_append_printf(out, "%s  %s\n", c->signature, c->description);
     }
-    g_string_append(out, "\n");
+    g_string_append_c(out, '\n');
 
     // # Custom pack & agent instructions
     for (guint i = 0; p->packs && i < p->packs->len; i++) {
@@ -350,7 +265,7 @@ char *prompt_build(const ProtocolProfile *p) {
         }
     }
 
-    // Pack-contributed sections (MCP summary, workspace scratch, FS/exec/skills/swarm/vision/browser rules)
+    // Pack-contributed sections
     profile_append_pack_prompt_hooks(p, PROMPT_SLOT_SECTION, out);
 
     // # Examples
@@ -365,10 +280,7 @@ char *prompt_build(const ProtocolProfile *p) {
         } else {
             g_string_append(out, "Action batch:\n");
             if (p->memo == MEMO_REQUIRED) {
-                g_string_append(
-                    out,
-                    "&memo\nFindings: <key facts/constraints from prior output>. "
-                    "Decision: <chosen approach; rejected X because Y>. Next: <step>.\n");
+                g_string_append(out, "&memo\nFindings: <facts>. Next: <step>.\n");
             }
             if (p->enable_status) {
                 g_string_append(out, "&status Running action\n");
@@ -389,18 +301,18 @@ char *prompt_build(const ProtocolProfile *p) {
         if (profile_append_pack_prompt_hooks(p, PROMPT_SLOT_EXAMPLE_FINAL, ex_final)) {
             g_string_append(out, ex_final->str);
         } else if (p->require_final_say) {
-            g_string_append(out, "Final report (ends turn):\n&final\nDone. Task completed.\n&end\n\n");
+            g_string_append(out, "Final (ends turn):\n&final\nDone. Task completed.\n&end\n\n");
         } else {
-            g_string_append(out, "Final report:\n&say\nDone. Task completed.\n&end\n\n");
+            g_string_append(out, "Final:\n&say\nDone. Task completed.\n&end\n\n");
         }
     }
 
-    // # End of message
+    // # End of message (strong anti-XML/DSML + hard-stop reminder)
     g_string_append(
         out,
         "# End of message\n"
-        "Every message MUST be plain-text `&` blocks ending with `&end` on its own line. Stop "
-        "generating immediately after `&end`. Never write `§`, predicted output, or XML/DSML/JSON "
+        "Output ONLY plain-text `&` blocks starting at column 0 and ending with ONE `&end`. "
+        "ZERO characters after `&end`. NEVER emit `§`, predicted output, or ANY XML/DSML/JSON "
         "tool-call tags.\n");
 
     return g_string_free(out, false);

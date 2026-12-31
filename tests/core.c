@@ -428,6 +428,7 @@ static void composable_profiles(void) {
     g_assert_cmpint(def->vision, ==, VISION_NATIVE);
     g_autofree char *prompt = prompt_build(def);
     g_assert_nonnull(strstr(prompt, "running in Colosseum"));
+    g_assert_cmpuint(strlen(prompt), <, 15000);
     g_assert_null(strstr(prompt, "not a chat assistant"));
     g_assert_nonnull(strstr(prompt, "&memo"));
     g_assert_nonnull(strstr(prompt, "factual engineering checkpoint"));
@@ -7208,7 +7209,8 @@ static void prompt_pack_isolation_and_agent_test(void) {
         profile_set_pack_enabled(p, "subagents", false);
         profile_set_pack_enabled(p, "vision", false);
         g_autofree char *sys = prompt_build(p);
-        g_assert_nonnull(strstr(sys, "Built-in browser (`&browser`)"));
+        g_assert_nonnull(strstr(sys, "# Browser\n"));
+        g_assert_nonnull(strstr(sys, "Headless Chromium CDP"));
         g_assert_null(strstr(sys, "&look"));
         g_assert_null(strstr(sys, "&skill"));
         profile_free(p);

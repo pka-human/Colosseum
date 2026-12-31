@@ -84,43 +84,35 @@ static const ColoBuiltinPackDef dialog_pack = {
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
     {"memo", "&memo",
-     "Factual English engineering checkpoint persisted for subsequent turns (NOT a reasoning "
-     "trace). 2-4 concise lines on routine steps; structured blueprint (~150-500 words) for "
-     "design/refactoring/debugging: goal, chosen approach vs rejected alternatives, files/symbols/"
-     "invariants, micro-plan, key signatures or 5-15 line sketches (never full files), and "
-     "verification commands.",
+     "English engineering checkpoint for later turns (NOT a reasoning trace). 2-4 lines routine; "
+     "structured blueprint (~150-500 words) for design/debug.",
      CMD_GROUP_MEMO, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
-    {"status", "&status <at most 8 words>",
-     "Live progress indicator shown to the user (at most one per message; skip in final report).",
+    {"status", "&status <≤8 words>",
+     "Live progress label.",
      CMD_GROUP_STATUS, PACK_CORE, "core", true, false,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
      .partial_preview = true, .validate_fn = validate_status},
     {"todo", "&todo",
-     "Body: full replacement task list, one item per line starting with [ ] (pending), [~] "
-     "(in progress, max one), or [x] (done) — no - or * bullets.",
+     "Full replacement checklist: [ ], [~] (max 1), or [x] per line (no bullets).",
      CMD_GROUP_TODO, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true,
      .validate_fn = validate_todo},
     {"say", "&say",
-     "Mid-task message to the user while continuing work (full GFM Markdown). Does NOT end your "
-     "turn — pair with action commands. Never use &say to finish; use &final for the final reply.",
+     "Mid-task GFM Markdown note (pair with actions; does NOT end turn).",
      CMD_GROUP_SAY, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .hoist_before_action = true, .partial_preview = true},
     {"final", "&final",
-     "Final answer / report to the user (full GFM Markdown) that ENDS your turn. Use only once "
-     "the entire user request is complete (with no action commands), followed by &end.",
+     "Final GFM Markdown answer (no actions; ENDS turn).",
      CMD_GROUP_SAY, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_TERMINAL, .singleton = true, .hoist_before_action = true,
      .partial_preview = true},
     {"ask", "&ask <question> [multi]",
-     "Body: 2-5 options as label | explanation (first = recommended). Pass multi to allow "
-     "selecting multiple options. User may pick option(s) or reply with free text. Questions "
-     "must come last, right before &end (up to 4 per message, shown one at a time).",
+     "Body: 2-5 `label | explanation` options (first=recommended). Put last before &end (max 4).",
      CMD_GROUP_ASK, PACK_CORE, "core", true, true,
      .turn_role = CMD_ROLE_PAUSE, .effect_flags = CMD_EFFECT_NO_SUBAGENT,
      .validate_fn = validate_ask},
-    {"end", "&end", "Mandatory last line of every message. No body. Stop immediately after it.",
+    {"end", "&end", "Mandatory last line. No body. Stop immediately.",
      CMD_GROUP_END, PACK_CORE, "core", false, false,
      .turn_role = CMD_ROLE_END, .singleton = true},
 };

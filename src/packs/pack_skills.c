@@ -24,11 +24,8 @@ static char *skills_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, v
         profile_has_command(p, "agent_save") || profile_has_command(p, "mcp_save")) {
         g_string_append(
             out,
-            "- **Self-authoring:** To create or update your own skills, packs, agents, or MCP "
-            "servers, load `&skill colosseum-authoring` first (documents `&skill_save`, "
-            "`&pack_save`, `&pack_enable`, `&agent_save`, `&mcp_save`, `&mcp_enable`, formats, "
-            "and OS config paths). Packs and MCP servers can be enabled live; agents are saved "
-            "only and must be activated by the user (`/agent`).\n");
+            "- **Self-authoring:** Load `&skill colosseum-authoring` first before creating/editing "
+            "skills, packs, agents, or MCP servers (agents require user `/agent` activation).\n");
     }
     g_string_append_c(out, '\n');
     return g_string_free(out, false);
@@ -43,47 +40,45 @@ static const ColoBuiltinPackDef skills_pack = {
 
 static const ColoBuiltinCmdDef skills_cmds[] = {
     {"digest", "&digest <path> [n=<lines>]",
-     "Body: question about any long log or text file. Reads up to n lines (default 2000, max "
-     "10000) via an auxiliary reader LLM with verified L<num> citations (falls back to head/tail 20 "
-     "lines).",
+     "Ask reader LLM about long file (default 2000, max 10000 lines).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"skill", "&skill <name>", "Load a matching skill listed in §env (once per epoch).",
+    {"skill", "&skill <name>", "Load a skill from §env (once/epoch).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"skill_save", "&skill_save <name> [scope=global|workspace]",
-     "Save a SKILL.md (YAML frontmatter + Markdown); load colosseum-authoring first.",
+     "Save SKILL.md (see colosseum-authoring).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"skill_delete", "&skill_delete <name> [scope=global|workspace]",
-     "Delete a global or workspace skill.",
+     "Delete a skill.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"pack_save",
      "&pack_save <name> [scope=global|workspace] [format=ini|lua] [enable=true|false]",
-     "Validate and save a custom .ini/.lua pack; load colosseum-authoring first.",
+     "Save custom pack (see colosseum-authoring).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"pack_enable", "&pack_enable list | <name> [off]",
-     "List packs or toggle an installed custom pack live (built-in/agents rejected).",
+     "List or toggle custom pack live.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"agent_save", "&agent_save <name> [scope=global|workspace] [format=ini|lua]",
-     "Save an agent manifest only (activated by user via /agent); load colosseum-authoring first.",
+     "Save agent manifest (see colosseum-authoring).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"mcp_save", "&mcp_save <name> [scope=global|workspace] [enable=true|false]",
-     "Save and reload an MCP server JSON config; load colosseum-authoring first.",
+     "Save MCP server config (see colosseum-authoring).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},
     {"mcp_enable", "&mcp_enable <name> [off]",
-     "Toggle an installed MCP server live in this workspace.",
+     "Toggle MCP server live.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION,
      .effect_flags = CMD_EFFECT_MUTATE | CMD_EFFECT_NO_SUBAGENT | CMD_EFFECT_SELF_AUTHOR},

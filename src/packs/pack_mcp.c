@@ -30,7 +30,7 @@ static const ColoBuiltinCmdDef mcp_cmds[] = {
     {"mcp",
      "&mcp list | tools <srv> [q] | call <srv> <tool> | resources <srv> | read <srv> <uri> | "
      "prompts <srv> | prompt <srv> <name>",
-     "Query and invoke configured MCP servers. For call/prompt, put JSON arguments object in body.",
+     "Query/call MCP servers (JSON args in body for call/prompt).",
      CMD_GROUP_ACTION, PACK_MCP, "mcp", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_EXEC_OTHER},
 };
