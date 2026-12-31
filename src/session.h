@@ -98,6 +98,23 @@ typedef struct {
     char *title;
 } SessionInfo;
 
+typedef struct {
+    int epoch;
+    int compactions;
+    int steps;
+    int last_prompt_tokens;
+    int last_cached_tokens;
+    int last_completion_tokens;
+    int last_reasoning_tokens;
+    gint64 total_prompt_tokens;
+    gint64 total_completion_tokens;
+    gint64 total_cached_tokens;
+    gint64 total_reasoning_tokens;
+} SessionStats;
+
+bool session_save_stats(Session *s, const SessionStats *st);
+bool session_load_stats(Session *s, SessionStats *out);
+
 GPtrArray *session_list(Session *s);
 
 // Persisted subagent run metadata & turn-by-turn transcripts (for read-only viewer).

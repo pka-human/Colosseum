@@ -432,6 +432,8 @@ static char *make_cache_key(const Session *s, int epoch) {
     return g_strdup_printf("colo-%.12s-s%d-e%d", hash, s->id, epoch);
 }
 
+static void agent_restore_stats(Agent *a);
+
 static void append_message_to(GPtrArray *history, const char *role, const char *content,
                               GPtrArray *images) {
     if (g_str_equal(role, "user") && history->len > 0) {
@@ -793,6 +795,7 @@ Agent *agent_new(Session *session, ColoConfig *config, ProtocolProfile *profile)
     a->gladius_zebench_score = -1.0;
     a->gladius_quota_pct = -1.0;
     a->cache_key = make_cache_key(session, a->stats.epoch);
+    agent_restore_stats(a);
     init_epoch_prefix(a);
     return a;
 }
@@ -1128,6 +1131,7 @@ void agent_rebuild_from_session(Agent *a) {
     bool keep_remote = a->gladius_remote_undone;
 
     agent_reset(a);
+    agent_restore_stats(a);
 
     a->gladius_session_id = g_steal_pointer(&keep_sid);
     a->gladius_account_id = g_steal_pointer(&keep_acc);
@@ -5377,6 +5381,49 @@ static bool agent_should_cancel(void *userdata) {
     return a && g_atomic_int_get(&a->cancel) != 0;
 }
 
+static void agent_persist_stats(Agent *a) {
+    if (!a || !a->session) {
+        return;
+    }
+    SessionStats ss = {
+        .epoch = a->stats.epoch > 0 ? a->stats.epoch : 1,
+        .compactions = a->stats.compactions,
+        .steps = a->stats.steps,
+        .last_prompt_tokens = a->stats.last_prompt_tokens,
+        .last_cached_tokens = a->stats.last_cached_tokens,
+        .last_completion_tokens = a->stats.last_completion_tokens,
+        .last_reasoning_tokens = a->stats.last_reasoning_tokens,
+        .total_prompt_tokens = a->stats.total_prompt_tokens,
+        .total_completion_tokens = a->stats.total_completion_tokens,
+        .total_cached_tokens = a->stats.total_cached_tokens,
+        .total_reasoning_tokens = a->stats.total_reasoning_tokens,
+    };
+    session_save_stats(a->session, &ss);
+}
+
+static void agent_restore_stats(Agent *a) {
+    if (!a || !a->session) {
+        return;
+    }
+    SessionStats ss = {0};
+    if (!session_load_stats(a->session, &ss)) {
+        return;
+    }
+    a->stats.epoch = ss.epoch > 0 ? ss.epoch : 1;
+    a->stats.compactions = ss.compactions;
+    a->stats.steps = ss.steps;
+    a->stats.last_prompt_tokens = ss.last_prompt_tokens;
+    a->stats.last_cached_tokens = ss.last_cached_tokens;
+    a->stats.last_completion_tokens = ss.last_completion_tokens;
+    a->stats.last_reasoning_tokens = ss.last_reasoning_tokens;
+    a->stats.total_prompt_tokens = ss.total_prompt_tokens;
+    a->stats.total_completion_tokens = ss.total_completion_tokens;
+    a->stats.total_cached_tokens = ss.total_cached_tokens;
+    a->stats.total_reasoning_tokens = ss.total_reasoning_tokens;
+    g_free(a->cache_key);
+    a->cache_key = make_cache_key(a->session, a->stats.epoch);
+}
+
 static void record_usage(Agent *a, const LlmUsage *u) {
     if (!u) {
         return;
@@ -5395,6 +5442,7 @@ static void record_usage(Agent *a, const LlmUsage *u) {
         a->stats.last_reasoning_tokens = u->reasoning_tokens;
         a->stats.total_reasoning_tokens += u->reasoning_tokens;
     }
+    agent_persist_stats(a);
 }
 
 static int estimate_history_tokens(const Agent *a) {
@@ -6311,6 +6359,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
 
     a->stats.last_prompt_tokens = 0;
     a->stats.last_cached_tokens = 0;
+    agent_persist_stats(a);
     int after_tokens = estimate_history_tokens(a);
     g_autofree char *msg = g_strdup_printf(
         "Compacted to epoch %d (%s) · ~%d → ~%d tokens", a->stats.epoch, compact_mode,
@@ -6567,6 +6616,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
 
         record_usage(a, &resp->usage);
         a->stats.steps++;
+        agent_persist_stats(a);
 
         const char *raw = resp->content ? resp->content : "";
         const char *reasoning = resp->reasoning ? resp->reasoning : "";
@@ -7307,6 +7357,7 @@ static AgentOutcome run_plain_chat_turn(Agent *a, const AgentCallbacks *cb) {
     }
     record_usage(a, &resp->usage);
     a->stats.steps++;
+    agent_persist_stats(a);
     const char *text = (resp->content && *resp->content) ? resp->content : ps.content->str;
     const char *reas = (resp->reasoning && *resp->reasoning) ? resp->reasoning : ps.reasoning->str;
     append_message(a, "assistant", text ? text : "", NULL);

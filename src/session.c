@@ -309,7 +309,20 @@ bool session_open(Session *s, const char *root, const char *database) {
              "kind TEXT NOT NULL,"
              "body TEXT NOT NULL,"
              "elapsed_us INTEGER NOT NULL DEFAULT 0);"
-             "CREATE INDEX IF NOT EXISTS subagent_events_run ON subagent_events(run_id,id);")) {
+             "CREATE INDEX IF NOT EXISTS subagent_events_run ON subagent_events(run_id,id);"
+             "CREATE TABLE IF NOT EXISTS session_stats("
+             "sid INTEGER PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,"
+             "epoch INTEGER NOT NULL DEFAULT 1,"
+             "compactions INTEGER NOT NULL DEFAULT 0,"
+             "steps INTEGER NOT NULL DEFAULT 0,"
+             "last_prompt_tokens INTEGER NOT NULL DEFAULT 0,"
+             "last_cached_tokens INTEGER NOT NULL DEFAULT 0,"
+             "last_completion_tokens INTEGER NOT NULL DEFAULT 0,"
+             "last_reasoning_tokens INTEGER NOT NULL DEFAULT 0,"
+             "total_prompt_tokens INTEGER NOT NULL DEFAULT 0,"
+             "total_completion_tokens INTEGER NOT NULL DEFAULT 0,"
+             "total_cached_tokens INTEGER NOT NULL DEFAULT 0,"
+             "total_reasoning_tokens INTEGER NOT NULL DEFAULT 0);")) {
         return false;
     }
     sqlite3_stmt *q = prepare(s, "SELECT active FROM workspace");
@@ -2179,4 +2192,86 @@ GPtrArray *session_subagent_events(Session *s, const char *name, int review_roun
     }
     g_mutex_unlock(&s->lock);
     return out;
+}
+
+bool session_save_stats(Session *s, const SessionStats *st) {
+    if (!s || !s->db || s->id <= 0 || !st) {
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(
+        s, "INSERT INTO session_stats("
+           "sid,epoch,compactions,steps,"
+           "last_prompt_tokens,last_cached_tokens,last_completion_tokens,last_reasoning_tokens,"
+           "total_prompt_tokens,total_completion_tokens,total_cached_tokens,total_reasoning_tokens"
+           ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
+           "ON CONFLICT(sid) DO UPDATE SET "
+           "epoch=excluded.epoch,"
+           "compactions=excluded.compactions,"
+           "steps=excluded.steps,"
+           "last_prompt_tokens=excluded.last_prompt_tokens,"
+           "last_cached_tokens=excluded.last_cached_tokens,"
+           "last_completion_tokens=excluded.last_completion_tokens,"
+           "last_reasoning_tokens=excluded.last_reasoning_tokens,"
+           "total_prompt_tokens=excluded.total_prompt_tokens,"
+           "total_completion_tokens=excluded.total_completion_tokens,"
+           "total_cached_tokens=excluded.total_cached_tokens,"
+           "total_reasoning_tokens=excluded.total_reasoning_tokens");
+    if (!q) {
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
+    sqlite3_bind_int(q, 1, s->id);
+    sqlite3_bind_int(q, 2, st->epoch > 0 ? st->epoch : 1);
+    sqlite3_bind_int(q, 3, st->compactions);
+    sqlite3_bind_int(q, 4, st->steps);
+    sqlite3_bind_int(q, 5, st->last_prompt_tokens);
+    sqlite3_bind_int(q, 6, st->last_cached_tokens);
+    sqlite3_bind_int(q, 7, st->last_completion_tokens);
+    sqlite3_bind_int(q, 8, st->last_reasoning_tokens);
+    sqlite3_bind_int64(q, 9, st->total_prompt_tokens);
+    sqlite3_bind_int64(q, 10, st->total_completion_tokens);
+    sqlite3_bind_int64(q, 11, st->total_cached_tokens);
+    sqlite3_bind_int64(q, 12, st->total_reasoning_tokens);
+    bool ok = done(s, q);
+    g_mutex_unlock(&s->lock);
+    return ok;
+}
+
+bool session_load_stats(Session *s, SessionStats *out) {
+    if (!s || !s->db || s->id <= 0 || !out) {
+        return false;
+    }
+    g_mutex_lock(&s->lock);
+    sqlite3_stmt *q = prepare(
+        s, "SELECT epoch,compactions,steps,"
+           "last_prompt_tokens,last_cached_tokens,last_completion_tokens,last_reasoning_tokens,"
+           "total_prompt_tokens,total_completion_tokens,total_cached_tokens,total_reasoning_tokens "
+           "FROM session_stats WHERE sid=?1");
+    if (!q) {
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
+    sqlite3_bind_int(q, 1, s->id);
+    bool found = false;
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        out->epoch = sqlite3_column_int(q, 0);
+        if (out->epoch < 1) {
+            out->epoch = 1;
+        }
+        out->compactions = sqlite3_column_int(q, 1);
+        out->steps = sqlite3_column_int(q, 2);
+        out->last_prompt_tokens = sqlite3_column_int(q, 3);
+        out->last_cached_tokens = sqlite3_column_int(q, 4);
+        out->last_completion_tokens = sqlite3_column_int(q, 5);
+        out->last_reasoning_tokens = sqlite3_column_int(q, 6);
+        out->total_prompt_tokens = sqlite3_column_int64(q, 7);
+        out->total_completion_tokens = sqlite3_column_int64(q, 8);
+        out->total_cached_tokens = sqlite3_column_int64(q, 9);
+        out->total_reasoning_tokens = sqlite3_column_int64(q, 10);
+        found = true;
+    }
+    sqlite3_finalize(q);
+    g_mutex_unlock(&s->lock);
+    return found;
 }

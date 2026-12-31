@@ -8841,6 +8841,71 @@ static void undo_snapshot_cleanup_test(void) {
     test_rm_tree(state);
 }
 
+static void session_stats_persistence_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-stats-XXXXXX", NULL);
+    g_autofree char *db_path = g_build_filename(tmp, "sessions.sqlite3", NULL);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, db_path));
+    SessionStats saved = {
+        .epoch = 3,
+        .compactions = 2,
+        .steps = 17,
+        .last_prompt_tokens = 12345,
+        .last_cached_tokens = 10000,
+        .last_completion_tokens = 678,
+        .last_reasoning_tokens = 420,
+        .total_prompt_tokens = 150000,
+        .total_completion_tokens = 9800,
+        .total_cached_tokens = 120000,
+        .total_reasoning_tokens = 4500,
+    };
+    g_assert_true(session_save_stats(&s, &saved));
+    int sid1 = s.id;
+
+    // Session 2 starts with independent empty stats.
+    g_assert_true(session_new(&s));
+    int sid2 = s.id;
+    g_assert_cmpint(sid2, !=, sid1);
+    SessionStats loaded2 = {0};
+    g_assert_false(session_load_stats(&s, &loaded2));
+    session_close(&s);
+
+    // Reopen DB from disk and verify session 1 stats survive restart + session switch.
+    g_assert_true(session_open(&s, tmp, db_path));
+    g_assert_true(session_resume(&s, sid1));
+    SessionStats loaded1 = {0};
+    g_assert_true(session_load_stats(&s, &loaded1));
+    g_assert_cmpint(loaded1.epoch, ==, 3);
+    g_assert_cmpint(loaded1.compactions, ==, 2);
+    g_assert_cmpint(loaded1.steps, ==, 17);
+    g_assert_cmpint(loaded1.last_prompt_tokens, ==, 12345);
+    g_assert_cmpint(loaded1.last_cached_tokens, ==, 10000);
+    g_assert_cmpint(loaded1.last_completion_tokens, ==, 678);
+    g_assert_cmpint(loaded1.last_reasoning_tokens, ==, 420);
+    g_assert_cmpint(loaded1.total_prompt_tokens, ==, 150000);
+    g_assert_cmpint(loaded1.total_completion_tokens, ==, 9800);
+    g_assert_cmpint(loaded1.total_cached_tokens, ==, 120000);
+    g_assert_cmpint(loaded1.total_reasoning_tokens, ==, 4500);
+
+    // Agent restores persisted stats and epoch on creation and rebuild.
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    Agent *a = agent_new(&s, cfg, prof);
+    g_assert_cmpint(a->stats.epoch, ==, 3);
+    g_assert_cmpint(a->stats.steps, ==, 17);
+    g_assert_cmpint(a->stats.total_prompt_tokens, ==, 150000);
+    agent_rebuild_from_session(a);
+    g_assert_cmpint(a->stats.epoch, ==, 3);
+    g_assert_cmpint(a->stats.total_reasoning_tokens, ==, 4500);
+    // Deleting session 1 cascades deletion of its session_stats row.
+    g_assert_true(session_resume(&s, sid2));
+    g_assert_true(session_delete(&s, sid1));
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -8928,6 +8993,7 @@ int main(int argc, char **argv) {
                     server_custom_agent_support_bot_pool_test);
     g_test_add_func("/llm/stream-premature-eof-retry-and-builder-reply",
                     stream_premature_eof_retry_and_ai_builder_reply_test);
+    g_test_add_func("/session/stats-persistence", session_stats_persistence_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {
