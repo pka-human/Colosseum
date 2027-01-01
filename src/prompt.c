@@ -229,9 +229,10 @@ char *prompt_build(const ProtocolProfile *p) {
             if (p->enable_say && p->require_final_say) {
                 g_string_append_printf(
                     identity,
-                    "- Lead final answers with the outcome. %s`&say` is for real mid-task "
-                    "updates/blockers only (pair with actions; never narrate routine steps; never "
-                    "ends turn); `&final` (no actions) ends turn once complete.\n",
+                    "- Lead final answers with the outcome. %s`&say` is for real discoveries, "
+                    "non-trivial choices, phase checkpoints, or blockers so the user can steer "
+                    "mid-task (pair with actions; never narrate routine steps; never ends turn); "
+                    "`&final` (no actions) ends turn once complete.\n",
                     p->enable_status ? "Add `&status` (<8 words) on action turns (skip in "
                                        "`&final`). "
                                      : "");
