@@ -83,7 +83,8 @@ char *prompt_build(const ProtocolProfile *p) {
             "turns (English, NOT a reasoning trace): 2-4 concise lines on routine steps; structured "
             "blueprint (~150-500 words) for design/refactoring/debugging (goal, chosen design vs "
             "rejected alternatives, files/symbols/invariants, micro-plan, key signatures or 5-15 "
-            "line sketches — never full files — and verification commands). Never repeat `&status`.\n");
+            "line sketches — never full files — and verification commands). Do not paraphrase "
+            "`&status`.\n");
     } else {
         g_string_append_printf(
             out,

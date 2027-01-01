@@ -2598,6 +2598,12 @@ static void gladius_native_http_and_undo(void) {
     g_assert_nonnull(strstr(srv.last_main_req, "§env"));
     g_assert_null(strstr(srv.last_main_req, "\\neffort:"));
     g_assert_null(strstr(srv.last_main_req, "\neffort:"));
+    g_assert_null(strstr(srv.last_main_req, "protocol: 4.1"));
+    g_assert_null(strstr(srv.last_main_req, "epoch:"));
+    g_assert_null(strstr(srv.last_main_req, "depth:"));
+    g_assert_null(strstr(srv.last_main_req, "instance: main"));
+    g_assert_true(strstr(srv.last_main_req, "skills:\\n  - ") != NULL ||
+                  strstr(srv.last_main_req, "skills:\n  - ") != NULL);
 
     // 7. Mid-stream SSE drop without `done` triggers POST /v1/sessions/{id}/recover!
     GPtrArray *rec_msgs = g_ptr_array_new_with_free_func(llm_message_free);
@@ -7163,6 +7169,30 @@ static void critic_and_agents_md_test(void) {
 }
 
 static void prompt_pack_isolation_and_agent_test(void) {
+    // 0. Default prompt explains # Skills clearly, drops internal jargon, and keeps examples generic.
+    {
+        ProtocolProfile *p = profile_new_default();
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "depth=1"));
+        g_assert_null(strstr(sys, "once/epoch"));
+        g_assert_nonnull(strstr(sys, "# Skills\n"));
+        g_assert_nonnull(strstr(sys, "on-demand guides listed under"));
+        const char *examples = strstr(sys, "# Examples");
+        g_assert_nonnull(examples);
+        g_assert_null(strstr(examples, "&skill browser"));
+        profile_free(p);
+    }
+
+    // 0b. Subagent-like profile (&sub off, &report on) omits # Subagents delegation instructions.
+    {
+        ProtocolProfile *p = profile_new_default();
+        profile_set_command_enabled(p, "sub", false);
+        profile_set_command_enabled(p, "report", true);
+        g_autofree char *sys = prompt_build(p);
+        g_assert_null(strstr(sys, "# Subagents"));
+        profile_free(p);
+    }
+
     // 1. Disabling vision removes &look everywhere while keeping &browser.
     {
         ProtocolProfile *p = profile_new_default();

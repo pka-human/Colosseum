@@ -19,7 +19,11 @@ static char *skills_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, v
         return NULL;
     }
     GString *out = g_string_new(
-        "# Skills\n- Load a matching skill from `§env` with `&skill <name>` first.\n");
+        "# Skills\n"
+        "- Skills are on-demand guides listed under `skills:` in `§env` (`name: when to use`). "
+        "If `§env` lists a skill matching the task, load it with `&skill <name>` before acting "
+        "on that area (can be batched with initial reads); skip unrelated skills and ignore if "
+        "`skills:` is absent.\n");
     if (profile_has_command(p, "skill_save") || profile_has_command(p, "pack_save") ||
         profile_has_command(p, "agent_save") || profile_has_command(p, "mcp_save")) {
         g_string_append(
@@ -43,7 +47,7 @@ static const ColoBuiltinCmdDef skills_cmds[] = {
      "Ask reader LLM about long file (default 2000, max 10000 lines).",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, true,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
-    {"skill", "&skill <name>", "Load a skill from §env (once/epoch).",
+    {"skill", "&skill <name>", "Load an on-demand skill listed under skills: in §env.",
      CMD_GROUP_ACTION, PACK_SKILLS, "skills", true, false,
      .turn_role = CMD_ROLE_ACTION, .effect_flags = CMD_EFFECT_READ},
     {"skill_save", "&skill_save <name> [scope=global|workspace]",

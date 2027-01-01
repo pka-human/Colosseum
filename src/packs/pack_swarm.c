@@ -2,10 +2,11 @@
 
 static char *swarm_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void *ud) {
     (void)ud;
-    if (slot != PROMPT_SLOT_SECTION) {
+    if (slot != PROMPT_SLOT_SECTION || !profile_has_command(p, "sub")) {
         return NULL;
     }
     bool has_skills = profile_has_command(p, "skill");
+    bool has_design_review = has_skills && !p->no_workspace;
     bool has_wait = profile_has_command(p, "wait");
     bool has_read = profile_has_command(p, "read");
     bool has_final = p->enable_say && p->require_final_say;
@@ -29,9 +30,20 @@ static char *swarm_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, vo
         }
     }
 
+    g_autofree char *load_skills = NULL;
+    if (has_design_review && has_browser) {
+        load_skills = g_strdup("load `&skill design-review` + `&skill browser`, ");
+    } else if (has_design_review) {
+        load_skills = g_strdup("load `&skill design-review`, ");
+    } else if (has_skills && has_browser) {
+        load_skills = g_strdup("load `&skill browser`, ");
+    } else {
+        load_skills = g_strdup("");
+    }
+
     return g_strdup_printf(
         "# Subagents\n"
-        "- **Delegation (`&sub`):** Async `depth=1` subagents (`role=explore|work|review`) "
+        "- **Delegation (`&sub`):** Async subagents (`role=explore|work|review`) "
         "inherit enabled packs%s; parallel `role=work` must use non-overlapping `owns=`. "
         "%s`&submsg` steers; `&subfree` cleans up%s. Never write `.colosseum/reports/` manually or "
         "leave unescaped `&report`/`&end` at column 0 inside a brief.\n"
@@ -48,9 +60,7 @@ static char *swarm_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, vo
         has_final ? " (ok with `&final`)" : "",
         sc->len ? " (" : "", sc->str, sc->len ? ")" : "",
         has_final ? " before `&final`" : "",
-        has_skills ? (has_browser ? "load `&skill design-review` + `&skill browser`, "
-                                  : "load `&skill design-review`, ")
-                   : "",
+        load_skills,
         has_browser ? "interact and " : "",
         has_look ? "check shots with `&look`, and " : "",
         has_wait ? " Collect via `&wait from=critic`." : "",

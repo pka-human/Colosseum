@@ -558,8 +558,8 @@ static char *run_git_short(const char *root, char **argv) {
 }
 
 static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
-                                  const ProtocolProfile *prof, int epoch, const char *instance,
-                                  const char *role, int depth, const char *owns_csv) {
+                                  const ProtocolProfile *prof, const char *subagent_name,
+                                  const char *role, const char *owns_csv) {
     bool has_fs = !prof || profile_has_pack_enabled(prof, PACK_FS);
     bool has_exec = !prof || profile_has_pack_enabled(prof, PACK_EXEC);
     bool no_ws = prof && prof->no_workspace;
@@ -580,17 +580,18 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
     g_autofree char *now_str = g_date_time_format_iso8601(dt);
 
     GString *s = g_string_new("§env\n");
-    g_string_append_printf(s, "instance: %s\n", instance ? instance : "main");
     g_string_append_printf(s, "model: %s\n",
                            (cfg && cfg->model && *cfg->model) ? cfg->model : "unknown");
-    g_string_append_printf(s, "protocol: 4.1-v8.0\n");
     if (prof && prof->active_agent && *prof->active_agent &&
         !g_str_equal(prof->active_agent, "coding")) {
         g_string_append_printf(s, "agent: %s\n", prof->active_agent);
     }
-    g_string_append_printf(s, "epoch: %d\n", epoch);
-    g_string_append_printf(s, "depth: %d\n", depth);
-    g_string_append_printf(s, "role: %s\n", role ? role : "main");
+    if (subagent_name && *subagent_name) {
+        g_string_append_printf(s, "subagent: %s\n", subagent_name);
+        if (role && *role) {
+            g_string_append_printf(s, "role: %s\n", role);
+        }
+    }
     if (owns_csv && *owns_csv) {
         g_string_append_printf(s, "owns: %s\n", owns_csv);
     }
@@ -668,8 +669,7 @@ static char *build_env_section_ex(const char *root_path, const ColoConfig *cfg,
 }
 
 static char *build_env_section(const Agent *a) {
-    return build_env_section_ex(a->session->path, a->config, a->profile, a->stats.epoch, "main",
-                                "main", 0, NULL);
+    return build_env_section_ex(a->session->path, a->config, a->profile, NULL, NULL, NULL);
 }
 
 char *agent_build_ctx_section(const Agent *a) {
@@ -3061,8 +3061,7 @@ static char *do_sub_spawn(Agent *a, const char *arg, const char *body, const cha
     g_mutex_init(&sub->lock);
 
     g_autofree char *env =
-        build_env_section_ex(a->session->path, sub->cfg, sub->profile, a->stats.epoch, name, role,
-                             1, owns);
+        build_env_section_ex(a->session->path, sub->cfg, sub->profile, name, role, owns);
     g_autofree char *ctx = do_fork ? NULL : agent_build_ctx_section(a);
     g_autofree char *esc_brief = tools_escape_sigils(brief);
     g_autofree char *first_msg =

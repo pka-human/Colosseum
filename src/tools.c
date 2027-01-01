@@ -4414,7 +4414,7 @@ char *tools_list_skills_for_profile(const char *root_path, const ProtocolProfile
     GString *out = g_string_new(NULL);
     for (guint i = 0; i < skills->len; i++) {
         const SkillInfo *sk = skills->pdata[i];
-        g_string_append_printf(out, "%s%s: %s", out->len ? "\n" : "", sk->name,
+        g_string_append_printf(out, "%s  - %s: %s", out->len ? "\n" : "", sk->name,
                                (sk->description && *sk->description) ? sk->description : "skill");
     }
     return g_string_free(out, false);
