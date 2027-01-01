@@ -233,8 +233,8 @@ char *prompt_build(const ProtocolProfile *p) {
                     "non-trivial choices, phase checkpoints, or blockers so the user can steer "
                     "mid-task (pair with actions; never narrate routine steps; never ends turn); "
                     "`&final` (no actions) ends turn once complete.\n",
-                    p->enable_status ? "Add `&status` (<8 words) on action turns (skip in "
-                                       "`&final`). "
+                    p->enable_status ? "Add `&status` (<8 words, user's language) on action turns "
+                                       "(skip in `&final`). "
                                      : "");
             } else if (p->enable_say) {
                 g_string_append(identity, "- Concise, outcome-first replies via `&say`.\n");
