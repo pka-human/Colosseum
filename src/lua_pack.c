@@ -2824,7 +2824,162 @@ static bool lua_pack_load_file_impl(ProtocolProfile *p, const char *path, bool v
     }
 
     g_autofree char *desc = lua_field_dup_str(L, root_idx, "description");
-    g_autofree char *instr = lua_field_dup_str(L, root_idx, "instructions");
+    g_autofree char *instr = NULL;
+    bool has_lua_instr = false;
+    g_autofree char *p_style = NULL;
+    bool has_lua_style = false;
+    g_autofree char *p_section = NULL;
+    bool has_lua_section = false;
+    g_autofree char *p_examples = NULL;
+    bool has_lua_example = false;
+    bool has_lua_build_prompt = false;
+
+    lua_getfield(L, root_idx, "instructions");
+    int t_instr = lua_type(L, -1);
+    if (t_instr == LUA_TSTRING) {
+        instr = g_strdup(lua_tostring(L, -1));
+    } else if (t_instr == LUA_TFUNCTION) {
+        has_lua_instr = true;
+    } else if (t_instr != LUA_TNIL) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Lua pack field 'instructions' must be a string or function");
+        }
+        lua_pop(L, 1);
+        lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
+        return false;
+    }
+    lua_pop(L, 1);
+
+    // Top-level examples / example (string or function)
+    const char *ex_key = NULL;
+    lua_getfield(L, root_idx, "examples");
+    if (!lua_isnil(L, -1)) {
+        ex_key = "examples";
+    } else {
+        lua_pop(L, 1);
+        lua_getfield(L, root_idx, "example");
+        if (!lua_isnil(L, -1)) {
+            ex_key = "example";
+        }
+    }
+    if (ex_key) {
+        int t_ex = lua_type(L, -1);
+        if (t_ex == LUA_TSTRING) {
+            p_examples = g_strdup(lua_tostring(L, -1));
+        } else if (t_ex == LUA_TFUNCTION) {
+            has_lua_example = true;
+        } else {
+            if (err && err_size) {
+                snprintf(err, err_size, "Lua pack field '%s' must be a string or function", ex_key);
+            }
+            lua_pop(L, 1);
+            lua_close(L);
+            lua_exec_ctx_cleanup(&ctx);
+            return false;
+        }
+    }
+    lua_pop(L, 1);
+
+    // Optional prompt = { style = ..., section = ..., example(s) = ... }
+    lua_getfield(L, root_idx, "prompt");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) {
+            if (err && err_size) {
+                snprintf(err, err_size, "Lua pack field 'prompt' must be a table");
+            }
+            lua_pop(L, 1);
+            lua_close(L);
+            lua_exec_ctx_cleanup(&ctx);
+            return false;
+        }
+        int pt_idx = lua_gettop(L);
+        lua_getfield(L, pt_idx, "style");
+        int t_st = lua_type(L, -1);
+        if (t_st == LUA_TSTRING) {
+            p_style = g_strdup(lua_tostring(L, -1));
+        } else if (t_st == LUA_TFUNCTION) {
+            has_lua_style = true;
+        } else if (t_st != LUA_TNIL) {
+            if (err && err_size) {
+                snprintf(err, err_size,
+                         "Lua pack field 'prompt.style' must be a string or function");
+            }
+            lua_pop(L, 2);
+            lua_close(L);
+            lua_exec_ctx_cleanup(&ctx);
+            return false;
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, pt_idx, "section");
+        int t_sec = lua_type(L, -1);
+        if (t_sec == LUA_TSTRING) {
+            p_section = g_strdup(lua_tostring(L, -1));
+        } else if (t_sec == LUA_TFUNCTION) {
+            has_lua_section = true;
+        } else if (t_sec != LUA_TNIL) {
+            if (err && err_size) {
+                snprintf(err, err_size,
+                         "Lua pack field 'prompt.section' must be a string or function");
+            }
+            lua_pop(L, 2);
+            lua_close(L);
+            lua_exec_ctx_cleanup(&ctx);
+            return false;
+        }
+        lua_pop(L, 1);
+
+        const char *pex_key = NULL;
+        lua_getfield(L, pt_idx, "examples");
+        if (!lua_isnil(L, -1)) {
+            pex_key = "prompt.examples";
+        } else {
+            lua_pop(L, 1);
+            lua_getfield(L, pt_idx, "example");
+            if (!lua_isnil(L, -1)) {
+                pex_key = "prompt.example";
+            }
+        }
+        if (pex_key) {
+            int t_pex = lua_type(L, -1);
+            g_clear_pointer(&p_examples, g_free);
+            has_lua_example = false;
+            if (t_pex == LUA_TSTRING) {
+                p_examples = g_strdup(lua_tostring(L, -1));
+            } else if (t_pex == LUA_TFUNCTION) {
+                has_lua_example = true;
+            } else {
+                if (err && err_size) {
+                    snprintf(err, err_size, "Lua pack field '%s' must be a string or function",
+                             pex_key);
+                }
+                lua_pop(L, 2);
+                lua_close(L);
+                lua_exec_ctx_cleanup(&ctx);
+                return false;
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+
+    // Optional agent build_prompt(ctx)
+    lua_getfield(L, root_idx, "build_prompt");
+    int t_bp = lua_type(L, -1);
+    if (t_bp == LUA_TFUNCTION) {
+        has_lua_build_prompt = true;
+    } else if (t_bp != LUA_TNIL) {
+        if (err && err_size) {
+            snprintf(err, err_size, "Lua pack field 'build_prompt' must be a function");
+        }
+        lua_pop(L, 1);
+        lua_close(L);
+        lua_exec_ctx_cleanup(&ctx);
+        return false;
+    }
+    lua_pop(L, 1);
+
     bool default_agent = profile_path_is_agent_dir(path);
     bool is_agent = lua_field_present(L, root_idx, "agent")
                         ? lua_field_bool(L, root_idx, "agent", default_agent)
@@ -2871,6 +3026,8 @@ static bool lua_pack_load_file_impl(ProtocolProfile *p, const char *path, bool v
         bool nowork = has_nowork ? lua_field_bool(L, root_idx, "no_workspace", false) : false;
         profile_set_pack_turn_control(pk, has_tend, tend_pol, has_empty_end, empty_end, has_nowork,
                                       nowork);
+        profile_set_pack_prompt(pk, p_style, p_section, p_examples, has_lua_instr, has_lua_style,
+                                has_lua_section, has_lua_example, has_lua_build_prompt);
     }
     profile_clear_pack_commands(p, name);
     profile_clear_pack_skills(p, name);
@@ -3808,6 +3965,243 @@ char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, cons
                 : g_strdup_printf("lua (ok, %.2fs)", dt);
 }
 
+static const char *memo_mode_name(MemoMode m) {
+    switch (m) {
+    case MEMO_OFF:
+        return "off";
+    case MEMO_OPTIONAL:
+        return "optional";
+    case MEMO_REQUIRED:
+    default:
+        return "required";
+    }
+}
+
+static void push_profile_sets(lua_State *L, const ProtocolProfile *p, int tbl_idx) {
+    lua_newtable(L);
+    int packs_set = lua_gettop(L);
+    lua_newtable(L);
+    int packs_arr = lua_gettop(L);
+    int pi = 1;
+    for (guint i = 0; p && p->packs && i < p->packs->len; i++) {
+        const PackInfo *pk = p->packs->pdata[i];
+        if (!pk || !pk->enabled || !pk->name) {
+            continue;
+        }
+        lua_pushboolean(L, 1);
+        lua_setfield(L, packs_set, pk->name);
+        lua_pushstring(L, pk->name);
+        lua_rawseti(L, packs_arr, pi++);
+    }
+    lua_setfield(L, tbl_idx, "enabled_packs");
+    lua_setfield(L, tbl_idx, "packs");
+
+    lua_newtable(L);
+    int cmds_set = lua_gettop(L);
+    lua_newtable(L);
+    int cmds_arr = lua_gettop(L);
+    int ci = 1;
+    for (guint i = 0; p && p->commands && i < p->commands->len; i++) {
+        const CommandSpec *c = p->commands->pdata[i];
+        if (!c || !c->enabled || !c->name) {
+            continue;
+        }
+        lua_pushboolean(L, 1);
+        lua_setfield(L, cmds_set, c->name);
+        lua_pushstring(L, c->name);
+        lua_rawseti(L, cmds_arr, ci++);
+    }
+    lua_setfield(L, tbl_idx, "enabled_commands");
+    lua_setfield(L, tbl_idx, "commands");
+}
+
+static lua_State *open_prompt_lua_state(const PackInfo *pk, LuaExecCtx *ctx, GString *stdout_buf,
+                                        char **pack_dir_out) {
+    if (!pk || !pk->source_path || !g_str_has_suffix(pk->source_path, ".lua")) {
+        return NULL;
+    }
+    lua_State *L = luaL_newstate();
+    if (!L) {
+        return NULL;
+    }
+    luaL_openlibs(L);
+    char *pack_dir = g_path_get_dirname(pk->source_path);
+    *pack_dir_out = pack_dir;
+    *ctx = (LuaExecCtx){
+        .root_path = pack_dir,
+        .pack_dir = pack_dir,
+        .pack_name = pk->name,
+        .deadline_us = g_get_monotonic_time() + 2 * G_USEC_PER_SEC,
+        .read_only = true,
+        .sandbox_tool = true,
+        .stdout_buf = stdout_buf,
+    };
+    register_colo_lib(L, ctx);
+    lua_pushcfunction(L, l_tool_print);
+    lua_setglobal(L, "print");
+    lua_sethook(L, lua_watchdog_hook, LUA_MASKCOUNT, 10000);
+
+    if (luaL_loadfile(L, pk->source_path) != 0 || lua_pcall(L, 0, 1, 0) != 0 || !lua_istable(L, -1)) {
+        lua_close(L);
+        lua_exec_ctx_cleanup(ctx);
+        g_clear_pointer(pack_dir_out, g_free);
+        return NULL;
+    }
+    return L;
+}
+
+static char *lua_pack_eval_prompt(const ProtocolProfile *p, const PackInfo *pk,
+                                  LuaPackPromptField field) {
+    g_autoptr(GString) stdout_buf = g_string_new(NULL);
+    g_autofree char *pack_dir = NULL;
+    LuaExecCtx ctx = {0};
+    lua_State *L = open_prompt_lua_state(pk, &ctx, stdout_buf, &pack_dir);
+    if (!L) {
+        return NULL;
+    }
+    int root_idx = lua_gettop(L);
+    bool found_fn = false;
+    if (field == LUA_PROMPT_INSTRUCTIONS) {
+        lua_getfield(L, root_idx, "instructions");
+        found_fn = lua_isfunction(L, -1);
+    } else if (field == LUA_PROMPT_STYLE || field == LUA_PROMPT_SECTION) {
+        lua_getfield(L, root_idx, "prompt");
+        if (lua_istable(L, -1)) {
+            int pt = lua_gettop(L);
+            lua_getfield(L, pt, field == LUA_PROMPT_STYLE ? "style" : "section");
+            lua_remove(L, pt);
+            found_fn = lua_isfunction(L, -1);
+        }
+    } else if (field == LUA_PROMPT_EXAMPLE) {
+        lua_getfield(L, root_idx, "prompt");
+        if (lua_istable(L, -1)) {
+            int pt = lua_gettop(L);
+            lua_getfield(L, pt, "examples");
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                lua_getfield(L, pt, "example");
+            }
+            if (lua_isfunction(L, -1)) {
+                lua_remove(L, pt);
+                found_fn = true;
+            } else {
+                lua_pop(L, 2);
+            }
+        } else {
+            lua_pop(L, 1);
+        }
+        if (!found_fn) {
+            lua_getfield(L, root_idx, "examples");
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                lua_getfield(L, root_idx, "example");
+            }
+            found_fn = lua_isfunction(L, -1);
+        }
+    }
+
+    char *result = NULL;
+    if (found_fn) {
+        lua_createtable(L, 0, 8);
+        int cidx = lua_gettop(L);
+        lua_pushstring(L, pk->name ? pk->name : "");
+        lua_setfield(L, cidx, "pack");
+        lua_pushstring(L, (p && p->active_agent) ? p->active_agent : "coding");
+        lua_setfield(L, cidx, "agent");
+        lua_pushboolean(L, p && p->no_workspace);
+        lua_setfield(L, cidx, "no_workspace");
+        lua_pushstring(L, memo_mode_name(p ? p->memo : MEMO_REQUIRED));
+        lua_setfield(L, cidx, "memo");
+        lua_pushboolean(L, p && p->is_subagent);
+        lua_setfield(L, cidx, "is_subagent");
+        push_profile_sets(L, p, cidx);
+        if (lua_pcall(L, 1, 1, 0) == 0 && lua_type(L, -1) == LUA_TSTRING) {
+            result = g_strdup(lua_tostring(L, -1));
+        }
+    }
+    lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
+    return result;
+}
+
+static char *lua_agent_build_prompt(const ProtocolProfile *p, const PackInfo *agent_pk,
+                                    const PromptParts *parts) {
+    g_autoptr(GString) stdout_buf = g_string_new(NULL);
+    g_autofree char *pack_dir = NULL;
+    LuaExecCtx ctx = {0};
+    lua_State *L = open_prompt_lua_state(agent_pk, &ctx, stdout_buf, &pack_dir);
+    if (!L) {
+        return NULL;
+    }
+    int root_idx = lua_gettop(L);
+    lua_getfield(L, root_idx, "build_prompt");
+    char *result = NULL;
+    if (lua_isfunction(L, -1)) {
+        lua_createtable(L, 0, 12);
+        int cidx = lua_gettop(L);
+        lua_pushstring(L, parts->opening ? parts->opening : "");
+        lua_setfield(L, cidx, "opening");
+        lua_pushstring(L, parts->identity ? parts->identity : "");
+        lua_setfield(L, cidx, "identity");
+        lua_pushstring(L, parts->format_rules ? parts->format_rules : "");
+        lua_setfield(L, cidx, "format_rules");
+        lua_pushstring(L, parts->protocol_rules ? parts->protocol_rules : "");
+        lua_setfield(L, cidx, "protocol_rules");
+        lua_pushstring(L, parts->protocol ? parts->protocol : "");
+        lua_setfield(L, cidx, "protocol");
+        lua_pushstring(L, parts->commands ? parts->commands : "");
+        lua_setfield(L, cidx, "commands");
+        lua_pushstring(L, parts->sections ? parts->sections : "");
+        lua_setfield(L, cidx, "sections");
+        lua_pushstring(L, parts->examples ? parts->examples : "");
+        lua_setfield(L, cidx, "examples");
+        lua_pushstring(L, parts->end_of_message ? parts->end_of_message : "");
+        lua_setfield(L, cidx, "end_of_message");
+        lua_pushstring(L, parts->default_prompt ? parts->default_prompt : "");
+        lua_setfield(L, cidx, "default_prompt");
+
+        lua_newtable(L);
+        int ps_idx = lua_gettop(L);
+        if (parts->pack_sections) {
+            GHashTableIter it;
+            gpointer k = NULL, v = NULL;
+            g_hash_table_iter_init(&it, parts->pack_sections);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                lua_pushstring(L, (const char *)v);
+                lua_setfield(L, ps_idx, (const char *)k);
+            }
+        }
+        lua_setfield(L, cidx, "pack_sections");
+
+        lua_createtable(L, 0, 11);
+        int midx = lua_gettop(L);
+        lua_pushstring(L, (p && p->active_agent) ? p->active_agent : "coding");
+        lua_setfield(L, midx, "agent");
+        lua_pushstring(L, (p && p->agent_name) ? p->agent_name : "");
+        lua_setfield(L, midx, "agent_name");
+        lua_pushstring(L, (p && p->role_description) ? p->role_description : "");
+        lua_setfield(L, midx, "role");
+        lua_pushstring(L, (p && p->custom_system_prompt) ? p->custom_system_prompt : "");
+        lua_setfield(L, midx, "system_prompt");
+        lua_pushboolean(L, p && p->replace_system_prompt);
+        lua_setfield(L, midx, "replace_prompt");
+        lua_pushboolean(L, p && p->no_workspace);
+        lua_setfield(L, midx, "no_workspace");
+        lua_pushstring(L, memo_mode_name(p ? p->memo : MEMO_REQUIRED));
+        lua_setfield(L, midx, "memo");
+        push_profile_sets(L, p, midx);
+        lua_setfield(L, cidx, "meta");
+
+        if (lua_pcall(L, 1, 1, 0) == 0 && lua_type(L, -1) == LUA_TSTRING) {
+            result = g_strdup(lua_tostring(L, -1));
+        }
+    }
+    lua_close(L);
+    lua_exec_ctx_cleanup(&ctx);
+    return result;
+}
+
 void lua_pack_register_loader(void) {
     profile_register_lua_loader(lua_pack_load_file, lua_pack_set_file_enabled);
+    profile_register_lua_prompt_hooks(lua_pack_eval_prompt, lua_agent_build_prompt);
 }

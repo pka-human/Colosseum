@@ -42,6 +42,8 @@ static GPtrArray *g_builtin_cmds = NULL;  // RegisteredCmd*
 static GPtrArray *g_prompt_hooks = NULL;  // RegisteredPromptHook*
 static ProfileLuaLoadFn g_lua_load_fn = NULL;
 static ProfileLuaSetEnabledFn g_lua_set_enabled_fn = NULL;
+static ProfileLuaPackPromptFn g_lua_pack_prompt_fn = NULL;
+static ProfileLuaBuildPromptFn g_lua_build_prompt_fn = NULL;
 
 static void registered_pack_free(gpointer data) {
     RegisteredPack *pk = data;
@@ -140,6 +142,36 @@ void profile_register_lua_loader(ProfileLuaLoadFn load_fn, ProfileLuaSetEnabledF
     g_mutex_unlock(&g_registry_lock);
 }
 
+void profile_register_lua_prompt_hooks(ProfileLuaPackPromptFn pack_prompt_fn,
+                                       ProfileLuaBuildPromptFn build_prompt_fn) {
+    g_mutex_lock(&g_registry_lock);
+    g_lua_pack_prompt_fn = pack_prompt_fn;
+    g_lua_build_prompt_fn = build_prompt_fn;
+    g_mutex_unlock(&g_registry_lock);
+}
+
+char *profile_eval_lua_pack_prompt(const ProtocolProfile *p, const PackInfo *pk,
+                                   LuaPackPromptField field) {
+    g_mutex_lock(&g_registry_lock);
+    ProfileLuaPackPromptFn fn = g_lua_pack_prompt_fn;
+    g_mutex_unlock(&g_registry_lock);
+    if (!fn || !p || !pk) {
+        return NULL;
+    }
+    return fn(p, pk, field);
+}
+
+char *profile_eval_lua_build_prompt(const ProtocolProfile *p, const PackInfo *agent_pk,
+                                    const PromptParts *parts) {
+    g_mutex_lock(&g_registry_lock);
+    ProfileLuaBuildPromptFn fn = g_lua_build_prompt_fn;
+    g_mutex_unlock(&g_registry_lock);
+    if (!fn || !p || !agent_pk || !parts) {
+        return NULL;
+    }
+    return fn(p, agent_pk, parts);
+}
+
 void profile_register_pack_prompt_hook(const char *pack_name, PackPromptHookFn fn, void *userdata) {
     if (!pack_name || !*pack_name || !fn) {
         return;
@@ -162,7 +194,8 @@ void profile_register_pack_prompt_hook(const char *pack_name, PackPromptHookFn f
     g_mutex_unlock(&g_registry_lock);
 }
 
-bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out) {
+bool profile_collect_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out,
+                                       GHashTable *by_pack_out) {
     if (!p || !out) {
         return false;
     }
@@ -194,6 +227,15 @@ bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot s
         g_autofree char *chunk = h->fn(p, slot, h->userdata);
         if (chunk && *chunk) {
             g_string_append(out, chunk);
+            if (by_pack_out) {
+                const char *existing = g_hash_table_lookup(by_pack_out, h->pack_name);
+                if (existing) {
+                    char *merged = g_strconcat(existing, chunk, NULL);
+                    g_hash_table_replace(by_pack_out, g_strdup(h->pack_name), merged);
+                } else {
+                    g_hash_table_replace(by_pack_out, g_strdup(h->pack_name), g_strdup(chunk));
+                }
+            }
             added = true;
         }
     }
@@ -201,6 +243,10 @@ bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot s
         g_free(g_array_index(snapshot, HookSnap, i).pack_name);
     }
     return added;
+}
+
+bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out) {
+    return profile_collect_pack_prompt_hooks(p, slot, out, NULL);
 }
 
 static void addon_skill_free(gpointer data) {
@@ -233,6 +279,9 @@ static void pack_info_free(gpointer data) {
     g_free(pk->preset_enable);
     g_free(pk->preset_disable);
     g_free(pk->wake_prompt);
+    g_free(pk->prompt_style);
+    g_free(pk->prompt_section);
+    g_free(pk->prompt_examples);
     g_free(pk);
 }
 
@@ -537,6 +586,7 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
     p->turn_end_policy = src->turn_end_policy;
     p->allow_empty_end = src->allow_empty_end;
     p->no_workspace = src->no_workspace;
+    p->is_subagent = src->is_subagent;
     p->packs = g_ptr_array_new_with_free_func(pack_info_free);
     for (guint i = 0; src->packs && i < src->packs->len; i++) {
         const PackInfo *sp = src->packs->pdata[i];
@@ -570,6 +620,14 @@ ProtocolProfile *profile_clone(const ProtocolProfile *src) {
         dp->allow_empty_end = sp->allow_empty_end;
         dp->has_no_workspace_override = sp->has_no_workspace_override;
         dp->no_workspace = sp->no_workspace;
+        dp->prompt_style = g_strdup(sp->prompt_style);
+        dp->prompt_section = g_strdup(sp->prompt_section);
+        dp->prompt_examples = g_strdup(sp->prompt_examples);
+        dp->has_lua_instructions = sp->has_lua_instructions;
+        dp->has_lua_prompt_style = sp->has_lua_prompt_style;
+        dp->has_lua_prompt_section = sp->has_lua_prompt_section;
+        dp->has_lua_prompt_example = sp->has_lua_prompt_example;
+        dp->has_lua_build_prompt = sp->has_lua_build_prompt;
         g_ptr_array_add(p->packs, dp);
     }
     p->addon_skills = g_ptr_array_new_with_free_func(addon_skill_free);
@@ -1703,6 +1761,26 @@ void profile_set_pack_turn_control(PackInfo *pk, bool has_turn_end, TurnEndPolic
     pk->no_workspace = no_workspace;
 }
 
+void profile_set_pack_prompt(PackInfo *pk, const char *prompt_style, const char *prompt_section,
+                             const char *prompt_examples, bool has_lua_instructions,
+                             bool has_lua_prompt_style, bool has_lua_prompt_section,
+                             bool has_lua_prompt_example, bool has_lua_build_prompt) {
+    if (!pk) {
+        return;
+    }
+    g_free(pk->prompt_style);
+    pk->prompt_style = (prompt_style && *prompt_style) ? g_strdup(prompt_style) : NULL;
+    g_free(pk->prompt_section);
+    pk->prompt_section = (prompt_section && *prompt_section) ? g_strdup(prompt_section) : NULL;
+    g_free(pk->prompt_examples);
+    pk->prompt_examples = (prompt_examples && *prompt_examples) ? g_strdup(prompt_examples) : NULL;
+    pk->has_lua_instructions = has_lua_instructions;
+    pk->has_lua_prompt_style = has_lua_prompt_style;
+    pk->has_lua_prompt_section = has_lua_prompt_section;
+    pk->has_lua_prompt_example = has_lua_prompt_example;
+    pk->has_lua_build_prompt = has_lua_build_prompt;
+}
+
 const CommandSpec *profile_first_terminal_command(const ProtocolProfile *p) {
     if (!p || !p->commands) {
         return NULL;
@@ -2311,6 +2389,11 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
             has_nowork ? g_key_file_get_boolean(kf, meta_grp, "no_workspace", NULL) : false;
         profile_set_pack_turn_control(pk, has_tend, tend_pol, has_empty_end, empty_end, has_nowork,
                                       nowork);
+        g_autofree char *p_style = g_key_file_get_string(kf, meta_grp, "prompt_style", NULL);
+        g_autofree char *p_section = g_key_file_get_string(kf, meta_grp, "prompt_section", NULL);
+        g_autofree char *p_examples = g_key_file_get_string(kf, meta_grp, "examples", NULL);
+        profile_set_pack_prompt(pk, p_style, p_section, p_examples, false, false, false, false,
+                                false);
     }
     profile_clear_pack_commands(p, name);
     profile_clear_pack_skills(p, name);
@@ -2445,6 +2528,15 @@ bool profile_save_pack_file(ProtocolProfile *p, const char *pack_name, const cha
     }
     if (pk->has_no_workspace_override) {
         g_key_file_set_boolean(kf, "pack", "no_workspace", pk->no_workspace);
+    }
+    if (pk->prompt_style && *pk->prompt_style) {
+        g_key_file_set_string(kf, "pack", "prompt_style", pk->prompt_style);
+    }
+    if (pk->prompt_section && *pk->prompt_section) {
+        g_key_file_set_string(kf, "pack", "prompt_section", pk->prompt_section);
+    }
+    if (pk->prompt_examples && *pk->prompt_examples) {
+        g_key_file_set_string(kf, "pack", "examples", pk->prompt_examples);
     }
 
     for (guint i = 0; i < p->commands->len; i++) {

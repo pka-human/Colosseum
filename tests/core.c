@@ -9002,6 +9002,217 @@ static void session_stats_persistence_test(void) {
     session_close(&s);
 }
 
+static void custom_pack_and_agent_prompt_hooks_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-prompt-hooks-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    g_ptr_array_add(g_test_tmp_dirs ? g_test_tmp_dirs
+                                    : (g_test_tmp_dirs = g_ptr_array_new_with_free_func(g_free)),
+                    g_strdup(tmp));
+
+    // 1. Default coding prompt remains under 15 KB and documents max n=500 caps.
+    {
+        ProtocolProfile *def = profile_new_default();
+        g_autofree char *sys = prompt_build(def);
+        g_assert_cmpuint(strlen(sys), <, 15000);
+        g_assert_nonnull(strstr(sys, "max n=500"));
+        g_assert_nonnull(strstr(sys, "never narrate routine steps"));
+        profile_free(def);
+    }
+
+    // 2. INI pack with prompt_style/prompt_section/examples + INI agent examples override + save/reload + clone.
+    g_autofree char *ini_pack_path = g_build_filename(tmp, "tracker.ini", NULL);
+    const char *ini_pack_src =
+        "[pack]\n"
+        "name = tracker\n"
+        "description = Issue tracker\n"
+        "enabled = true\n"
+        "instructions = Use &ticket_get for issue IDs.\n"
+        "prompt_style = - Always cite ticket IDs like TRK-42.\n"
+        "prompt_section = # Tracker Rules\\nPrefer terse updates.\n"
+        "examples = Tracker sample:\\n&ticket_get TRK-42\\n&end\n"
+        "\n"
+        "[command.ticket_get]\n"
+        "signature = &ticket_get <id>\n"
+        "description = Fetch ticket.\n"
+        "header = true\n"
+        "body = false\n"
+        "handler = event\n"
+        "reply = ok\n";
+    g_assert_true(g_file_set_contents(ini_pack_path, ini_pack_src, -1, NULL));
+
+    g_autofree char *ini_agent_path = g_build_filename(tmp, "triage-ini.ini", NULL);
+    const char *ini_agent_src =
+        "[agent]\n"
+        "name = triage-ini\n"
+        "agent_name = TriageBot\n"
+        "role = a triage specialist\n"
+        "packs = core\n"
+        "enable_packs = tracker\n"
+        "examples = Custom agent example:\\n&ticket_get TRK-99\\n&end\n";
+    g_assert_true(g_file_set_contents(ini_agent_path, ini_agent_src, -1, NULL));
+
+    ProtocolProfile *p = profile_new_default();
+    char err[256] = {0};
+    g_assert_true(profile_load_pack_file(p, ini_pack_path, err, sizeof err));
+    g_assert_true(profile_load_pack_file(p, ini_agent_path, err, sizeof err));
+    g_assert_true(profile_set_agent(p, "triage-ini"));
+
+    g_autofree char *ini_sys = prompt_build(p);
+    g_assert_nonnull(strstr(ini_sys, "- Always cite ticket IDs like TRK-42."));
+    g_assert_nonnull(strstr(ini_sys, "# Pack: tracker"));
+    g_assert_nonnull(strstr(ini_sys, "# Tracker Rules"));
+    g_assert_nonnull(strstr(ini_sys, "Custom agent example:"));
+    g_assert_nonnull(strstr(ini_sys, "Tracker sample:"));
+
+    // Round-trip save & reload + clone preserve prompt customization fields.
+    g_autofree char *saved_ini = g_build_filename(tmp, "tracker-saved.ini", NULL);
+    g_assert_true(profile_save_pack_file(p, "tracker", saved_ini, err, sizeof err));
+    ProtocolProfile *p_re = profile_new_default();
+    g_assert_true(profile_load_pack_file(p_re, saved_ini, err, sizeof err));
+    PackInfo *re_pk = profile_find_pack(p_re, "tracker");
+    g_assert_nonnull(re_pk);
+    g_assert_cmpstr(re_pk->prompt_style, ==, "- Always cite ticket IDs like TRK-42.");
+    g_assert_nonnull(re_pk->prompt_section);
+    g_assert_nonnull(re_pk->prompt_examples);
+    ProtocolProfile *p_cl = profile_clone(p_re);
+    PackInfo *cl_pk = profile_find_pack(p_cl, "tracker");
+    g_assert_nonnull(cl_pk);
+    g_assert_cmpstr(cl_pk->prompt_style, ==, re_pk->prompt_style);
+    g_assert_cmpstr(cl_pk->prompt_section, ==, re_pk->prompt_section);
+    g_assert_cmpstr(cl_pk->prompt_examples, ==, re_pk->prompt_examples);
+    profile_free(p_cl);
+    profile_free(p_re);
+    profile_free(p);
+
+    // 3. Lua pack dynamic prompt hooks (ctx.commands/ctx.packs, nil omission, read_only write block, print capture).
+    g_autofree char *lua_pack_path = g_build_filename(tmp, "dynpack.lua", NULL);
+    g_autofree char *forbidden_path = g_build_filename(tmp, "should-not-exist.txt", NULL);
+    g_autofree char *lua_pack_src = g_strdup_printf(
+        "return {\n"
+        "  name = 'dynpack',\n"
+        "  enabled = true,\n"
+        "  instructions = function(ctx)\n"
+        "    print('debug noise must be captured')\n"
+        "    local ok, werr = colo.write([[%s]], 'bad')\n"
+        "    if ok ~= nil then error('write must fail in prompt hook') end\n"
+        "    if not ctx.commands.dyn_ping then return nil end\n"
+        "    return 'Dynamic instructions for ' .. ctx.agent .. ' (werr=' .. tostring(werr ~= nil) .. ').'\n"
+        "  end,\n"
+        "  prompt = {\n"
+        "    style = function(ctx)\n"
+        "      if ctx.packs.dynpack then return '- Dynamic style active.' end\n"
+        "      return nil\n"
+        "    end,\n"
+        "    section = function(ctx)\n"
+        "      if ctx.commands.no_such_cmd then return '# Should Omit' end\n"
+        "      return '# DynSection\\nPack=' .. ctx.pack\n"
+        "    end,\n"
+        "    example = function(ctx)\n"
+        "      return 'DynExample:\\n&dyn_ping hi\\n&end'\n"
+        "    end,\n"
+        "  },\n"
+        "  commands = {\n"
+        "    dyn_ping = {\n"
+        "      signature = '&dyn_ping <x>',\n"
+        "      description = 'Ping.',\n"
+        "      header = true, body = false, handler = 'event', reply = 'pong',\n"
+        "    },\n"
+        "  },\n"
+        "}\n",
+        forbidden_path);
+    g_assert_true(g_file_set_contents(lua_pack_path, lua_pack_src, -1, NULL));
+
+    ProtocolProfile *lp = profile_new_default();
+    g_assert_true(profile_load_pack_file(lp, lua_pack_path, err, sizeof err));
+    g_autofree char *lsys = prompt_build(lp);
+    g_assert_nonnull(strstr(lsys, "Dynamic instructions for coding (werr=true)."));
+    g_assert_nonnull(strstr(lsys, "- Dynamic style active."));
+    g_assert_nonnull(strstr(lsys, "# DynSection\nPack=dynpack"));
+    g_assert_null(strstr(lsys, "# Should Omit"));
+    g_assert_nonnull(strstr(lsys, "DynExample:\n&dyn_ping hi\n&end"));
+    g_assert_null(strstr(lsys, "debug noise must be captured"));
+    g_assert_false(g_file_test(forbidden_path, G_FILE_TEST_EXISTS));
+
+    // When dyn_ping is disabled, dynamic instructions return nil and section header is omitted.
+    g_assert_true(profile_set_command_enabled(lp, "dyn_ping", false));
+    g_autofree char *lsys2 = prompt_build(lp);
+    g_assert_null(strstr(lsys2, "Dynamic instructions for"));
+
+    // 4. Lua agent build_prompt(ctx) composition + pack_sections + subagent bypass.
+    g_assert_true(profile_set_command_enabled(lp, "dyn_ping", true));
+    g_autofree char *lua_agent_path = g_build_filename(tmp, "composer.lua", NULL);
+    const char *lua_agent_src =
+        "return {\n"
+        "  name = 'composer', agent = true,\n"
+        "  agent_name = 'Composer', role = 'a prompt composer',\n"
+        "  enable_packs = { 'dynpack' },\n"
+        "  build_prompt = function(ctx)\n"
+        "    assert(ctx.protocol and #ctx.protocol > 0)\n"
+        "    assert(ctx.commands and #ctx.commands > 0)\n"
+        "    assert(ctx.sections and #ctx.sections > 0)\n"
+        "    assert(ctx.pack_sections.dynpack and string.find(ctx.pack_sections.dynpack, 'DynSection'))\n"
+        "    assert(ctx.examples and #ctx.examples > 0)\n"
+        "    assert(ctx.end_of_message and #ctx.end_of_message > 0)\n"
+        "    assert(ctx.default_prompt and #ctx.default_prompt > 0)\n"
+        "    assert(ctx.meta.agent == 'composer' and ctx.meta.packs.dynpack == true)\n"
+        "    return 'COMPOSER_HEADER\\n' .. ctx.protocol .. ctx.commands .. ctx.pack_sections.dynpack .. 'COMPOSER_FOOTER'\n"
+        "  end,\n"
+        "}\n";
+    g_assert_true(g_file_set_contents(lua_agent_path, lua_agent_src, -1, NULL));
+    g_assert_true(profile_load_pack_file(lp, lua_agent_path, err, sizeof err));
+    g_assert_true(profile_set_agent(lp, "composer"));
+    g_autofree char *csys = prompt_build(lp);
+    g_assert_true(g_str_has_prefix(csys, "COMPOSER_HEADER\n"));
+    g_assert_nonnull(strstr(csys, "# DynSection"));
+    g_assert_true(g_str_has_suffix(csys, "COMPOSER_FOOTER"));
+
+    // Subagent profile bypasses parent agent's build_prompt.
+    ProtocolProfile *subp = profile_clone(lp);
+    subp->is_subagent = true;
+    g_autofree char *ssys = prompt_build(subp);
+    g_assert_null(strstr(ssys, "COMPOSER_HEADER"));
+    g_assert_nonnull(strstr(ssys, "# Format & hard rules"));
+    profile_free(subp);
+    profile_free(lp);
+
+    // 5. build_prompt returning nil falls back cleanly to default_prompt.
+    g_autofree char *fb_agent_path = g_build_filename(tmp, "fallback.lua", NULL);
+    const char *fb_agent_src =
+        "return {\n"
+        "  name = 'fallback', agent = true,\n"
+        "  agent_name = 'FallbackBot', role = 'a fallback agent',\n"
+        "  build_prompt = function(ctx) return nil end,\n"
+        "}\n";
+    g_assert_true(g_file_set_contents(fb_agent_path, fb_agent_src, -1, NULL));
+    ProtocolProfile *fp = profile_new_default();
+    g_assert_true(profile_load_pack_file(fp, fb_agent_path, err, sizeof err));
+    g_assert_true(profile_set_agent(fp, "fallback"));
+    g_autofree char *fsys = prompt_build(fp);
+    g_assert_nonnull(strstr(fsys, "FallbackBot"));
+    g_assert_nonnull(strstr(fsys, "# End of message"));
+    profile_free(fp);
+
+    // 6. Validation rejects invalid field types.
+    const struct {
+        const char *name;
+        const char *src;
+    } bad_cases[] = {
+        {"bad_bp.lua", "return { name = 'bad1', build_prompt = 123 }"},
+        {"bad_style.lua", "return { name = 'bad2', prompt = { style = 42 } }"},
+        {"bad_instr.lua", "return { name = 'bad3', instructions = true }"},
+        {"bad_prompt.lua", "return { name = 'bad4', prompt = 'oops' }"},
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(bad_cases); i++) {
+        g_autofree char *bp = g_build_filename(tmp, bad_cases[i].name, NULL);
+        g_assert_true(g_file_set_contents(bp, bad_cases[i].src, -1, NULL));
+        ProtocolProfile *vp = profile_new_default();
+        char verr[256] = {0};
+        g_assert_false(lua_pack_validate_file(vp, bp, verr, sizeof verr));
+        g_assert_cmpuint(strlen(verr), >, 0);
+        profile_free(vp);
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -9091,6 +9302,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/llm/stream-premature-eof-retry-and-builder-reply",
                     stream_premature_eof_retry_and_ai_builder_reply_test);
     g_test_add_func("/session/stats-persistence", session_stats_persistence_test);
+    g_test_add_func("/prompt/custom-pack-and-agent-hooks", custom_pack_and_agent_prompt_hooks_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {

@@ -108,6 +108,15 @@ typedef struct {
     bool allow_empty_end;
     bool has_no_workspace_override;
     bool no_workspace;
+    // Optional pack/agent prompt customization
+    char *prompt_style;    // Optional extra bullet(s) injected into # Style when enabled
+    char *prompt_section;  // Optional raw Markdown section injected after # Commands
+    char *prompt_examples; // Active agent: replaces # Examples; custom pack: appends to # Examples
+    bool has_lua_instructions;
+    bool has_lua_prompt_style;
+    bool has_lua_prompt_section;
+    bool has_lua_prompt_example;
+    bool has_lua_build_prompt;
 } PackInfo;
 
 typedef struct {
@@ -156,6 +165,7 @@ typedef struct {
     TurnEndPolicy turn_end_policy;
     bool allow_empty_end;
     bool no_workspace;
+    bool is_subagent;
     GPtrArray *commands;     // CommandSpec*
     GPtrArray *packs;        // PackInfo* (built-in + custom packs)
     GPtrArray *addon_skills; // AddonSkill* (bundled skills from installed addons)
@@ -198,6 +208,10 @@ void profile_set_turn_control(ProtocolProfile *p, TurnEndPolicy policy, bool all
 void profile_set_pack_turn_control(PackInfo *pk, bool has_turn_end, TurnEndPolicy policy,
                                    bool has_allow_empty_end, bool allow_empty_end,
                                    bool has_no_workspace, bool no_workspace);
+void profile_set_pack_prompt(PackInfo *pk, const char *prompt_style, const char *prompt_section,
+                             const char *prompt_examples, bool has_lua_instructions,
+                             bool has_lua_prompt_style, bool has_lua_prompt_section,
+                             bool has_lua_prompt_example, bool has_lua_build_prompt);
 const CommandSpec *profile_first_terminal_command(const ProtocolProfile *p);
 bool profile_has_terminal_command(const ProtocolProfile *p);
 bool profile_parse_turn_end(const char *s, TurnEndPolicy *out);
@@ -328,6 +342,40 @@ typedef bool (*ProfileLuaLoadFn)(ProtocolProfile *p, const char *path, char *err
 typedef bool (*ProfileLuaSetEnabledFn)(const char *path, bool enabled);
 void profile_register_lua_loader(ProfileLuaLoadFn load_fn, ProfileLuaSetEnabledFn set_enabled_fn);
 
+// Lua-free prompt composition structures & optional Lua prompt hooks (registered by colo-packs).
+typedef struct {
+    const char *opening;
+    const char *identity;
+    const char *format_rules;
+    const char *protocol_rules;
+    const char *protocol;      // format_rules + protocol_rules
+    const char *commands;
+    const char *sections;
+    const char *examples;
+    const char *end_of_message;
+    const char *default_prompt;
+    GHashTable *pack_sections; // const char* pack_name -> char* section text
+} PromptParts;
+
+typedef enum {
+    LUA_PROMPT_INSTRUCTIONS = 0,
+    LUA_PROMPT_STYLE,
+    LUA_PROMPT_SECTION,
+    LUA_PROMPT_EXAMPLE
+} LuaPackPromptField;
+
+typedef char *(*ProfileLuaPackPromptFn)(const ProtocolProfile *p, const PackInfo *pk,
+                                        LuaPackPromptField field);
+typedef char *(*ProfileLuaBuildPromptFn)(const ProtocolProfile *p, const PackInfo *agent_pk,
+                                         const PromptParts *parts);
+
+void profile_register_lua_prompt_hooks(ProfileLuaPackPromptFn pack_prompt_fn,
+                                       ProfileLuaBuildPromptFn build_prompt_fn);
+char *profile_eval_lua_pack_prompt(const ProtocolProfile *p, const PackInfo *pk,
+                                   LuaPackPromptField field);
+char *profile_eval_lua_build_prompt(const ProtocolProfile *p, const PackInfo *agent_pk,
+                                    const PromptParts *parts);
+
 // Pack prompt-hook registry so prompt.c stays free of hardcoded pack/tool branches.
 typedef enum {
     PROMPT_SLOT_MESSAGE_FORMAT = 0,
@@ -340,6 +388,8 @@ typedef enum {
 
 typedef char *(*PackPromptHookFn)(const ProtocolProfile *p, PromptHookSlot slot, void *userdata);
 void profile_register_pack_prompt_hook(const char *pack_name, PackPromptHookFn fn, void *userdata);
+bool profile_collect_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out,
+                                       GHashTable *by_pack_out);
 bool profile_append_pack_prompt_hooks(const ProtocolProfile *p, PromptHookSlot slot, GString *out);
 
 // Composable prompt builder (caller frees returned string with g_free).

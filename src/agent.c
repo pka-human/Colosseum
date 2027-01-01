@@ -390,6 +390,7 @@ static ProtocolProfile *make_subagent_profile(const Agent *parent, const char *r
     // while inheriting all enabled/disabled packs (including custom Lua/INI packs & addon skills)
     // and respecting parent agent pack restrictions!
     p->plain_chat = false;
+    p->is_subagent = true;
     profile_set_system_prompt(p, "", false);
     profile_set_identity(p, "Colosseum", "a subagent worker");
     if (parent && parent->profile) {

@@ -126,6 +126,7 @@ reply = Note recorded.
 | Key | Meaning |
 | --- | --- |
 | `name`, `description`, `instructions`, `enabled` | As above. |
+| `prompt_style`, `prompt_section`, `examples` | Optional prompt hooks: extra bullet(s) in `# Style`, raw Markdown section after `# Commands`, and `# Examples` override (active agent) or append (custom pack). |
 | `agent` | `true` makes this a custom Agent (see §7). |
 | `agent_name`, `role` | Identity written into the prompt (agent). |
 | `system_prompt`, `replace_prompt` | Custom prompt text; `replace_prompt = true` replaces the default harness intro instead of appending (agent). |
@@ -272,6 +273,33 @@ return {
 
 Paths: relative → workspace; `~/` → home; absolute as is. Folder addons can `require("helper")` for `helper.lua` next to `pack.lua`.
 
+### Dynamic pack prompt hooks (Lua)
+
+In a Lua pack, `instructions` can be either a string or `function(ctx)` (return `nil` or `""` to omit when unconfigured), and you can declare targeted prompt slots under `prompt`:
+
+```lua
+return {
+  name = "jira",
+  instructions = function(ctx)
+    if not ctx.commands.jira_get then return nil end
+    return "Use &jira_get before answering issue questions."
+  end,
+  prompt = {
+    style = function(ctx)
+      return "- Always cite Jira issue keys (e.g. `PROJ-123`)."
+    end,
+    section = function(ctx)
+      local project = colo.env("JIRA_PROJECT")
+      if not project then return nil end
+      return "# Jira\nDefault project: `" .. project .. "`."
+    end,
+    example = "&jira_get PROJ-123\n&end",
+  },
+}
+```
+
+Prompt callbacks run once when assembling the prompt (preserving KV-cache hits) in a read-only sandbox (`read_only = true`, 2s timeout, `print()` captured). `ctx` includes `pack`, `agent`, `no_workspace`, `memo`, `is_subagent`, `packs`, `commands`, `enabled_packs`, and `enabled_commands`. For custom packs, `example`/`examples` appends to `# Examples`; for the active agent, it replaces `# Examples`.
+
 ### Bundled skills (unified Claude `SKILL.md` format)
 
 All skills in Colosseum use the same Claude YAML frontmatter format (`name:` + `description:` + multi-line Markdown body), loaded on demand via `&skill <name>` so they can hold rich, thorough guides without bloating the base prompt. In Lua, list multi-line `[[ ... ]]` skill documents directly (or `{ file = "skills/guide/SKILL.md" }`):
@@ -383,6 +411,20 @@ description: OWASP Top 10 & injection/auth review checklist
 In INI format, use `[agent]` (or `[pack]` with `agent = true`) plus `enable_packs = fs, skills` and `disable_packs = exec, web`. For multi-line skills or prompts in INI, use `body = |` followed by indented lines (or `file = ./guide.md`).
 
 **`watch(ctx)`** runs on a timer **without calling the model** (zero tokens). Return a string to wake the agent with that text ("BTC moved 2%"); return `nil` to stay silent. `ctx` has `pack`, `root`, `now`. Use `colo.state_get/set` to remember values between runs. Only runs under `colo daemon` / `colo serve`.
+
+### Custom prompt composition (`build_prompt(ctx)`)
+
+An active Lua agent can optionally define `build_prompt(ctx)` to assemble its system prompt from prebuilt harness blocks (or return a completely custom prompt). Returning `nil` or `""` falls back to `ctx.default_prompt`. It runs once per prompt build (read-only sandbox, 2s timeout, `print()` captured) and is not invoked for subagents.
+
+```lua
+build_prompt = function(ctx)
+  local custom_ex = "Order lookup:\n&lookup_order 42\n&end\n"
+  return ctx.opening .. ctx.protocol .. ctx.commands .. ctx.sections ..
+         "# Examples\n\n" .. custom_ex .. "\n" .. ctx.end_of_message
+end
+```
+
+`ctx` fields: `opening`, `identity`, `format_rules`, `protocol_rules`, `protocol` (`format_rules` + `protocol_rules`), `commands`, `sections`, `pack_sections` (table keyed by pack name), `examples`, `end_of_message`, `default_prompt`, and `meta` (`agent`, `agent_name`, `role`, `system_prompt`, `replace_prompt`, `no_workspace`, `memo`, `packs`, `commands`, `enabled_packs`, `enabled_commands`).
 
 Complete runnable examples: [`examples/crypto-trader.lua`](../examples/crypto-trader.lua), [`examples/news-reporter.lua`](../examples/news-reporter.lua).
 

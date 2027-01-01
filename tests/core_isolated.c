@@ -259,6 +259,30 @@ static void leaked_markup_detection_and_sanitization(void) {
     profile_free(p);
 }
 
+static void declarative_pack_prompt_hooks(void) {
+    ProtocolProfile *p = profile_new_default();
+    PackInfo *pk =
+        profile_upsert_custom_pack(p, "mytool", "desc", "Use &mytool carefully.", true, NULL);
+    g_assert_nonnull(pk);
+    profile_set_pack_prompt(pk, "- Cite ticket IDs.", "# MyTool Notes\nExtra guidance.",
+                            "MyTool example:\n&mytool 123\n&end", false, false, false, false,
+                            false);
+    g_autofree char *sys = prompt_build(p);
+    g_assert_nonnull(strstr(sys, "- Cite ticket IDs."));
+    g_assert_nonnull(strstr(sys, "# Pack: mytool\nUse &mytool carefully."));
+    g_assert_nonnull(strstr(sys, "# MyTool Notes\nExtra guidance."));
+    g_assert_nonnull(strstr(sys, "MyTool example:\n&mytool 123\n&end"));
+
+    ProtocolProfile *cl = profile_clone(p);
+    PackInfo *cpk = profile_find_pack(cl, "mytool");
+    g_assert_nonnull(cpk);
+    g_assert_cmpstr(cpk->prompt_style, ==, "- Cite ticket IDs.");
+    g_assert_cmpstr(cpk->prompt_section, ==, "# MyTool Notes\nExtra guidance.");
+    g_assert_cmpstr(cpk->prompt_examples, ==, "MyTool example:\n&mytool 123\n&end");
+    profile_free(cl);
+    profile_free(p);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/colo-core/minimal-profile", minimal_profile_has_only_end);
@@ -266,5 +290,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/colo-core/terminal-pause-steering", terminal_pause_and_steering);
     g_test_add_func("/colo-core/leaked-markup-sanitization",
                     leaked_markup_detection_and_sanitization);
+    g_test_add_func("/colo-core/declarative-pack-prompt-hooks", declarative_pack_prompt_hooks);
     return g_test_run();
 }
