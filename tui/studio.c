@@ -1323,6 +1323,21 @@ static void ed_ensure_cursor_visible(StudioState *st, int vis_h, int vis_w) {
 
 // ---------- STUDIO Tile Hub Rendering ----------
 
+static int utf8_cell_width(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    int w = 0;
+    for (const char *p = s; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (g_unichar_iszerowidth(ch)) {
+            continue;
+        }
+        w += g_unichar_iswide(ch) ? 2 : 1;
+    }
+    return w;
+}
+
 static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int idx,
                       bool selected, gint64 now) {
     Canvas *c = &u->canvas;
@@ -1378,27 +1393,38 @@ static void draw_tile(UI *u, int x, int y, int w, const StudioCard *card, int id
     g_auto(GStrv) words = g_strsplit(d, " ", -1);
     GString *l1 = g_string_new(NULL);
     GString *l2 = g_string_new(NULL);
+    int l1_w = 0, l2_w = 0;
     bool on_l2 = false;
     for (char **wp = words; *wp; wp++) {
         if (!**wp) continue;
         GString *cur = on_l2 ? l2 : l1;
-        size_t need = (cur->len ? 1 : 0) + strlen(*wp);
-        if (!on_l2 && (int)(cur->len + need) > inner_w) {
+        int *cur_w = on_l2 ? &l2_w : &l1_w;
+        int ww = utf8_cell_width(*wp);
+        int need = (*cur_w ? 1 : 0) + ww;
+        if (!on_l2 && *cur_w + need > inner_w) {
             on_l2 = true;
             cur = l2;
-            need = strlen(*wp);
+            cur_w = &l2_w;
+            need = ww;
         }
-        if (on_l2 && (int)(cur->len + need) > inner_w) {
-            if (cur->len + 1 <= (size_t)inner_w) g_string_append(cur, "…");
+        if (on_l2 && *cur_w + need > inner_w) {
+            if (*cur_w + 1 <= inner_w) {
+                g_string_append(cur, "…");
+                *cur_w += 1;
+            }
             break;
         }
-        if (cur->len) g_string_append_c(cur, ' ');
+        if (*cur_w) {
+            g_string_append_c(cur, ' ');
+            *cur_w += 1;
+        }
         g_string_append(cur, *wp);
+        *cur_w += ww;
     }
     int dcol = (card->desc && g_str_has_prefix(card->desc, "ERR:")) ? REMOVED
                : (card->enabled ? TEXT : MUTED);
     label(c, inner_x, y + 1, inner_w, dcol, false, l1->str);
-    label(c, inner_x, y + 2, inner_w, MUTED, false, l2->str);
+    label(c, inner_x, y + 2, inner_w, dcol, false, l2->str);
     g_string_free(l1, true);
     g_string_free(l2, true);
 

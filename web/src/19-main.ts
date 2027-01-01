@@ -1031,11 +1031,17 @@
           setSkillEditorFullscreen(false);
           return;
         }
+        if ($("mod-editor-modal") && !$("mod-editor-modal").hidden && state.modEditorFullscreen) {
+          setModEditorFullscreen(false);
+          return;
+        }
         for (const mid of [
           "provider-modal",
           "pack-modal",
           "pack-install-modal",
           "skill-editor-modal",
+          "mod-editor-modal",
+          "mod-create-modal",
           "workspace-modal",
           "unsaved-modal",
           "mcp-modal",
@@ -1048,6 +1054,7 @@
           if (el && !el.hidden) {
             if (mid === "pack-install-modal") stopAiBuilderRun();
             if (mid === "skill-editor-modal") stopSkillAiRun();
+            if (mid === "mod-editor-modal") stopModAiRun();
             if (mid === "btw-modal") {
               closeBtw();
             } else {

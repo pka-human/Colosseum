@@ -3341,12 +3341,46 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 }
 
 #ifndef COLOSSEUM_SERVER_ONLY
+static void srv_rm_tree_no_follow(const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        GDir *d = g_dir_open(path, 0, NULL);
+        if (d) {
+            const char *fn;
+            while ((fn = g_dir_read_name(d)) != NULL) {
+                g_autofree char *child = g_build_filename(path, fn, NULL);
+                srv_rm_tree_no_follow(child);
+            }
+            g_dir_close(d);
+        }
+        g_rmdir(path);
+    } else {
+        g_unlink(path);
+    }
+}
+
+static void srv_sync_draft_to_sandbox(const char *sandbox_dir, const char *filename,
+                                      const char *code) {
+    if (!sandbox_dir || !*sandbox_dir || !filename || !*filename || !code || !*code) {
+        return;
+    }
+    g_autofree char *base = g_path_get_basename(filename);
+    if (!base || !*base || g_str_equal(base, ".") || g_str_equal(base, "..")) {
+        return;
+    }
+    g_autofree char *full = g_build_filename(sandbox_dir, base, NULL);
+    g_file_set_contents(full, code, -1, NULL);
+}
+
 typedef struct {
     bool as_agent;
     bool as_skill;
     bool prefer_ini;
     char *filename;
     char *code;
+    char *sandbox_dir;
     bool has_draft;
     bool valid;
     char *validation_error;
@@ -3756,6 +3790,9 @@ static char *pack_builder_tool_hook(const CommandSpec *spec, const char *argumen
     if (g_str_equal(spec->name, "set_draft")) {
         g_autofree char *fn = g_strstrip(g_strdup(argument ? argument : ""));
         pack_builder_validate_draft(ctx, *fn ? fn : ctx->filename, body ? body : "");
+        if (!ctx->as_skill) {
+            srv_sync_draft_to_sandbox(ctx->sandbox_dir, ctx->filename, ctx->code);
+        }
         if (ctx->stream_sse && !ctx->client_gone) {
             g_autoptr(JsonBuilder) db = json_builder_new();
             json_builder_begin_object(db);
@@ -3976,6 +4013,9 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     prof->enable_scratch = false;
     profile_set_command_enabled(prof, "ask", true);
     profile_set_pack_enabled(prof, "web", true);
+    if (!as_skill) {
+        profile_set_command_enabled(prof, "lua", true);
+    }
 
     if (as_skill) {
         profile_add_pack_command(
@@ -4044,11 +4084,15 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
             "idiomatic, ready-to-run Colosseum %s files in %s.\n\n"
             "## Rules\n"
             "1. You have NO host shell or filesystem access — only `&set_draft`, `&get_draft`, "
-            "`&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
+            "`&list_installed`, `&lua`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
             "2. Use `&web` and `&fetch` to verify up-to-date external APIs, endpoints, auth headers, "
             "payload schemas, library/service docs, or anything that may have changed instead of "
             "guessing from memory.\n"
-            "3. Use `&ask` when important requirements (service/API choice, auth method, desired "
+            "3. Use `&lua` (confined in-process LuaJIT sandbox — NO host FS, NO `colo.exec`) to "
+            "test your helpers, probe public HTTP endpoints with `colo.http`, test JSON/regex/"
+            "SQLite logic, or load & invoke the current draft with `dofile(\"<filename>\")` "
+            "(your draft is automatically synced into the sandbox cwd on `&set_draft`).\n"
+            "4. Use `&ask` when important requirements (service/API choice, auth method, desired "
             "commands, behavior, or agent constraints) are missing and the user has not explicitly "
             "asked you to decide or pick the best defaults yourself. Do not re-ask questions already "
             "answered in the conversation history.\n"
@@ -4150,10 +4194,14 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
                                                ? (prefer_ini ? "agent.ini" : "agent.lua")
                                                : (prefer_ini ? "addon.ini" : "addon.lua")))),
         .code = g_strdup(cur_code ? cur_code : ""),
+        .sandbox_dir = sandbox_dir,
         .commands = g_ptr_array_new_with_free_func(g_free),
         .skills = g_ptr_array_new_with_free_func(g_free),
         .installed_summary = g_strdup(inst->str),
     };
+    if (!as_skill && bctx.code && *bctx.code) {
+        srv_sync_draft_to_sandbox(sandbox_dir, bctx.filename, bctx.code);
+    }
 
     Session tmp_s;
     if (!session_open(&tmp_s, sandbox_dir ? sandbox_dir : ".", ":memory:")) {
@@ -4161,7 +4209,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         session_close(&tmp_s);
         profile_free(prof);
         if (sandbox_dir) {
-            g_rmdir(sandbox_dir);
+            srv_rm_tree_no_follow(sandbox_dir);
         }
         g_free(bctx.filename);
         g_free(bctx.code);
@@ -4222,6 +4270,9 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
 
     tmp_s.interactive = true;
     Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
+    if (ag && ag->tools && !as_skill) {
+        ag->tools->lua_sandbox_confined = true;
+    }
     bctx.agent = ag;
     agent_set_external_tool_hook(ag, pack_builder_tool_hook, &bctx);
     session_note(&tmp_s, user_prompt);
@@ -4335,7 +4386,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
     agent_free(ag);
     session_close(&tmp_s);
     if (sandbox_dir) {
-        g_rmdir(sandbox_dir);
+        srv_rm_tree_no_follow(sandbox_dir);
     }
     g_free(bctx.filename);
     g_free(bctx.code);
@@ -4361,6 +4412,837 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
 
     if (stream_sse) {
         pack_builder_emit_sse(&bctx, "done", js);
+    } else {
+        send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
+    }
+}
+
+// ---------- Web Mods AI Builder ----------
+
+typedef struct {
+    char *mod_id;
+    char *mod_name;
+    GHashTable *files;       // char* rel_path -> char* content
+    GPtrArray *changed_list; // char* rel_path (unique)
+    bool has_draft;
+    bool valid;
+    char *validation_error;
+    char *installed_summary;
+    bool stream_sse;
+    srv_sock_t fd;
+    Agent *agent;
+    gint64 t0;
+    gint64 last_reason_emit_us;
+    gint64 last_say_emit_us;
+    int step_num;
+    bool client_gone;
+} WebModBuilderCtx;
+
+static void wmb_emit_sse(WebModBuilderCtx *ctx, const char *event, const char *json) {
+    if (!ctx || !ctx->stream_sse || ctx->client_gone || !event || !json) {
+        return;
+    }
+    g_autoptr(GString) frame = g_string_new(NULL);
+    g_string_append_printf(frame, "event: %s\n", event);
+    const char *p = json;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        g_string_append(frame, "data: ");
+        if (nl) {
+            g_string_append_len(frame, p, (gssize)(nl - p));
+            g_string_append_c(frame, '\n');
+            p = nl + 1;
+        } else {
+            g_string_append(frame, p);
+            g_string_append_c(frame, '\n');
+            break;
+        }
+    }
+    g_string_append_c(frame, '\n');
+    if (!sock_send_all(ctx->fd, frame->str, frame->len)) {
+        ctx->client_gone = true;
+        if (ctx->agent) {
+            agent_cancel(ctx->agent);
+        }
+    }
+}
+
+static void wmb_on_status(const char *status, void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "status");
+    json_builder_add_string_value(b, status ? status : "");
+    json_builder_set_member_name(b, "step");
+    json_builder_add_int_value(b, ctx->step_num + 1);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (g_get_monotonic_time() - ctx->t0) / 1000);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "status", js);
+}
+
+static void wmb_on_reasoning(const char *text, void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    gint64 now = g_get_monotonic_time();
+    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 40000) return;
+    ctx->last_reason_emit_us = now;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "text");
+    json_builder_add_string_value(b, text ? text : "");
+    json_builder_set_member_name(b, "step");
+    json_builder_add_int_value(b, ctx->step_num + 1);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (now - ctx->t0) / 1000);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "reasoning", js);
+}
+
+static void wmb_on_say(const char *text, void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    gint64 now = g_get_monotonic_time();
+    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 40000) return;
+    ctx->last_say_emit_us = now;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "text");
+    json_builder_add_string_value(b, text ? text : "");
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (now - ctx->t0) / 1000);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "say", js);
+}
+
+static void wmb_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
+    (void)body;
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, name ? name : "");
+    json_builder_set_member_name(b, "argument");
+    json_builder_add_string_value(b, arg ? arg : "");
+    json_builder_set_member_name(b, "step");
+    json_builder_add_int_value(b, ctx->step_num + 1);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (g_get_monotonic_time() - ctx->t0) / 1000);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "tool_start", js);
+}
+
+static void wmb_on_tool_result(const char *name, const char *arg, const char *kind,
+                               const char *output, void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, name ? name : "");
+    json_builder_set_member_name(b, "argument");
+    json_builder_add_string_value(b, arg ? arg : "");
+    json_builder_set_member_name(b, "kind");
+    json_builder_add_string_value(b, kind ? kind : "out");
+    g_autofree char *snip = g_strndup(output ? output : "", 800);
+    json_builder_set_member_name(b, "output");
+    json_builder_add_string_value(b, snip);
+    json_builder_set_member_name(b, "step");
+    json_builder_add_int_value(b, ctx->step_num + 1);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (g_get_monotonic_time() - ctx->t0) / 1000);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "tool_result", js);
+}
+
+static void wmb_on_step_done(void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    ctx->step_num++;
+    ctx->last_reason_emit_us = 0;
+    ctx->last_say_emit_us = 0;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "step");
+    json_builder_add_int_value(b, ctx->step_num);
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, (g_get_monotonic_time() - ctx->t0) / 1000);
+    if (ctx->agent) {
+        json_builder_set_member_name(b, "stats");
+        json_add_stats_obj(b, &ctx->agent->stats);
+    }
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "step_done", js);
+}
+
+static void wmb_record_changed(WebModBuilderCtx *ctx, const char *rel) {
+    if (!ctx || !rel || !*rel) return;
+    for (guint i = 0; i < ctx->changed_list->len; i++) {
+        if (g_str_equal(ctx->changed_list->pdata[i], rel)) {
+            return;
+        }
+    }
+    g_ptr_array_add(ctx->changed_list, g_strdup(rel));
+}
+
+static void wmb_add_files_obj(JsonBuilder *b, GHashTable *files) {
+    json_builder_begin_object(b);
+    if (files) {
+        g_autoptr(GList) keys = g_hash_table_get_keys(files);
+        keys = g_list_sort(keys, (GCompareFunc)g_strcmp0);
+        for (GList *l = keys; l; l = l->next) {
+            const char *k = l->data;
+            const char *v = g_hash_table_lookup(files, k);
+            json_builder_set_member_name(b, k);
+            json_builder_add_string_value(b, v ? v : "");
+        }
+    }
+    json_builder_end_object(b);
+}
+
+static void wmb_validate(WebModBuilderCtx *ctx) {
+    ctx->valid = false;
+    g_clear_pointer(&ctx->validation_error, g_free);
+
+    const char *mraw = g_hash_table_lookup(ctx->files, "mod.json");
+    if (!mraw || !*mraw) {
+        ctx->validation_error = g_strdup("Missing mod.json");
+        return;
+    }
+
+    // Validate all .json files in the draft
+    GHashTableIter it;
+    gpointer fk, fv;
+    g_hash_table_iter_init(&it, ctx->files);
+    while (g_hash_table_iter_next(&it, &fk, &fv)) {
+        const char *rel = fk;
+        const char *val = fv;
+        if (rel && g_str_has_suffix(rel, ".json")) {
+            g_autoptr(JsonParser) jp = json_parser_new();
+            g_autoptr(GError) gerr = NULL;
+            if (!json_parser_load_from_data(jp, val ? val : "", -1, &gerr)) {
+                ctx->validation_error = g_strdup_printf("Invalid JSON in '%s': %s", rel,
+                                                        gerr ? gerr->message : "parse error");
+                return;
+            }
+        }
+    }
+
+    g_autoptr(JsonParser) mp = json_parser_new();
+    g_autoptr(GError) gerr = NULL;
+    if (!json_parser_load_from_data(mp, mraw, -1, &gerr)) {
+        ctx->validation_error = g_strdup_printf("Invalid mod.json: %s",
+                                                gerr ? gerr->message : "parse error");
+        return;
+    }
+    JsonNode *root = json_parser_get_root(mp);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        ctx->validation_error = g_strdup("Invalid mod.json: root must be a JSON object");
+        return;
+    }
+    JsonObject *obj = json_node_get_object(root);
+
+    const char *mid = jstr(obj, "id");
+    if (mid && *mid) {
+        if (!web_mod_valid_id(mid)) {
+            ctx->validation_error = g_strdup_printf(
+                "Invalid mod id '%s' (use 1-64 chars: a-z, 0-9, '-', '_', starting with a-z/0-9)",
+                mid);
+            return;
+        }
+        g_free(ctx->mod_id);
+        ctx->mod_id = g_strdup(mid);
+    }
+    const char *mname = jstr(obj, "name");
+    if (mname && *mname) {
+        g_free(ctx->mod_name);
+        ctx->mod_name = g_strdup(mname);
+    }
+
+    bool has_styles = json_object_has_member(obj, "styles");
+    bool has_scripts = json_object_has_member(obj, "scripts");
+    const char *arr_keys[2] = {"styles", "scripts"};
+    for (int ak = 0; ak < 2; ak++) {
+        const char *key = arr_keys[ak];
+        if (!json_object_has_member(obj, key) || json_object_get_null_member(obj, key)) {
+            continue;
+        }
+        JsonNode *n = json_object_get_member(obj, key);
+        if (!n || !JSON_NODE_HOLDS_ARRAY(n)) {
+            ctx->validation_error =
+                g_strdup_printf("mod.json '%s' must be an array of relative paths", key);
+            return;
+        }
+        JsonArray *arr = json_node_get_array(n);
+        guint len = arr ? json_array_get_length(arr) : 0;
+        for (guint i = 0; i < len; i++) {
+            JsonNode *el = json_array_get_element(arr, i);
+            if (!el || !JSON_NODE_HOLDS_VALUE(el) ||
+                json_node_get_value_type(el) != G_TYPE_STRING) {
+                ctx->validation_error =
+                    g_strdup_printf("mod.json '%s' must contain only strings", key);
+                return;
+            }
+            const char *path = json_node_get_string(el);
+            if (!web_mod_safe_rel_path(path)) {
+                ctx->validation_error =
+                    g_strdup_printf("Unsafe path '%s' in mod.json '%s'", path ? path : "", key);
+                return;
+            }
+            if (!g_hash_table_contains(ctx->files, path)) {
+                ctx->validation_error =
+                    g_strdup_printf("mod.json '%s' references missing file '%s'", key, path);
+                return;
+            }
+        }
+    }
+    if (!has_styles && !has_scripts && !g_hash_table_contains(ctx->files, "style.css") &&
+        !g_hash_table_contains(ctx->files, "mod.js")) {
+        ctx->validation_error =
+            g_strdup("Mod must define styles/scripts or provide style.css / mod.js");
+        return;
+    }
+    ctx->valid = true;
+}
+
+static void wmb_emit_mod_file(WebModBuilderCtx *ctx, const char *rel, const char *content,
+                              bool deleted) {
+    if (!ctx->stream_sse || ctx->client_gone) return;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "path");
+    json_builder_add_string_value(b, rel ? rel : "");
+    json_builder_set_member_name(b, "deleted");
+    json_builder_add_boolean_value(b, deleted);
+    json_builder_set_member_name(b, "content");
+    json_builder_add_string_value(b, content ? content : "");
+    json_builder_set_member_name(b, "mod_id");
+    json_builder_add_string_value(b, ctx->mod_id ? ctx->mod_id : "");
+    json_builder_set_member_name(b, "mod_name");
+    json_builder_add_string_value(b, ctx->mod_name ? ctx->mod_name : "");
+    json_builder_set_member_name(b, "valid");
+    json_builder_add_boolean_value(b, ctx->valid);
+    json_builder_set_member_name(b, "validation_error");
+    json_builder_add_string_value(b, ctx->validation_error ? ctx->validation_error : "");
+    json_builder_set_member_name(b, "files");
+    wmb_add_files_obj(b, ctx->files);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+    wmb_emit_sse(ctx, "mod_file", js);
+}
+
+static char *wmb_tool_hook(const CommandSpec *spec, const char *argument, const char *body,
+                           const char **kind, void *userdata) {
+    WebModBuilderCtx *ctx = userdata;
+    if (!spec || !spec->name) {
+        *kind = "err";
+        return g_strdup("unknown tool");
+    }
+    if (g_str_equal(spec->name, "list_installed")) {
+        *kind = "out";
+        return g_strdup(ctx->installed_summary && *ctx->installed_summary
+                            ? ctx->installed_summary
+                            : "(none)");
+    }
+    if (g_str_equal(spec->name, "list_files")) {
+        *kind = "out";
+        g_autoptr(GList) keys = g_hash_table_get_keys(ctx->files);
+        if (!keys) {
+            return g_strdup("(no files in draft)");
+        }
+        keys = g_list_sort(keys, (GCompareFunc)g_strcmp0);
+        GString *sb = g_string_new(NULL);
+        for (GList *l = keys; l; l = l->next) {
+            const char *k = l->data;
+            const char *v = g_hash_table_lookup(ctx->files, k);
+            g_string_append_printf(sb, "- %s (%zu bytes)\n", k, v ? strlen(v) : 0);
+        }
+        return g_string_free(sb, false);
+    }
+    if (g_str_equal(spec->name, "get_file")) {
+        g_autofree char *rel = g_strstrip(g_strdup(argument ? argument : ""));
+        if (!web_mod_safe_rel_path(rel)) {
+            *kind = "err";
+            return g_strdup_printf("invalid relative path '%s'", rel);
+        }
+        const char *val = g_hash_table_lookup(ctx->files, rel);
+        if (!val) {
+            *kind = "err";
+            return g_strdup_printf("file not found in draft: %s", rel);
+        }
+        *kind = "out";
+        return g_strdup(val);
+    }
+    if (g_str_equal(spec->name, "delete_file")) {
+        g_autofree char *rel = g_strstrip(g_strdup(argument ? argument : ""));
+        if (!web_mod_safe_rel_path(rel)) {
+            *kind = "err";
+            return g_strdup_printf("invalid relative path '%s'", rel);
+        }
+        if (g_str_equal(rel, "mod.json")) {
+            *kind = "err";
+            return g_strdup("cannot delete mod.json");
+        }
+        if (!g_hash_table_remove(ctx->files, rel)) {
+            *kind = "err";
+            return g_strdup_printf("file not found in draft: %s", rel);
+        }
+        ctx->has_draft = true;
+        wmb_record_changed(ctx, rel);
+        wmb_validate(ctx);
+        wmb_emit_mod_file(ctx, rel, "", true);
+        *kind = "out";
+        return g_strdup_printf("deleted %s (valid=%s%s%s)", rel, ctx->valid ? "yes" : "no",
+                               ctx->validation_error ? ", note: " : "",
+                               ctx->validation_error ? ctx->validation_error : "");
+    }
+    if (g_str_equal(spec->name, "set_file")) {
+        g_autofree char *rel = g_strstrip(g_strdup(argument ? argument : ""));
+        if (!web_mod_safe_rel_path(rel)) {
+            *kind = "err";
+            return g_strdup_printf("invalid relative path '%s'", rel);
+        }
+        const char *content = body ? body : "";
+        size_t clen = strlen(content);
+        if (clen > 512u * 1024u) {
+            *kind = "err";
+            return g_strdup("file exceeds 512 KB limit");
+        }
+        if (g_str_has_suffix(rel, ".json")) {
+            g_autoptr(JsonParser) jp = json_parser_new();
+            g_autoptr(GError) gerr = NULL;
+            if (!json_parser_load_from_data(jp, content, (gssize)clen, &gerr)) {
+                *kind = "err";
+                return g_strdup_printf("invalid JSON in '%s': %s", rel,
+                                       gerr ? gerr->message : "parse error");
+            }
+            if (g_str_equal(rel, "mod.json")) {
+                JsonNode *r = json_parser_get_root(jp);
+                if (!r || !JSON_NODE_HOLDS_OBJECT(r)) {
+                    *kind = "err";
+                    return g_strdup("mod.json root must be a JSON object");
+                }
+                JsonObject *mo = json_node_get_object(r);
+                const char *mid = jstr(mo, "id");
+                if (mid && *mid && !web_mod_valid_id(mid)) {
+                    *kind = "err";
+                    return g_strdup_printf("invalid mod id '%s'", mid);
+                }
+            }
+        }
+        g_hash_table_replace(ctx->files, g_strdup(rel), g_strdup(content));
+        ctx->has_draft = true;
+        wmb_record_changed(ctx, rel);
+        wmb_validate(ctx);
+        wmb_emit_mod_file(ctx, rel, content, false);
+        *kind = "out";
+        if (ctx->valid) {
+            return g_strdup_printf("saved %s (%zu bytes) · valid mod=%s", rel, clen,
+                                   ctx->mod_id ? ctx->mod_id : "");
+        }
+        return g_strdup_printf("saved %s (%zu bytes) · pending: %s", rel, clen,
+                               ctx->validation_error ? ctx->validation_error : "incomplete");
+    }
+    *kind = "err";
+    return g_strdup_printf("unsupported builder tool: %s", spec->name);
+}
+
+static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
+    JsonParser *parser = NULL;
+    JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+    if (!obj) {
+        send_json_error(srv, fd, 400, "Invalid JSON body");
+        return;
+    }
+    const char *user_prompt = jstr(obj, "prompt");
+    if (!user_prompt || !*user_prompt) {
+        g_object_unref(parser);
+        send_json_error(srv, fd, 400, "Missing 'prompt' field");
+        return;
+    }
+    const char *req_mod_id = jstr(obj, "mod_id");
+    const char *active_file = jstr(obj, "active_file");
+    const char *accept_hdr = g_hash_table_lookup(req->headers, "accept");
+    bool stream_sse = query_has_true(req->query, "stream") ||
+                      (json_object_has_member(obj, "stream") &&
+                       !json_object_get_null_member(obj, "stream") &&
+                       json_object_get_boolean_member(obj, "stream")) ||
+                      (accept_hdr && strstr(accept_hdr, "text/event-stream") != NULL);
+
+    g_mutex_lock(&srv->lock);
+    if (!config_is_connected(srv->cfg)) {
+        g_mutex_unlock(&srv->lock);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 400,
+                        "No LLM provider/model configured yet. Connect a provider first.");
+        return;
+    }
+    ColoConfig run_cfg = {0};
+    run_cfg.provider_kind = g_strdup(srv->cfg->provider_kind);
+    run_cfg.base_url = g_strdup(srv->cfg->base_url);
+    run_cfg.api_key = g_strdup(srv->cfg->api_key);
+    run_cfg.model = g_strdup(srv->cfg->model);
+    run_cfg.model_explore = g_strdup(srv->cfg->model_explore);
+    run_cfg.model_work = g_strdup(srv->cfg->model_work);
+    run_cfg.model_review = g_strdup(srv->cfg->model_review);
+    run_cfg.model_title = g_strdup(srv->cfg->model_title);
+    run_cfg.gladius_bin = g_strdup(srv->cfg->gladius_bin);
+    run_cfg.gladius_account = g_strdup(srv->cfg->gladius_account);
+    run_cfg.gladius_auto_start = srv->cfg->gladius_auto_start;
+    const char *ab_ua = config_effective_user_agent(srv->cfg);
+    run_cfg.user_agent = g_strdup(ab_ua ? ab_ua : "");
+    run_cfg.effort = g_strdup(srv->cfg->effort ? srv->cfg->effort : "medium");
+    run_cfg.context_window = srv->cfg->context_window;
+    run_cfg.context_window_manual = srv->cfg->context_window_manual;
+    run_cfg.max_tokens = srv->cfg->max_tokens;
+    run_cfg.max_tokens_manual = srv->cfg->max_tokens_manual;
+    run_cfg.use_primer = srv->cfg->use_primer;
+    run_cfg.memo_protocol = srv->cfg->memo_protocol;
+    run_cfg.active_provider = g_strdup("");
+    ProviderConfig *ap = config_active_provider(srv->cfg);
+    g_autofree char *prov_label = g_strdup(
+        ap && ap->name ? ap->name : (srv->cfg->provider_kind ? srv->cfg->provider_kind : ""));
+    g_autofree char *model_label = g_strdup(run_cfg.model ? run_cfg.model : "");
+    g_mutex_unlock(&srv->lock);
+
+    g_autoptr(GString) inst = g_string_new("Installed Web UI mods:\n");
+    g_autoptr(GPtrArray) installed = web_mods_scan();
+    if (!installed || installed->len == 0) {
+        g_string_append(inst, "- (none)\n");
+    } else {
+        for (guint i = 0; i < installed->len; i++) {
+            const WebMod *wm = installed->pdata[i];
+            g_string_append_printf(inst, "- %s (%s, %s): %s\n", wm->id ? wm->id : "",
+                                   wm->name ? wm->name : "", wm->enabled ? "on" : "off",
+                                   wm->description ? wm->description : "");
+        }
+    }
+
+    WebModBuilderCtx bctx = {
+        .mod_id = g_strdup(req_mod_id && *req_mod_id ? req_mod_id : ""),
+        .mod_name = g_strdup(""),
+        .files = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
+        .changed_list = g_ptr_array_new_with_free_func(g_free),
+        .installed_summary = g_strdup(inst->str),
+    };
+    if (json_object_has_member(obj, "files") && !json_object_get_null_member(obj, "files")) {
+        JsonNode *fn = json_object_get_member(obj, "files");
+        if (fn && JSON_NODE_HOLDS_OBJECT(fn)) {
+            JsonObject *fobj = json_node_get_object(fn);
+            g_autoptr(GList) keys = json_object_get_members(fobj);
+            for (GList *l = keys; l; l = l->next) {
+                const char *rel = l->data;
+                const char *val = jstr(fobj, rel);
+                if (rel && val && web_mod_safe_rel_path(rel)) {
+                    g_hash_table_replace(bctx.files, g_strdup(rel), g_strdup(val));
+                }
+            }
+        }
+    }
+    if (g_hash_table_size(bctx.files) > 0) {
+        wmb_validate(&bctx);
+    }
+
+    ProtocolProfile *prof = profile_new_minimal("Colosseum Web Mod Studio",
+                                                "a sandboxed Web UI mod authoring assistant");
+    profile_set_say(prof, true, true);
+    profile_set_status(prof, true);
+    prof->memo = run_cfg.memo_protocol ? MEMO_OPTIONAL : MEMO_OFF;
+    prof->enable_todo = false;
+    prof->enable_ask = true;
+    prof->enable_scratch = false;
+    profile_set_command_enabled(prof, "ask", true);
+    profile_set_pack_enabled(prof, "web", true);
+
+    profile_add_pack_command(
+        prof, "builder", "set_file", "&set_file <rel_path>",
+        "Body: complete raw file contents (no outer markdown fences). Creates or replaces a file "
+        "in the mod draft (e.g. mod.json, style.css, mod.js) and validates mod.json immediately.",
+        true, true, CMD_HANDLER_EXTERNAL, "", 15, true);
+    profile_add_pack_command(prof, "builder", "get_file", "&get_file <rel_path>",
+                             "Read a file from the current mod draft.", true, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_add_pack_command(prof, "builder", "list_files", "&list_files",
+                             "List all files in the current mod draft with byte sizes.", false,
+                             false, CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_add_pack_command(prof, "builder", "delete_file", "&delete_file <rel_path>",
+                             "Delete a non-manifest file from the current mod draft.", true, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_add_pack_command(prof, "builder", "list_installed", "&list_installed",
+                             "List installed Web UI mods.", false, false, CMD_HANDLER_EXTERNAL, "",
+                             10, true);
+
+    g_autoptr(GString) sys = g_string_new(NULL);
+    g_string_append_printf(
+        sys,
+        "You are Colosseum Web Mod Studio, a sandboxed assistant that builds polished, reliable "
+        "Colosseum Web UI mods using CSS and native ES modules via `window.ColoUI` (v1).\n\n"
+        "## Rules\n"
+        "1. You have NO host shell or filesystem access — only `&set_file`, `&get_file`, "
+        "`&list_files`, `&delete_file`, `&list_installed`, `&web`, `&fetch`, `&ask`, and `&final`.\n"
+        "2. Use `&web` and `&fetch` if you need up-to-date browser Web APIs, CSS features, or "
+        "external docs.\n"
+        "3. Use `&ask` when key design choices or behavior are ambiguous and the user did not "
+        "tell you to choose defaults. Do not re-ask answered questions.\n"
+        "4. Always write complete files via `&set_file <rel_path>` with raw file text (never wrap "
+        "the whole file in outer markdown fences). Keep `mod.json` valid JSON with lowercase slug "
+        "`id` (`[a-z0-9][a-z0-9_-]{0,63}`), `name`, `version`, `description`, `enabled: true`, "
+        "`order`, `styles: [...]`, and `scripts: [...]`. Make sure every file listed in `styles` "
+        "or `scripts` is created via `&set_file`.\n"
+        "5. Mod JS runs as a native ES module loaded via `/mods/<id>/<file>`. Export `default` "
+        "(or `init(ColoUI)`). Never use Node.js APIs, bundlers, or bare npm imports. Handle "
+        "errors gracefully and escape dynamic HTML with `ColoUI.escapeHtml()`.\n"
+        "6. Scope CSS classes/ids with your mod id prefix (e.g. `.my-mod-*`) and reuse Colosseum "
+        "theme CSS variables so mods look native across all 30 dark/light themes: `--ink`, "
+        "`--panel`, `--raised`, `--border`, `--muted`, `--text`, `--accent`, `--added`, `--removed`, "
+        "`--surface-1`, `--surface-2`, `--hairline`, `--radius-sm`, `--radius-md`, `--font-mono`.\n"
+        "7. Clean up timers/listeners carefully when views hide, persist settings via "
+        "`ColoUI.storage(\"<id>\")`, and never mutate unrelated core elements destructively.\n"
+        "8. STRICT ENGLISH OUTPUT: Write ALL mod files (`mod.json`, CSS, JS, comments, labels) "
+        "strictly in English — even if the user writes in another language. Reply in the user's "
+        "language in `&ask` and `&final`.\n"
+        "9. After writing all files and confirming `mod.json` is valid, summarize what you built "
+        "(files, slash commands, UI hooks, usage) in `&final`, followed by `&end`.\n\n"
+        "## Official Colosseum Web Mods Documentation\n%s\n",
+        docs_web_mods_md_size > 0 ? (const char *)docs_web_mods_md_data : "");
+    profile_set_system_prompt(prof, sys->str, false);
+
+    g_autoptr(GString) msg = g_string_new(NULL);
+    if (bctx.mod_id && *bctx.mod_id) {
+        g_string_append_printf(msg, "Current mod id: %s\n", bctx.mod_id);
+    }
+    if (active_file && *active_file) {
+        g_string_append_printf(msg, "Active editor tab: %s\n", active_file);
+    }
+    if (g_hash_table_size(bctx.files) > 0) {
+        g_string_append(msg, "\nCurrent mod draft files:\n");
+        g_autoptr(GList) keys = g_hash_table_get_keys(bctx.files);
+        keys = g_list_sort(keys, (GCompareFunc)g_strcmp0);
+        for (GList *l = keys; l; l = l->next) {
+            const char *rel = l->data;
+            const char *val = g_hash_table_lookup(bctx.files, rel);
+            g_autofree char *esc_val = tools_escape_sigils(val ? val : "");
+            g_string_append_printf(msg, "\n--- FILE: %s ---\n%s\n", rel, esc_val);
+        }
+    } else {
+        g_string_append(msg, "\nCurrent mod draft: (empty — creating a new mod from scratch)\n");
+    }
+    if (json_object_has_member(obj, "history") && !json_object_get_null_member(obj, "history")) {
+        JsonNode *hn = json_object_get_member(obj, "history");
+        if (JSON_NODE_HOLDS_ARRAY(hn)) {
+            JsonArray *arr = json_node_get_array(hn);
+            guint n = json_array_get_length(arr);
+            guint start = n > 8 ? n - 8 : 0;
+            if (n > 0) {
+                g_string_append(msg, "\nRecent builder conversation:\n");
+                for (guint i = start; i < n; i++) {
+                    JsonNode *el = json_array_get_element(arr, i);
+                    if (el && JSON_NODE_HOLDS_OBJECT(el)) {
+                        JsonObject *ho = json_node_get_object(el);
+                        const char *r = jstr(ho, "role");
+                        const char *t = jstr(ho, "text");
+                        if (t && *t) {
+                            g_autofree char *snip = g_strndup(t, 600);
+                            g_string_append_printf(msg, "[%s]: %s\n", r ? r : "user", snip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_string_append_printf(msg, "\nUser request:\n%s", user_prompt);
+
+    g_autofree char *sandbox_dir = g_dir_make_tmp("colo-modbuild-ws-XXXXXX", NULL);
+    Session tmp_s;
+    if (!session_open(&tmp_s, sandbox_dir ? sandbox_dir : ".", ":memory:")) {
+        g_autofree char *serr = g_strdup(tmp_s.error);
+        session_close(&tmp_s);
+        profile_free(prof);
+        if (sandbox_dir) srv_rm_tree_no_follow(sandbox_dir);
+        g_free(bctx.mod_id);
+        g_free(bctx.mod_name);
+        g_hash_table_unref(bctx.files);
+        g_ptr_array_unref(bctx.changed_list);
+        g_free(bctx.validation_error);
+        g_free(bctx.installed_summary);
+        g_free(run_cfg.provider_kind);
+        g_free(run_cfg.base_url);
+        g_free(run_cfg.api_key);
+        g_free(run_cfg.model);
+        g_free(run_cfg.model_explore);
+        g_free(run_cfg.model_work);
+        g_free(run_cfg.model_review);
+        g_free(run_cfg.model_title);
+        g_free(run_cfg.gladius_bin);
+        g_free(run_cfg.gladius_account);
+        g_free(run_cfg.user_agent);
+        g_free(run_cfg.effort);
+        g_free(run_cfg.active_provider);
+        g_object_unref(parser);
+        send_json_error(srv, fd, 500, serr ? serr : "Failed to open builder sandbox session");
+        return;
+    }
+
+    gint64 t0 = g_get_monotonic_time();
+    bctx.stream_sse = stream_sse;
+    bctx.fd = fd;
+    bctx.t0 = t0;
+    if (stream_sse) {
+        g_autoptr(GString) hdr = g_string_new(NULL);
+        g_string_append(hdr,
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "X-Accel-Buffering: no\r\n");
+        append_cors_header(hdr, srv, false);
+        g_string_append(hdr, "Connection: close\r\n\r\n");
+        if (!sock_send_all(fd, hdr->str, hdr->len)) {
+            bctx.client_gone = true;
+        } else {
+            g_autoptr(JsonBuilder) sb = json_builder_new();
+            json_builder_begin_object(sb);
+            json_builder_set_member_name(sb, "provider");
+            json_builder_add_string_value(sb, prov_label ? prov_label : "");
+            json_builder_set_member_name(sb, "model");
+            json_builder_add_string_value(sb, model_label ? model_label : "");
+            json_builder_set_member_name(sb, "kind");
+            json_builder_add_string_value(sb, "web-mod");
+            json_builder_end_object(sb);
+            g_autofree char *sjs = json_build_to_string(sb);
+            wmb_emit_sse(&bctx, "start", sjs);
+        }
+    }
+
+    tmp_s.interactive = true;
+    Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
+    bctx.agent = ag;
+    agent_set_external_tool_hook(ag, wmb_tool_hook, &bctx);
+    session_note(&tmp_s, user_prompt);
+    AgentCallbacks cb = {
+        .on_status = stream_sse ? wmb_on_status : NULL,
+        .on_say_stream = stream_sse ? wmb_on_say : NULL,
+        .on_reasoning_stream = stream_sse ? wmb_on_reasoning : NULL,
+        .on_tool_start = stream_sse ? wmb_on_tool_start : NULL,
+        .on_tool_result = stream_sse ? wmb_on_tool_result : NULL,
+        .on_step_done = stream_sse ? wmb_on_step_done : NULL,
+        .userdata = &bctx,
+    };
+    AgentOutcome out = bctx.client_gone ? AGENT_CANCELLED : agent_run_user(ag, msg->str, &cb);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    g_autofree char *say = session_latest(&tmp_s, "say");
+    g_autofree char *ask_question = NULL;
+    g_autofree char *ask_body = NULL;
+    if (out == AGENT_WAITING_ASK) {
+        g_autoptr(GPtrArray) tevs = session_turn_events(&tmp_s);
+        for (guint i = 0; tevs && i < tevs->len; i++) {
+            const Event *e = tevs->pdata[i];
+            if (e->kind && g_str_equal(e->kind, "ask") && e->body && *e->body) {
+                const char *nl = strchr(e->body, '\n');
+                ask_question =
+                    nl ? g_strndup(e->body, (size_t)(nl - e->body)) : g_strdup(e->body);
+                ask_body = nl ? g_strdup(nl + 1) : g_strdup("");
+                break;
+            }
+        }
+    }
+
+    wmb_validate(&bctx);
+    bool has_reply = (say && *say);
+    bool build_ok = (out == AGENT_WAITING_ASK) || (out == AGENT_DONE && (bctx.has_draft || has_reply));
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "ok");
+    json_builder_add_boolean_value(b, build_ok);
+    json_builder_set_member_name(b, "outcome");
+    json_builder_add_string_value(b, out == AGENT_DONE          ? "done"
+                                     : out == AGENT_WAITING_ASK ? "ask"
+                                     : out == AGENT_CANCELLED   ? "cancelled"
+                                                                : "error");
+    if (out == AGENT_WAITING_ASK && ask_question && *ask_question) {
+        json_builder_set_member_name(b, "ask");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "question");
+        json_builder_add_string_value(b, ask_question);
+        json_builder_set_member_name(b, "body");
+        json_builder_add_string_value(b, ask_body ? ask_body : "");
+        json_builder_end_object(b);
+    }
+    json_builder_set_member_name(b, "has_draft");
+    json_builder_add_boolean_value(b, bctx.has_draft);
+    json_builder_set_member_name(b, "mod_id");
+    json_builder_add_string_value(b, bctx.mod_id ? bctx.mod_id : "");
+    json_builder_set_member_name(b, "mod_name");
+    json_builder_add_string_value(b, bctx.mod_name ? bctx.mod_name : "");
+    json_builder_set_member_name(b, "valid");
+    json_builder_add_boolean_value(b, bctx.valid);
+    json_builder_set_member_name(b, "validation_error");
+    json_builder_add_string_value(b, bctx.validation_error ? bctx.validation_error : "");
+    json_builder_set_member_name(b, "files");
+    wmb_add_files_obj(b, bctx.files);
+    json_builder_set_member_name(b, "changed_files");
+    json_builder_begin_array(b);
+    for (guint i = 0; i < bctx.changed_list->len; i++) {
+        json_builder_add_string_value(b, bctx.changed_list->pdata[i]);
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "message");
+    json_builder_add_string_value(b, say ? say : "");
+    json_builder_set_member_name(b, "provider");
+    json_builder_add_string_value(b, prov_label ? prov_label : "");
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, model_label ? model_label : "");
+    json_builder_set_member_name(b, "elapsed_ms");
+    json_builder_add_int_value(b, elapsed_ms);
+    if (out == AGENT_CANCELLED) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, "Cancelled.");
+    } else if (out == AGENT_ERROR && ag->last_error) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, ag->last_error);
+    } else if (!build_ok) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, "Builder finished without a response");
+    }
+    json_builder_set_member_name(b, "stats");
+    json_add_stats_obj(b, &ag->stats);
+    json_builder_end_object(b);
+    g_autofree char *js = json_build_to_string(b);
+
+    bctx.agent = NULL;
+    agent_free(ag);
+    session_close(&tmp_s);
+    if (sandbox_dir) srv_rm_tree_no_follow(sandbox_dir);
+    g_free(bctx.mod_id);
+    g_free(bctx.mod_name);
+    g_hash_table_unref(bctx.files);
+    g_ptr_array_unref(bctx.changed_list);
+    g_free(bctx.validation_error);
+    g_free(bctx.installed_summary);
+    g_free(run_cfg.provider_kind);
+    g_free(run_cfg.base_url);
+    g_free(run_cfg.api_key);
+    g_free(run_cfg.model);
+    g_free(run_cfg.model_explore);
+    g_free(run_cfg.model_work);
+    g_free(run_cfg.model_review);
+    g_free(run_cfg.model_title);
+    g_free(run_cfg.gladius_bin);
+    g_free(run_cfg.gladius_account);
+    g_free(run_cfg.user_agent);
+    g_free(run_cfg.effort);
+    g_free(run_cfg.active_provider);
+    g_object_unref(parser);
+
+    if (stream_sse) {
+        wmb_emit_sse(&bctx, "done", js);
     } else {
         send_json(srv, fd, out == AGENT_ERROR ? 500 : 200, js);
     }
@@ -6252,6 +7134,10 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         send_json(srv, fd, 201, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/web-mods/ai-build")) {
+        handle_api_web_mods_ai_build(srv, fd, req);
         return;
     }
     if (g_str_has_prefix(p, "/api/web-mods/")) {

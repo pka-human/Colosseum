@@ -442,11 +442,45 @@ void studio_ai_result_free(StudioAiResult *r) {
     g_free(r);
 }
 
+static void sb_rm_tree_no_follow(const char *path) {
+    if (!path || !*path) {
+        return;
+    }
+    if (g_file_test(path, G_FILE_TEST_IS_DIR) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        GDir *d = g_dir_open(path, 0, NULL);
+        if (d) {
+            const char *fn;
+            while ((fn = g_dir_read_name(d)) != NULL) {
+                g_autofree char *child = g_build_filename(path, fn, NULL);
+                sb_rm_tree_no_follow(child);
+            }
+            g_dir_close(d);
+        }
+        g_rmdir(path);
+    } else {
+        g_unlink(path);
+    }
+}
+
+static void sb_sync_draft_to_sandbox(const char *sandbox_dir, const char *filename,
+                                     const char *code) {
+    if (!sandbox_dir || !*sandbox_dir || !filename || !*filename || !code || !*code) {
+        return;
+    }
+    g_autofree char *base = g_path_get_basename(filename);
+    if (!base || !*base || g_str_equal(base, ".") || g_str_equal(base, "..")) {
+        return;
+    }
+    g_autofree char *full = g_build_filename(sandbox_dir, base, NULL);
+    g_file_set_contents(full, code, -1, NULL);
+}
+
 typedef struct {
     StudioKind kind;
     bool prefer_ini;
     char *filename;
     char *code;
+    char *sandbox_dir;
     bool has_draft;
     StudioValidation *validation;
     char *installed_summary;
@@ -522,6 +556,9 @@ static char *sb_tool_hook(const CommandSpec *spec, const char *argument, const c
         ctx->has_draft = ctx->code && *ctx->code;
         studio_validation_free(ctx->validation);
         ctx->validation = v;
+        if (ctx->kind == STUDIO_KIND_PACK || ctx->kind == STUDIO_KIND_AGENT) {
+            sb_sync_draft_to_sandbox(ctx->sandbox_dir, ctx->filename, ctx->code);
+        }
         if (ctx->cb && ctx->cb->on_draft) {
             ctx->cb->on_draft(ctx->validation, ctx->code, ctx->cb->userdata);
         }
@@ -669,6 +706,9 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     prof->enable_scratch = false;
     profile_set_command_enabled(prof, "ask", true);
     profile_set_pack_enabled(prof, "web", true);
+    if (kind == STUDIO_KIND_PACK || kind == STUDIO_KIND_AGENT) {
+        profile_set_command_enabled(prof, "lua", true);
+    }
 
     profile_add_pack_command(
         prof, "builder", "set_draft",
@@ -690,7 +730,8 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
             sys,
             "You are Colosseum Skill Studio. Craft a complete Claude `SKILL.md` file with YAML "
             "frontmatter (`---`, `name: <slug>`, `description: <when to load>`, `---`) and a "
-            "crisp Markdown guide. Always call `&set_draft <slug.md>` with raw file text. Write "
+            "crisp Markdown guide. Use `&web`/`&fetch` to verify current frameworks, libraries, "
+            "or APIs when relevant. Always call `&set_draft <slug.md>` with raw file text. Write "
             "the skill file strictly in English; reply in the user's language in `&final`.\n\n%s\n",
             docs_skills_md_size > 0 ? (const char *)docs_skills_md_data : "");
     } else if (kind == STUDIO_KIND_MCP) {
@@ -706,7 +747,14 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
         g_string_append_printf(
             sys,
             "You are Colosseum Pack Studio. Generate a complete, ready-to-run Colosseum %s in %s.\n"
-            "Rules: No FS/shell access at top-level. Call `&set_draft <slug.%s>` with raw %s (no "
+            "Rules:\n"
+            "- Tools: `&set_draft`, `&get_draft`, `&list_installed`, `&lua`, `&web`, `&fetch`, `&ask`, `&final`.\n"
+            "- Use `&web`/`&fetch` to verify live APIs, endpoints, auth headers, and current docs.\n"
+            "- Use `&lua` (confined in-process LuaJIT sandbox, no host FS, no `colo.exec`) to test "
+            "helpers, probe public HTTP APIs with `colo.http`, test JSON/regex/SQLite logic, or "
+            "load and invoke the current draft via `dofile(\"<filename>\")` (your draft is synced "
+            "into the sandbox cwd).\n"
+            "- No FS/shell access at top-level. Call `&set_draft <slug.%s>` with raw %s (no "
             "outer markdown fences). Fix any validation error until `&set_draft` returns `valid:`. "
             "Packs must NOT set `agent = true`; Agents MUST set `agent = true`. "
             "Custom commands may declare `ends_turn = true`, `terminal = true`, `pauses_turn = true`, "
@@ -751,16 +799,20 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
         .prefer_ini = prefer_ini,
         .filename = normalize_studio_filename(kind, prefer_ini, filename),
         .code = g_strdup(current_code ? current_code : ""),
+        .sandbox_dir = sandbox,
         .installed_summary = g_strdup(inst->str),
         .cb = cb,
     };
+    if ((kind == STUDIO_KIND_PACK || kind == STUDIO_KIND_AGENT) && bctx.code && *bctx.code) {
+        sb_sync_draft_to_sandbox(sandbox, bctx.filename, bctx.code);
+    }
 
     Session tmp_s;
     if (!session_open(&tmp_s, sandbox ? sandbox : ".", ":memory:")) {
         res->error = g_strdup(tmp_s.error);
         session_close(&tmp_s);
         profile_free(prof);
-        if (sandbox) g_rmdir(sandbox);
+        if (sandbox) sb_rm_tree_no_follow(sandbox);
         g_free(bctx.filename);
         g_free(bctx.code);
         g_free(bctx.installed_summary);
@@ -769,6 +821,9 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
     }
     tmp_s.interactive = true;
     Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
+    if (ag && ag->tools && (kind == STUDIO_KIND_PACK || kind == STUDIO_KIND_AGENT)) {
+        ag->tools->lua_sandbox_confined = true;
+    }
     bctx.agent = ag;
     agent_set_external_tool_hook(ag, sb_tool_hook, &bctx);
     session_note(&tmp_s, prompt);
@@ -826,7 +881,7 @@ StudioAiResult *studio_ai_build(const ColoConfig *cfg, const ProtocolProfile *cu
 
     agent_free(ag);
     session_close(&tmp_s);
-    if (sandbox) g_rmdir(sandbox);
+    if (sandbox) sb_rm_tree_no_follow(sandbox);
     g_free(bctx.filename);
     g_free(bctx.code);
     g_free(bctx.installed_summary);

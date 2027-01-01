@@ -36,7 +36,7 @@
       st && st.connected && st.model
         ? `${st.provider_name || st.provider_kind || "provider"} · ${st.model}`
         : "Not connected — configure a provider first";
-    for (const id of ["pi-ai-model-badge", "sk-ai-model-badge"]) {
+    for (const id of ["pi-ai-model-badge", "sk-ai-model-badge", "mod-ai-model-badge"]) {
       const el = $(id);
       if (el) el.textContent = text;
     }
@@ -636,6 +636,8 @@
             const label =
               payload.name === "set_draft"
                 ? `Validating ${payload.argument || "draft"}`
+                : payload.name === "lua"
+                ? `Testing in LuaJIT`
                 : payload.name === "web"
                 ? `Searching web`
                 : payload.name === "fetch"
@@ -673,6 +675,8 @@
                 ? ok
                   ? "Draft validated"
                   : "Fixing validation error"
+                : payload.name === "lua"
+                ? "Analyzing Lua test output"
                 : payload.name === "web" || payload.name === "fetch"
                 ? "Analyzing web results"
                 : "Working";

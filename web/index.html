@@ -525,6 +525,7 @@
               <div class="page-actions">
                 <a class="btn-ghost" id="btn-mods-safemode" href="?nomods=1">Safe Mode</a>
                 <button type="button" class="btn-ghost" id="btn-mods-reload">Reload Disk</button>
+                <button type="button" class="btn-ghost" id="btn-mod-ai-new" title="Create a new Web Mod with the AI Builder">✦ AI Builder</button>
                 <button type="button" class="btn-primary" id="btn-mod-create">+ New Mod</button>
               </div>
             </div>
@@ -869,7 +870,7 @@
             <div class="editor-ai-hdr">
               <div class="editor-ai-title-row">
                 <strong>AI Pack Builder</strong>
-                <span class="pack-kind">Sandboxed · Web · Docs</span>
+                <span class="pack-kind">Sandboxed · Lua · Web · Docs</span>
               </div>
               <div class="editor-ai-model-row">
                 <span class="muted-text mono-tiny" id="pi-ai-model-badge">Active model</span>
@@ -881,7 +882,7 @@
             </div>
             <div class="editor-ai-log" id="pi-ai-log">
               <div class="editor-ai-empty" id="pi-ai-empty">
-                <p>Describe any Lua pack or agent you want. This sandboxed agent has the Addons docs, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a LuaJIT validator — with zero host shell/FS access.</p>
+                <p>Describe any Lua pack or agent you want. This sandboxed agent has the Addons docs, confined LuaJIT testing (<code>&amp;lua</code>), live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and a LuaJIT validator — with zero host shell/FS access.</p>
                 <div class="editor-ai-ideas">
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack for checking GitHub repository issues and PRs using colo.http and JSON decoding">GitHub Issues Pack</button>
                   <button type="button" class="chip-btn" data-ai-idea="Create a Lua pack with &amp;price and &amp;convert commands that query live crypto prices via public API and cache state">Crypto Price Pack</button>
@@ -1262,16 +1263,78 @@
     </div>
   </div>
 
-  <!-- Edit Web Mod Modal -->
+  <!-- Edit Web Mod Modal (Syntax Editor + AI Mod Builder) -->
   <div class="modal-backdrop" id="mod-editor-modal" hidden>
-    <div class="modal modal-wide">
+    <div class="modal modal-editor modal-mod-editor" id="mod-editor-dialog">
       <div class="modal-hdr">
-        <h3 id="mod-editor-title">Edit Web Mod</h3>
-        <button type="button" class="icon-btn" id="mod-editor-close">&times;</button>
+        <div class="editor-modal-title">
+          <h3 id="mod-editor-title">Edit Web Mod</h3>
+          <span class="pack-kind custom" id="mod-id-badge">NEW</span>
+          <span class="pack-kind" id="mod-lang-badge">JS</span>
+        </div>
+        <div class="editor-hdr-actions">
+          <button type="button" class="chip-btn" id="btn-mod-ai-toggle" title="Open sandboxed AI Mod Builder">✦ AI Builder</button>
+          <button type="button" class="chip-btn" id="btn-mod-fullscreen" title="Toggle fullscreen editor">⛶ Fullscreen</button>
+          <button type="button" class="icon-btn" id="mod-editor-close">&times;</button>
+        </div>
       </div>
-      <div class="modal-body form-stack">
-        <div class="mod-editor-tabs" id="mod-editor-tabs"></div>
-        <textarea class="field-input mono-textarea mod-editor-ta" id="mod-editor-textarea" rows="18" spellcheck="false"></textarea>
+      <div class="modal-body editor-modal-body">
+        <div class="editor-toolbar mod-editor-toolbar">
+          <div class="mod-editor-tabs" id="mod-editor-tabs"></div>
+          <div class="editor-toolbar-right">
+            <button type="button" class="chip-btn" id="btn-mod-add-file" title="Add a file to this mod">+ File</button>
+            <button type="button" class="chip-btn" id="btn-mod-copy" title="Copy active file" aria-label="Copy active file"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+          </div>
+        </div>
+        <div class="editor-workspace">
+          <div class="code-editor-shell" id="mod-editor-shell">
+            <div class="code-editor-gutter" id="mod-gutter" aria-hidden="true">1</div>
+            <div class="code-editor-stage">
+              <pre class="code-editor-pre" id="mod-pre" aria-hidden="true"><code id="mod-highlight"></code></pre>
+              <textarea class="code-editor-ta" id="mod-editor-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="// Edit mod.json, style.css, mod.js, or click ✦ AI Builder..."></textarea>
+            </div>
+          </div>
+
+          <aside class="editor-ai-pane" id="mod-ai-pane" hidden>
+            <div class="editor-ai-hdr">
+              <div class="editor-ai-title-row">
+                <strong>AI Mod Builder</strong>
+                <span class="pack-kind">Sandboxed · Web · Docs</span>
+              </div>
+              <div class="editor-ai-model-row">
+                <span class="muted-text mono-tiny" id="mod-ai-model-badge">Active model</span>
+                <div class="editor-ai-model-actions">
+                  <button type="button" class="chip-btn" id="btn-mod-ai-undo" hidden title="Undo AI edit" aria-label="Undo AI edit"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
+                  <button type="button" class="chip-btn" id="btn-mod-ai-reset" title="Clear AI conversation">Reset</button>
+                </div>
+              </div>
+            </div>
+            <div class="editor-ai-log" id="mod-ai-log">
+              <div class="editor-ai-empty" id="mod-ai-empty">
+                <p>Describe any Web UI mod you want. This sandboxed agent has Colosseum's Web Mods docs, <code>window.ColoUI</code> v1 reference, live web search (<code>&amp;web</code>/<code>&amp;fetch</code>), clarifying questions (<code>&amp;ask</code>), and live file editing (<code>&amp;set_file</code>) — with zero host shell/FS access.</p>
+                <div class="editor-ai-ideas">
+                  <button type="button" class="chip-btn" data-mod-ai-idea="Create a topbar Pomodoro timer mod with a compact progress pill, start/pause/reset controls, and persisted durations via ColoUI.storage">Topbar Pomodoro Timer</button>
+                  <button type="button" class="chip-btn" data-mod-ai-idea="Create a Zen compact chat mode mod with scoped CSS, a topbar toggle button, and a /zen slash command that persists the preference">Zen / Compact Chat Mode</button>
+                  <button type="button" class="chip-btn" data-mod-ai-idea="Create a Quick Snippets inspector tab mod where users can save, search, copy, and insert reusable prompt snippets into chat using ColoUI.storage">Quick Snippets Tab</button>
+                </div>
+              </div>
+            </div>
+            <div class="editor-ai-input-wrap">
+              <textarea class="field-input" id="mod-ai-prompt" rows="3" placeholder="Describe the Web Mod to generate or refine (Enter to send, Shift+Enter for newline)..."></textarea>
+              <div class="editor-ai-foot">
+                <span class="muted-text" id="mod-ai-status" style="font-size:11px"></span>
+                <button type="button" class="btn-primary btn-sm" id="btn-mod-ai-send">Build with AI</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+        <div class="code-editor-bar">
+          <div class="code-editor-bar-left">
+            <span class="code-editor-stat" id="mod-stat">Ln 1, Col 1 · 1 line</span>
+            <span class="editor-val-badge" id="mod-val-status" hidden></span>
+          </div>
+          <span class="code-editor-ref">ColoUI v1: on, registerView, registerInspectorTab, registerTopbarAction, registerSlashCommand, storage, api, toast</span>
+        </div>
         <div class="modal-footer">
           <span class="muted-text" id="mod-editor-meta" style="margin-right:auto;font-size:11.5px"></span>
           <button type="button" class="btn-ghost" id="mod-editor-cancel">Close</button>

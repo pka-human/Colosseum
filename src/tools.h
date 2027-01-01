@@ -31,6 +31,7 @@ typedef struct {
     GPtrArray *loaded_skills;   // char* loaded skill names in current epoch
     bool read_only;             // true for explore subagent (no writes, no bash)
     bool review_mode;           // true for review subagent (can only write .colosseum/tmp/)
+    bool lua_sandbox_confined;  // confines &lua strictly to root_path and disables colo.exec
     const struct ColoConfig *llm_config; // optional LLM config for &digest / &fetch extraction
     int step;
     int bg_seq;

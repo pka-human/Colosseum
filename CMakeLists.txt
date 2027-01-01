@@ -197,7 +197,8 @@ if(NOT COLO_ONLY_CORE)
         ${CMAKE_CURRENT_SOURCE_DIR}/web/mark.svg
         ${CMAKE_CURRENT_SOURCE_DIR}/docs/addons.md
         ${CMAKE_CURRENT_SOURCE_DIR}/docs/skills.md
-      COMMENT "Embedding web UI assets and addon/skill reference docs into web_assets.h")
+        ${CMAKE_CURRENT_SOURCE_DIR}/docs/web-mods.md
+      COMMENT "Embedding web UI assets and addon/skill/mod reference docs into web_assets.h")
 
     add_library(colo-runtime-ui STATIC
       src/builder.c

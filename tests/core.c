@@ -9432,6 +9432,17 @@ static void server_web_mods_http_and_static_test(void) {
     // DELETE mod.
     g_autofree char *r_del = NULL;
     g_assert_cmpint(test_http_call("DELETE", u_one, NULL, NULL, &r_del), ==, 200);
+
+    // POST /api/web-mods/ai-build must route to the AI builder handler (not /api/web-mods/<id>).
+    g_autofree char *u_ai = g_strdup_printf("http://127.0.0.1:%d/api/web-mods/ai-build", port);
+    g_autofree char *r_ai_empty = NULL;
+    g_assert_cmpint(test_http_call("POST", u_ai, "{}", NULL, &r_ai_empty), ==, 400);
+    g_assert_nonnull(strstr(r_ai_empty, "Missing 'prompt'"));
+    g_autofree char *r_ai_noconn = NULL;
+    g_assert_cmpint(test_http_call("POST", u_ai, "{\"prompt\":\"Add a clock\"}", NULL, &r_ai_noconn),
+                    ==, 400);
+    g_assert_nonnull(strstr(r_ai_noconn, "No LLM provider"));
+
     colo_server_stop(srv);
     colo_server_free(srv);
 
@@ -9462,6 +9473,97 @@ static void server_web_mods_http_and_static_test(void) {
         g_unsetenv("XDG_CONFIG_HOME");
     }
     test_rm_tree(tmp);
+}
+
+static void lua_sandbox_confined_test(void) {
+    g_autofree char *box = test_make_tmp("colo-luaconf-box-XXXXXX", NULL);
+    g_autofree char *other = test_make_tmp("colo-luaconf-other-XXXXXX", NULL);
+    g_assert_nonnull(box);
+    g_assert_nonnull(other);
+
+    g_autofree char *secret_file = g_build_filename(other, "outside.txt", NULL);
+    g_assert_true(g_file_set_contents(secret_file, "TOP_SECRET", -1, NULL));
+    g_autofree char *draft_file = g_build_filename(box, "draft.lua", NULL);
+    g_assert_true(g_file_set_contents(draft_file, "return { greeting = 'hi-from-draft' }", -1, NULL));
+    g_autofree char *escaped_secret = g_strdup(secret_file);
+    for (char *p = escaped_secret; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+
+    const char *prev_env = g_getenv("COLOSSEUM_SECRET_TEST");
+    g_autofree char *saved_env = g_strdup(prev_env);
+    g_setenv("COLOSSEUM_SECRET_TEST", "should-be-hidden", TRUE);
+
+    ToolContext *tc = tool_context_new(-1, box);
+    tc->lua_sandbox_confined = true;
+    const char *kind = NULL;
+
+    // 1. Inside sandbox: write/read/dofile/sqlite :memory:/state_set/state_get all work.
+    g_autofree char *ok_in = lua_run_tool(
+        tc, "",
+        "local ok, err = colo.write('sub/note.txt', 'hello-box')\n"
+        "assert(ok, err)\n"
+        "local data = colo.read('sub/note.txt')\n"
+        "assert(data == 'hello-box')\n"
+        "local d = dofile('draft.lua')\n"
+        "assert(d.greeting == 'hi-from-draft')\n"
+        "assert(colo.sqlite(':memory:', 'CREATE TABLE t(x INT)'))\n"
+        "assert(colo.sqlite(':memory:', 'INSERT INTO t VALUES(7)'))\n"
+        "local rows = colo.sqlite(':memory:', 'SELECT x FROM t')\n"
+        "assert(rows and rows[1].x == 7)\n"
+        "assert(colo.state_set('k', 'v'))\n"
+        "assert(colo.state_get('k') == 'v')\n"
+        "return 'in-ok'",
+        &kind);
+    if (g_strcmp0(kind, "out") != 0) {
+        g_test_message("ok_in err: %s", ok_in ? ok_in : "(null)");
+    }
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(ok_in, "in-ok"));
+    g_autofree char *bstate = g_build_filename(box, ".builder-state", "lua.json", NULL);
+    g_assert_true(g_file_test(bstate, G_FILE_TEST_IS_REGULAR));
+
+    // 2. colo.exec is denied.
+    g_autofree char *exec_r =
+        lua_run_tool(tc, "", "local r = colo.exec('echo hi'); return r.ok and colo.ok('bad') or colo.err(r.output)", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(exec_r, "builder sandbox"));
+
+    // 3. Escaping paths are denied across read, write, exists, stat, list_dir, glob, sqlite, io.open, dofile.
+    g_autofree char *esc_lua = g_strdup_printf(
+        "local p = '%s'\n"
+        "assert(colo.read(p) == nil)\n"
+        "assert(colo.read('../outside.txt') == nil)\n"
+        "assert(colo.write(p, 'x') == nil)\n"
+        "assert(colo.exists(p) == false)\n"
+        "local st, serr = colo.stat(p); assert(st == nil and serr ~= nil)\n"
+        "assert(colo.list_dir('..') == nil)\n"
+        "assert(colo.sqlite(p .. '.db', 'CREATE TABLE x(a)') == nil)\n"
+        "assert(io.open(p, 'r') == nil)\n"
+        "assert(not pcall(dofile, p))\n"
+        "assert(colo.env('COLOSSEUM_SECRET_TEST') == nil)\n"
+        "assert(colo.env('OPENAI_API_KEY') == nil)\n"
+        "return 'all-denied'",
+        escaped_secret);
+    g_autofree char *deny_r = lua_run_tool(tc, "", esc_lua, &kind);
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(deny_r, "all-denied"));
+
+    // 4. file= and cwd= escapes are denied.
+    g_autofree char *file_arg = g_strdup_printf("file=%s", escaped_secret);
+    g_autofree char *file_r = lua_run_tool(tc, file_arg, "", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(file_r, "sandbox"));
+    g_autofree char *cwd_r = lua_run_tool(tc, "cwd=..", "return 'bad'", &kind);
+    g_assert_cmpstr(kind, ==, "err");
+    g_assert_nonnull(strstr(cwd_r, "sandbox"));
+
+    tool_context_free(tc);
+    if (saved_env) {
+        g_setenv("COLOSSEUM_SECRET_TEST", saved_env, TRUE);
+    } else {
+        g_unsetenv("COLOSSEUM_SECRET_TEST");
+    }
 }
 
 int main(int argc, char **argv) {
@@ -9556,6 +9658,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/prompt/custom-pack-and-agent-hooks", custom_pack_and_agent_prompt_hooks_test);
     g_test_add_func("/web-mods/registry-and-security", web_mods_registry_and_security_test);
     g_test_add_func("/server/web-mods-http-and-static", server_web_mods_http_and_static_test);
+    g_test_add_func("/lua/sandbox-confined", lua_sandbox_confined_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {

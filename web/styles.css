@@ -3697,10 +3697,16 @@ a.btn-ghost { text-decoration: none; }
 .mod-safe-banner {
   margin-bottom: 12px;
 }
+.mod-editor-toolbar {
+  align-items: center;
+  gap: 8px;
+}
 .mod-editor-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 .mod-editor-tab {
   padding: 5px 10px;
