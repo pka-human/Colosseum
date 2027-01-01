@@ -225,6 +225,30 @@
         host.appendChild(btn);
         return btn;
       },
+      registerTopbarWidget(def: { id: string; className?: string; title?: string; render?: (el: HTMLElement) => void }) {
+        const host = $("topbar-mod-actions");
+        if (!host || !def || !def.id) return null;
+        const wid = String(def.id).replace(/[^a-z0-9_-]/gi, "").toLowerCase();
+        if (!wid) return null;
+        let el = host.querySelector(`[data-mod-widget="${wid}"]`) as HTMLElement | null;
+        if (el) {
+          el.innerHTML = "";
+        } else {
+          el = document.createElement("div");
+          el.dataset.modWidget = wid;
+          host.appendChild(el);
+        }
+        el.className = def.className ? `mod-topbar-widget ${def.className}` : "mod-topbar-widget";
+        if (def.title) el.title = def.title;
+        if (typeof def.render === "function") {
+          try {
+            def.render(el);
+          } catch (err) {
+            console.error(`[ColoUI] topbar widget "${wid}" render error:`, err);
+          }
+        }
+        return el;
+      },
       registerComposerAction(def: { id: string; label: string; title?: string; onClick: (ev: Event) => void }) {
         const host = $("composer-mod-actions");
         if (!host || !def || !def.id || typeof def.onClick !== "function") return null;
@@ -738,7 +762,13 @@
         const dispName = String(metaObj.name || targetId);
         const desc = String(metaObj.description || "");
         const exists = (state.webMods || []).some((m: any) => m.id === targetId);
-        if (!exists) {
+        if (exists) {
+          const okOverwrite = await uiConfirm(
+            `Web Mod '${targetId}' already exists. Overwrite its files?`,
+            { danger: true, okLabel: "Overwrite" }
+          );
+          if (!okOverwrite) return;
+        } else {
           await api("/api/web-mods", {
             method: "POST",
             body: { id: targetId, name: dispName, description: desc },
@@ -1251,6 +1281,7 @@
           prompt,
           mod_id: modEditorState.id,
           active_file: modEditorState.activeFile,
+          is_new: !!modEditorState.isNew,
           files: modEditorState.files,
           history: priorHistory,
           stream: true,
@@ -1295,12 +1326,14 @@
             if (payload.step) live.step = payload.step;
             renderModAiLiveCard();
           } else if (evName === "reasoning") {
-            live.reasoning = payload.text || "";
+            if (typeof payload.delta === "string") live.reasoning = (live.reasoning || "") + payload.delta;
+            else live.reasoning = payload.text || "";
             if (!live.status || live.status.startsWith("Connecting")) live.status = "Thinking";
             if (payload.step) live.step = payload.step;
             renderModAiLiveCard();
           } else if (evName === "say") {
-            live.say = payload.text || "";
+            if (typeof payload.delta === "string") live.say = (live.say || "") + payload.delta;
+            else live.say = payload.text || "";
             live.status = "Writing summary";
             renderModAiLiveCard();
           } else if (evName === "tool_start") {
@@ -1344,14 +1377,19 @@
             renderModAiLiveCard();
           } else if (evName === "mod_file") {
             if (payload.files) {
+              const isMidBatchPending =
+                !payload.valid && /references missing file/i.test(payload.validation_error || "");
               applyModFiles(
                 payload.files,
                 payload.deleted ? undefined : payload.path,
                 payload.mod_id,
                 payload.mod_name,
-                payload.valid,
-                payload.validation_error
+                isMidBatchPending ? undefined : payload.valid,
+                isMidBatchPending ? undefined : payload.validation_error
               );
+              if (isMidBatchPending) {
+                setModValStatus("", "Writing referenced files…");
+              }
             }
           } else if (evName === "step_done") {
             live.step = (payload.step || live.step) + 1;

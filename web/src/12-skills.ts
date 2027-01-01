@@ -723,12 +723,14 @@
             if (payload.step) live.step = payload.step;
             renderSkillAiLiveCard();
           } else if (evName === "reasoning") {
-            live.reasoning = payload.text || "";
+            if (typeof payload.delta === "string") live.reasoning = (live.reasoning || "") + payload.delta;
+            else live.reasoning = payload.text || "";
             if (!live.status || live.status.startsWith("Connecting")) live.status = "Thinking";
             if (payload.step) live.step = payload.step;
             renderSkillAiLiveCard();
           } else if (evName === "say") {
-            live.say = payload.text || "";
+            if (typeof payload.delta === "string") live.say = (live.say || "") + payload.delta;
+            else live.say = payload.text || "";
             live.status = "Writing summary";
             renderSkillAiLiveCard();
           } else if (evName === "tool_start") {

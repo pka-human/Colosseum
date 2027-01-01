@@ -3396,6 +3396,8 @@ typedef struct {
     gint64 t0;
     gint64 last_reason_emit_us;
     gint64 last_say_emit_us;
+    size_t last_reason_len;
+    size_t last_say_len;
     int step_num;
     bool client_gone;
 } PackBuilderCtx;
@@ -3452,15 +3454,25 @@ static void pack_builder_on_reasoning(const char *text, void *ud) {
     if (!ctx || !ctx->stream_sse || ctx->client_gone) {
         return;
     }
+    size_t len = text ? strlen(text) : 0;
+    if (len == 0 || len == ctx->last_reason_len) {
+        return;
+    }
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 40000) {
+    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 100000) {
         return;
     }
     ctx->last_reason_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, text ? text : "");
+    if (ctx->last_reason_len > 0 && len > ctx->last_reason_len) {
+        json_builder_set_member_name(b, "delta");
+        json_builder_add_string_value(b, text + ctx->last_reason_len);
+    } else {
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, text ? text : "");
+    }
+    ctx->last_reason_len = len;
     json_builder_set_member_name(b, "step");
     json_builder_add_int_value(b, ctx->step_num + 1);
     json_builder_set_member_name(b, "elapsed_ms");
@@ -3475,15 +3487,25 @@ static void pack_builder_on_say(const char *text, void *ud) {
     if (!ctx || !ctx->stream_sse || ctx->client_gone) {
         return;
     }
+    size_t len = text ? strlen(text) : 0;
+    if (len == 0 || len == ctx->last_say_len) {
+        return;
+    }
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 40000) {
+    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 100000) {
         return;
     }
     ctx->last_say_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, text ? text : "");
+    if (ctx->last_say_len > 0 && len > ctx->last_say_len) {
+        json_builder_set_member_name(b, "delta");
+        json_builder_add_string_value(b, text + ctx->last_say_len);
+    } else {
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, text ? text : "");
+    }
+    ctx->last_say_len = len;
     json_builder_set_member_name(b, "elapsed_ms");
     json_builder_add_int_value(b, (now - ctx->t0) / 1000);
     json_builder_end_object(b);
@@ -3547,6 +3569,8 @@ static void pack_builder_on_step_done(void *ud) {
     ctx->step_num++;
     ctx->last_reason_emit_us = 0;
     ctx->last_say_emit_us = 0;
+    ctx->last_reason_len = 0;
+    ctx->last_say_len = 0;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "step");
@@ -4434,6 +4458,8 @@ typedef struct {
     gint64 t0;
     gint64 last_reason_emit_us;
     gint64 last_say_emit_us;
+    size_t last_reason_len;
+    size_t last_say_len;
     int step_num;
     bool client_gone;
 } WebModBuilderCtx;
@@ -4486,13 +4512,21 @@ static void wmb_on_status(const char *status, void *ud) {
 static void wmb_on_reasoning(const char *text, void *ud) {
     WebModBuilderCtx *ctx = ud;
     if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    size_t len = text ? strlen(text) : 0;
+    if (len == 0 || len == ctx->last_reason_len) return;
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 40000) return;
+    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 100000) return;
     ctx->last_reason_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, text ? text : "");
+    if (ctx->last_reason_len > 0 && len > ctx->last_reason_len) {
+        json_builder_set_member_name(b, "delta");
+        json_builder_add_string_value(b, text + ctx->last_reason_len);
+    } else {
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, text ? text : "");
+    }
+    ctx->last_reason_len = len;
     json_builder_set_member_name(b, "step");
     json_builder_add_int_value(b, ctx->step_num + 1);
     json_builder_set_member_name(b, "elapsed_ms");
@@ -4505,13 +4539,21 @@ static void wmb_on_reasoning(const char *text, void *ud) {
 static void wmb_on_say(const char *text, void *ud) {
     WebModBuilderCtx *ctx = ud;
     if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
+    size_t len = text ? strlen(text) : 0;
+    if (len == 0 || len == ctx->last_say_len) return;
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 40000) return;
+    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 100000) return;
     ctx->last_say_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, text ? text : "");
+    if (ctx->last_say_len > 0 && len > ctx->last_say_len) {
+        json_builder_set_member_name(b, "delta");
+        json_builder_add_string_value(b, text + ctx->last_say_len);
+    } else {
+        json_builder_set_member_name(b, "text");
+        json_builder_add_string_value(b, text ? text : "");
+    }
+    ctx->last_say_len = len;
     json_builder_set_member_name(b, "elapsed_ms");
     json_builder_add_int_value(b, (now - ctx->t0) / 1000);
     json_builder_end_object(b);
@@ -4568,6 +4610,8 @@ static void wmb_on_step_done(void *ud) {
     ctx->step_num++;
     ctx->last_reason_emit_us = 0;
     ctx->last_say_emit_us = 0;
+    ctx->last_reason_len = 0;
+    ctx->last_say_len = 0;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "step");
@@ -4870,6 +4914,7 @@ static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const H
     }
     const char *req_mod_id = jstr(obj, "mod_id");
     const char *active_file = jstr(obj, "active_file");
+    bool is_new = jbool(obj, "is_new", false);
     const char *accept_hdr = g_hash_table_lookup(req->headers, "accept");
     bool stream_sse = query_has_true(req->query, "stream") ||
                       (json_object_has_member(obj, "stream") &&
@@ -5000,6 +5045,11 @@ static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const H
         "5. Mod JS runs as a native ES module loaded via `/mods/<id>/<file>`. Export `default` "
         "(or `init(ColoUI)`). Never use Node.js APIs, bundlers, or bare npm imports. Handle "
         "errors gracefully and escape dynamic HTML with `ColoUI.escapeHtml()`.\n"
+        "   - For custom multi-control topbar widgets (timers, badges, segmented toggles), use "
+        "`ColoUI.registerTopbarWidget({ id, className?, title?, render(el) })` instead of hiding "
+        "`registerTopbarAction` buttons with a `MutationObserver`.\n"
+        "   - For `ColoUI.registerSlashCommand({ name, hint, arg?: boolean, run(arg, raw) })`, "
+        "`arg` is a boolean (`true` if the command accepts arguments).\n"
         "6. Scope CSS classes/ids with your mod id prefix (e.g. `.my-mod-*`) and reuse Colosseum "
         "theme CSS variables so mods look native across all 30 dark/light themes: `--ink`, "
         "`--panel`, `--raised`, `--border`, `--muted`, `--text`, `--accent`, `--added`, `--removed`, "
@@ -5018,6 +5068,16 @@ static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const H
     g_autoptr(GString) msg = g_string_new(NULL);
     if (bctx.mod_id && *bctx.mod_id) {
         g_string_append_printf(msg, "Current mod id: %s\n", bctx.mod_id);
+    }
+    if (is_new || !bctx.mod_id || !*bctx.mod_id || g_str_equal(bctx.mod_id, "my-mod")) {
+        if (is_new || !bctx.mod_id || !*bctx.mod_id) {
+            g_string_append(
+                msg,
+                "NOTE: You are creating a NEW mod from a starter scaffold — replace the "
+                "placeholder id `my-mod` with a descriptive lowercase slug matching the feature "
+                "(e.g. `pomodoro-timer`, `zen-mode`, `quick-snippets`), and use that same id "
+                "consistently in `mod.json`, CSS class prefixes, and `ColoUI.storage(...)`.\n");
+        }
     }
     if (active_file && *active_file) {
         g_string_append_printf(msg, "Active editor tab: %s\n", active_file);

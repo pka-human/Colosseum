@@ -3697,6 +3697,11 @@ a.btn-ghost { text-decoration: none; }
 .mod-safe-banner {
   margin-bottom: 12px;
 }
+.mod-topbar-widget {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .mod-editor-toolbar {
   align-items: center;
   gap: 8px;

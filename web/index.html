@@ -544,8 +544,9 @@
   ColoUI.registerView({ id: "my-view", title: "My View", group: "configure", render(el) {} });
   ColoUI.registerInspectorTab({ id: "my-tab", title: "Notes", render(el) {} });
   ColoUI.registerTopbarAction({ id: "my-btn", label: "Ping", onClick() { ColoUI.toast("pong"); } });
+  ColoUI.registerTopbarWidget({ id: "my-widget", render(el) { el.textContent = "Live"; } });
   ColoUI.registerComposerAction({ id: "my-act", label: "★", title: "Action", onClick() {} });
-  ColoUI.registerSlashCommand({ name: "/hello", hint: "Custom command", run(arg) {} });
+  ColoUI.registerSlashCommand({ name: "/hello", hint: "Custom command", arg: true, run(arg) {} });
   ColoUI.registerToolRenderer("my_tool", (ctx) =&gt; `&lt;div&gt;${ctx.resHead}&lt;/div&gt;`);
   ColoUI.registerMessageDecorator((container, session) =&gt; {});
 

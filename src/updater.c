@@ -832,7 +832,7 @@ static void manifest_prune_empty_parents(const char *dst_root, const char *file_
 }
 
 static void manifest_prune_stale(const char *dst_root, GHashTable *old_set,
-                                 GHashTable *new_set) {
+                                 GHashTable *new_set, const char *backup_dir) {
     if (!dst_root || !*dst_root || !old_set || !new_set) {
         return;
     }
@@ -849,10 +849,30 @@ static void manifest_prune_stale(const char *dst_root, GHashTable *old_set,
         }
         g_autofree char *full = g_build_filename(dst_root, rel, NULL);
         if (g_file_test(full, G_FILE_TEST_IS_REGULAR) || g_file_test(full, G_FILE_TEST_IS_SYMLINK)) {
-            g_unlink(full);
+            if (g_unlink(full) != 0) {
+#ifdef _WIN32
+                g_autofree gunichar2 *wfull = g_utf8_to_utf16(full, -1, NULL, NULL, NULL);
+                if (wfull) {
+                    bool moved = false;
+                    if (backup_dir && *backup_dir) {
+                        g_autofree char *base = g_path_get_basename(full);
+                        g_autofree char *bak = g_build_filename(backup_dir, base, NULL);
+                        g_autofree gunichar2 *wbak = g_utf8_to_utf16(bak, -1, NULL, NULL, NULL);
+                        if (wbak && MoveFileExW((const wchar_t *)wfull, (const wchar_t *)wbak,
+                                                MOVEFILE_REPLACE_EXISTING)) {
+                            moved = true;
+                        }
+                    }
+                    if (!moved) {
+                        MoveFileExW((const wchar_t *)wfull, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                }
+#endif
+            }
         }
         manifest_prune_empty_parents(dst_root, full);
     }
+    (void)backup_dir;
 }
 
 #ifndef _WIN32
@@ -1178,7 +1198,7 @@ bool updater_prepare_sync(const UpdateStatus *info, UpdateProgressCb cb, void *u
         g_build_filename(bin_root, "share", "colosseum", "manifest.txt", NULL);
     g_autoptr(GHashTable) new_manifest_set = manifest_read_set(new_manifest);
     if (old_manifest_set && new_manifest_set) {
-        manifest_prune_stale(exe_dir, old_manifest_set, new_manifest_set);
+        manifest_prune_stale(exe_dir, old_manifest_set, new_manifest_set, NULL);
     }
     g_autofree char *new_colo = g_build_filename(exe_dir, COLO_BIN_NAME, NULL);
     chmod(new_colo, 0755);
@@ -1340,11 +1360,50 @@ void updater_cleanup_old_binaries(void) {
     g_dir_close(d);
 }
 
+static bool win_exe_is_inside_dir(const char *exe_path, const char *install_dir) {
+    if (!exe_path || !*exe_path || !install_dir || !*install_dir) {
+        return false;
+    }
+    g_autofree char *ne = g_strdup(exe_path);
+    g_autofree char *ni = g_strdup(install_dir);
+    for (char *p = ne; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    for (char *p = ni; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    size_t ilen = strlen(ni);
+    while (ilen > 1 && ni[ilen - 1] == '/') {
+        ni[--ilen] = '\0';
+    }
+    if (g_ascii_strncasecmp(ne, ni, ilen) != 0) {
+        return false;
+    }
+    return ne[ilen] == '/' || ne[ilen] == '\0';
+}
+
 static void win_update_uninstall_registry(const char *self_exe) {
     HKEY hk = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Colosseum", 0,
-                      KEY_SET_VALUE, &hk) != ERROR_SUCCESS) {
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &hk) != ERROR_SUCCESS) {
+        return;
+    }
+    // Only update DisplayVersion/DisplayName when updating the registered install itself,
+    // never when updating a separate portable copy unpacked elsewhere.
+    wchar_t wloc[32768];
+    DWORD wloc_sz = sizeof wloc;
+    DWORD wtype = 0;
+    if (RegQueryValueExW(hk, L"InstallLocation", NULL, &wtype, (LPBYTE)wloc, &wloc_sz) !=
+            ERROR_SUCCESS ||
+        (wtype != REG_SZ && wtype != REG_EXPAND_SZ) || wloc[0] == L'\0') {
+        RegCloseKey(hk);
+        return;
+    }
+    wloc[G_N_ELEMENTS(wloc) - 1] = L'\0';
+    g_autofree char *loc = g_utf16_to_utf8((const gunichar2 *)wloc, -1, NULL, NULL, NULL);
+    if (!loc || !win_exe_is_inside_dir(self_exe, loc)) {
+        RegCloseKey(hk);
         return;
     }
     char *argv[] = {(char *)self_exe, (char *)"--version", NULL};
@@ -1560,7 +1619,7 @@ bool updater_execute_restart(const char *stage_dir, bool strip_open, bool is_tui
         g_build_filename(src_root, "share", "colosseum", "manifest.txt", NULL);
     g_autoptr(GHashTable) new_manifest_set = manifest_read_set(new_manifest);
     if (share_ok && old_manifest_set && new_manifest_set) {
-        manifest_prune_stale(manifest_root, old_manifest_set, new_manifest_set);
+        manifest_prune_stale(manifest_root, old_manifest_set, new_manifest_set, backup_dir);
     }
     win_update_uninstall_registry(self_exe);
     if (stage_dir && *stage_dir) {

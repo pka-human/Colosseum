@@ -371,7 +371,9 @@
   }
 
   function acceptSlashCommand(name: string) {
-    const cmd = SLASH_COMMANDS.find((c) => c.name === name);
+    const all =
+      typeof coloAllSlashCommands === "function" ? coloAllSlashCommands() : SLASH_COMMANDS;
+    const cmd = all.find((c) => c.name === name);
     const ta = $("composer-input");
     if (!cmd || !ta) return;
     ta.value = `${cmd.name}${cmd.arg ? " " : ""}`;
@@ -398,9 +400,24 @@
       return true;
     }
     if (e.key === "Enter" || e.key === "Tab") {
+      const chosenName = state.slashMatches[state.slashIndex];
+      const all =
+        typeof coloAllSlashCommands === "function" ? coloAllSlashCommands() : SLASH_COMMANDS;
+      const chosen = all.find((c) => c.name === chosenName);
+      const ta = $("composer-input");
+      if (
+        e.key === "Enter" &&
+        chosen &&
+        !chosen.arg &&
+        ta &&
+        ta.value.trim().toLowerCase() === chosen.name
+      ) {
+        hideSlashMenu();
+        return false;
+      }
       e.preventDefault();
       e.stopImmediatePropagation();
-      acceptSlashCommand(state.slashMatches[state.slashIndex]);
+      acceptSlashCommand(chosenName);
       return true;
     }
     if (e.key === "Escape") {

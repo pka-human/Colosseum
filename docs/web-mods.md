@@ -73,9 +73,10 @@ Available methods:
 - `on(event, fn)` / `off(event, fn)`: events are `ready`, `sse`, `view:change`, `session:change`, `theme:change`, `status:update`, `chat:render`.
 - `registerView({ id, title, group?, icon?, render, onShow?, onHide? })`
 - `registerInspectorTab({ id, title, render })`
-- `registerTopbarAction({ id, label, title?, className?, onClick })`
-- `registerComposerAction({ id, label, title?, onClick })`
-- `registerSlashCommand({ name, hint, arg?, run })`
+- `registerTopbarAction({ id, label, title?, className?, onClick })` (returns the created `<button>`)
+- `registerTopbarWidget({ id, className?, title?, render(el) })` (mounts and returns a `<div>` container inside `#topbar-mod-actions` for multi-control widgets)
+- `registerComposerAction({ id, label, title?, onClick })` (returns the created `<button>`)
+- `registerSlashCommand({ name, hint, arg?: boolean, run(arg, raw) })`
 - `registerToolRenderer(toolName, (ctx) => htmlString)`
 - `registerMessageDecorator((container, session) => void)`
 - `storage(modId)` → `{ get(key, fallback?), set(key, value), remove(key) }`
