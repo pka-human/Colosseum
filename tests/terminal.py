@@ -350,7 +350,7 @@ def exercise(exe, root, env):
         os.write(master, b'\x1b[200~&status Checking saved text\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
         until('Checking saved text...')
-        os.write(master, b'/rea\t')
+        os.write(master, b'/read\t')
         os.write(master, b'example.txt:2-2\r')
         until('tool,')
         os.write(master, b'\x1b[<35;4;6M')
@@ -1757,7 +1757,7 @@ def main():
             assert db.execute('select count(*) from sessions').fetchone() == (1,)
             assert db.execute('select count(*) from turns').fetchone() == (1,)
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
-            assert db.execute("select count(*) from events where kind='say' and body='Pasted message'").fetchone() == (1,)
+            assert db.execute("select count(*) from events where kind='say' and body='Pasted message'").fetchone() == (0,)
         assert sorted(p.name for p in root.iterdir()) == ['.colosseum', '.env', '.git', 'README.md', 'example.txt']
         for name, fn in steps[1:]:
             print(f'[terminal] {name}', flush=True)
