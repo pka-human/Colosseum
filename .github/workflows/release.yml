@@ -209,10 +209,23 @@ jobs:
               return deps
 
           queue = [exe]
-          for bundled in ("libopentui.so", "libcolocore.so", "libcolocore.so.1"):
+          for bundled in ("libopentui.so",):
               bp = os.path.join(lib_dir, bundled)
               if os.path.exists(bp):
                   queue.append(bp)
+          # Materialize libcolocore.so.1 as a real regular file (no symlinks inside app bundle)
+          core_link = os.path.join(lib_dir, "libcolocore.so.1")
+          if os.path.lexists(core_link):
+              real_core = os.path.realpath(core_link)
+              tmp_core = os.path.join(lib_dir, ".libcolocore.so.1.tmp")
+              shutil.copy2(real_core, tmp_core)
+              for fn in os.listdir(lib_dir):
+                  if fn.startswith("libcolocore.so"):
+                      os.unlink(os.path.join(lib_dir, fn))
+              os.rename(tmp_core, core_link)
+              st = os.stat(core_link)
+              os.chmod(core_link, st.st_mode | stat.S_IWUSR)
+              queue.append(core_link)
           seen = set()
 
           while queue:
@@ -290,10 +303,19 @@ jobs:
               return deps
 
           queue = [exe]
-          for bundled in ("libcolocore.so", "libcolocore.so.1"):
-              bp = os.path.join(lib_dir, bundled)
-              if os.path.exists(bp):
-                  queue.append(bp)
+          # Materialize libcolocore.so.1 as a real regular file (no symlinks inside app bundle)
+          core_link = os.path.join(lib_dir, "libcolocore.so.1")
+          if os.path.lexists(core_link):
+              real_core = os.path.realpath(core_link)
+              tmp_core = os.path.join(lib_dir, ".libcolocore.so.1.tmp")
+              shutil.copy2(real_core, tmp_core)
+              for fn in os.listdir(lib_dir):
+                  if fn.startswith("libcolocore.so"):
+                      os.unlink(os.path.join(lib_dir, fn))
+              os.rename(tmp_core, core_link)
+              st = os.stat(core_link)
+              os.chmod(core_link, st.st_mode | stat.S_IWUSR)
+              queue.append(core_link)
           seen = set()
           while queue:
               cur = queue.pop(0)
@@ -331,6 +353,7 @@ jobs:
           cp LICENSE "${SRV_STAGE}/"
           chmod +x "${SRV_STAGE}/colo-server"
           "${SRV_STAGE}/colo-server" --version
+          cmake -DROOT="${SRV_STAGE}" -P cmake/WriteReleaseManifest.cmake
           tar -C dist -czf "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "colosseum-server-${TAG}-${TARGET}"
 
           # Standalone libcolocore SDK bundle (network-free, GLib-free C ABI header, pkg-config, libcolocore.so)
@@ -497,12 +520,19 @@ jobs:
               os.path.join(lib_dir, "libopentui.dylib"): os.path.abspath("build"),
           }
           queue = [exe, os.path.join(lib_dir, "libopentui.dylib")]
-          for fn in sorted(os.listdir(lib_dir)):
-              if fn.startswith("libcolocore") and fn.endswith(".dylib"):
-                  p = os.path.join(lib_dir, fn)
-                  if not os.path.islink(p):
-                      orig_dir[p] = os.path.abspath("build")
-                      queue.append(p)
+          # Materialize libcolocore.1.dylib as a real regular file (no symlinks inside app bundle)
+          core_dylib = os.path.join(lib_dir, "libcolocore.1.dylib")
+          if os.path.lexists(core_dylib):
+              real_core = os.path.realpath(core_dylib)
+              tmp_core = os.path.join(lib_dir, ".libcolocore.1.dylib.tmp")
+              shutil.copy2(real_core, tmp_core)
+              for fn in os.listdir(lib_dir):
+                  if fn.startswith("libcolocore") and fn.endswith(".dylib"):
+                      os.unlink(os.path.join(lib_dir, fn))
+              os.rename(tmp_core, core_dylib)
+              make_writable(core_dylib)
+              orig_dir[core_dylib] = os.path.abspath("build")
+              queue.append(core_dylib)
           seen = set()
 
           while queue:
@@ -603,12 +633,19 @@ jobs:
 
           orig_dir = {exe: os.path.dirname(exe)}
           queue = [exe]
-          for fn in sorted(os.listdir(lib_dir)):
-              if fn.startswith("libcolocore") and fn.endswith(".dylib"):
-                  p = os.path.join(lib_dir, fn)
-                  if not os.path.islink(p):
-                      orig_dir[p] = os.path.abspath("build")
-                      queue.append(p)
+          # Materialize libcolocore.1.dylib as a real regular file (no symlinks inside app bundle)
+          core_dylib = os.path.join(lib_dir, "libcolocore.1.dylib")
+          if os.path.lexists(core_dylib):
+              real_core = os.path.realpath(core_dylib)
+              tmp_core = os.path.join(lib_dir, ".libcolocore.1.dylib.tmp")
+              shutil.copy2(real_core, tmp_core)
+              for fn in os.listdir(lib_dir):
+                  if fn.startswith("libcolocore") and fn.endswith(".dylib"):
+                      os.unlink(os.path.join(lib_dir, fn))
+              os.rename(tmp_core, core_dylib)
+              make_writable(core_dylib)
+              orig_dir[core_dylib] = os.path.abspath("build")
+              queue.append(core_dylib)
           seen = set()
           while queue:
               cur = queue.pop(0)
@@ -651,6 +688,7 @@ jobs:
           cp LICENSE "${SRV_STAGE}/"
           chmod +x "${SRV_STAGE}/colo-server"
           "${SRV_STAGE}/colo-server" --version
+          cmake -DROOT="${SRV_STAGE}" -P cmake/WriteReleaseManifest.cmake
           tar -C dist -czf "dist/colosseum-server-${TAG}-${TARGET}.tar.gz" "colosseum-server-${TAG}-${TARGET}"
 
           # Standalone libcolocore SDK bundle (network-free, GLib-free C ABI header, pkg-config, libcolocore.dylib)
@@ -869,6 +907,7 @@ jobs:
           fi
           env -i SYSTEMROOT="${SYSTEMROOT:-C:/Windows}" WINDIR="${WINDIR:-C:/Windows}" \
             PATH="/c/Windows/System32:/c/Windows" "${SRV_STAGE}/colo-server.exe" --version
+          cmake -DROOT="${SRV_STAGE}" -P cmake/WriteReleaseManifest.cmake
           (cd dist && zip -r "colosseum-server-${TAG}-${TARGET}.zip" "colosseum-server-${TAG}-${TARGET}")
 
           # 3. Standalone libcolocore SDK ZIP (network-free, GLib-free C ABI header, pkg-config, libcolocore.dll + import lib)

@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
 Colosseum Server (colo-server) installer for Linux and macOS (per-user, no sudo required)
 
 Lightweight server-only build — no WebUI, no TUI, no OpenTUI/cmark.
-Run any mode or persona over HTTP/SSE, stdio, or daemon on any host/port with or without access keys.
+Run any built-in or custom agent over HTTP/SSE, stdio, or daemon on any host/port with or without access keys.
 
 Options:
   --version <tag>   Install a specific release tag (e.g. v1.6.4)
@@ -287,6 +287,6 @@ if [ "$PATH_UPDATED" = "1" ]; then
 fi
 printf '\n%sExamples:%s\n' "$C_DIM" "$C_RST"
 printf '  %scolo-server --host 0.0.0.0 --port 4096 --access-key secret%s\n' "$C_BOLD" "$C_RST"
-printf '  %scolo-server --persona my-persona --port 8080 --no-auth%s\n' "$C_BOLD" "$C_RST"
-printf '  %scolo-server --mode chat --bind 127.0.0.1 --port 4096%s\n' "$C_BOLD" "$C_RST"
+printf '  %scolo-server --agent my-agent --port 8080 --no-auth%s\n' "$C_BOLD" "$C_RST"
+printf '  %scolo-server --agent chat --bind 127.0.0.1 --port 4096%s\n' "$C_BOLD" "$C_RST"
 printf '  %scolo-server update%s\n' "$C_BOLD" "$C_RST"

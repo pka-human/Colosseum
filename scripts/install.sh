@@ -313,7 +313,7 @@ fi
 printf '\n%sRun:%s\n' "$C_DIM" "$C_RST"
 if [ "$SERVER_ONLY" = "1" ]; then
   printf '  %scolo-server --host 0.0.0.0 --port 4096 --access-key secret%s\n' "$C_BOLD" "$C_RST"
-  printf '  %scolo-server --persona <name> --port 8080 --no-auth%s\n' "$C_BOLD" "$C_RST"
+  printf '  %scolo-server --agent <name> --port 8080 --no-auth%s\n' "$C_BOLD" "$C_RST"
   printf '  %scolo-server update%s\n' "$C_BOLD" "$C_RST"
 else
   printf '  %scolo%s            %s# Native terminal TUI%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
