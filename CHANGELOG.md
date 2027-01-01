@@ -2,6 +2,39 @@
 
 All notable changes to Colosseum (`colo`) are documented in this file.
 
+## [2.1.0] - 2027-01-01
+
+Colosseum 2.1.0 introduces the user-owned Web UI Mod System (`web-mods/` + `window.ColoUI` v1) with full CLI and TUI management parity, externalizes Web UI assets to `share/colosseum/web/` with release manifest stale-file pruning, switches protocol working memory to `&memo` decoupled from UI reasoning visibility, compresses the default system prompt under 15 KB, adds custom pack prompt hooks, persists per-session token stats in SQLite, and fixes Linux/macOS bundled `libcolocore` packaging and CI PTY tests.
+
+### Breaking Changes & Upgrade Notes
+- **Windows upgrade from `v2.0.0`:** Release builds ship the Web UI externally in `share/colosseum/web/` with `COLOSSEUM_EMBED_WEB=OFF` (no embedded fallback). Because the `v2.0.0` Windows self-updater only copied `bin/` and root launcher scripts, Windows users upgrading from `v2.0.0` should reinstall once using the setup installer, `install.ps1`, or the full ZIP; subsequent updates (`2.1.0+`) copy `share/` and prune stale files automatically via `share/colosseum/manifest.txt`.
+- **Removed `&plan` and `&patch`:** Removed cleanly across protocol, runtime, UI, and public C ABI (`COLO_CORE_ABI_VERSION` = 2, no `on_plan_stream`).
+- **Renamed `&thoughts` to `&memo`:** Renamed to avoid frontier CoT-refusal heuristics and separated `[ui] show_reasoning` (`/reasoning`) from `[protocol] memo_protocol` (`/memo`, default `true`).
+
+### Added
+- **Web UI Mod System (`src/web_mods.{h,c}`, `src/server.{h,c}`, `src/main.c`, `tui/commands.c`, `web/`, `docs/web-mods.md`):**
+  - User-owned global mod directory (`<XDG_CONFIG_HOME or user_config_dir>/colosseum/web-mods/<id>/`) that survives `colo update` and never executes JS from untrusted git workspaces.
+  - Strict ID/path/symlink validation, manifest `mod.json` parsing/validation, auto-discovery of `style.css` and `mod.js`, generalized static asset serving from `--web-dir` / `share/colosseum/web/`, `/mods/<id>/<path>` with ETag/`304` and `X-Content-Type-Options: nosniff`, and REST API (`GET/POST /api/web-mods`, `POST /api/web-mods/reload`, `GET/PATCH/DELETE /api/web-mods/:id`).
+  - Versioned `window.ColoUI` v1 frontend SDK (`ready`, `sse`, `view:change`, `session:change`, `theme:change`, `status:update`, `chat:render`, custom views, inspector tabs, topbar/composer actions, slash commands, tool renderers, message decorators, namespaced `storage(modId)`), Safe Mode (`?nomods=1` / `?safe=1` and `--no-web-mods` / `COLOSSEUM_NO_WEB_MODS=1`), and in-app **Web Mods** manager with file editor modal.
+  - Full CLI (`colo mod [list|path|info|create|install|enable|disable|toggle|remove]`) and TUI (`/mods ...`) parity; excluded from `colo-core` and `colo-server`.
+- **External Web UI assets & release manifest pruning (`cmake/WriteReleaseManifest.cmake`, `src/server.c`, `src/updater.c`, `packaging/windows/`):**
+  - Release builds serve Web UI assets from `share/colosseum/web/` with mtime/size ETag and `304 Not Modified`, and prune removed files on updates using `share/colosseum/manifest.txt`.
+- **Custom pack prompt hooks & agent `build_prompt(ctx)` (`src/profile.{h,c}`, `src/prompt.c`, `src/lua_pack.c`):** Added pluggable pack prompt hooks and agent-level prompt composition hooks.
+- **Persistent per-session `AgentStats` in SQLite (`src/session.{h,c}`, `src/agent.c`):** Preserved token, cache, epoch, compaction, and step stats across restarts and session switches.
+- **Automatic `.git/info/exclude` for scratch paths (`src/workspace.{h,c}`):** Automatically excludes `.colosseum/{tmp,sketchpad,reports}/` in workspace git repos without modifying `.gitignore`.
+
+### Changed
+- **Compact system prompt (`< 15 KB`):** Compressed default system prompt while keeping strict anti-XML/DSML tool-call guards, clarified `§env` metadata, `# Skills`, `&status`/`&say` steering & user-language rules, `colo.glob` dir-relative paths, and documented the max `n=500` cap for `&find` and `&grep`.
+- **Decoupled reasoning display from protocol `&memo`:** `[ui] show_reasoning` (`/reasoning`) controls UI visibility only; `[protocol] memo_protocol` (`/memo`) controls the factual engineering checkpoint block in protocol prompts.
+- **Installer examples updated:** Updated post-install CLI examples in `scripts/install.sh` and `scripts/install-server.sh` from `--persona`/`--mode` to `--agent`.
+
+### Fixed
+- **Bundled `libcolocore` packaging on Linux & macOS (`.github/workflows/release.yml`):** Materialized `lib/libcolocore.so.1` and `lib/libcolocore.1.dylib` as regular files inside `colosseum-*` and `colosseum-server-*` app bundles (keeping full versioned symlinks only in `libcolocore-*` SDK archives), fixing missing `libcolocore.so.1` errors on updates and preventing stale `libcolocore.so.2.0.x` accumulation.
+- **Server release manifests (`.github/workflows/release.yml`):** Generated `share/colosseum/manifest.txt` for `colo-server` bundles across Linux, macOS, and Windows.
+- **Linux `server_resolve_exe_path()` (`src/server.c`):** Stripped trailing `" (deleted)"` suffix from `/proc/self/exe` so disk Web UI assets continue resolving after in-place binary replacement.
+- **CRLF-tolerant `&edit` (`src/tools.c`):** Preserved line endings and matched CRLF files cleanly during `&edit` replacements.
+- **CI PTY tests & compiler warnings (`tests/terminal.py`, `src/tools.c`):** Updated `terminal.py` for removed `&plan` and renamed `/reasoning` / `&memo`, and guarded Windows-only `tmp_is_symlink_or_reparse()` to eliminate GCC `-Wunused-function` warnings on Linux/macOS.
+
 ## [2.0.0] - 2026-12-27
 
 Colosseum 2.0.0 is a major architectural release introducing the standalone, network-free `libcolocore` C23 library, a unified `Agent` model replacing legacy modes and personas, declarative protocol turn control, multi-session `--no-workspace` `colo-server` hosting, persistent subagent transcripts, cross-turn `&thoughts` working memory, automatic temp/snapshot GC, and a comprehensive security, concurrency, and memory-safety hardening pass across every layer.
