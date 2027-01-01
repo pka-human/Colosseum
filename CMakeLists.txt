@@ -202,6 +202,7 @@ if(NOT COLO_ONLY_CORE)
     add_library(colo-runtime-ui STATIC
       src/builder.c
       src/themes.c
+      src/web_mods.c
       src/updater.c
       src/server.c
       "${WEB_ASSETS_HEADER}")

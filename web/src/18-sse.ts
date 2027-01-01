@@ -149,6 +149,7 @@
       if (state.status) state.status.live_status = txt;
       updateBusyUI(true, txt);
       renderLiveRegion();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "status", data: d });
     });
     es.addEventListener("say", (e) => {
       if (state.sse !== es) return;
@@ -159,6 +160,7 @@
       syncLiveStepSeq(d.step_seq);
       state.streamSay = d.text || "";
       renderLiveRegion();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "say", data: d });
     });
     es.addEventListener("reasoning", (e) => {
       if (state.sse !== es) return;
@@ -169,6 +171,7 @@
       syncLiveStepSeq(d.step_seq);
       state.streamReasoning = d.text || "";
       renderLiveRegion();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "reasoning", data: d });
     });
     es.addEventListener("queue", (e) => {
       if (state.sse !== es) return;
@@ -176,6 +179,7 @@
       const d = parseSseJson(e.data);
       if (!isForActiveSession(d)) return;
       updateQueueUI(d.queue_len || 0, d.queued_text || "");
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "queue", data: d });
     });
     es.addEventListener("todo", (e) => {
       if (state.sse !== es) return;
@@ -184,6 +188,7 @@
       if (!isForActiveSession(d)) return;
       state.activeSession!.todo = d.todo || "";
       renderInspector();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "todo", data: d });
     });
     es.addEventListener("subagents", (e) => {
       if (state.sse !== es) return;
@@ -198,6 +203,7 @@
       } else {
         renderLiveRegion();
       }
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "subagents", data: d });
     });
     es.addEventListener("tool_start", (e) => {
       if (state.sse !== es) return;
@@ -207,6 +213,7 @@
       syncLiveStepSeq(d.step_seq);
       state.liveTools.push({ name: d.name, argument: d.argument, body: d.body || "", kind: "", output: "" });
       renderLiveRegion();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "tool_start", data: d });
     });
     es.addEventListener("tool_result", (e) => {
       if (state.sse !== es) return;
@@ -222,6 +229,7 @@
         state.liveTools.push(d);
       }
       renderLiveRegion();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "tool_result", data: d });
     });
     es.addEventListener("step_done", async (e) => {
       if (state.sse !== es) return;
@@ -235,6 +243,7 @@
       if (typeof d.queue_len === "number") {
         updateQueueUI(d.queue_len, d.queued_text || "");
       }
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "step_done", data: d });
       // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
       if (state.activeSession) {
         await loadSession(state.activeSession.id, { fromStepDone: true });
@@ -248,6 +257,7 @@
       state.mcpToolsCache.clear();
       onWorkspaceChangedForComposer();
       await refreshAll();
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "workspace", data: {} });
     });
     es.addEventListener("update", (e) => {
       if (state.sse !== es) return;
@@ -299,6 +309,7 @@
       if (state.activeSession) {
         await loadSession(state.activeSession.id);
       }
+      if (typeof coloModEmit === "function") coloModEmit("sse", { type: "done", data: d });
     });
   }
 

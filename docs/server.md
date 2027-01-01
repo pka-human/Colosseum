@@ -73,6 +73,7 @@ cmake --build build-server --parallel
 | `GET /api/providers` · `POST /api/providers` | List, add/update, select (`POST /api/providers/:id/select`), or delete providers. |
 | `GET /api/models` | Fetch available models from the active provider + recent models. |
 | `GET /api/themes` · `POST /api/theme` | List all 30 themes with RGB hex palettes and switch active theme. |
+| `GET /api/web-mods` · `POST /api/web-mods` | List, create, or install user-owned Web UI mods (`GET/PATCH/DELETE /api/web-mods/:id`, `POST /api/web-mods/reload`, assets served at `/mods/<id>/<path>`). See [web-mods.md](web-mods.md). |
 | `GET /api/packs` · `POST /api/packs` | List built-in + custom packs; create or update custom packs (persisted to `.ini`). |
 | `PATCH /api/packs/:name` · `DELETE /api/packs/:name` | Enable/disable a pack (or single `command`), or delete a custom pack. |
 | `POST /api/packs/reload` | Reload `.ini` packs from global and workspace directories. |

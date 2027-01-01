@@ -516,6 +516,11 @@
       );
     };
 
+    if (typeof coloRenderModTool === "function") {
+      const modHtml = coloRenderModTool(opts);
+      if (modHtml) return modHtml;
+    }
+
     if (cmdName === "&lua") {
       if (cmdBody.trim()) {
         const lc = countLines(cmdBody);

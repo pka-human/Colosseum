@@ -8,6 +8,7 @@
 #ifndef COLOSSEUM_SERVER_ONLY
 #include "themes.h"
 #include "web_assets.h"
+#include "web_mods.h"
 #endif
 #include <curl/curl.h>
 #include <errno.h>
@@ -101,6 +102,7 @@ struct ColoServer {
     char *cors_origin;
 #ifndef COLOSSEUM_SERVER_ONLY
     char *web_dir;
+    bool no_web_mods;
 #endif
     srv_sock_t listen_fd;
     volatile gint stop_flag;
@@ -391,6 +393,51 @@ static void json_add_theme_obj(JsonBuilder *b, int idx) {
     }
     json_builder_end_object(b);
     json_builder_end_object(b);
+}
+
+static void json_add_web_mod_obj(JsonBuilder *b, const WebMod *wm) {
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_string_value(b, wm->id ? wm->id : "");
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, wm->name ? wm->name : "");
+    json_builder_set_member_name(b, "version");
+    json_builder_add_string_value(b, wm->version ? wm->version : "1.0.0");
+    json_builder_set_member_name(b, "description");
+    json_builder_add_string_value(b, wm->description ? wm->description : "");
+    json_builder_set_member_name(b, "author");
+    json_builder_add_string_value(b, wm->author ? wm->author : "");
+    json_builder_set_member_name(b, "enabled");
+    json_builder_add_boolean_value(b, wm->enabled);
+    json_builder_set_member_name(b, "order");
+    json_builder_add_int_value(b, wm->order);
+    json_builder_set_member_name(b, "dir_path");
+    json_builder_add_string_value(b, wm->dir_path ? wm->dir_path : "");
+    json_builder_set_member_name(b, "manifest_path");
+    json_builder_add_string_value(b, wm->manifest_path ? wm->manifest_path : "");
+    json_builder_set_member_name(b, "error");
+    json_builder_add_string_value(b, wm->error ? wm->error : "");
+    json_builder_set_member_name(b, "styles");
+    json_builder_begin_array(b);
+    for (guint j = 0; wm->styles && j < wm->styles->len; j++) {
+        json_builder_add_string_value(b, wm->styles->pdata[j]);
+    }
+    json_builder_end_array(b);
+    json_builder_set_member_name(b, "scripts");
+    json_builder_begin_array(b);
+    for (guint j = 0; wm->scripts && j < wm->scripts->len; j++) {
+        json_builder_add_string_value(b, wm->scripts->pdata[j]);
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+}
+
+static void json_add_web_mods_array(JsonBuilder *b, GPtrArray *list) {
+    json_builder_begin_array(b);
+    for (guint i = 0; list && i < list->len; i++) {
+        json_add_web_mod_obj(b, list->pdata[i]);
+    }
+    json_builder_end_array(b);
 }
 #endif
 
@@ -1560,7 +1607,8 @@ static void send_response_etag(ColoServer *srv, srv_sock_t fd, int code, const c
     if (etag && *etag) {
         g_string_append_printf(hdr, "ETag: %s\r\n", etag);
     }
-    g_string_append(hdr, "Cache-Control: no-cache\r\n");
+    g_string_append(hdr, "Cache-Control: no-cache\r\n"
+                         "X-Content-Type-Options: nosniff\r\n");
     append_cors_header(hdr, srv, true);
     g_string_append(hdr, "Connection: close\r\n\r\n");
     if (code != 304 && data && len > 0 && len <= 16384) {
@@ -1942,7 +1990,14 @@ static char *server_resolve_exe_path(void) {
         return NULL;
     }
     buf[n] = '\0';
-    return g_strdup(buf);
+    const char *del = " (deleted)";
+    size_t dlen = strlen(del);
+    size_t len = strlen(buf);
+    while (len > dlen && g_str_has_suffix(buf, del)) {
+        len -= dlen;
+        buf[len] = '\0';
+    }
+    return *buf ? g_strdup(buf) : NULL;
 #endif
 }
 
@@ -1992,24 +2047,135 @@ static GPtrArray *server_web_search_dirs(ColoServer *srv) {
     return dirs;
 }
 
+static const char *mime_type_for_path(const char *path) {
+    if (!path) {
+        return "application/octet-stream";
+    }
+    const char *dot = strrchr(path, '.');
+    if (!dot) {
+        return "application/octet-stream";
+    }
+    if (g_ascii_strcasecmp(dot, ".html") == 0 || g_ascii_strcasecmp(dot, ".htm") == 0) {
+        return "text/html; charset=utf-8";
+    }
+    if (g_ascii_strcasecmp(dot, ".css") == 0) {
+        return "text/css; charset=utf-8";
+    }
+    if (g_ascii_strcasecmp(dot, ".js") == 0 || g_ascii_strcasecmp(dot, ".mjs") == 0) {
+        return "application/javascript; charset=utf-8";
+    }
+    if (g_ascii_strcasecmp(dot, ".json") == 0 || g_ascii_strcasecmp(dot, ".map") == 0) {
+        return "application/json; charset=utf-8";
+    }
+    if (g_ascii_strcasecmp(dot, ".svg") == 0) {
+        return "image/svg+xml";
+    }
+    if (g_ascii_strcasecmp(dot, ".png") == 0) {
+        return "image/png";
+    }
+    if (g_ascii_strcasecmp(dot, ".jpg") == 0 || g_ascii_strcasecmp(dot, ".jpeg") == 0) {
+        return "image/jpeg";
+    }
+    if (g_ascii_strcasecmp(dot, ".webp") == 0) {
+        return "image/webp";
+    }
+    if (g_ascii_strcasecmp(dot, ".gif") == 0) {
+        return "image/gif";
+    }
+    if (g_ascii_strcasecmp(dot, ".ico") == 0) {
+        return "image/x-icon";
+    }
+    if (g_ascii_strcasecmp(dot, ".woff2") == 0) {
+        return "font/woff2";
+    }
+    if (g_ascii_strcasecmp(dot, ".woff") == 0) {
+        return "font/woff";
+    }
+    if (g_ascii_strcasecmp(dot, ".ttf") == 0) {
+        return "font/ttf";
+    }
+    if (g_ascii_strcasecmp(dot, ".otf") == 0) {
+        return "font/otf";
+    }
+    if (g_ascii_strcasecmp(dot, ".txt") == 0 || g_ascii_strcasecmp(dot, ".md") == 0) {
+        return "text/plain; charset=utf-8";
+    }
+    return "application/octet-stream";
+}
+
+static char *srv_compute_file_etag(const char *fpath) {
+    GStatBuf st;
+    if (fpath && g_stat(fpath, &st) == 0) {
+        return g_strdup_printf("\"%" G_GINT64_FORMAT "-%" G_GINT64_FORMAT "\"",
+                               (gint64)st.st_mtime, (gint64)st.st_size);
+    }
+    return NULL;
+}
+
+static bool srv_path_under_dir(const char *base_dir, const char *candidate) {
+    g_autofree char *cbase = g_canonicalize_filename(base_dir, NULL);
+    g_autofree char *ccand = g_canonicalize_filename(candidate, NULL);
+    if (!cbase || !ccand) {
+        return false;
+    }
+    size_t blen = strlen(cbase);
+    while (blen > 1 && (cbase[blen - 1] == '/' || cbase[blen - 1] == '\\')) {
+        cbase[--blen] = '\0';
+    }
+#ifdef _WIN32
+    if (g_ascii_strncasecmp(cbase, ccand, blen) != 0) {
+        return false;
+    }
+#else
+    if (strncmp(cbase, ccand, blen) != 0) {
+        return false;
+    }
+#endif
+    return ccand[blen] == '/' || ccand[blen] == '\\';
+}
+
+static bool srv_has_symlink_chain(const char *base_dir, const char *rel_path) {
+    if (g_file_test(base_dir, G_FILE_TEST_IS_SYMLINK)) {
+        return true;
+    }
+    g_auto(GStrv) segs = g_strsplit(rel_path, "/", -1);
+    g_autofree char *cur = g_strdup(base_dir);
+    for (int i = 0; segs && segs[i]; i++) {
+        g_autofree char *next = g_build_filename(cur, segs[i], NULL);
+        if (g_file_test(next, G_FILE_TEST_IS_SYMLINK)) {
+            return true;
+        }
+        g_free(cur);
+        cur = g_steal_pointer(&next);
+    }
+    return false;
+}
+
 static char *server_load_disk_asset(ColoServer *srv, const char *asset_name, gsize *len_out,
                                     char **etag_out) {
+    if (!web_mod_safe_rel_path(asset_name)) {
+        return NULL;
+    }
     g_autoptr(GPtrArray) dirs = server_web_search_dirs(srv);
     for (guint i = 0; i < dirs->len; i++) {
-        g_autofree char *fpath = g_build_filename(dirs->pdata[i], asset_name, NULL);
+        const char *base = dirs->pdata[i];
+        if (!base || !g_file_test(base, G_FILE_TEST_IS_DIR)) {
+            continue;
+        }
+        if (srv_has_symlink_chain(base, asset_name)) {
+            continue;
+        }
+        g_autofree char *fpath = g_build_filename(base, asset_name, NULL);
+        if (!srv_path_under_dir(base, fpath) || !g_file_test(fpath, G_FILE_TEST_IS_REGULAR)) {
+            continue;
+        }
         g_autofree char *data = NULL;
         gsize len = 0;
         if (!g_file_get_contents(fpath, &data, &len, NULL)) {
             continue;
         }
         if (etag_out) {
-            GStatBuf st;
-            if (g_stat(fpath, &st) == 0) {
-                *etag_out = g_strdup_printf("\"%" G_GINT64_FORMAT "-%" G_GINT64_FORMAT "\"",
-                                            (gint64)st.st_mtime, (gint64)st.st_size);
-            } else {
-                *etag_out = NULL;
-            }
+            *etag_out = srv_compute_file_etag(fpath);
         }
         if (len_out) {
             *len_out = len;
@@ -2074,7 +2240,7 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *eps[] = {"/api/health",   "/api/status",   "/api/config",   "/api/profile",
                              "/api/providers","/api/models",
 #ifndef COLOSSEUM_SERVER_ONLY
-                             "/api/themes",
+                             "/api/themes",   "/api/web-mods",
 #endif
                              "/api/packs",
                              "/api/agents", "/api/skills",   "/api/subagents","/api/prompt",
@@ -2099,7 +2265,48 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     }
 
 #ifndef COLOSSEUM_SERVER_ONLY
+    if (g_str_has_prefix(path, "/mods/")) {
+        if (srv->no_web_mods) {
+            send_json_error(srv, fd, 403, "Web UI mods are disabled (--no-web-mods)");
+            return;
+        }
+        const char *rest = path + strlen("/mods/");
+        const char *slash = strchr(rest, '/');
+        if (!slash || slash == rest || !slash[1]) {
+            send_json_error(srv, fd, 404, "Not found");
+            return;
+        }
+        g_autofree char *mod_id = srv_url_decode(rest, (size_t)(slash - rest));
+        g_autofree char *rel_raw = srv_url_decode(slash + 1, strlen(slash + 1));
+        if (!web_mod_valid_id(mod_id) || !web_mod_safe_rel_path(rel_raw)) {
+            send_json_error(srv, fd, 400, "Invalid mod asset path");
+            return;
+        }
+        char rerr[256] = {0};
+        g_autofree char *full = web_mods_resolve_asset(mod_id, rel_raw, rerr, sizeof rerr);
+        if (!full) {
+            send_json_error(srv, fd, 404, rerr[0] ? rerr : "Mod asset not found");
+            return;
+        }
+        g_autofree char *data = NULL;
+        gsize dlen = 0;
+        if (!g_file_get_contents(full, &data, &dlen, NULL)) {
+            send_json_error(srv, fd, 404, "Mod asset not readable");
+            return;
+        }
+        g_autofree char *etag = srv_compute_file_etag(full);
+        const char *ctype_mod = mime_type_for_path(rel_raw);
+        const char *inm_mod = req->headers ? g_hash_table_lookup(req->headers, "if-none-match") : NULL;
+        if (inm_mod && etag && *etag && strstr(inm_mod, etag) != NULL) {
+            send_response_etag(srv, fd, 304, ctype_mod, etag, NULL, 0);
+            return;
+        }
+        send_response_etag(srv, fd, 200, ctype_mod, etag, data, dlen);
+        return;
+    }
+
     const char *asset_name = NULL;
+    g_autofree char *dynamic_asset = NULL;
     const char *ctype = "text/plain; charset=utf-8";
     const unsigned char *embedded = NULL;
     size_t embedded_size = 0;
@@ -2129,6 +2336,14 @@ static void handle_static(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         embedded = web_mark_svg_data;
         embedded_size = web_mark_svg_size;
         embedded_etag = web_mark_svg_etag;
+    } else if (path && path[0] == '/' && path[1]) {
+        dynamic_asset = srv_url_decode(path + 1, strlen(path + 1));
+        if (!web_mod_safe_rel_path(dynamic_asset)) {
+            send_json_error(srv, fd, 404, "Not found");
+            return;
+        }
+        asset_name = dynamic_asset;
+        ctype = mime_type_for_path(dynamic_asset);
     } else {
         send_json_error(srv, fd, 404, "Not found");
         return;
@@ -5968,6 +6183,208 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         send_json(srv, fd, 200, js);
         return;
     }
+
+    // ---------- Web UI Mods ----------
+    if ((g_str_equal(m, "GET") && g_str_equal(p, "/api/web-mods")) ||
+        (g_str_equal(m, "POST") && g_str_equal(p, "/api/web-mods/reload"))) {
+        g_autoptr(GPtrArray) list = web_mods_scan();
+        g_autofree char *mdir = web_mods_user_dir();
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "disabled_by_flag");
+        json_builder_add_boolean_value(b, srv->no_web_mods);
+        json_builder_set_member_name(b, "mods_dir");
+        json_builder_add_string_value(b, mdir ? mdir : "");
+        json_builder_set_member_name(b, "mods");
+        json_add_web_mods_array(b, list);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 200, js);
+        return;
+    }
+    if (g_str_equal(m, "POST") && g_str_equal(p, "/api/web-mods")) {
+        JsonParser *parser = NULL;
+        JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+        if (!obj) {
+            send_json_error(srv, fd, 400, "Invalid JSON");
+            return;
+        }
+        char merr[256] = {0};
+        g_autofree char *created_id = NULL;
+        const char *install_path = jstr(obj, "install_path");
+        bool ok = false;
+        if (install_path && *install_path) {
+            ok = web_mods_install_dir(install_path, &created_id, merr, sizeof merr);
+        } else {
+            const char *id = jstr(obj, "id");
+            const char *name = jstr(obj, "name");
+            const char *desc = jstr(obj, "description");
+            const char *css = jstr(obj, "css");
+            const char *js_src = jstr(obj, "js");
+            ok = web_mods_create(id, name, desc, css, js_src, NULL, merr, sizeof merr);
+            if (ok) {
+                created_id = g_strdup(id);
+            }
+        }
+        g_object_unref(parser);
+        if (!ok) {
+            send_json_error(srv, fd, 400, merr[0] ? merr : "Failed to create mod");
+            return;
+        }
+        WebMod *wm = web_mods_find(created_id);
+        g_autoptr(GPtrArray) list = web_mods_scan();
+        g_autofree char *mdir = web_mods_user_dir();
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "ok");
+        json_builder_add_boolean_value(b, TRUE);
+        json_builder_set_member_name(b, "mods_dir");
+        json_builder_add_string_value(b, mdir ? mdir : "");
+        if (wm) {
+            json_builder_set_member_name(b, "mod");
+            json_add_web_mod_obj(b, wm);
+            web_mod_free(wm);
+        }
+        json_builder_set_member_name(b, "mods");
+        json_add_web_mods_array(b, list);
+        json_builder_end_object(b);
+        g_autofree char *js = json_build_to_string(b);
+        send_json(srv, fd, 201, js);
+        return;
+    }
+    if (g_str_has_prefix(p, "/api/web-mods/")) {
+        const char *rest = p + strlen("/api/web-mods/");
+        if (strchr(rest, '/')) {
+            send_json_error(srv, fd, 404, "Not found");
+            return;
+        }
+        g_autofree char *mod_id = srv_url_decode(rest, strlen(rest));
+        if (!web_mod_valid_id(mod_id)) {
+            send_json_error(srv, fd, 400, "Invalid mod id");
+            return;
+        }
+        if (g_str_equal(m, "GET")) {
+            WebMod *wm = web_mods_find(mod_id);
+            if (!wm) {
+                send_json_error(srv, fd, 404, "Mod not found");
+                return;
+            }
+            g_autoptr(GPtrArray) file_list = web_mods_list_files(mod_id);
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "mod");
+            json_add_web_mod_obj(b, wm);
+            json_builder_set_member_name(b, "file_list");
+            json_builder_begin_array(b);
+            for (guint j = 0; file_list && j < file_list->len; j++) {
+                json_builder_add_string_value(b, file_list->pdata[j]);
+            }
+            json_builder_end_array(b);
+            json_builder_set_member_name(b, "files");
+            json_builder_begin_object(b);
+            for (guint j = 0; file_list && j < file_list->len; j++) {
+                const char *rel = file_list->pdata[j];
+                bool is_text = g_str_has_suffix(rel, ".json") || g_str_has_suffix(rel, ".css") ||
+                               g_str_has_suffix(rel, ".js") || g_str_has_suffix(rel, ".mjs") ||
+                               g_str_has_suffix(rel, ".svg") || g_str_has_suffix(rel, ".txt") ||
+                               g_str_has_suffix(rel, ".md") || g_str_has_suffix(rel, ".html");
+                if (!is_text) {
+                    continue;
+                }
+                g_autofree char *fdata = NULL;
+                gsize flen = 0;
+                if (web_mods_read_file(mod_id, rel, &fdata, &flen, NULL, 0) &&
+                    flen <= 512u * 1024u && g_utf8_validate(fdata, (gssize)flen, NULL)) {
+                    json_builder_set_member_name(b, rel);
+                    json_builder_add_string_value(b, fdata);
+                }
+            }
+            json_builder_end_object(b);
+            json_builder_end_object(b);
+            web_mod_free(wm);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        if (g_str_equal(m, "PATCH")) {
+            JsonParser *parser = NULL;
+            JsonObject *obj = parse_json_obj(req->body, req->body_len, &parser);
+            if (!obj) {
+                send_json_error(srv, fd, 400, "Invalid JSON");
+                return;
+            }
+            char merr[256] = {0};
+            bool ok = true;
+            if (json_object_has_member(obj, "files") && !json_object_get_null_member(obj, "files")) {
+                JsonNode *fn = json_object_get_member(obj, "files");
+                if (!fn || !JSON_NODE_HOLDS_OBJECT(fn)) {
+                    g_object_unref(parser);
+                    send_json_error(srv, fd, 400, "'files' must be an object");
+                    return;
+                }
+                JsonObject *fobj = json_node_get_object(fn);
+                g_autoptr(GList) keys = json_object_get_members(fobj);
+                for (GList *l = keys; l && ok; l = l->next) {
+                    const char *rel = l->data;
+                    const char *val = jstr(fobj, rel);
+                    if (!val) {
+                        snprintf(merr, sizeof merr, "File '%s' content must be a string", rel);
+                        ok = false;
+                        break;
+                    }
+                    ok = web_mods_save_file(mod_id, rel, val, merr, sizeof merr);
+                }
+            }
+            if (ok && json_object_has_member(obj, "enabled") &&
+                !json_object_get_null_member(obj, "enabled")) {
+                ok = web_mods_set_enabled(mod_id, jbool(obj, "enabled", true), merr, sizeof merr);
+            }
+            g_object_unref(parser);
+            if (!ok) {
+                send_json_error(srv, fd, 400, merr[0] ? merr : "Failed to update mod");
+                return;
+            }
+            WebMod *wm = web_mods_find(mod_id);
+            g_autoptr(GPtrArray) list = web_mods_scan();
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            if (wm) {
+                json_builder_set_member_name(b, "mod");
+                json_add_web_mod_obj(b, wm);
+                web_mod_free(wm);
+            }
+            json_builder_set_member_name(b, "mods");
+            json_add_web_mods_array(b, list);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+        if (g_str_equal(m, "DELETE")) {
+            char derr[256] = {0};
+            if (!web_mods_delete(mod_id, derr, sizeof derr)) {
+                send_json_error(srv, fd, 404, derr[0] ? derr : "Failed to delete mod");
+                return;
+            }
+            g_autoptr(GPtrArray) list = web_mods_scan();
+            g_autoptr(JsonBuilder) b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok");
+            json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "mods");
+            json_add_web_mods_array(b, list);
+            json_builder_end_object(b);
+            g_autofree char *js = json_build_to_string(b);
+            send_json(srv, fd, 200, js);
+            return;
+        }
+    }
 #endif
 
     // ---------- Skills (Global & Workspace, incl. Claude SKILL.md YAML frontmatter) ----------
@@ -8593,6 +9010,10 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
                            : NULL;
 #ifndef COLOSSEUM_SERVER_ONLY
     srv->web_dir = g_strdup(opts && opts->web_dir ? opts->web_dir : "");
+    const char *env_no_mods = g_getenv("COLOSSEUM_NO_WEB_MODS");
+    srv->no_web_mods = (opts && opts->no_web_mods) ||
+                       (env_no_mods && (*env_no_mods == '1' ||
+                                        g_ascii_strcasecmp(env_no_mods, "true") == 0));
 #endif
     srv->wake_interval_sec = opts ? opts->wake_interval_sec : 0;
     srv->wake_prompt = g_strdup(opts && opts->wake_prompt ? opts->wake_prompt : "");

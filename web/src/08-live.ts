@@ -131,6 +131,13 @@
 
     box.innerHTML = html;
 
+    if (typeof coloRunMessageDecorators === "function") {
+      coloRunMessageDecorators(box, state.activeSession);
+    }
+    if (typeof coloModEmit === "function") {
+      coloModEmit("chat:render", { container: box, session: state.activeSession });
+    }
+
     // Trigger lazy detail load for any status block that was kept open across re-render
     qselAll(box, "details.status-block[open]").forEach((d) => {
       const turns = (d.dataset.turns || "").split(",").map(Number).filter(Boolean);

@@ -86,6 +86,7 @@
   }
 
   function switchViewNow(name: string) {
+    const prev = state.view;
     if (name !== "chat" && state.composerFullscreen) setComposerFullscreen(false);
     state.view = name;
     qsa(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
@@ -98,8 +99,10 @@
     }
     if (name === "mcp") loadMcpServers();
     if (name === "themes") renderThemesGallery();
+    if (name === "mods" && typeof loadWebMods === "function") loadWebMods();
     if (name === "providers") loadProviders();
     if (name === "backend") renderBackendView();
+    if (typeof coloNotifyViewChange === "function") coloNotifyViewChange(name, prev);
     updateColosseumArt();
   }
 

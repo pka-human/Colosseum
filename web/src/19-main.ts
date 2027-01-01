@@ -28,9 +28,13 @@
     initSlashCommands();
     initBtwModal();
     initComposerTools();
-    qsa(".nav-item").forEach((b: any) => {
-      b.addEventListener("click", () => switchView(b.dataset.view));
-    });
+    const navList = qs(".nav-list");
+    if (navList) {
+      navList.addEventListener("click", (e: Event) => {
+        const b = tgt(e).closest(".nav-item");
+        if (b && b.dataset && b.dataset.view) switchView(b.dataset.view);
+      });
+    }
 
     $("btn-sidebar-toggle").addEventListener("click", () =>
       setSidebarOpen(!$("sidebar").classList.contains("open"))
@@ -254,14 +258,18 @@
       window.open(`/api/sessions/${state.activeSession.id}/export`, "_blank");
     });
 
-    // Inspector tabs
-    qsa(".insp-tab").forEach((t) => {
-      t.addEventListener("click", () => {
+    // Inspector tabs (delegated so mod-registered tabs work seamlessly)
+    const inspTabs = qs(".inspector-tabs");
+    if (inspTabs) {
+      inspTabs.addEventListener("click", (e: Event) => {
+        const t = tgt(e).closest(".insp-tab");
+        if (!t || !t.dataset || !t.dataset.tab) return;
         qsa(".insp-tab").forEach((x: any) => x.classList.toggle("active", x === t));
         qsa(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `insp-${t.dataset.tab}`));
         if (t.dataset.tab === "diff") refreshDiff();
+        if (typeof coloNotifyInspectorTab === "function") coloNotifyInspectorTab(t.dataset.tab);
       });
-    });
+    }
     if ($("btn-subagent-back")) {
       $("btn-subagent-back").addEventListener("click", () => closeSubagentChat());
     }

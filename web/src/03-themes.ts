@@ -13,6 +13,7 @@
     if (coloArt.canvas && coloArt.reduced) coloArtRender();
     const cyc = $("btn-cycle-theme");
     if (cyc) cyc.title = `Theme: ${theme.name} — click for next`;
+    if (typeof coloModEmit === "function") coloModEmit("theme:change", theme);
   }
 
   const THEME_COLOR_KEYS = [

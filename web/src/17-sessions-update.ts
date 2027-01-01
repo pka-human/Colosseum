@@ -70,6 +70,7 @@
     updateBusyUI(!!st.busy, st.live_status || "Working...");
     updateQueueUI(st.queue_len || 0, st.queued_text || "");
     refreshAiBuilderModelBadge();
+    if (typeof coloModEmit === "function") coloModEmit("status:update", st);
   }
 
   const ICON_SEND_BTN =
@@ -220,6 +221,7 @@
     else scrollChatBottom();
     // Refresh sidebar session list asynchronously so it never delays rendering committed chat turns.
     loadSessions();
+    if (typeof coloModEmit === "function") coloModEmit("session:change", state.activeSession);
   }
 
   async function refreshAll() {

@@ -11,6 +11,7 @@
 #ifndef COLOSSEUM_SERVER_ONLY
 #include "themes.h"
 #include "ui.h"
+#include "web_mods.h"
 #endif
 #include "updater.h"
 #include <errno.h>
@@ -1241,6 +1242,7 @@ int main(int argc, char **argv) {
     const char *srv_web_dir = NULL;
     int srv_max_sessions = 0;
     bool no_workspace_opt = false;
+    bool no_web_mods_opt = false;
     int wake_interval_sec = 0;
     const char *wake_prompt = NULL;
 
@@ -1427,6 +1429,161 @@ int main(int argc, char **argv) {
 #endif
             argv++;
             argc--;
+#ifndef COLOSSEUM_SERVER_ONLY
+        } else if (g_str_equal(argv[1], "mod") || g_str_equal(argv[1], "mods")) {
+            const char *action = argc >= 3 ? argv[2] : "list";
+            const char *arg1 = argc >= 4 ? argv[3] : NULL;
+            const char *arg2 = argc >= 5 ? argv[4] : NULL;
+            if (g_str_equal(action, "path")) {
+                g_autofree char *dir = web_mods_user_dir();
+                puts(dir ? dir : "");
+                return 0;
+            }
+            if (g_str_equal(action, "list") || g_str_equal(action, "ls")) {
+                g_autofree char *dir = web_mods_user_dir();
+                g_autoptr(GPtrArray) list = web_mods_scan();
+                printf("Web mods dir: %s\n", dir ? dir : "");
+                if (!list || list->len == 0) {
+                    puts("  (no mods installed)");
+                    return 0;
+                }
+                for (guint i = 0; i < list->len; i++) {
+                    const WebMod *wm = list->pdata[i];
+                    const char *st = (wm->error && *wm->error) ? "err"
+                                     : wm->enabled             ? "on"
+                                                               : "off";
+                    printf("  %-18s [%-3s] ord=%-3d v%-7s %s%s%s\n",
+                           wm->id ? wm->id : "", st, wm->order,
+                           wm->version ? wm->version : "1.0.0",
+                           wm->name ? wm->name : "",
+                           (wm->error && *wm->error) ? "  ERROR: "
+                           : (wm->description && *wm->description) ? "  - "
+                                                                   : "",
+                           (wm->error && *wm->error) ? wm->error
+                           : (wm->description ? wm->description : ""));
+                }
+                return 0;
+            }
+            if (g_str_equal(action, "info")) {
+                if (!arg1) {
+                    fputs("Usage: colo mod info <id>\n", stderr);
+                    return 2;
+                }
+                WebMod *wm = web_mods_find(arg1);
+                if (!wm) {
+                    fprintf(stderr, "Web mod '%s' not found\n", arg1);
+                    return 1;
+                }
+                printf("id:          %s\nname:        %s\nversion:     %s\nenabled:     %s\n"
+                       "order:       %d\ndir:         %s\nmanifest:    %s\n",
+                       wm->id ? wm->id : "", wm->name ? wm->name : "",
+                       wm->version ? wm->version : "1.0.0", wm->enabled ? "true" : "false",
+                       wm->order, wm->dir_path ? wm->dir_path : "",
+                       wm->manifest_path ? wm->manifest_path : "");
+                if (wm->description && *wm->description) {
+                    printf("description: %s\n", wm->description);
+                }
+                if (wm->author && *wm->author) {
+                    printf("author:      %s\n", wm->author);
+                }
+                if (wm->error && *wm->error) {
+                    printf("error:       %s\n", wm->error);
+                }
+                printf("styles:      ");
+                for (guint i = 0; wm->styles && i < wm->styles->len; i++) {
+                    printf("%s%s", i ? ", " : "", (const char *)wm->styles->pdata[i]);
+                }
+                putchar('\n');
+                printf("scripts:     ");
+                for (guint i = 0; wm->scripts && i < wm->scripts->len; i++) {
+                    printf("%s%s", i ? ", " : "", (const char *)wm->scripts->pdata[i]);
+                }
+                putchar('\n');
+                g_autoptr(GPtrArray) files = web_mods_list_files(arg1);
+                printf("files:       ");
+                for (guint i = 0; files && i < files->len; i++) {
+                    printf("%s%s", i ? ", " : "", (const char *)files->pdata[i]);
+                }
+                putchar('\n');
+                web_mod_free(wm);
+                return 0;
+            }
+            if (g_str_equal(action, "create") || g_str_equal(action, "new")) {
+                if (!arg1) {
+                    fputs("Usage: colo mod create <id> [name]\n", stderr);
+                    return 2;
+                }
+                char merr[256] = {0};
+                g_autofree char *out_dir = NULL;
+                if (!web_mods_create(arg1, arg2, NULL, NULL, NULL, &out_dir, merr, sizeof merr)) {
+                    fprintf(stderr, "Failed to create mod: %s\n", merr);
+                    return 1;
+                }
+                printf("Created web mod '%s' at %s\n", arg1, out_dir ? out_dir : "");
+                return 0;
+            }
+            if (g_str_equal(action, "install") || g_str_equal(action, "add")) {
+                if (!arg1) {
+                    fputs("Usage: colo mod install <folder>\n", stderr);
+                    return 2;
+                }
+                char merr[256] = {0};
+                g_autofree char *installed_id = NULL;
+                if (!web_mods_install_dir(arg1, &installed_id, merr, sizeof merr)) {
+                    fprintf(stderr, "Failed to install mod: %s\n", merr);
+                    return 1;
+                }
+                g_autofree char *dir = web_mods_user_dir();
+                printf("Installed web mod '%s' into %s/%s\n", installed_id ? installed_id : "",
+                       dir ? dir : "", installed_id ? installed_id : "");
+                return 0;
+            }
+            if (g_str_equal(action, "enable") || g_str_equal(action, "on") ||
+                g_str_equal(action, "disable") || g_str_equal(action, "off") ||
+                g_str_equal(action, "toggle")) {
+                if (!arg1) {
+                    fprintf(stderr, "Usage: colo mod %s <id>\n", action);
+                    return 2;
+                }
+                bool want = true;
+                if (g_str_equal(action, "disable") || g_str_equal(action, "off")) {
+                    want = false;
+                } else if (g_str_equal(action, "toggle")) {
+                    WebMod *wm = web_mods_find(arg1);
+                    if (!wm) {
+                        fprintf(stderr, "Web mod '%s' not found\n", arg1);
+                        return 1;
+                    }
+                    want = !wm->enabled;
+                    web_mod_free(wm);
+                }
+                char merr[256] = {0};
+                if (!web_mods_set_enabled(arg1, want, merr, sizeof merr)) {
+                    fprintf(stderr, "Failed to update mod '%s': %s\n", arg1, merr);
+                    return 1;
+                }
+                printf("Web mod '%s' %s\n", arg1, want ? "enabled" : "disabled");
+                return 0;
+            }
+            if (g_str_equal(action, "remove") || g_str_equal(action, "rm") ||
+                g_str_equal(action, "delete")) {
+                if (!arg1) {
+                    fputs("Usage: colo mod remove <id>\n", stderr);
+                    return 2;
+                }
+                char merr[256] = {0};
+                if (!web_mods_delete(arg1, merr, sizeof merr)) {
+                    fprintf(stderr, "Failed to remove mod '%s': %s\n", arg1, merr);
+                    return 1;
+                }
+                printf("Removed web mod '%s'\n", arg1);
+                return 0;
+            }
+            fprintf(stderr,
+                    "Usage: colo mod [list | path | info <id> | create <id> [name] | "
+                    "install <folder> | enable|disable|toggle <id> | remove <id>]\n");
+            return 2;
+#endif
         }
     }
 
@@ -1494,6 +1651,7 @@ int main(int argc, char **argv) {
         OPT_WAKE_PROMPT,
         OPT_NO_STDIN,
         OPT_NO_WORKSPACE,
+        OPT_NO_WEB_MODS,
         OPT_MAX_SESSIONS
     };
     const struct option options[] = {
@@ -1569,6 +1727,7 @@ int main(int argc, char **argv) {
         {"wake-prompt", 1, NULL, OPT_WAKE_PROMPT},
         {"no-stdin", 0, NULL, OPT_NO_STDIN},
         {"no-workspace", 0, NULL, OPT_NO_WORKSPACE},
+        {"no-web-mods", 0, NULL, OPT_NO_WEB_MODS},
         {"max-sessions", 1, NULL, OPT_MAX_SESSIONS},
         {"no-auto-title", 0, NULL, OPT_NO_AUTO_TITLE},
         {"auto-title", 0, NULL, OPT_AUTO_TITLE},
@@ -1769,6 +1928,9 @@ int main(int argc, char **argv) {
         case OPT_NO_WORKSPACE:
             no_workspace_opt = true;
             break;
+        case OPT_NO_WEB_MODS:
+            no_web_mods_opt = true;
+            break;
         case OPT_MAX_SESSIONS:
             srv_max_sessions = atoi(optarg);
             if (srv_max_sessions < 1) {
@@ -1884,7 +2046,7 @@ int main(int argc, char **argv) {
                  "Server, API & Autonomous Daemon:\n"
                  "  colo serve [--host|--bind 127.0.0.1] [--port 4096] [--open] [--api-only]\n"
                  "             [--token|--access-key SECRET | --no-auth] [--cors ORIGIN] [--web-dir DIR]\n"
-                 "             [--no-workspace] [--max-sessions N] [--wake-every 5m] [--wake-prompt TEXT]\n"
+                 "             [--no-workspace] [--no-web-mods] [--max-sessions N] [--wake-every 5m] [--wake-prompt TEXT]\n"
                  "  colo web   [--port 4096]                  (shortcut for `colo serve --open`)\n"
                  "  colo daemon [--agent <agent>] [--wake-every 5m] [--prompt KICKOFF]\n"
                  "              [--port PORT] [--host IP] [--token SECRET] [--api-only] [--no-stdin]\n"
@@ -1895,6 +2057,8 @@ int main(int argc, char **argv) {
                  "  colo agent [list | coding | chat | custom | <agent>]\n"
                  "  colo pack  install <file.lua|file.ini|folder|url> [--workspace]\n"
                  "  colo pack  list | colo pack remove <name>\n"
+                 "  colo mod   [list | path | info <id> | create <id> [name] | install <folder> |\n"
+                 "              enable|disable|toggle <id> | remove <id>]\n"
                  "  colo update [--check]                     (check or install latest GitHub release)\n"
                  "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"
                  "       [--packs all|none|core,fs,exec,web,vision,subagents,skills,mcp,<custom>]\n"
@@ -2147,6 +2311,7 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
             .no_workspace = no_workspace_opt || prof->no_workspace,
+            .no_web_mods = no_web_mods_opt,
             .max_concurrent_sessions = srv_max_sessions,
         };
         code = run_daemon(&s, cfg, prof, prompts, wake_interval_sec, wake_prompt, daemon_no_stdin,
@@ -2167,6 +2332,7 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
             .no_workspace = no_workspace_opt || prof->no_workspace,
+            .no_web_mods = no_web_mods_opt,
             .max_concurrent_sessions = srv_max_sessions,
         };
 #ifndef COLOSSEUM_SERVER_ONLY

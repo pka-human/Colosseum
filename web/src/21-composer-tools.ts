@@ -391,15 +391,3 @@
     renderComposerAttachments();
     updateMentionHighlight();
   }
-
-  // Boot
-  initEvents();
-  refreshAll()
-    .then(() => {
-      connectSSE();
-      loadUpdateStatus(false);
-    })
-    .catch((e: any) => {
-      $("conn-dot").classList.add("offline");
-      toast(`Failed to load workspace: ${e.message}`, "err");
-    });

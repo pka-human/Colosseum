@@ -17,6 +17,7 @@ typedef struct {
     const char *wake_prompt;     // optional periodic wakeup prompt
     bool enable_scheduler;       // true = run autonomous timers + Lua watchers + periodic wakeups
     bool no_workspace;           // true = disable workspace FS endpoints & workspace env
+    bool no_web_mods;            // true = disable Web UI mods loading & /mods/* serving
     int max_concurrent_sessions; // multi-session pool cap (0 = default 64)
 } ColoServerConfig;
 

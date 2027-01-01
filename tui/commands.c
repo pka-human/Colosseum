@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "mcp.h"
 #include "snapshot.h"
+#include "web_mods.h"
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -44,6 +45,7 @@ const Command commands[] = {
     {"/activity", "Inspect the latest commands and results", false},
     {"/diff", "Review workspace Git changes", false},
     {"/theme", "Preview and select a color theme", false},
+    {"/mods", "Manage Web UI mods (/mods [list|info|create|install|enable|disable|toggle|remove|path])", false},
     {"/sessions", "Resume or delete a workspace session", false},
     {"/resume", "Open a session by number", true},
     {"/new", "Start an empty session", false},
@@ -3385,6 +3387,130 @@ void submit(UI *u) {
                         notice(u, terr->message);
                     }
                     u->dirty = true;
+                }
+            }
+        } else if (!strcmp(copy, "/mods")) {
+            g_autofree char *sub = arg ? g_strstrip(g_strdup(arg)) : g_strdup("");
+            if (!*sub || g_ascii_strcasecmp(sub, "list") == 0 ||
+                g_ascii_strcasecmp(sub, "ls") == 0) {
+                g_autofree char *mdir = web_mods_user_dir();
+                g_autoptr(GPtrArray) list = web_mods_scan();
+                if (!list || list->len == 0) {
+                    g_autofree char *msg =
+                        g_strdup_printf("No Web UI mods installed. Dir: %s", mdir ? mdir : "");
+                    notice(u, msg);
+                } else {
+                    g_autoptr(GString) sb = g_string_new("Web mods: ");
+                    for (guint i = 0; i < list->len; i++) {
+                        const WebMod *wm = list->pdata[i];
+                        const char *st = (wm->error && *wm->error) ? "err"
+                                         : wm->enabled             ? "on"
+                                                                   : "off";
+                        if (i > 0) {
+                            g_string_append(sb, ", ");
+                        }
+                        g_string_append_printf(sb, "%s [%s]", wm->id ? wm->id : "", st);
+                    }
+                    g_string_append_printf(sb, " (dir: %s)", mdir ? mdir : "");
+                    notice(u, sb->str);
+                }
+            } else if (g_ascii_strcasecmp(sub, "path") == 0) {
+                g_autofree char *mdir = web_mods_user_dir();
+                notice(u, mdir ? mdir : "");
+            } else {
+                g_auto(GStrv) parts = g_strsplit(sub, " ", 3);
+                const char *verb = parts[0] ? g_strstrip(parts[0]) : "";
+                const char *a1 = (parts[0] && parts[1]) ? g_strstrip(parts[1]) : NULL;
+                const char *a2 = (parts[0] && parts[1] && parts[2]) ? g_strstrip(parts[2]) : NULL;
+                char merr[256] = {0};
+                if (g_ascii_strcasecmp(verb, "info") == 0 && a1 && *a1) {
+                    WebMod *wm = web_mods_find(a1);
+                    if (!wm) {
+                        g_autofree char *m = g_strdup_printf("Web mod '%s' not found.", a1);
+                        notice(u, m);
+                    } else {
+                        g_autofree char *m = g_strdup_printf(
+                            "Mod '%s' v%s [%s] styles=%u scripts=%u %s",
+                            wm->id ? wm->id : "", wm->version ? wm->version : "1.0.0",
+                            (wm->error && *wm->error) ? wm->error
+                            : wm->enabled             ? "on"
+                                                      : "off",
+                            wm->styles ? wm->styles->len : 0u,
+                            wm->scripts ? wm->scripts->len : 0u,
+                            wm->dir_path ? wm->dir_path : "");
+                        notice(u, m);
+                        web_mod_free(wm);
+                    }
+                } else if ((g_ascii_strcasecmp(verb, "create") == 0 ||
+                            g_ascii_strcasecmp(verb, "new") == 0) &&
+                           a1 && *a1) {
+                    g_autofree char *out_dir = NULL;
+                    if (web_mods_create(a1, a2, NULL, NULL, NULL, &out_dir, merr, sizeof merr)) {
+                        g_autofree char *m = g_strdup_printf(
+                            "Created Web UI mod '%s' at %s", a1, out_dir ? out_dir : "");
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to create mod.");
+                    }
+                } else if ((g_ascii_strcasecmp(verb, "install") == 0 ||
+                            g_ascii_strcasecmp(verb, "add") == 0) &&
+                           a1 && *a1) {
+                    const char *rest = sub + strlen(verb);
+                    while (*rest == ' ') {
+                        rest++;
+                    }
+                    g_autofree char *inst_id = NULL;
+                    if (web_mods_install_dir(rest, &inst_id, merr, sizeof merr)) {
+                        g_autofree char *m = g_strdup_printf(
+                            "Installed Web UI mod '%s'.", inst_id ? inst_id : "");
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to install mod.");
+                    }
+                } else if ((g_ascii_strcasecmp(verb, "enable") == 0 ||
+                            g_ascii_strcasecmp(verb, "on") == 0 ||
+                            g_ascii_strcasecmp(verb, "disable") == 0 ||
+                            g_ascii_strcasecmp(verb, "off") == 0 ||
+                            g_ascii_strcasecmp(verb, "toggle") == 0) &&
+                           a1 && *a1) {
+                    bool want = true;
+                    bool ok_target = true;
+                    if (g_ascii_strcasecmp(verb, "disable") == 0 ||
+                        g_ascii_strcasecmp(verb, "off") == 0) {
+                        want = false;
+                    } else if (g_ascii_strcasecmp(verb, "toggle") == 0) {
+                        WebMod *wm = web_mods_find(a1);
+                        if (!wm) {
+                            g_autofree char *m = g_strdup_printf("Web mod '%s' not found.", a1);
+                            notice(u, m);
+                            ok_target = false;
+                        } else {
+                            want = !wm->enabled;
+                            web_mod_free(wm);
+                        }
+                    }
+                    if (ok_target) {
+                        if (web_mods_set_enabled(a1, want, merr, sizeof merr)) {
+                            g_autofree char *m = g_strdup_printf(
+                                "Web mod '%s' %s.", a1, want ? "enabled" : "disabled");
+                            notice(u, m);
+                        } else {
+                            notice(u, merr[0] ? merr : "Failed to update mod.");
+                        }
+                    }
+                } else if ((g_ascii_strcasecmp(verb, "remove") == 0 ||
+                            g_ascii_strcasecmp(verb, "rm") == 0 ||
+                            g_ascii_strcasecmp(verb, "delete") == 0) &&
+                           a1 && *a1) {
+                    if (web_mods_delete(a1, merr, sizeof merr)) {
+                        g_autofree char *m = g_strdup_printf("Removed Web UI mod '%s'.", a1);
+                        notice(u, m);
+                    } else {
+                        notice(u, merr[0] ? merr : "Failed to remove mod.");
+                    }
+                } else {
+                    notice(u, "Usage: /mods [list | path | info <id> | create <id> [name] | "
+                              "install <dir> | enable|disable|toggle <id> | remove <id>]");
                 }
             }
         } else if (!strcmp(copy, "/reset")) {

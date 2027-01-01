@@ -31,6 +31,7 @@
     { name: "/mcp", hint: "Open MCP Servers" },
     { name: "/packs", hint: "Open Studio" },
     { name: "/theme", hint: "Open Themes" },
+    { name: "/mods", hint: "Open Web Mods manager" },
     { name: "/cd", hint: "Change workspace directory", arg: true },
     { name: "/dir", hint: "Change workspace directory", arg: true },
     { name: "/agent", hint: "Switch active agent (or open Agents tab)", arg: true },
@@ -70,9 +71,11 @@
   }
 
   function showSlashHelp() {
+    const all =
+      typeof coloAllSlashCommands === "function" ? coloAllSlashCommands() : SLASH_COMMANDS;
     uiDialogOpen({
       title: "Slash commands",
-      message: SLASH_COMMANDS.map((c) => `${c.name}${c.arg ? " …" : ""} — ${c.hint}`).join("\n"),
+      message: all.map((c: any) => `${c.name}${c.arg ? " …" : ""} — ${c.hint}`).join("\n"),
       okLabel: "Close",
     });
   }
@@ -239,6 +242,9 @@
       case "/theme":
         switchViewNow("themes");
         return;
+      case "/mods":
+        switchViewNow("mods");
+        return;
       case "/cd":
       case "/dir":
         if (!arg) {
@@ -312,6 +318,9 @@
         showSlashHelp();
         return;
       default:
+        if (typeof coloRunModSlashCommand === "function" && (await coloRunModSlashCommand(name, arg, text))) {
+          return;
+        }
         toast(`Unknown slash command: ${name}. Type / for the command palette.`, "err");
     }
   }
@@ -319,7 +328,9 @@
   function slashMatchesFor(input: string): SlashCommand[] {
     const s = String(input || "");
     if (!s.startsWith("/") || /\s/.test(s)) return [];
-    return SLASH_COMMANDS.filter((c) => {
+    const all =
+      typeof coloAllSlashCommands === "function" ? coloAllSlashCommands() : SLASH_COMMANDS;
+    return all.filter((c: any) => {
       if (c.name === "/gladius" && !(state.status && state.status.gladius_available)) return false;
       return c.name.startsWith(s.toLowerCase());
     }).slice(0, 12);

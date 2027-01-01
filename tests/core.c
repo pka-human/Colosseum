@@ -13,6 +13,7 @@
 #include "themes.h"
 #include "tools.h"
 #include "updater.h"
+#include "web_mods.h"
 #include "workspace.h"
 #include <curl/curl.h>
 #include <errno.h>
@@ -9213,6 +9214,256 @@ static void custom_pack_and_agent_prompt_hooks_test(void) {
     }
 }
 
+static void web_mods_registry_and_security_test(void) {
+    g_assert_true(web_mod_valid_id("my-mod"));
+    g_assert_true(web_mod_valid_id("mod_01"));
+    g_assert_true(web_mod_valid_id("a"));
+    g_assert_false(web_mod_valid_id(""));
+    g_assert_false(web_mod_valid_id("MyMod"));
+    g_assert_false(web_mod_valid_id("-bad"));
+    g_assert_false(web_mod_valid_id("../escape"));
+    g_assert_false(web_mod_valid_id("a/b"));
+
+    g_assert_true(web_mod_safe_rel_path("style.css"));
+    g_assert_true(web_mod_safe_rel_path("assets/icon.svg"));
+    g_assert_false(web_mod_safe_rel_path(""));
+    g_assert_false(web_mod_safe_rel_path("/etc/passwd"));
+    g_assert_false(web_mod_safe_rel_path("C:/Windows/win.ini"));
+    g_assert_false(web_mod_safe_rel_path("../secret"));
+    g_assert_false(web_mod_safe_rel_path("assets/../../secret"));
+    g_assert_false(web_mod_safe_rel_path("assets\\icon.svg"));
+    g_assert_false(web_mod_safe_rel_path("./style.css"));
+
+    g_autofree char *tmp = g_dir_make_tmp("colo-webmods-XXXXXX", NULL);
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    char err[256] = {0};
+    g_autofree char *dir_b = NULL;
+    g_assert_true(web_mods_create("zeta-mod", "Zeta Mod", "Second", NULL, NULL, &dir_b, err,
+                                  sizeof err));
+    g_assert_nonnull(dir_b);
+    // Duplicate creation must fail.
+    g_assert_false(web_mods_create("zeta-mod", "Dup", "", NULL, NULL, NULL, err, sizeof err));
+
+    // Create alpha mod with lower order via install_dir.
+    g_autofree char *src = g_build_filename(tmp, "src-alpha", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(src, 0700), ==, 0);
+    g_autofree char *src_manifest = g_build_filename(src, "mod.json", NULL);
+    g_autofree char *src_css = g_build_filename(src, "style.css", NULL);
+    g_assert_true(g_file_set_contents(
+        src_manifest,
+        "{\"id\":\"alpha-mod\",\"name\":\"Alpha\",\"order\":10,\"enabled\":true,\"custom_key\":42}",
+        -1, NULL));
+    g_assert_true(g_file_set_contents(src_css, "body { --accent: #ff00aa; }\n", -1, NULL));
+
+    g_autofree char *inst_id = NULL;
+    g_assert_true(web_mods_install_dir(src, &inst_id, err, sizeof err));
+    g_assert_cmpstr(inst_id, ==, "alpha-mod");
+
+    g_autoptr(GPtrArray) list = web_mods_scan();
+    g_assert_cmpuint(list->len, ==, 2);
+    const WebMod *m0 = list->pdata[0];
+    const WebMod *m1 = list->pdata[1];
+    g_assert_cmpstr(m0->id, ==, "alpha-mod");
+    g_assert_cmpstr(m1->id, ==, "zeta-mod");
+    g_assert_cmpuint(m0->styles->len, ==, 1); // auto-discovered style.css
+
+    // Toggle disabled preserves custom_key.
+    g_assert_true(web_mods_set_enabled("alpha-mod", false, err, sizeof err));
+    WebMod *found = web_mods_find("alpha-mod");
+    g_assert_nonnull(found);
+    g_assert_false(found->enabled);
+    web_mod_free(found);
+    g_autofree char *mraw = NULL;
+    g_assert_true(web_mods_read_file("alpha-mod", "mod.json", &mraw, NULL, err, sizeof err));
+    g_assert_nonnull(strstr(mraw, "\"custom_key\""));
+    g_assert_nonnull(strstr(mraw, "42"));
+
+    // Invalid JSON mod.json save must be rejected; traversal must be rejected.
+    g_assert_false(web_mods_save_file("alpha-mod", "mod.json", "{broken", err, sizeof err));
+    g_assert_false(web_mods_save_file("alpha-mod", "../evil.js", "x", err, sizeof err));
+    g_assert_null(web_mods_resolve_asset("alpha-mod", "../zeta-mod/mod.json", err, sizeof err));
+
+    g_assert_true(web_mods_delete("alpha-mod", err, sizeof err));
+    g_assert_true(web_mods_delete("zeta-mod", err, sizeof err));
+    g_autoptr(GPtrArray) after = web_mods_scan();
+    g_assert_cmpuint(after->len, ==, 0);
+
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    test_rm_tree(tmp);
+}
+
+static long test_http_call_headers(const char *method, const char *url, const char *req_hdr,
+                                   const char *body, char **out_body, char **out_hdrs) {
+    CURL *c = curl_easy_init();
+    if (!c) {
+        return -1;
+    }
+    g_autoptr(GString) resp = g_string_new(NULL);
+    g_autoptr(GString) rhdr = g_string_new(NULL);
+    struct curl_slist *hdrs = NULL;
+    if (body) {
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    }
+    if (req_hdr) {
+        hdrs = curl_slist_append(hdrs, req_hdr);
+    }
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, test_curl_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, resp);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, test_curl_write);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, rhdr);
+    if (hdrs) {
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    }
+    if (body) {
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    }
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+    CURLcode rc = curl_easy_perform(c);
+    long code = -1;
+    if (rc == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    }
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    if (out_body) {
+        *out_body = g_string_free(g_steal_pointer(&resp), FALSE);
+    }
+    if (out_hdrs) {
+        *out_hdrs = g_string_free(g_steal_pointer(&rhdr), FALSE);
+    }
+    return code;
+}
+
+static void server_web_mods_http_and_static_test(void) {
+    g_autofree char *tmp = g_dir_make_tmp("colo-webmod-srv-XXXXXX", NULL);
+    g_autofree char *web = g_build_filename(tmp, "web", NULL);
+    g_autofree char *sub = g_build_filename(web, "sub", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+    g_autofree char *extra = g_build_filename(web, "extra.json", NULL);
+    g_autofree char *icon = g_build_filename(sub, "icon.svg", NULL);
+    g_assert_true(g_file_set_contents(extra, "{\"hello\":true}", -1, NULL));
+    g_assert_true(g_file_set_contents(icon, "<svg></svg>", -1, NULL));
+
+    const char *old_xdg = g_getenv("XDG_CONFIG_HOME");
+    g_autofree char *saved_xdg = old_xdg ? g_strdup(old_xdg) : NULL;
+    g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
+
+    Session s;
+    g_assert_true(session_open(&s, tmp, ":memory:"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = agent_default_profile(cfg);
+    ColoServerConfig opts = {
+        .host = "127.0.0.1", .port = 0, .api_only = false, .web_dir = web};
+    char err[256] = {0};
+    ColoServer *srv = colo_server_new(&s, cfg, prof, &opts, err, sizeof err);
+    g_assert_nonnull(srv);
+    g_assert_true(colo_server_start_async(srv));
+    int port = colo_server_port(srv);
+    g_assert_cmpint(port, >, 0);
+
+    // Generalized static asset serving.
+    g_autofree char *u_extra = g_strdup_printf("http://127.0.0.1:%d/extra.json", port);
+    g_autofree char *r_extra = NULL;
+    g_autofree char *h_extra = NULL;
+    g_assert_cmpint(test_http_call_headers("GET", u_extra, NULL, NULL, &r_extra, &h_extra), ==, 200);
+    g_assert_nonnull(strstr(r_extra, "\"hello\":true"));
+    g_assert_nonnull(strstr(h_extra, "application/json"));
+    g_assert_nonnull(strstr(h_extra, "nosniff"));
+
+    g_autofree char *u_icon = g_strdup_printf("http://127.0.0.1:%d/sub/icon.svg", port);
+    g_autofree char *r_icon = NULL;
+    g_assert_cmpint(test_http_call("GET", u_icon, NULL, NULL, &r_icon), ==, 200);
+    g_assert_nonnull(strstr(r_icon, "<svg>"));
+
+    // Create mod via REST API.
+    g_autofree char *u_mods = g_strdup_printf("http://127.0.0.1:%d/api/web-mods", port);
+    g_autofree char *r_create = NULL;
+    g_assert_cmpint(
+        test_http_call("POST", u_mods,
+                       "{\"id\":\"demo-mod\",\"name\":\"Demo Mod\",\"description\":\"hi\"}",
+                       NULL, &r_create),
+        ==, 201);
+    g_assert_nonnull(strstr(r_create, "demo-mod"));
+
+    // GET mod asset + ETag 304.
+    g_autofree char *u_css = g_strdup_printf("http://127.0.0.1:%d/mods/demo-mod/style.css", port);
+    g_autofree char *r_css = NULL;
+    g_autofree char *h_css = NULL;
+    g_assert_cmpint(test_http_call_headers("GET", u_css, NULL, NULL, &r_css, &h_css), ==, 200);
+    g_assert_nonnull(strstr(h_css, "text/css"));
+    const char *etag_ln = strstr(h_css, "ETag:");
+    g_assert_nonnull(etag_ln);
+    const char *etag_eol = strstr(etag_ln, "\r\n");
+    g_autofree char *inm = g_strdup_printf("If-None-Match: %.*s",
+                                           (int)(etag_eol - (etag_ln + 6)), etag_ln + 6);
+    g_assert_cmpint(test_http_call_headers("GET", u_css, inm, NULL, NULL, NULL), ==, 304);
+
+    // JS asset MIME type.
+    g_autofree char *u_js = g_strdup_printf("http://127.0.0.1:%d/mods/demo-mod/mod.js", port);
+    g_autofree char *h_js = NULL;
+    g_assert_cmpint(test_http_call_headers("GET", u_js, NULL, NULL, NULL, &h_js), ==, 200);
+    g_assert_nonnull(strstr(h_js, "application/javascript"));
+
+    // Traversal must be rejected.
+    g_autofree char *u_trav =
+        g_strdup_printf("http://127.0.0.1:%d/mods/demo-mod/%%2e%%2e/%%2e%%2e/etc/passwd", port);
+    g_autofree char *r_trav = NULL;
+    long trav_code = test_http_call("GET", u_trav, NULL, NULL, &r_trav);
+    g_assert_true(trav_code == 400 || trav_code == 404);
+
+    // GET & PATCH mod.
+    g_autofree char *u_one = g_strdup_printf("http://127.0.0.1:%d/api/web-mods/demo-mod", port);
+    g_autofree char *r_one = NULL;
+    g_assert_cmpint(test_http_call("GET", u_one, NULL, NULL, &r_one), ==, 200);
+    g_assert_nonnull(strstr(r_one, "mod.json"));
+    g_autofree char *r_patch = NULL;
+    g_assert_cmpint(test_http_call("PATCH", u_one, "{\"enabled\":false}", NULL, &r_patch), ==, 200);
+    g_assert_nonnull(strstr(r_patch, "\"enabled\":false"));
+
+    // DELETE mod.
+    g_autofree char *r_del = NULL;
+    g_assert_cmpint(test_http_call("DELETE", u_one, NULL, NULL, &r_del), ==, 200);
+    colo_server_stop(srv);
+    colo_server_free(srv);
+
+    // Safe mode server flag (--no-web-mods).
+    ColoServerConfig opts_off = {
+        .host = "127.0.0.1", .port = 0, .api_only = false, .web_dir = web, .no_web_mods = true};
+    ColoServer *srv_off = colo_server_new(&s, cfg, prof, &opts_off, err, sizeof err);
+    g_assert_nonnull(srv_off);
+    g_assert_true(colo_server_start_async(srv_off));
+    int port_off = colo_server_port(srv_off);
+    g_autofree char *u_list_off = g_strdup_printf("http://127.0.0.1:%d/api/web-mods", port_off);
+    g_autofree char *r_list_off = NULL;
+    g_assert_cmpint(test_http_call("GET", u_list_off, NULL, NULL, &r_list_off), ==, 200);
+    g_assert_nonnull(strstr(r_list_off, "\"disabled_by_flag\":true"));
+    g_autofree char *u_mod_off =
+        g_strdup_printf("http://127.0.0.1:%d/mods/demo-mod/mod.js", port_off);
+    g_autofree char *r_mod_off = NULL;
+    g_assert_cmpint(test_http_call("GET", u_mod_off, NULL, NULL, &r_mod_off), ==, 403);
+    colo_server_stop(srv_off);
+    colo_server_free(srv_off);
+
+    profile_free(prof);
+    config_free(cfg);
+    session_close(&s);
+    if (saved_xdg) {
+        g_setenv("XDG_CONFIG_HOME", saved_xdg, TRUE);
+    } else {
+        g_unsetenv("XDG_CONFIG_HOME");
+    }
+    test_rm_tree(tmp);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -9303,6 +9554,8 @@ int main(int argc, char **argv) {
                     stream_premature_eof_retry_and_ai_builder_reply_test);
     g_test_add_func("/session/stats-persistence", session_stats_persistence_test);
     g_test_add_func("/prompt/custom-pack-and-agent-hooks", custom_pack_and_agent_prompt_hooks_test);
+    g_test_add_func("/web-mods/registry-and-security", web_mods_registry_and_security_test);
+    g_test_add_func("/server/web-mods-http-and-static", server_web_mods_http_and_static_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {

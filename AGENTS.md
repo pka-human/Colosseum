@@ -31,6 +31,7 @@ Colosseum is a native C23 universal AI agent harness (`colo`, headless `colo-ser
   - **UI / Server (`colo-runtime-ui` & executables):**
     - `builder.{h,c}` — Sandboxed AI Pack / Agent / Skill Studio builder.
     - `themes.{h,c}` — 30 shared dark/light themes + custom themes.
+    - `web_mods.{h,c}` — User-owned Web UI CSS/ES-module mod registry (`<config>/colosseum/web-mods/`, `colo mod`, `/mods`, `/api/web-mods`, `/mods/*`, `window.ColoUI` v1; excluded from `colo-server`).
     - `updater.{h,c}` — GitHub Releases self-updater (atomic Unix rename + `execv`, native Windows NTFS rename + child-wait proxy).
     - `server.{h,c}` — Zero-dependency C23 HTTP/1.1 + SSE server, REST API, `--no-workspace` enforcement, and concurrent multi-session pool (`POST /api/event` with `session_id`, `/api/pool/sessions`).
     - `main.c` — CLI modes (TUI, `serve`, `web`, `daemon`, `stdio`, `--prompt`, `--replay`, `pack`, `agent`, `update`, `--no-workspace`, `--max-sessions`).
