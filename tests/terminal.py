@@ -347,7 +347,7 @@ def exercise(exe, root, env):
         os.write(master, b'\x15')
 
         # 7. Protocol turn, activity expand/collapse, smart content-only drag-to-copy
-        os.write(master, b'\x1b[200~&status Checking saved text\n&plan Manual plan\n&say Pasted message\x1b[201~\r')
+        os.write(master, b'\x1b[200~&status Checking saved text\n&say Pasted message\x1b[201~\r')
         until('Pasted message')
         until('Checking saved text...')
         os.write(master, b'/rea\t')
@@ -566,7 +566,6 @@ def animated_modals(exe, root, env):
             ('/effort\r', 'Reasoning effort'),
             ('/theme\r', 'Color theme'),
             ('/sessions\r', 'Workspace sessions'),
-            ('/plan\r', 'Plan'),
             ('/todo\r', 'Todo'),
             ('/diff\r', 'Workspace changes'),
             ('/help\r', 'Help · Controls'),
@@ -823,7 +822,7 @@ def scroll_lock_and_bottom(exe, root, env):
 
 
 def thoughts_and_pasted_yellow(exe, root, env):
-    """Verify /thinking toggle, full un-truncated Thinking + fold toggle, and yellow [Pasted ~N lines] chip."""
+    """Verify /reasoning toggle, full un-truncated Reasoning + fold toggle, and yellow [Pasted ~N lines] chip."""
     state = pathlib.Path(env['XDG_STATE_HOME'], 'thoughts-paste')
     cfg = pathlib.Path(env['XDG_CONFIG_HOME'], 'thoughts-paste-cfg')
     env = {**env, 'XDG_STATE_HOME': str(state), 'XDG_CONFIG_HOME': str(cfg)}
@@ -855,12 +854,12 @@ def thoughts_and_pasted_yellow(exe, root, env):
         del pending[:pending.index(marker) + len(marker)]
 
     try:
-        until('thoughts:hidden')
+        until('reasoning:hidden')
         until('Final answer')
         assert 'Проверяю архитектуру'.encode() not in pending
-        # Toggle via /thinking -> full thought text renders WITHOUT truncation!
-        os.write(master, b'/thinking\r')
-        until('thoughts:on')
+        # Toggle via /reasoning -> full thought text renders WITHOUT truncation!
+        os.write(master, b'/reasoning\r')
+        until('reasoning:on')
         until('click to fold')
         until('Проверяю архитектуру')
         until('ФИНАЛ_МЫСЛЕЙ_ОК')
@@ -870,8 +869,8 @@ def thoughts_and_pasted_yellow(exe, root, env):
         pending.clear()
         os.write(master, b'\x1b')
         until('\x1b[?2026l')
-        os.write(master, b'/thinking\r')
-        until('Thoughts display hidden')
+        os.write(master, b'/reasoning\r')
+        until('Reasoning display hidden')
         until('\x1b[?2026l')
         pending.clear()
         os.write(master, b'\x1b')
@@ -1524,12 +1523,12 @@ def gladius_ui_workflow(exe, root, env):
         until('battle:a')
         escape()
 
-        # 4. /status confirms Gladius Native API + forced &thoughts + Roles + max auto-title!
+        # 4. /status confirms Gladius Native API + forced &memo + Roles + max auto-title!
         pending.clear()
         os.write(master, b'/status\r')
         until('Gladius Native API')
         until('explore=gemini-3.8-flash-high')
-        until('&thoughts=on (forced)')
+        until('&memo=on (forced)')
         until('via max, post-turn')
 
         # 5. /effort is not configurable on Gladius (refuses modal & informs user)
@@ -1758,7 +1757,7 @@ def main():
             assert db.execute('select count(*) from sessions').fetchone() == (1,)
             assert db.execute('select count(*) from turns').fetchone() == (1,)
             assert db.execute('select sid from turns order by id desc limit 1').fetchone() == (1,)
-            assert db.execute("select count(*) from events where kind='plan' and body='Manual plan'").fetchone() == (0,)
+            assert db.execute("select count(*) from events where kind='say' and body='Pasted message'").fetchone() == (1,)
         assert sorted(p.name for p in root.iterdir()) == ['.colosseum', '.env', '.git', 'README.md', 'example.txt']
         for name, fn in steps[1:]:
             print(f'[terminal] {name}', flush=True)

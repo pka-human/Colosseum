@@ -5206,19 +5206,16 @@ char *tools_exec_skill(ToolContext *tc, const ProtocolProfile *prof, const char 
     return do_skill(tc, prof, arg, kind);
 }
 
-static bool tmp_is_symlink_or_reparse(const char *path) {
 #ifdef _WIN32
+static bool tmp_is_symlink_or_reparse(const char *path) {
     g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
     if (!wpath) {
         return false;
     }
     DWORD attr = GetFileAttributesW((LPCWSTR)wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-    struct stat st;
-    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
-#endif
 }
+#endif
 
 static bool tmp_path_mtime_sec(const char *path, gint64 *mtime_out, bool *is_dir_out,
                                bool *is_link_out) {
