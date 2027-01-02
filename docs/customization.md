@@ -57,22 +57,22 @@ curl -X PATCH http://127.0.0.1:4096/api/profile \
 
 ---
 
-## 2. Pure Chat Mode (Zero Protocol, Zero Packs)
+## 2. The `chat` Agent (Zero Protocol, Zero Packs)
 
 When you just want to talk to any configured model (OpenAI, Anthropic, Google Gemini, local Ollama/vLLM, or Gladius/Arena.ai) with full Markdown rendering, reasoning display, session history, themes, and custom system prompts — without sending a single `&`-protocol instruction or tool definition:
 
 ```bash
-# Terminal TUI in pure Chat mode
+# Start the chat agent in the terminal
 colo chat
 
-# Pure Chat mode with custom system prompt from a file
+# Load a custom system prompt from a file
 colo chat --system-prompt @./prompts/translator.md
 
 # Headless one-shot plain chat
 colo chat --system-prompt "Translate to English." --prompt "Привет, мир!"
 ```
 
-In `chat` mode:
+With the `chat` agent:
 - No `§env`, `§ctx`, `§user`, `&say`, `&final`, or `&end` tokens are added.
 - If `system_prompt` is non-empty, it is sent verbatim as the `system` message; if empty, no `system` message is sent at all.
 - Switching back to `coding`, `custom`, or a custom agent is instant via `/agent` or Web UI.
@@ -81,7 +81,7 @@ In `chat` mode:
 
 ## 3. Customizing Packs, Commands & System Prompts
 
-In **`custom`** mode (or via CLI flags / `.ini` profile files), you control every individual pack and command:
+With the **`custom`** agent (or via CLI flags / `.ini` profile files), you control every individual pack and command:
 
 ### Built-in Packs
 - `core` — `&memo`, `&status`, `&todo`, `&say`, `&final`, `&ask`, `&end`
@@ -99,7 +99,7 @@ Suppose you want an autonomous agent that can browse the web and arm self-waking
 
 ```bash
 colo daemon \
-  --mode custom \
+  --agent custom \
   --packs web,skills \
   --enable timer,wait,say,final \
   --disable status,ask,todo \
@@ -122,7 +122,7 @@ colo serve \
   --host 0.0.0.0 \
   --port 8080 \
   --token "super-secret-token" \
-  --mode crypto-trader
+  --agent crypto-trader
 ```
 
 Authentication accepts any of:
@@ -132,8 +132,8 @@ Authentication accepts any of:
 
 Key endpoints:
 - `GET /api/health` — readiness check (always public)
-- `GET /api/status` — active provider, model, workspace, mode, stats
-- `GET /api/profile` & `PATCH /api/profile` — inspect or update mode, identity, system prompt, and core commands
+- `GET /api/status` — active provider, model, workspace, and stats
+- `GET /api/profile` & `PATCH /api/profile` — inspect or update the active agent, identity, system prompt, and core commands
 - `GET /api/packs`, `POST /api/packs`, `POST /api/packs/install`, `PATCH /api/packs/:name`, `DELETE /api/packs/:name`
 - `GET /api/prompt` — live composed system prompt + token estimate
 - `POST /api/event` — wake an idle agent immediately (or steer a running turn) with `{"source": "...", "message": "..."}`
@@ -152,14 +152,14 @@ colo pack install examples/crypto-trader.lua
 
 # 2. Run headlessly in the terminal (or under systemd / tmux / screen)
 colo daemon \
-  --mode crypto-trader \
+  --agent crypto-trader \
   --wake-every 15m \
   --prompt "Initialize portfolio state and verify live prices." \
   --verbose
 
 # 3. Or attach an authenticated HTTP/SSE control API to the exact same daemon!
 colo daemon \
-  --mode crypto-trader \
+  --agent crypto-trader \
   --host 0.0.0.0 --port 8080 --token "$BOT_TOKEN" \
   --api-only --no-stdin
 ```

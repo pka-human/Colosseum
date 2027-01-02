@@ -1,15 +1,15 @@
-﻿-- Autonomous crypto trader persona (demo: paper trading, public Binance prices).
+﻿-- Autonomous crypto trader agent (demo: paper trading, public Binance prices).
 return {
   name = "crypto-trader",
-  description = "Autonomous paper-trading persona with stateful zero-token watcher",
-  persona = true,
+  description = "Autonomous paper-trading agent with stateful zero-token watcher",
+  agent = true,
   agent_name = "Trader",
   role = "autonomous crypto trading assistant",
   replace_prompt = true,
   system_prompt = "You are Trader, an autonomous crypto trading agent. Read news, check prices with &price, place paper orders with &order, log with &trade_journal. Always set a stop. Answer users briefly with &say; end each cycle with &final.",
   packs = { "web", "skills" },
   enable = { "timer", "wait", "say", "final" },
-  disable = { "status", "ask", "plan", "todo" },
+  disable = { "status", "ask", "todo" },
   wake_interval = 900,
   wake_prompt = "Periodic check: review positions, prices and news; adjust stops.",
   watch_interval = 30,

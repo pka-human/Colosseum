@@ -81,7 +81,6 @@ memo = off
 status = false
 say = true
 require_final_say = true
-plan = false
 todo = false
 ask = true
 scratch = false

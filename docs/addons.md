@@ -44,6 +44,9 @@ colo pack install ./weather.ini
 colo pack install ./my-addon-folder/         # folder that contains pack.lua or pack.ini
 colo pack install https://example.com/bot.lua
 colo pack install ./weather.lua --workspace  # copy to <workspace>/.colosseum/packs/ instead
+colo pack install examples/news-reporter.lua # agent = true routes this file to <config>/agents/
+colo agent list                              # verify the agent is installed
+colo --agent news-reporter --print-prompt    # preview without changing the default
 colo pack list                               # built-in + custom packs and whether they are on
 colo pack remove weather
 ```
@@ -131,7 +134,7 @@ reply = Note recorded.
 | `agent_name`, `role` | Identity written into the prompt (agent). |
 | `system_prompt`, `replace_prompt` | Custom prompt text; `replace_prompt = true` replaces the default harness intro instead of appending (agent). |
 | `packs` | Comma list of built-in packs to keep on, e.g. `web,skills` or `none` (agent). |
-| `enable`, `disable` | Comma lists of individual commands to force on/off, e.g. `disable = status,ask,plan,todo` (agent). |
+| `enable`, `disable` | Comma lists of individual commands to force on/off, e.g. `disable = status,ask,todo` (agent). |
 | `scratch` | `true/false`: scratch/sketchpad feature (agent). |
 | `turn_end` | Declarative turn-end policy: `auto`, `terminal`, `no_actions`, or `single_step`. |
 | `allow_empty_end` | `true/false`: allow bare `&end` to finish a turn when `turn_end = no_actions`. |
@@ -446,7 +449,7 @@ return { name = "chart-vision", commands = { snapshot = {
 
 - Accepted: PNG, JPEG, GIF, WebP. Max 4 images per command. `detail`: `low`, `high`, `auto`.
 - The image is added to the **next** model turn (so the model sees it right after the tool result).
-- The model must support vision, and the vision pack should be on (it is in Agent Coding).
+- The model must support vision, and the vision pack should be on (it is enabled in the `coding` agent).
 
 ---
 

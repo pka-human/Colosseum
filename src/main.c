@@ -2094,7 +2094,7 @@ int main(int argc, char **argv) {
                  "       [--name NAME] [--role ROLE] [--system-prompt TEXT|@FILE] [--replace-prompt]\n"
                  "       [--no-memo|--with-memo] [--no-status] [--no-say] [--no-ask]\n"
                  "       [--no-todo] [--no-scratch]\n\n"
-                 "Inside the TUI: /mode, /cd, /connect, /providers, /model, /packs, /mcp,\n"
+                 "Inside the TUI: /agent, /cd, /connect, /providers, /model, /packs, /mcp,\n"
                  "/todo, /theme, /effort, /compact, /undo, /help, Ctrl+Q quits.");
 #endif
             return 0;
