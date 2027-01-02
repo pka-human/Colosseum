@@ -138,8 +138,9 @@ char *prompt_build(const ProtocolProfile *p) {
             format_rules,
             "- **First line:** Emit `&memo`%s as your very first token on action turns, even in "
             "parallel batches. `&memo` is a **factual engineering checkpoint** for later turns "
-            "(English, NOT a reasoning trace). Record only new findings, decisions or constraints "
-            "needed later, usually 1-3 short lines. Keep code in action blocks.\n",
+            "(English, NOT a reasoning trace). Reuse previous checkpoints unless evidence changes. "
+            "In 1-3 short lines record the key decision, invariant or unresolved check needed next. "
+            "Keep code in action blocks.\n",
             p->enable_status ? " or `&status`" : "");
     } else {
         g_string_append_printf(

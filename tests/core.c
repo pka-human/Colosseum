@@ -435,6 +435,9 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "&memo"));
     g_assert_nonnull(strstr(prompt, "factual engineering checkpoint"));
     g_assert_nonnull(strstr(prompt, "1-3 short lines"));
+    g_assert_nonnull(strstr(prompt, "Reuse previous checkpoints"));
+    g_assert_nonnull(strstr(prompt, "Implement early"));
+    g_assert_nonnull(strstr(prompt, "Check the result"));
     g_assert_null(strstr(prompt, "150-500 words"));
     g_assert_nonnull(strstr(prompt, "after the last action result"));
     g_assert_nonnull(strstr(prompt, "very first token"));
@@ -505,6 +508,7 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(bot_prompt, "&order <BUY|SELL> <SYMBOL> <QTY>"));
     g_assert_null(strstr(bot_prompt, "# Final report"));
     g_assert_null(strstr(bot_prompt, "&read"));
+    g_assert_null(strstr(bot_prompt, "Implement early"));
     g_assert_null(strstr(bot_prompt, "&status"));
 
     const char *order_msg = "&order BUY BTC 0.1\n&end\n";

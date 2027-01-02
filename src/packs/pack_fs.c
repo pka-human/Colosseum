@@ -136,6 +136,21 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
                 "(auto-excluded in `.git/info/exclude`).\n\n");
         }
         g_string_append(out, "# Working rules\n");
+        if (profile_has_command(p, "edit") || profile_has_command(p, "write")) {
+            g_string_append(
+                out,
+                "- **Implement early:** Once the contract is clear, choose the simplest correct "
+                "design and write it directly. Avoid drafting the code twice or simulating a full "
+                "execution by hand. Spend extra analysis on concrete risks and ambiguous requirements.\n");
+            if (has_bash) {
+                g_string_append(
+                    out,
+                    "- **Check the result:** Batch edits with a focused check when practical. "
+                    "Use the existing tests first, then cover missing behavior with small targeted "
+                    "cases. Check assertions against the contract before changing code to fit them. "
+                    "Finish when the requested work is verified.\n");
+            }
+        }
         if (has_bash) {
             g_string_append_printf(
                 out,
@@ -148,7 +163,7 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
         g_string_append_printf(
             out,
             "- **Read once:** Read existing files before editing/overwriting; tracked files stay "
-            "valid unless modified %s or `§err stale`. Move promptly from investigation to edits. "
+            "valid unless modified %s or `§err stale`. "
             "Match local code style; comment sparingly. Relative paths preferred (`~/` ok).\n"
             "- **Project memory (`AGENTS.md`):** Follow `AGENTS.md`/`CLAUDE.md` in `§ctx`. In "
             "multi-file repos (not scratch/Desktop/home), proactively create/update root "
