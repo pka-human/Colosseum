@@ -41,13 +41,15 @@ printf '&status Checking\n&read README.md:1-5\n&end\n' |
 | `--finish <complete\|length\|unknown>` | Finish reason simulated during `--replay`. |
 | `--api <openai\|anthropic\|google>` | Explicitly select the wire protocol (auto-detected from `--base-url` for Anthropic and Google endpoints). |
 | `--base-url <url>`, `--api-key <key>` | Override active provider endpoint / API key. |
-| `--model <id>`, `--effort <off\|low\|medium\|high>` | Override primary model ID or reasoning effort. |
+| `--model <id>`, `--effort <off\|minimal\|low\|medium\|high\|xhigh\|max>` | Override primary model ID or reasoning effort. Supported levels depend on the model and endpoint. |
 | `--model-explore <id>`, `--model-work <id>`, `--model-review <id>`, `--model-title <id>` | Optional per-role model overrides for `explore`/`work`/`review` subagents and automatic session titles. |
 | `--memory` | Use an ephemeral in-memory SQLite database instead of persisting to disk. |
 | `--no-motion` | Disable TUI animations. |
 | `--no-auto-title` / `--auto-title` | Disable or enable automatic LLM session title generation. |
 | `--verbose` | Print step status lines, token counts, and cache hit metrics to stderr. |
 | `--print-prompt` | Print the dynamically composed system prompt for the active profile and exit. |
+
+For DeepSeek V4.1 Flash and `deepseek-flash` on the OpenAI-compatible API, `--effort off` requests `reasoning_effort: "none"`. If the endpoint rejects it with HTTP 400/422, Colosseum retries with the catalog's reasoning toggle when available, then without the unsupported option. The endpoint controls the effective behavior. A zero `reasoning_tokens` counter can also mean the provider omitted the breakdown.
 
 ### Profile Flags
 

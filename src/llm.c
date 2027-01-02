@@ -2377,6 +2377,25 @@ static bool is_official_openai_url(const char *url) {
     return strstr(low, "api.openai.com") != NULL;
 }
 
+// DeepSeek enables thinking by default and can silently ignore reasoning.enabled.
+// Dated and provider-prefixed Flash IDs may only have a generic toggle in the catalog.
+static bool deepseek_flash_effort_none(const char *model) {
+    if (!model) {
+        return false;
+    }
+    const char *slash = strrchr(model, '/');
+    const char *name = slash ? slash + 1 : model;
+    static const char *const families[] = {"deepseek-v4.1-flash", "deepseek-flash"};
+    for (size_t i = 0; i < G_N_ELEMENTS(families); i++) {
+        size_t len = strlen(families[i]);
+        if (g_ascii_strncasecmp(name, families[i], len) == 0 &&
+            (!name[len] || name[len] == '-' || name[len] == ':')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool initial_anthropic_adaptive(const char *url, const char *model) {
     if (proto_cache_has(&g_anthropic_adaptive_thinking_models, url, model)) {
         return true;
@@ -2636,15 +2655,15 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
     bool send_effort = !force_no_reasoning && cfg->effort && *cfg->effort &&
                        !g_str_equal(cfg->effort, "off") && !is_no_effort_model(url, cfg->model);
     g_autofree char *cur_effort = send_effort ? resolve_initial_effort(cfg) : NULL;
-    bool send_effort_none = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) && cfg->effort &&
-                            g_str_equal(cfg->effort, "off") && has_db &&
-                            (db.flags & MODEL_FLAG_EFFORT_NONE) &&
+    bool effort_off = !force_no_reasoning && proto == LLM_PROTO_OPENAI && cfg->effort &&
+                      g_str_equal(cfg->effort, "off");
+    bool send_effort_none = effort_off && ((has_db && (db.flags & MODEL_FLAG_EFFORT_NONE)) ||
+                                           deepseek_flash_effort_none(cfg->model)) &&
                             !proto_cache_has(&g_no_effort_none_models, url, cfg->model);
-    bool send_disable_reasoning = !force_no_reasoning && (proto == LLM_PROTO_OPENAI) &&
-                                  !is_official_openai_url(url) && cfg->effort &&
-                                  g_str_equal(cfg->effort, "off") && !send_effort_none && has_db &&
-                                  (db.flags & MODEL_FLAG_TOGGLE) &&
-                                  !proto_cache_has(&g_no_disable_reasoning_models, url, cfg->model);
+    bool can_toggle = effort_off && !is_official_openai_url(url) && has_db &&
+                      (db.flags & MODEL_FLAG_TOGGLE) &&
+                      !proto_cache_has(&g_no_disable_reasoning_models, url, cfg->model);
+    bool send_disable_reasoning = !send_effort_none && can_toggle;
     bool use_adaptive = (proto == LLM_PROTO_ANTHROPIC) && initial_anthropic_adaptive(url, cfg->model);
     bool use_thinking_level =
         (proto == LLM_PROTO_GOOGLE) && initial_google_thinking_level(url, cfg->model);
@@ -2685,6 +2704,7 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         if (send_effort_none && resp->error_kind == LLM_ERR_INVALID_REQUEST &&
             (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             send_effort_none = false;
+            send_disable_reasoning = can_toggle;
             proto_cache_add(&g_no_effort_none_models, url, cfg->model);
             param_fallbacks++;
             continue;

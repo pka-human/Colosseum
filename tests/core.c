@@ -5247,6 +5247,7 @@ typedef struct {
     int oai_effort_none_rejected;
     int oai_effort_none_dropped_seen;
     int oai_deepseek_high_seen;
+    int oai_deepseek_none_seen;
     int oai_deepseek_medium_seen;
     int oai_disable_reasoning_rejected;
     int oai_disable_reasoning_dropped_seen;
@@ -5322,14 +5323,28 @@ static gpointer mock_proto_thread(gpointer data) {
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(sse), sse);
         } else if (g_str_has_prefix(buf, "POST /v1/chat/completions ")) {
-            if (strstr(buf, "\"model\":\"deepseek-v4.1-flash:free\"")) {
+            if (strstr(buf, "\"model\":\"vendor/deepseek-v4.1-flash-1214\"")) {
+                if (strstr(buf, "\"reasoning_effort\":\"none\"") && !strstr(buf, "\"reasoning\":")) {
+                    g_atomic_int_inc(&ms->oai_deepseek_none_seen);
+                }
+                const char *sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ds-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                http = g_strdup_printf(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(sse), sse);
+            } else if (strstr(buf, "\"model\":\"deepseek-v4.1-flash:free\"")) {
                 if (strstr(buf, "\"reasoning_effort\":\"medium\"")) {
                     g_atomic_int_inc(&ms->oai_deepseek_medium_seen);
                 }
                 if (strstr(buf, "\"reasoning_effort\":\"high\"")) {
                     g_atomic_int_inc(&ms->oai_deepseek_high_seen);
                 }
-                if (strstr(buf, "\"reasoning\":{\"enabled\":false}")) {
+                if (strstr(buf, "\"reasoning_effort\":\"none\"")) {
+                    g_atomic_int_inc(&ms->oai_deepseek_none_seen);
+                    http = g_strdup("HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n"
+                                    "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+                } else if (strstr(buf, "\"reasoning\":{\"enabled\":false}")) {
                     g_atomic_int_inc(&ms->oai_disable_reasoning_rejected);
                     const char *err = "{\"error\":{\"message\":\"reasoning disable not supported\"}}";
                     http = g_strdup_printf(
@@ -5466,7 +5481,7 @@ static void reasoning_protocol_fallbacks_test(void) {
 
     // 4. deepseek-v4.1-flash:free (low/high/max + TOGGLE, no medium):
     //    - medium snaps to high automatically
-    //    - off sends reasoning:{enabled:false} on non-api.openai.com and falls back on HTTP 400.
+    //    - off tries none, then the catalog toggle, then omits both after 422/400.
     models_db_set_override("deepseek-v4.1-flash", 1048576u, 65536u,
                            (uint16_t)(MODEL_FLAG_REASONING | MODEL_FLAG_TOGGLE |
                                       MODEL_FLAG_EFFORT_LOW | MODEL_FLAG_EFFORT_HIGH |
@@ -5502,9 +5517,22 @@ static void reasoning_protocol_fallbacks_test(void) {
     LlmResponse *dsr2 = llm_chat_stream(dsc, msgs, NULL, NULL);
     g_assert_null(dsr2->error);
     g_assert_cmpstr(dsr2->content, ==, "ds-ok");
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_deepseek_none_seen), ==, 1);
     g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_rejected), ==, 1);
     g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_dropped_seen), ==, 2);
     llm_response_free(dsr2);
+    LlmResponse *dsr3 = llm_chat_stream(dsc, msgs, NULL, NULL);
+    g_assert_null(dsr3->error);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_deepseek_none_seen), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_disable_reasoning_rejected), ==, 1);
+    llm_response_free(dsr3);
+    // Rejections are scoped to the endpoint and model, including suffixes.
+    g_free(dsc->model);
+    dsc->model = g_strdup("vendor/deepseek-v4.1-flash-1214");
+    LlmResponse *dsr4 = llm_chat_stream(dsc, msgs, NULL, NULL);
+    g_assert_null(dsr4->error);
+    g_assert_cmpint(g_atomic_int_get(&ms.oai_deepseek_none_seen), ==, 2);
+    llm_response_free(dsr4);
     config_free(dsc);
     models_db_clear_overrides();
 
