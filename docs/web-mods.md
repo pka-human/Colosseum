@@ -2,6 +2,27 @@
 
 Colosseum supports user-owned CSS and ES module mods for the Web UI. Mods live outside the install root so they survive `colo update`, load without Node.js, and are never loaded from untrusted git workspaces.
 
+## Install a mod
+
+In **Web Mods → Install from URL**, paste a direct HTTP(S) link to a `mod.json` file. On GitHub, use the **Raw** link. You can also use the CLI or TUI:
+
+```sh
+colo mod install https://example.org/my-mod/mod.json
+colo mod install ./my-mod
+```
+
+```text
+/mods install https://example.org/my-mod/mod.json
+```
+
+Install only mods you trust. Enabled JavaScript runs with access to the Web UI and its API. Installing an existing ID replaces the entire mod directory, including local edits. Reload the browser page to apply changes.
+
+For a URL, the manifest must provide a valid `id`. Colosseum downloads the files listed in `styles` and `scripts` relative to the final manifest URL after redirects. List any additional files (imported modules, images, fonts) in `assets`; these are saved without being loaded as entry points. If both entry lists are omitted, the installer tries `style.css` and `mod.js` and skips a missing default (HTTP 404). Local installs copy the folder, including supporting files.
+
+Remote limits: 64 files plus the manifest, 2 MiB per file, 8 MiB total, 20 seconds per request and 60 seconds overall. A failed download leaves the installed version in place. Use HTTPS and pin the URL to a reviewed revision when possible.
+
+The full `colo` server accepts `POST /api/web-mods` with `{"install_path":"https://example.org/my-mod/mod.json"}` or a directory on the server. The standalone `colo-server` has no Web Mods support.
+
 ## Directory Layout
 
 Mods live under the global config directory:
@@ -28,11 +49,11 @@ web-mods/
   "name": "My Mod",
   "version": "1.0.0",
   "description": "Adds a custom slash command and status badge",
-  "author": "you",
   "enabled": true,
   "order": 100,
   "styles": ["style.css"],
-  "scripts": ["mod.js"]
+  "scripts": ["mod.js"],
+  "assets": []
 }
 ```
 
@@ -87,9 +108,7 @@ Available methods:
 - Add `?nomods=1` (or `?safe=1`) to the Web UI URL to bypass loading mods in that browser tab.
 - Start the server with `--no-web-mods` (or `COLOSSEUM_NO_WEB_MODS=1`) to disable `/mods/*` serving globally (returns HTTP `403`).
 
-## CLI & TUI Parity
-
-Every mod action works identically from Web UI (**Web Mods** tab), CLI, and TUI:
+## CLI & TUI commands
 
 ```sh
 # CLI
@@ -97,11 +116,11 @@ colo mod list
 colo mod path
 colo mod info <id>
 colo mod create <id> [name]
-colo mod install <folder>
+colo mod install <folder|mod.json-url>
 colo mod enable <id>
 colo mod disable <id>
 colo mod toggle <id>
 colo mod remove <id>
 ```
 
-Inside the TUI: `/mods [list | path | info <id> | create <id> [name] | install <dir> | enable|disable|toggle <id> | remove <id>]`.
+Inside the TUI: `/mods [list | path | info <id> | create <id> [name] | install <folder|mod.json-url> | enable|disable|toggle <id> | remove <id>]`.

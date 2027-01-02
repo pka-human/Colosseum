@@ -1,4 +1,6 @@
 #include "web_mods.h"
+#include "llm.h"
+#include <curl/curl.h>
 #include <errno.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
@@ -54,7 +56,6 @@ void web_mod_free(WebMod *m) {
     g_free(m->name);
     g_free(m->version);
     g_free(m->description);
-    g_free(m->author);
     g_free(m->dir_path);
     g_free(m->manifest_path);
     g_free(m->error);
@@ -237,7 +238,6 @@ static WebMod *load_mod_from_dir(const char *dir_name, const char *dir_path) {
     m->name = g_strdup(dir_name);
     m->version = g_strdup("1.0.0");
     m->description = g_strdup("");
-    m->author = g_strdup("");
     m->dir_path = g_strdup(dir_path);
     m->manifest_path = g_build_filename(dir_path, "mod.json", NULL);
     m->enabled = true;
@@ -288,11 +288,6 @@ static WebMod *load_mod_from_dir(const char *dir_name, const char *dir_path) {
     if (desc) {
         g_free(m->description);
         m->description = g_strdup(desc);
-    }
-    const char *author = jstr_member(obj, "author");
-    if (author) {
-        g_free(m->author);
-        m->author = g_strdup(author);
     }
     if (json_object_has_member(obj, "enabled") && !json_object_get_null_member(obj, "enabled")) {
         JsonNode *en = json_object_get_member(obj, "enabled");
@@ -603,22 +598,159 @@ static void rm_tree_no_follow(const char *path) {
     }
 }
 
-bool web_mods_install_dir(const char *src_dir, char **out_id, char *err, size_t err_size) {
-    if (!src_dir || !*src_dir || !g_file_test(src_dir, G_FILE_TEST_IS_DIR)) {
-        set_err(err, err_size, "Source directory '%s' does not exist", src_dir ? src_dir : "");
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(CURL, curl_easy_cleanup)
+
+typedef struct {
+    GString *data;
+    gsize remaining;
+    gint64 deadline;
+} ModDownload;
+
+static size_t mod_download_write(char *ptr, size_t size, size_t count, void *user) {
+    ModDownload *dl = user;
+    size_t len = size * count;
+    if (len > dl->remaining || len > 2 * 1024 * 1024 - dl->data->len) {
+        return 0;
+    }
+    dl->remaining -= len;
+    g_string_append_len(dl->data, ptr, (gssize)len);
+    return len;
+}
+
+static bool mod_download(CURL *curl, ModDownload *dl, const char *url, const char *name,
+                         bool *missing, char *err, size_t err_size) {
+    gint64 ms = (dl->deadline - g_get_monotonic_time()) / 1000;
+    if (!url || ms <= 0) {
+        set_err(err, err_size, "%s: %s", name, url ? "Install timed out" : "Invalid URL");
         return false;
     }
-    g_autofree char *manifest = g_build_filename(src_dir, "mod.json", NULL);
-    if (!g_file_test(manifest, G_FILE_TEST_IS_REGULAR)) {
-        set_err(err, err_size, "Missing mod.json in '%s'", src_dir);
+    g_string_truncate(dl->data, 0);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR,
+                     g_ascii_strncasecmp(url, "https:", 6) == 0 ? "https" : "http,https");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)MIN(ms, 20000));
+    CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (missing && rc == CURLE_OK && status == 404) {
+        *missing = true;
+        return true;
+    }
+    if (rc != CURLE_OK || status != 200) {
+        set_err(err, err_size, "Failed to download %s (HTTP %ld, %s)", name, status,
+                rc == CURLE_WRITE_ERROR ? "mod size limit exceeded" : curl_easy_strerror(rc));
         return false;
     }
+    return true;
+}
+
+static bool download_assets(CURL *curl, ModDownload *dl, const char *base, JsonObject *obj,
+                            GPtrArray *paths, const char *tmp, char *err, size_t err_size) {
+    bool discover =
+        !json_object_has_member(obj, "styles") && !json_object_has_member(obj, "scripts");
+    if (discover) {
+        g_ptr_array_add(paths, g_strdup("style.css"));
+        g_ptr_array_add(paths, g_strdup("mod.js"));
+    }
+    guint entries = paths->len;
+    if (!parse_rel_string_array(obj, "assets", paths, err, err_size)) {
+        return false;
+    }
+    if (paths->len > 64) {
+        set_err(err, err_size, "Remote mods support at most 64 files");
+        return false;
+    }
+    bool found_entry = false;
+    for (guint i = 0; i < paths->len; ++i) {
+        const char *rel = paths->pdata[i];
+        // Exclude Windows drive/stream syntax and components normalized by Win32.
+        if (strlen(rel) > 1024 || strchr(rel, ':') || strstr(rel, "./") || strstr(rel, " /") ||
+            g_str_has_suffix(rel, ".") || g_str_has_suffix(rel, " ") ||
+            g_ascii_strcasecmp(rel, "mod.json") == 0) {
+            set_err(err, err_size, "Unsafe mod asset path '%s'", rel);
+            return false;
+        }
+        g_autofree char *path = g_build_filename(tmp, rel, NULL);
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            set_err(err, err_size, "Conflicting asset path '%s'", rel);
+            return false;
+        }
+        g_autofree char *escaped = g_uri_escape_string(rel, "/", FALSE);
+        g_autofree char *url = g_uri_resolve_relative(base, escaped, G_URI_FLAGS_ENCODED, NULL);
+        bool missing = false;
+        if (!mod_download(curl, dl, url, rel, discover && i < entries ? &missing : NULL, err,
+                          err_size)) {
+            return false;
+        }
+        if (missing) {
+            continue;
+        }
+        g_autofree char *dir = g_path_get_dirname(path);
+        if (g_mkdir_with_parents(dir, 0700) != 0 ||
+            !g_file_set_contents(path, dl->data->str, (gssize)dl->data->len, NULL)) {
+            set_err(err, err_size, "Failed to write mod asset '%s'", rel);
+            return false;
+        }
+        found_entry |= i < entries;
+    }
+    if (!found_entry) {
+        set_err(err, err_size, "No mod files found; check styles and scripts in mod.json");
+    }
+    return found_entry;
+}
+
+bool web_mods_install(const char *source, char **out_id, char *err, size_t err_size) {
+    if (!source || !*source) {
+        set_err(err, err_size, "Missing mod directory or manifest URL");
+        return false;
+    }
+    bool remote = g_ascii_strncasecmp(source, "https://", 8) == 0 ||
+                  g_ascii_strncasecmp(source, "http://", 7) == 0;
+    g_autoptr(CURL) curl = NULL;
+    g_autoptr(GString) buffer = NULL;
+    ModDownload dl = {.remaining = 8 * 1024 * 1024,
+                      .deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND};
+    g_autofree char *base_url = NULL;
     g_autofree char *raw = NULL;
     gsize raw_len = 0;
     g_autoptr(GError) gerr = NULL;
-    if (!g_file_get_contents(manifest, &raw, &raw_len, &gerr)) {
-        set_err(err, err_size, "Failed to read mod.json: %s", gerr ? gerr->message : "error");
-        return false;
+    if (remote) {
+        llm_ensure_curl_init();
+        curl = curl_easy_init();
+        if (!curl) {
+            set_err(err, err_size, "Failed to initialize HTTP client");
+            return false;
+        }
+        buffer = g_string_new(NULL);
+        dl.data = buffer;
+        llm_configure_curl_ssl(curl);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mod_download_write);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dl);
+        if (!mod_download(curl, &dl, source, "mod.json", NULL, err, err_size)) {
+            return false;
+        }
+        char *effective = NULL;
+        curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
+        base_url = g_strdup(effective);
+        raw_len = buffer->len;
+        raw = g_strndup(buffer->str, raw_len);
+        if (strlen(raw) != raw_len) {
+            set_err(err, err_size, "Invalid mod.json: embedded NUL");
+            return false;
+        }
+    } else {
+        g_autofree char *manifest = g_build_filename(source, "mod.json", NULL);
+        if (!g_file_test(manifest, G_FILE_TEST_IS_REGULAR) ||
+            g_file_test(manifest, G_FILE_TEST_IS_SYMLINK) ||
+            !g_file_get_contents(manifest, &raw, &raw_len, &gerr)) {
+            set_err(err, err_size, "Failed to read mod.json: %s",
+                    gerr ? gerr->message : "missing or symlink");
+            return false;
+        }
     }
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, raw, (gssize)raw_len, &gerr)) {
@@ -632,18 +764,22 @@ bool web_mods_install_dir(const char *src_dir, char **out_id, char *err, size_t 
     }
     JsonObject *obj = json_node_get_object(jroot);
     const char *raw_id = jstr_member(obj, "id");
-    g_autofree char *base = g_path_get_basename(src_dir);
-    g_autofree char *slug = slugify_mod_id((raw_id && *raw_id) ? raw_id : base);
+    if (remote && !web_mod_valid_id(raw_id)) {
+        set_err(err, err_size, "Remote mod.json requires a valid id");
+        return false;
+    }
+    g_autofree char *base = g_path_get_basename(source);
+    g_autofree char *slug =
+        remote ? g_strdup(raw_id) : slugify_mod_id((raw_id && *raw_id) ? raw_id : base);
     if (!web_mod_valid_id(slug)) {
         set_err(err, err_size, "Could not derive a valid mod id from '%s'",
                 (raw_id && *raw_id) ? raw_id : base);
         return false;
     }
 
-    g_autoptr(GPtrArray) tmp_styles = g_ptr_array_new_with_free_func(g_free);
-    g_autoptr(GPtrArray) tmp_scripts = g_ptr_array_new_with_free_func(g_free);
-    if (!parse_rel_string_array(obj, "styles", tmp_styles, err, err_size) ||
-        !parse_rel_string_array(obj, "scripts", tmp_scripts, err, err_size)) {
+    g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
+    if (!parse_rel_string_array(obj, "styles", paths, err, err_size) ||
+        !parse_rel_string_array(obj, "scripts", paths, err, err_size)) {
         return false;
     }
 
@@ -654,28 +790,35 @@ bool web_mods_install_dir(const char *src_dir, char **out_id, char *err, size_t 
         return false;
     }
     g_autofree char *dst = g_build_filename(root, slug, NULL);
-    g_autofree char *canon_src = g_canonicalize_filename(src_dir, NULL);
-    g_autofree char *canon_root = g_canonicalize_filename(root, NULL);
-    g_autofree char *canon_dst = g_canonicalize_filename(dst, NULL);
-#ifdef _WIN32
-    bool same_root = canon_src && canon_root && g_ascii_strcasecmp(canon_src, canon_root) == 0;
-#else
-    bool same_root = canon_src && canon_root && g_str_equal(canon_src, canon_root);
-#endif
-    if (same_root || (canon_src && canon_dst && path_is_inside_dir(canon_src, canon_dst))) {
-        set_err(err, err_size, "Cannot install mod from '%s' into its own subdirectory", src_dir);
+    if (!remote && path_is_inside_dir(source, dst)) {
+        set_err(err, err_size, "Cannot install mod from '%s' into its own subdirectory", source);
         return false;
     }
-    g_autofree char *tmp = g_strdup_printf("%s.colo-tmp.%u", dst, (unsigned)g_random_int());
-    if (!copy_mod_tree(src_dir, tmp, 0, err, err_size)) {
+    g_autofree char *tmp = g_build_filename(root, ".install-XXXXXX", NULL);
+    if (!g_mkdtemp(tmp)) {
+        set_err(err, err_size, "Failed to stage mod: %s", g_strerror(errno));
+        return false;
+    }
+    g_autofree char *manifest = g_build_filename(tmp, "mod.json", NULL);
+    bool staged = remote ? write_text_atomic(manifest, raw, err, err_size) &&
+                               download_assets(curl, &dl, base_url, obj, paths, tmp, err, err_size)
+                         : copy_mod_tree(source, tmp, 0, err, err_size);
+    if (!staged) {
         rm_tree_no_follow(tmp);
         return false;
     }
-    rm_tree_no_follow(dst);
-    if (g_rename(tmp, dst) != 0) {
-        rm_tree_no_follow(tmp);
+    g_autofree char *backup = g_strconcat(tmp, ".old", NULL);
+    bool replace = g_file_test(dst, G_FILE_TEST_EXISTS);
+    if ((replace && g_rename(dst, backup) != 0) || g_rename(tmp, dst) != 0) {
         set_err(err, err_size, "Failed to install mod into '%s': %s", dst, g_strerror(errno));
+        if (replace && g_file_test(backup, G_FILE_TEST_EXISTS)) {
+            g_rename(backup, dst);
+        }
+        rm_tree_no_follow(tmp);
         return false;
+    }
+    if (replace) {
+        rm_tree_no_follow(backup);
     }
     if (out_id) {
         *out_id = g_strdup(slug);

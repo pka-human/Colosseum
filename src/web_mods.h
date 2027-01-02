@@ -8,7 +8,6 @@ typedef struct {
     char *name;
     char *version;
     char *description;
-    char *author;
     char *dir_path;
     char *manifest_path;
     char *error;
@@ -35,7 +34,8 @@ bool web_mods_set_enabled(const char *id, bool enabled, char *err, size_t err_si
 bool web_mods_create(const char *id, const char *name, const char *description,
                      const char *css_or_null, const char *js_or_null, char **out_dir, char *err,
                      size_t err_size);
-bool web_mods_install_dir(const char *src_dir, char **out_id, char *err, size_t err_size);
+// Local directory or HTTP(S) URL of a mod.json manifest.
+bool web_mods_install(const char *source, char **out_id, char *err, size_t err_size);
 bool web_mods_save_file(const char *id, const char *rel_path, const char *content, char *err,
                         size_t err_size);
 bool web_mods_read_file(const char *id, const char *rel_path, char **out_data, gsize *out_len,

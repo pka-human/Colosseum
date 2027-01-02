@@ -3496,7 +3496,7 @@ void submit(UI *u) {
                         rest++;
                     }
                     g_autofree char *inst_id = NULL;
-                    if (web_mods_install_dir(rest, &inst_id, merr, sizeof merr)) {
+                    if (web_mods_install(rest, &inst_id, merr, sizeof merr)) {
                         g_autofree char *m = g_strdup_printf(
                             "Installed Web UI mod '%s'.", inst_id ? inst_id : "");
                         notice(u, m);
@@ -3546,7 +3546,7 @@ void submit(UI *u) {
                     }
                 } else {
                     notice(u, "Usage: /mods [list | path | info <id> | create <id> [name] | "
-                              "install <dir> | enable|disable|toggle <id> | remove <id>]");
+                              "install <folder|mod.json-url> | enable|disable|toggle <id> | remove <id>]");
                 }
             }
         } else if (!strcmp(copy, "/reset")) {

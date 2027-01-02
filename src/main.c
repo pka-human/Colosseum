@@ -1512,9 +1512,6 @@ int main(int argc, char **argv) {
                 if (wm->description && *wm->description) {
                     printf("description: %s\n", wm->description);
                 }
-                if (wm->author && *wm->author) {
-                    printf("author:      %s\n", wm->author);
-                }
                 if (wm->error && *wm->error) {
                     printf("error:       %s\n", wm->error);
                 }
@@ -1553,12 +1550,12 @@ int main(int argc, char **argv) {
             }
             if (g_str_equal(action, "install") || g_str_equal(action, "add")) {
                 if (!arg1) {
-                    fputs("Usage: colo mod install <folder>\n", stderr);
+                    fputs("Usage: colo mod install <folder|mod.json-url>\n", stderr);
                     return 2;
                 }
                 char merr[256] = {0};
                 g_autofree char *installed_id = NULL;
-                if (!web_mods_install_dir(arg1, &installed_id, merr, sizeof merr)) {
+                if (!web_mods_install(arg1, &installed_id, merr, sizeof merr)) {
                     fprintf(stderr, "Failed to install mod: %s\n", merr);
                     return 1;
                 }
@@ -1610,7 +1607,7 @@ int main(int argc, char **argv) {
             }
             fprintf(stderr,
                     "Usage: colo mod [list | path | info <id> | create <id> [name] | "
-                    "install <folder> | enable|disable|toggle <id> | remove <id>]\n");
+                    "install <folder|mod.json-url> | enable|disable|toggle <id> | remove <id>]\n");
             return 2;
 #endif
         }
@@ -2092,7 +2089,7 @@ int main(int argc, char **argv) {
                  "  colo agent [list | coding | chat | custom | <agent>]\n"
                  "  colo pack  install <file.lua|file.ini|folder|url> [--workspace]\n"
                  "  colo pack  list | colo pack remove <name>\n"
-                 "  colo mod   [list | path | info <id> | create <id> [name] | install <folder> |\n"
+                 "  colo mod   [list | path | info <id> | create <id> [name] | install <folder|mod.json-url> |\n"
                  "              enable|disable|toggle <id> | remove <id>]\n"
                  "  colo update [--check]                     (check or install latest GitHub release)\n"
                  "  colo [--profile FILE] [--pack-file FILE] [--pack-dir DIR] [--no-default-packs]\n"

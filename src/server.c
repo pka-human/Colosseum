@@ -406,8 +406,6 @@ static void json_add_web_mod_obj(JsonBuilder *b, const WebMod *wm) {
     json_builder_add_string_value(b, wm->version ? wm->version : "1.0.0");
     json_builder_set_member_name(b, "description");
     json_builder_add_string_value(b, wm->description ? wm->description : "");
-    json_builder_set_member_name(b, "author");
-    json_builder_add_string_value(b, wm->author ? wm->author : "");
     json_builder_set_member_name(b, "enabled");
     json_builder_add_boolean_value(b, wm->enabled);
     json_builder_set_member_name(b, "order");
@@ -7249,7 +7247,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *install_path = jstr(obj, "install_path");
         bool ok = false;
         if (install_path && *install_path) {
-            ok = web_mods_install_dir(install_path, &created_id, merr, sizeof merr);
+            ok = web_mods_install(install_path, &created_id, merr, sizeof merr);
         } else {
             const char *id = jstr(obj, "id");
             const char *name = jstr(obj, "name");

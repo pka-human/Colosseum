@@ -1541,6 +1541,30 @@
   }
 
   function initModsUI() {
+    const installBtn = $("btn-mod-install");
+    installBtn?.addEventListener("click", async () => {
+      const url = window.prompt(
+        "Paste a direct mod.json URL from a trusted source. Installing replaces any mod with the same ID. Enabled scripts run with Web UI access on page reload."
+      )?.trim();
+      if (!url) return;
+      if (!/^https?:\/\//i.test(url)) {
+        toast("Enter an HTTP or HTTPS URL for mod.json", "err");
+        return;
+      }
+      installBtn.disabled = true;
+      installBtn.textContent = "Installing…";
+      try {
+        const res = await api("/api/web-mods", { method: "POST", body: { install_path: url } });
+        await loadWebMods();
+        toast(`Installed '${res.mod.id}'. Reload the page to apply changes.`);
+      } catch (err: any) {
+        toast(err.message, "err");
+      } finally {
+        installBtn.disabled = false;
+        installBtn.textContent = "Install from URL";
+      }
+    });
+
     const reloadBtn = $("btn-mods-reload");
     if (reloadBtn) {
       reloadBtn.addEventListener("click", async () => {

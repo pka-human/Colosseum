@@ -9293,7 +9293,7 @@ static void web_mods_registry_and_security_test(void) {
     // Duplicate creation must fail.
     g_assert_false(web_mods_create("zeta-mod", "Dup", "", NULL, NULL, NULL, err, sizeof err));
 
-    // Create alpha mod with lower order via install_dir.
+    // Install a local mod with lower order.
     g_autofree char *src = g_build_filename(tmp, "src-alpha", NULL);
     g_assert_cmpint(g_mkdir_with_parents(src, 0700), ==, 0);
     g_autofree char *src_manifest = g_build_filename(src, "mod.json", NULL);
@@ -9305,7 +9305,7 @@ static void web_mods_registry_and_security_test(void) {
     g_assert_true(g_file_set_contents(src_css, "body { --accent: #ff00aa; }\n", -1, NULL));
 
     g_autofree char *inst_id = NULL;
-    g_assert_true(web_mods_install_dir(src, &inst_id, err, sizeof err));
+    g_assert_true(web_mods_install(src, &inst_id, err, sizeof err));
     g_assert_cmpstr(inst_id, ==, "alpha-mod");
 
     g_autoptr(GPtrArray) list = web_mods_scan();

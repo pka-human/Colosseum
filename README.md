@@ -179,6 +179,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -Version 
 | Guide | Covers |
 | --- | --- |
 | **[Web UI, Backend API & Custom Packs](docs/server.md)** | `colo web`, `colo serve --api-only`, `colo stdio`, REST/SSE endpoints, custom `.ini` packs (`exec`/`webhook`/`external`), and 30 themes. |
+| **[Web UI Mods](docs/web-mods.md)** | Install CSS and JavaScript mods from a directory or a direct `mod.json` URL with `colo mod install`, `/mods install`, or the Web UI. |
 | **[Benchmark vs OpenCode](docs/benchmark.md)** | Full 5-task cost, token, KV-cache, latency, and hidden-test quality comparison + reproduction script. |
 | **[TUI & Controls](docs/tui.md)** | All slash commands (including `/packs`, `/todo`, `/reasoning`, `/memo`, `/theme`), keyboard & mouse shortcuts, scroll-lock, and inline `&look` previews. |
 | **[Protocol v4.1](docs/protocol.md)** | Plain-text `&` command reference, subagents & critique, KV-cache compaction, `.colosseum/tmp/` & `.colosseum/sketchpad/`. |

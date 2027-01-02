@@ -41,6 +41,8 @@ Type `/` or press `Ctrl+P` to open the live command palette (`↑`/`↓` to pick
 | Command | Description |
 | --- | --- |
 | `/sessions` | Browse, resume (`Enter`), or delete (`D`/`Del`) persistent SQLite sessions for the current workspace. |
+| `/agent [name]` | Open the Agents tab in Studio (`/agents`) or switch directly to `coding`, `chat`, `custom`, or an installed [agent](customization.md). |
+| `/mods` | Manage [Web UI mods](web-mods.md). Use `/mods install <folder\|mod.json-url>` to install from disk or a trusted HTTP(S) URL. |
 | `/resume <n>` | Open session `#n` directly. |
 | `/new`, `/clear` | Start an empty session. |
 | `/reset confirm` | Full reset: wipe every workspace session and delete all Colosseum SQLite session files. Requires the literal `confirm` argument. |

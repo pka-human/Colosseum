@@ -36,7 +36,7 @@ colo --agent crypto-trader --print-prompt
 
 **Inside the TUI:**
 ```text
-/agent                    # Show current agent and installed custom agents
+/agent                    # Open the Agents tab in Studio (also /agents)
 /agent chat               # Switch to plain LLM chat (no packs, no &-protocol)
 /agent coding             # Restore standard coding agent
 /agent custom             # Unlock manual command & pack controls
