@@ -461,6 +461,28 @@ static void composable_profiles(void) {
     g_assert_null(b->issue);
     batch_free(b);
 
+    // Misordered passive checkpoints must not force a retry of the entire action batch.
+    const char *late_memo = "&status Updating\n&todo\n[~] Test\n&memo\nAPI unchanged.\n"
+                            "&read a.c\n&read b.c\n&end\n";
+    b = protocol_parse_with_profile(late_memo, strlen(late_memo), COMPLETE, def);
+    g_assert_null(b->issue);
+    g_assert_cmpuint(b->blocks->len, ==, 5);
+    g_assert_cmpstr(((Block *)b->blocks->pdata[3])->argument, ==, "a.c");
+    g_assert_cmpstr(((Block *)b->blocks->pdata[4])->argument, ==, "b.c");
+    batch_free(b);
+    def->parse_mode = PARSE_STRICT;
+    b = protocol_parse_with_profile(late_memo, strlen(late_memo), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    g_assert_nonnull(strstr(b->detail, "out of order"));
+    batch_free(b);
+    def->parse_mode = PARSE_LENIENT;
+    const char *duplicate = "&memo\nOne\n&status Updating\n&memo\nTwo\n&read a.c\n&end\n";
+    b = protocol_parse_with_profile(duplicate, strlen(duplicate), COMPLETE, def);
+    g_assert_cmpstr(b->issue, ==, "parse");
+    g_assert_nonnull(strstr(b->detail, "duplicate &memo"));
+    g_assert_cmpuint(b->blocks->len, ==, 0);
+    batch_free(b);
+
     profile_set_memo(def, MEMO_OFF);
     b = protocol_parse_with_profile(memo_msg, strlen(memo_msg), COMPLETE, def);
     g_assert_cmpstr(b->issue, ==, "parse");

@@ -86,7 +86,7 @@ static const ColoBuiltinCmdDef dialog_cmds[] = {
     {"memo", "&memo",
      "Brief English checkpoint: new facts needed later.",
      CMD_GROUP_MEMO, PACK_CORE, "core", false, true,
-     .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
+     .turn_role = CMD_ROLE_PASSIVE, .singleton = true, .allow_order_flex = true},
     {"status", "&status <≤8 words>",
      "Live progress label (user's language).",
      CMD_GROUP_STATUS, PACK_CORE, "core", true, false,
