@@ -8,6 +8,8 @@
 #include "updater.h"
 #include <opentui.h>
 
+#define MAX_PALETTE_MATCHES 64
+
 typedef struct {
     GString *text;
     GByteArray *styles;
@@ -303,6 +305,7 @@ typedef struct {
     int fade_turn;
     double composer_lines, todo_progress;
     bool animating, editing_answer;
+    bool pending_gladius_clear;
     GPtrArray *history;
     int history_index;
     char *history_draft;

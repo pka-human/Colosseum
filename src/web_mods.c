@@ -531,7 +531,12 @@ bool web_mods_create(const char *id, const char *name, const char *description,
     return true;
 }
 
-static bool copy_mod_tree(const char *src_dir, const char *dst_dir, char *err, size_t err_size) {
+static bool copy_mod_tree(const char *src_dir, const char *dst_dir, int depth, char *err,
+                          size_t err_size) {
+    if (depth > 16) {
+        set_err(err, err_size, "Mod directory nesting exceeds maximum depth (16)");
+        return false;
+    }
     if (g_mkdir_with_parents(dst_dir, 0755) != 0) {
         set_err(err, err_size, "Cannot create directory '%s': %s", dst_dir, g_strerror(errno));
         return false;
@@ -554,7 +559,7 @@ static bool copy_mod_tree(const char *src_dir, const char *dst_dir, char *err, s
             continue;
         }
         if (g_file_test(sp, G_FILE_TEST_IS_DIR)) {
-            ok = copy_mod_tree(sp, dp, err, err_size);
+            ok = copy_mod_tree(sp, dp, depth + 1, err, err_size);
         } else if (g_file_test(sp, G_FILE_TEST_IS_REGULAR)) {
             g_autofree char *data = NULL;
             gsize len = 0;
@@ -649,8 +654,20 @@ bool web_mods_install_dir(const char *src_dir, char **out_id, char *err, size_t 
         return false;
     }
     g_autofree char *dst = g_build_filename(root, slug, NULL);
+    g_autofree char *canon_src = g_canonicalize_filename(src_dir, NULL);
+    g_autofree char *canon_root = g_canonicalize_filename(root, NULL);
+    g_autofree char *canon_dst = g_canonicalize_filename(dst, NULL);
+#ifdef _WIN32
+    bool same_root = canon_src && canon_root && g_ascii_strcasecmp(canon_src, canon_root) == 0;
+#else
+    bool same_root = canon_src && canon_root && g_str_equal(canon_src, canon_root);
+#endif
+    if (same_root || (canon_src && canon_dst && path_is_inside_dir(canon_src, canon_dst))) {
+        set_err(err, err_size, "Cannot install mod from '%s' into its own subdirectory", src_dir);
+        return false;
+    }
     g_autofree char *tmp = g_strdup_printf("%s.colo-tmp.%u", dst, (unsigned)g_random_int());
-    if (!copy_mod_tree(src_dir, tmp, err, err_size)) {
+    if (!copy_mod_tree(src_dir, tmp, 0, err, err_size)) {
         rm_tree_no_follow(tmp);
         return false;
     }
@@ -686,7 +703,7 @@ bool web_mods_save_file(const char *id, const char *rel_path, const char *conten
         set_err(err, err_size, "Refusing to write through symlink");
         return false;
     }
-    if (g_str_equal(rel_path, "mod.json")) {
+    if (g_ascii_strcasecmp(rel_path, "mod.json") == 0) {
         g_autoptr(JsonParser) parser = json_parser_new();
         g_autoptr(GError) gerr = NULL;
         if (!json_parser_load_from_data(parser, content ? content : "", -1, &gerr)) {

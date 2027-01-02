@@ -881,6 +881,21 @@ void agent_clear_gladius_session(Agent *a) {
     a->gladius_remote_undone = false;
 }
 
+static char *utf8_strndup_safe(const char *s, size_t max_bytes) {
+    if (!s) {
+        return g_strdup("");
+    }
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return g_strdup(s);
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (((unsigned char)s[cut]) & 0xC0) == 0x80) {
+        cut--;
+    }
+    return g_strndup(s, cut);
+}
+
 static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
     if (!a || !resp) {
         return;
@@ -925,8 +940,17 @@ static void agent_record_gladius_meta(Agent *a, const LlmResponse *resp) {
     // Prepared chats are strictly single-session: once claimed, roll the configured default
     // from one-shot `prepared:<uuid>:<ch>` back to `frontier` while keeping this live session
     // pinned to `a->gladius_session_id`.
-    if (a->gladius_session_id && config_consume_oneshot_prepared(a->config, a->gladius_session_id)) {
-        a->gladius_config_dirty = true;
+    if (a->gladius_session_id) {
+        if (a->shared_state_lock) {
+            g_mutex_lock(a->shared_state_lock);
+        }
+        bool consumed = config_consume_oneshot_prepared(a->config, a->gladius_session_id);
+        if (a->shared_state_lock) {
+            g_mutex_unlock(a->shared_state_lock);
+        }
+        if (consumed) {
+            a->gladius_config_dirty = true;
+        }
     }
 }
 
@@ -1985,7 +2009,8 @@ static void deliver_subagent_report(SubAgent *sub, const char *report_arg,
 
     // Spec §7.6 & §7.8: persist non-empty review reports (and any report > 4000 chars);
     // never create 0-byte files or overwrite an earlier round report on &submsg follow-ups.
-    if (*body && (is_review || strlen(body) > 4000)) {
+    bool parent_no_ws = parent && parent->profile && parent->profile->no_workspace;
+    if (!parent_no_ws && *body && (is_review || strlen(body) > 4000)) {
         workspace_ensure_git_exclude(parent->session->path);
         g_autofree char *rep_dir =
             g_build_filename(parent->session->path, ".colosseum", "reports", NULL);
@@ -2021,7 +2046,7 @@ static void deliver_subagent_report(SubAgent *sub, const char *report_arg,
     g_string_append_c(msg, '\n');
 
     if (strlen(body) > 4000) {
-        g_autofree char *clip = g_strndup(body, 4000);
+        g_autofree char *clip = utf8_strndup_safe(body, 4000);
         g_autofree char *esc = tools_escape_sigils(clip);
         g_string_append_printf(msg, "%s\n… [truncated; full report: %s]", esc,
                                saved_rel ? saved_rel : "omitted");
@@ -2084,6 +2109,12 @@ static void deliver_subagent_report(SubAgent *sub, const char *report_arg,
         session_subagent_run_update(parent->session, rep_run_id, "idle", rep_turns, rep_toks,
                                     verdict, status, saved_rel, rep_fin_us);
     }
+    // Transition to IDLE atomically *after* metadata and DB updates so do_submsg / do_sub_spawn
+    // cannot observe IDLE with stale/empty report fields or race on DB state.
+    g_mutex_lock(&sub->lock);
+    sub->state = SUB_STATE_IDLE;
+    sub->last_active_us = g_get_monotonic_time();
+    g_mutex_unlock(&sub->lock);
     g_atomic_int_inc(&parent->swarm_seq);
 
     g_string_free(files, true);
@@ -2533,6 +2564,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     g_ptr_array_remove_index(sub->history, drop_at);
                     g_ptr_array_remove_index(sub->history, drop_at);
                 }
+                has_pending_leaked = false;
                 step--;
                 continue;
             }
@@ -2547,10 +2579,6 @@ static gpointer subagent_thread_run(SubAgent *sub) {
             g_autofree char *err = g_strdup(resp->error);
             llm_response_free(resp);
             sub_append_trace(sub, "step %d: error (%s)", step + 1, err);
-            g_mutex_lock(&sub->lock);
-            sub->state = SUB_STATE_IDLE;
-            sub->last_active_us = g_get_monotonic_time();
-            g_mutex_unlock(&sub->lock);
             deliver_subagent_report(sub, "status=failed", err);
             return NULL;
         }
@@ -2724,7 +2752,7 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                 }
                 g_mutex_unlock(&sub->lock);
                 if (sub->db_run_id > 0 && sub->parent && sub->parent->session) {
-                    g_autofree char *res_clip = g_strndup(res ? res : "", 64 * 1024);
+                    g_autofree char *res_clip = utf8_strndup_safe(res ? res : "", 64 * 1024);
                     gint64 el_us = MAX(0, g_get_monotonic_time() - step_t0);
                     session_subagent_event_add(sub->parent->session, sub->db_run_id, step + 1,
                                                kind, res_clip, el_us);
@@ -2818,15 +2846,28 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     "directly inside the &report block body (do not write .colosseum/reports/ "
                     "manually — the harness saves it automatically), followed by &end.\n");
             } else {
-                batch_free(batch);
+                // Re-check inbox under lock so a parent &submsg queued right before we emit
+                // &report is never orphaned in sub->inbox.
                 g_mutex_lock(&sub->lock);
-                sub->state = SUB_STATE_IDLE;
-                sub->last_active_us = g_get_monotonic_time();
+                bool has_new_inbox = sub->inbox && sub->inbox->len > 0;
                 g_mutex_unlock(&sub->lock);
+                if (has_new_inbox) {
+                    int extra_n = drain_subagent_inbox(sub, reply);
+                    if (extra_n > 0) {
+                        had_actions = true;
+                        g_string_append(
+                            reply,
+                            "§note: parent sent a live steering update while you were finishing; "
+                            "address it first and then send an updated &report.\n");
+                        goto continue_sub_step;
+                    }
+                }
+                batch_free(batch);
                 deliver_subagent_report(sub, r_arg, r_body);
                 return NULL;
             }
         }
+    continue_sub_step:
         batch_free(batch);
 
         int steps_rem = max_steps - 1 - step;
@@ -2862,20 +2903,12 @@ static gpointer subagent_thread_run(SubAgent *sub) {
                     NULL);
                 continue;
             }
-            g_mutex_lock(&sub->lock);
-            sub->state = SUB_STATE_IDLE;
-            sub->last_active_us = g_get_monotonic_time();
-            g_mutex_unlock(&sub->lock);
             deliver_subagent_report(sub, "status=partial",
                                     "Subagent stopped without emitting &report.");
             return NULL;
         }
     }
 
-    g_mutex_lock(&sub->lock);
-    sub->state = SUB_STATE_IDLE;
-    sub->last_active_us = g_get_monotonic_time();
-    g_mutex_unlock(&sub->lock);
     deliver_subagent_report(sub, "status=partial", "Subagent reached max step budget.");
     return NULL;
 }
@@ -4403,6 +4436,9 @@ static char *selfmod_err(const char **kind, const char *msg) {
 }
 
 static const char *selfmod_workspace_root(const Agent *a) {
+    if (a && a->profile && a->profile->no_workspace) {
+        return NULL;
+    }
     if (a && a->session && a->session->path && *a->session->path) {
         return a->session->path;
     }
@@ -4672,8 +4708,15 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
     g_autofree char *fname = g_strdup_printf("%s.%s", name, is_lua ? "lua" : "ini");
     g_autofree char *installed_name = NULL;
     char errbuf[512] = {0};
-    if (!profile_install_pack_only_content(a->profile, fname, body, ws_root, &installed_name,
-                                           errbuf, sizeof errbuf)) {
+    if (a->shared_state_lock) {
+        g_mutex_lock(a->shared_state_lock);
+    }
+    bool saved_ok = profile_install_pack_only_content(a->profile, fname, body, ws_root,
+                                                      &installed_name, errbuf, sizeof errbuf);
+    if (!saved_ok) {
+        if (a->shared_state_lock) {
+            g_mutex_unlock(a->shared_state_lock);
+        }
         *kind = "err";
         return g_strdup_printf("pack_save: %s", errbuf[0] ? errbuf : "failed to install pack");
     }
@@ -4691,6 +4734,9 @@ static char *do_selfmod_pack_save(Agent *a, const char *arg, const char *body,
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     bool live = pk && pk->enabled;
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
+    if (a->shared_state_lock) {
+        g_mutex_unlock(a->shared_state_lock);
+    }
     *kind = "out";
     if (live) {
         g_autofree char *note = selfmod_pack_runtime_note(a, installed_name, true);
@@ -4830,28 +4876,41 @@ static char *do_selfmod_pack_enable(Agent *a, const char *arg, const char **kind
             "packs can be toggled live by the agent.",
             pk->name);
     }
+    if (a->shared_state_lock) {
+        g_mutex_lock(a->shared_state_lock);
+    }
     if (!profile_set_pack_enabled(a->profile, pk->name, enable)) {
+        g_autofree char *pname_copy = g_strdup(pk->name);
+        if (a->shared_state_lock) {
+            g_mutex_unlock(a->shared_state_lock);
+        }
         *kind = "err";
-        return g_strdup_printf("pack_enable: failed to change pack %s", pk->name);
+        return g_strdup_printf("pack_enable: failed to change pack %s", pname_copy);
     }
     char perr[256] = {0};
     bool persisted = false;
-    if (pk->source_path && *pk->source_path) {
-        persisted = profile_save_pack_file(a->profile, pk->name, pk->source_path, perr, sizeof perr);
+    g_autofree char *src_path_dup =
+        (pk->source_path && *pk->source_path) ? g_strdup(pk->source_path) : NULL;
+    if (src_path_dup) {
+        persisted = profile_save_pack_file(a->profile, pk->name, src_path_dup, perr, sizeof perr);
     }
     if (enable && a->config && config_is_pack_disabled(a->config, pk->name)) {
         config_set_pack_disabled(a->config, pk->name, false);
         config_save(a->config, NULL);
     }
-    g_autofree char *note = selfmod_pack_runtime_note(a, pk->name, enable);
+    g_autofree char *pname_dup = g_strdup(pk->name);
+    if (a->shared_state_lock) {
+        g_mutex_unlock(a->shared_state_lock);
+    }
+    g_autofree char *note = selfmod_pack_runtime_note(a, pname_dup, enable);
     *kind = "out";
     g_autofree char *pnote =
-        persisted ? g_strdup_printf(" persisted to %s;", pk->source_path)
-                  : (pk->source_path && *pk->source_path && perr[0]
+        persisted ? g_strdup_printf(" persisted to %s;", src_path_dup ? src_path_dup : "")
+                  : (src_path_dup && perr[0]
                          ? g_strdup_printf(" warning: could not persist (%s);", perr)
                          : g_strdup(""));
     return g_strdup_printf(
-        "pack %s %s (live);%s system prompt prefix preserved (KV cache stays warm).%s", pk->name,
+        "pack %s %s (live);%s system prompt prefix preserved (KV cache stays warm).%s", pname_dup,
         enable ? "enabled" : "disabled", pnote, note ? note : "");
 }
 
@@ -4908,6 +4967,9 @@ static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
     if (ws && !ws_root) {
         return selfmod_err(kind, "agent_save: workspace root is unavailable");
     }
+    if (a->shared_state_lock) {
+        g_mutex_lock(a->shared_state_lock);
+    }
     g_autofree char *before_agent =
         a->profile->active_agent ? g_strdup(a->profile->active_agent) : NULL;
     g_autofree char *fname = g_strdup_printf("%s.%s", name, is_lua ? "lua" : "ini");
@@ -4915,6 +4977,9 @@ static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
     char errbuf[512] = {0};
     if (!profile_install_agent_content(a->profile, fname, body, ws_root, &installed_name, errbuf,
                                        sizeof errbuf)) {
+        if (a->shared_state_lock) {
+            g_mutex_unlock(a->shared_state_lock);
+        }
         *kind = "err";
         return g_strdup_printf("agent_save: %s",
                                errbuf[0] ? errbuf : "failed to install agent");
@@ -4931,6 +4996,11 @@ static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
     }
     PackInfo *pk = profile_find_pack(a->profile, installed_name);
     g_autofree char *path = (pk && pk->source_path) ? g_strdup(pk->source_path) : g_strdup("");
+    g_autofree char *active_dup =
+        a->profile->active_agent ? g_strdup(a->profile->active_agent) : g_strdup("");
+    if (a->shared_state_lock) {
+        g_mutex_unlock(a->shared_state_lock);
+    }
     if (is_active && !a->epoch_started) {
         agent_refresh_system_prompt(a);
     }
@@ -4939,8 +5009,7 @@ static char *do_selfmod_agent_save(Agent *a, const char *arg, const char *body,
         "agent %s saved (%s scope): %s\nNOT activated: agents are never activated live by "
         "the agent; active_agent remains %s. Changes apply on next epoch/compaction or /agent %s "
         "(or WebUI -> Studio -> Agents).",
-        installed_name, ws ? "workspace" : "global", path,
-        a->profile->active_agent ? a->profile->active_agent : "", installed_name);
+        installed_name, ws ? "workspace" : "global", path, active_dup, installed_name);
 }
 
 static char *selfmod_mcp_runtime_note(const char *name, bool enabled) {
@@ -6215,7 +6284,13 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
         bool was_prepared = a->config->model && g_ascii_strncasecmp(a->config->model, "prepared:", 9) == 0;
         agent_clear_gladius_session(a);
         if (was_prepared) {
+            if (a->shared_state_lock) {
+                g_mutex_lock(a->shared_state_lock);
+            }
             config_set_model(a->config, "frontier");
+            if (a->shared_state_lock) {
+                g_mutex_unlock(a->shared_state_lock);
+            }
             a->gladius_config_dirty = true;
         }
     }
@@ -6243,7 +6318,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
 
     g_string_append(ho, "\n## A. User requests\n");
     if (a->user_requests->len > 0) {
-        g_autofree char *first = g_strndup(a->user_requests->pdata[0], 2000);
+        g_autofree char *first = utf8_strndup_safe(a->user_requests->pdata[0], 2000);
         g_autofree char *esc_first = tools_escape_sigils(first);
         g_string_append_printf(ho, "[1] (first) %s\n", esc_first);
         guint start = a->user_requests->len > 5 ? a->user_requests->len - 5 : 1;
@@ -6251,7 +6326,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             start = 1;
         }
         for (guint i = start; i < a->user_requests->len; i++) {
-            g_autofree char *u = g_strndup(a->user_requests->pdata[i], 2000);
+            g_autofree char *u = utf8_strndup_safe(a->user_requests->pdata[i], 2000);
             g_autofree char *eu = tools_escape_sigils(u);
             g_string_append_printf(ho, "[%u] %s\n", i + 1, eu);
         }
@@ -6329,7 +6404,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
             count++;
         }
         for (guint i = start; i < a->recent_memos->len; i++) {
-            g_autofree char *th = g_strndup(a->recent_memos->pdata[i], 3500);
+            g_autofree char *th = utf8_strndup_safe(a->recent_memos->pdata[i], 3500);
             g_autofree char *eth = tools_escape_sigils(th);
             g_string_append_printf(ho, "- %s\n", eth);
         }
@@ -6502,7 +6577,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
             return AGENT_CANCELLED;
         }
         if (should_auto_compact(a)) {
-            agent_compact(a, "threshold", cb, NULL);
+            if (agent_compact(a, "threshold", cb, NULL)) {
+                has_pending_leaked = false;
+            }
         }
         gint64 step_t0 = g_get_monotonic_time();
         if (cb && cb->on_status) {
@@ -6589,6 +6666,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                                              resp->raw_error ? resp->raw_error : resp->error);
                 llm_response_free(resp);
                 if (agent_compact(a, "overflow", cb, NULL)) {
+                    has_pending_leaked = false;
                     continue;
                 }
                 g_free(a->last_error);
@@ -6602,6 +6680,9 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 int stripped = strip_all_history_images(a->history);
                 llm_response_free(resp);
                 if (stripped > 0 || agent_compact(a, "payload", cb, NULL)) {
+                    if (stripped == 0) {
+                        has_pending_leaked = false;
+                    }
                     continue;
                 }
                 g_free(a->last_error);
@@ -7111,9 +7192,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
         if (!will_pause_ask && !will_stop_err && !will_cancel) {
             if (drain_queued_users(a, reply) > 0) {
                 had_queued_user = true;
-                if (leaked_markup) {
-                    has_pending_leaked = false;
-                }
+                has_pending_leaked = false;
             }
         }
 

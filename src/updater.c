@@ -418,7 +418,8 @@ static bool http_get_string(const char *url, long timeout_sec, char **body_out, 
         return false;
     }
     llm_configure_curl_ssl(curl);
-    const char *allow_protos = g_getenv("COLOSSEUM_UPDATE_URL") ? "http,https" : "https";
+    const char *env_u = g_getenv("COLOSSEUM_UPDATE_URL");
+    const char *allow_protos = (env_u && *env_u) ? "http,https" : "https";
     g_autoptr(GString) buf = g_string_new(NULL);
     g_autofree char *ua = g_strdup_printf("Colosseum/%s", COLOSSEUM_VERSION);
     struct curl_slist *hdrs = NULL;
@@ -627,7 +628,8 @@ static bool download_archive(const char *url, const char *dst_path, UpdateProgre
         return false;
     }
     llm_configure_curl_ssl(curl);
-    const char *allow_protos = g_getenv("COLOSSEUM_UPDATE_URL") ? "http,https" : "https";
+    const char *env_u = g_getenv("COLOSSEUM_UPDATE_URL");
+    const char *allow_protos = (env_u && *env_u) ? "http,https" : "https";
     GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
     DownloadCtx ctx = {.fp = fp, .sha = sha, .cb = cb, .userdata = userdata, .last_pct = -1};
     g_autofree char *ua = g_strdup_printf("Colosseum/%s", COLOSSEUM_VERSION);
@@ -1003,22 +1005,93 @@ static bool validate_archive_entries(const char *archive_path, char **err_out) {
     int status = 0;
 #ifdef _WIN32
     char *argv[] = {(char *)"tar.exe", (char *)"-tf", (char *)archive_path, NULL};
-#else
-    char *argv[] = {(char *)"tar", (char *)"-tzf", (char *)archive_path, NULL};
-#endif
     if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, NULL, &status,
                       NULL) ||
         status != 0 || !out) {
-        return true; // let extraction surface the real format error
+        g_clear_pointer(&out, g_free);
+        // Fallback: validate ZIP entries via PowerShell .NET ZipFile before Expand-Archive.
+        g_auto(GStrv) envp = g_get_environ();
+        envp = g_environ_setenv(envp, "COLO_ARC", archive_path, TRUE);
+        char *ps_argv[] = {
+            (char *)"powershell.exe",
+            (char *)"-NoProfile",
+            (char *)"-NonInteractive",
+            (char *)"-Command",
+            (char *)"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+                    "$z=[System.IO.Compression.ZipFile]::OpenRead($env:COLO_ARC); "
+                    "try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }",
+            NULL,
+        };
+        if (!g_spawn_sync(NULL, ps_argv, envp, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, NULL,
+                          &status, NULL) ||
+            status != 0 || !out) {
+            if (err_out) {
+                *err_out = g_strdup("Failed to inspect update archive entries safely");
+            }
+            return false;
+        }
     }
+#else
+    char *argv[] = {(char *)"tar", (char *)"-tzvf", (char *)archive_path, NULL};
+    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &out, NULL, &status,
+                      NULL) ||
+        status != 0 || !out) {
+        if (err_out) {
+            *err_out = g_strdup("Failed to inspect update archive entries safely");
+        }
+        return false;
+    }
+#endif
     g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
     for (char **p = lines; *p; p++) {
         char *ln = g_strstrip(*p);
         if (!*ln) {
             continue;
         }
+#ifndef _WIN32
+        // Check symlink/hardlink targets in `tar -tzvf` output ("l..." lines with " -> target").
+        if (ln[0] == 'l' || ln[0] == 'h') {
+            const char *arrow = strstr(ln, " -> ");
+            if (arrow) {
+                const char *target = arrow + 4;
+                while (*target == ' ' || *target == '\t') {
+                    target++;
+                }
+                if (target[0] == '/' || target[0] == '\\' ||
+                    (g_ascii_isalpha((guchar)target[0]) && target[1] == ':')) {
+                    if (err_out) {
+                        *err_out = g_strdup_printf(
+                            "Refusing archive with absolute link target: %s", target);
+                    }
+                    return false;
+                }
+                g_auto(GStrv) tsegs = g_strsplit_set(target, "/\\", -1);
+                for (int i = 0; tsegs[i]; i++) {
+                    if (g_str_equal(tsegs[i], "..")) {
+                        if (err_out) {
+                            *err_out = g_strdup_printf(
+                                "Refusing archive with traversing link target: %s", target);
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        // Extract entry path (last whitespace-separated token before " -> " if present).
+        g_autofree char *copy = g_strdup(ln);
+        char *arrow = strstr(copy, " -> ");
+        if (arrow) {
+            *arrow = '\0';
+        }
+        char *sp = strrchr(copy, ' ');
+        char *entry = sp ? (sp + 1) : copy;
+        ln = g_strstrip(entry);
+        if (!*ln) {
+            continue;
+        }
+#endif
         if (ln[0] == '/' || ln[0] == '\\' ||
-            (g_ascii_isalpha(ln[0]) && ln[1] == ':')) {
+            (g_ascii_isalpha((guchar)ln[0]) && ln[1] == ':')) {
             if (err_out) {
                 *err_out = g_strdup_printf("Refusing archive with absolute path: %s", ln);
             }

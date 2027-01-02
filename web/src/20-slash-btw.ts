@@ -84,6 +84,10 @@
     try {
       await api("/api/config", { method: "PATCH", body: fields });
       await refreshStatus();
+      if ("show_reasoning" in fields) {
+        renderChat();
+        renderLiveRegion();
+      }
       toast(okMsg);
     } catch (e: any) {
       toast(e.message, "err");
@@ -95,14 +99,17 @@
       toast("Open a session before compacting", "err");
       return;
     }
+    const sid = state.activeSession.id;
     try {
       toast(mode === "mechanical" ? "Compacting programmatically…" : "Compacting context…");
-      const res = await api(`/api/sessions/${state.activeSession.id}/compact`, {
+      const res = await api(`/api/sessions/${sid}/compact`, {
         method: "POST",
         body: { mode },
       });
       await refreshStatus();
-      await loadSession(state.activeSession.id);
+      if (state.activeSession && state.activeSession.id === sid) {
+        await loadSession(sid);
+      }
       toast(res.summary || "Context compacted");
     } catch (e: any) {
       toast(e.message, "err");
@@ -139,7 +146,11 @@
         openInspectorTab("stats");
         return;
       case "/status":
-        await refreshStatus();
+        try {
+          await refreshStatus();
+        } catch (e: any) {
+          toast(e.message, "err");
+        }
         openInspectorTab("stats");
         return;
       case "/diff":
@@ -171,8 +182,10 @@
           try {
             await api(`/api/sessions/${sid}`, { method: "PATCH", body: { title: arg } });
             await loadSessions();
-            if (state.activeSession) state.activeSession.title = arg;
-            $("topbar-title").textContent = arg;
+            if (state.activeSession && state.activeSession.id === sid) {
+              state.activeSession.title = arg;
+              $("topbar-title").textContent = arg;
+            }
             toast("Session renamed");
           } catch (e: any) {
             toast(e.message, "err");
@@ -217,11 +230,15 @@
       }
       case "/context":
         if (!arg) {
-          await refreshStatus();
-          const st = state.status || {};
-          toast(
-            `Context window: ${(st.effective_context_window || 0).toLocaleString()} tokens (${st.context_window_auto ? "auto" : "manual"})`
-          );
+          try {
+            await refreshStatus();
+            const st = state.status || {};
+            toast(
+              `Context window: ${(st.effective_context_window || 0).toLocaleString()} tokens (${st.context_window_auto ? "auto" : "manual"})`
+            );
+          } catch (e: any) {
+            toast(e.message, "err");
+          }
         } else if (/^auto$/i.test(arg) || arg === "0") {
           await setConfig({ context_window: 0 }, "Context window set to Auto");
         } else {
@@ -250,13 +267,7 @@
         if (!arg) {
           openWorkspaceModal();
         } else {
-          try {
-            await api("/api/workspace", { method: "POST", body: { path: arg } });
-            await refreshAll();
-            toast(`Workspace: ${arg}`);
-          } catch (e: any) {
-            toast(e.message, "err");
-          }
+          await applyWorkspaceSwitch(arg);
         }
         return;
       case "/agent":
@@ -264,13 +275,7 @@
           switchViewNow("packs");
           setStudioTab("agents");
         } else {
-          try {
-            await api("/api/profile", { method: "PATCH", body: { agent: arg } });
-            await refreshStatus();
-            toast(`Agent: ${arg}`);
-          } catch (e: any) {
-            toast(e.message, "err");
-          }
+          await switchActiveAgent(arg);
         }
         return;
       case "/reasoning": {

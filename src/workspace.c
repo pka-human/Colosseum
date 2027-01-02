@@ -16,6 +16,9 @@
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 
 static bool is_abs_path(const char *p) {
     if (!p || !*p) {
@@ -94,18 +97,50 @@ static char *win_resolve_path(int root, const char *expanded) {
     return joined;
 }
 #else
+static GMutex g_posix_roots_lock;
+static GHashTable *g_posix_roots; // GINT_TO_POINTER(fd) -> char* canonical path
+
 int workspace_open_root(const char *path) {
     if (!path || !*path) {
         errno = ENOENT;
         return -1;
     }
-    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        char *rp = realpath(path, NULL);
+        char *stored = rp ? g_strdup(rp) : g_canonicalize_filename(path, NULL);
+        free(rp);
+        g_mutex_lock(&g_posix_roots_lock);
+        if (!g_posix_roots) {
+            g_posix_roots = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        }
+        g_hash_table_replace(g_posix_roots, GINT_TO_POINTER(fd), stored);
+        g_mutex_unlock(&g_posix_roots_lock);
+    }
+    return fd;
 }
 
 void workspace_close_root(int root) {
     if (root >= 0) {
+        g_mutex_lock(&g_posix_roots_lock);
+        if (g_posix_roots) {
+            g_hash_table_remove(g_posix_roots, GINT_TO_POINTER(root));
+        }
+        g_mutex_unlock(&g_posix_roots_lock);
         close(root);
     }
+}
+
+static char *posix_resolve_path(int root, const char *expanded) {
+    if (is_abs_path(expanded)) {
+        return g_strdup(expanded);
+    }
+    g_mutex_lock(&g_posix_roots_lock);
+    const char *base = g_posix_roots ? g_hash_table_lookup(g_posix_roots, GINT_TO_POINTER(root))
+                                     : NULL;
+    char *joined = base ? g_build_filename(base, expanded, NULL) : NULL;
+    g_mutex_unlock(&g_posix_roots_lock);
+    return joined ? joined : g_strdup(expanded);
 }
 #endif
 
@@ -314,21 +349,31 @@ static bool check_path_policy(const char *path, bool for_write) {
             return false;
         }
     } else {
-        // If target doesn't exist yet, resolve deepest existing parent directory.
+        // If target doesn't exist yet, resolve deepest existing parent directory and re-append
+        // the non-existent tail so symlinked parent directories cannot bypass policy.
         g_autofree char *probe = g_strdup(canon);
+        g_autofree char *tail = g_strdup("");
         for (int depth = 0; depth < 32; depth++) {
             g_autofree char *parent = g_path_get_dirname(probe);
             if (!parent || g_str_equal(parent, probe)) {
                 break;
             }
+            g_autofree char *base = g_path_get_basename(probe);
+            g_autofree char *new_tail =
+                *tail ? g_strconcat(base, "/", tail, NULL) : g_strdup(base);
             g_autofree char *preal = resolve_symlink_target_best_effort(parent);
             if (preal) {
                 g_autofree char *pcanon = canonicalize_lexical_path(preal);
-                if (!check_path_segments_policy(pcanon, for_write)) {
+                g_autofree char *combined =
+                    *new_tail ? g_strconcat(pcanon, "/", new_tail, NULL) : g_strdup(pcanon);
+                g_autofree char *comb_canon = canonicalize_lexical_path(combined);
+                if (!check_path_segments_policy(comb_canon, for_write)) {
                     return false;
                 }
                 break;
             }
+            g_free(tail);
+            tail = g_steal_pointer(&new_tail);
             g_free(probe);
             probe = g_steal_pointer(&parent);
         }
@@ -382,7 +427,8 @@ static char *read_dir_stream(DIR *dir, const char *path, const char **kind) {
 #ifndef _WIN32
 static int open_path(int root, const char *raw_path) {
     g_autofree char *expanded = expand_tilde(raw_path);
-    if (!check_path_policy(expanded, false)) {
+    g_autofree char *policy_path = posix_resolve_path(root, expanded);
+    if (!check_path_policy(policy_path, false)) {
         errno = EACCES;
         return -1;
     }
@@ -424,11 +470,8 @@ char *workspace_read(int root, const char *argument, const char **kind) {
     }
 #ifdef _WIN32
     g_autofree char *expanded = expand_tilde(path);
-    if (!check_path_policy(expanded, false)) {
-        return failure(kind, "denied", path);
-    }
     g_autofree char *full = win_resolve_path(root, expanded);
-    if (!full) {
+    if (!full || !check_path_policy(full, false)) {
         return failure(kind, "denied", path);
     }
     struct stat st;
@@ -575,20 +618,24 @@ static bool mkdir_parents_at(int root, const char *rel_dir) {
 char *workspace_write(int root, const char *argument, const char *body, const char **kind) {
     *kind = "out";
     g_autofree char *expanded = expand_tilde(argument);
-    if (!check_path_policy(expanded, true)) {
-        return write_failure(kind, "denied", argument ? argument : "");
-    }
     struct stat st;
     bool existed = false;
     int fd = -1;
 #ifdef _WIN32
     g_autofree char *full = win_resolve_path(root, expanded);
-    if (!full) {
+    if (!full || !check_path_policy(full, true)) {
         return write_failure(kind, "denied", argument ? argument : "");
     }
     g_autofree char *parent = g_path_get_dirname(full);
     if (g_mkdir_with_parents(parent, 0755) < 0) {
         return write_failure(kind, "io", argument);
+    }
+    g_autofree gunichar2 *wfull = g_utf8_to_utf16(full, -1, NULL, NULL, NULL);
+    if (wfull) {
+        DWORD attr = GetFileAttributesW((LPCWSTR)wfull);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return write_failure(kind, "denied", argument);
+        }
     }
     existed = stat(full, &st) == 0;
     if (existed && !S_ISREG(st.st_mode)) {
@@ -596,6 +643,10 @@ char *workspace_write(int root, const char *argument, const char *body, const ch
     }
     fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
 #else
+    g_autofree char *policy_path = posix_resolve_path(root, expanded);
+    if (!check_path_policy(policy_path, true)) {
+        return write_failure(kind, "denied", argument ? argument : "");
+    }
     bool is_abs = is_abs_path(expanded);
     g_autofree char *parent = g_path_get_dirname(expanded);
     if (is_abs) {
@@ -607,12 +658,12 @@ char *workspace_write(int root, const char *argument, const char *body, const ch
             return write_failure(kind, "io", argument);
         }
     }
-    existed = (is_abs ? stat(expanded, &st) : fstatat(root, expanded, &st, 0)) == 0;
+    existed = (is_abs ? lstat(expanded, &st) : fstatat(root, expanded, &st, AT_SYMLINK_NOFOLLOW)) == 0;
     if (existed && !S_ISREG(st.st_mode)) {
         return write_failure(kind, "denied", argument);
     }
-    fd = is_abs ? open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
-                : openat(root, expanded, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    fd = is_abs ? open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644)
+                : openat(root, expanded, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
 #endif
     if (fd < 0) {
         return write_failure(kind, errno == EACCES ? "denied" : "io", argument);

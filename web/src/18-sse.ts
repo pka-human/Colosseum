@@ -221,10 +221,10 @@
       const d = parseSseJson(e.data);
       if (!isForActiveSession(d)) return;
       syncLiveStepSeq(d.step_seq);
-      const last = state.liveTools[state.liveTools.length - 1];
-      if (last && last.name === d.name && !last.output) {
-        last.kind = d.kind;
-        last.output = d.output;
+      const pending = [...state.liveTools].reverse().find((t) => t.name === d.name && !t.kind);
+      if (pending) {
+        pending.kind = d.kind;
+        pending.output = d.output;
       } else {
         state.liveTools.push(d);
       }
@@ -237,16 +237,15 @@
       const d = parseSseJson(e.data);
       if (!isForActiveSession(d)) return;
       pruneLiveOpenKeys();
-      if (typeof d.step_seq === "number" && d.step_seq > state.liveStepSeq) {
-        state.liveStepSeq = d.step_seq;
-      }
       if (typeof d.queue_len === "number") {
         updateQueueUI(d.queue_len, d.queued_text || "");
       }
       if (typeof coloModEmit === "function") coloModEmit("sse", { type: "step_done", data: d });
       // Keep live region intact until loadSession commits the step to #chat-messages (zero &say vanish flicker!).
       if (state.activeSession) {
-        await loadSession(state.activeSession.id, { fromStepDone: true });
+        try {
+          await loadSession(state.activeSession.id, { fromStepDone: true });
+        } catch (_: any) {}
       }
     });
     es.addEventListener("workspace", async () => {
@@ -256,7 +255,9 @@
       state.openKeys.clear();
       state.mcpToolsCache.clear();
       onWorkspaceChangedForComposer();
-      await refreshAll();
+      try {
+        await refreshAll();
+      } catch (_: any) {}
       if (typeof coloModEmit === "function") coloModEmit("sse", { type: "workspace", data: {} });
     });
     es.addEventListener("update", (e) => {
@@ -304,11 +305,13 @@
         state.activeSession.title = d.title;
         $("topbar-title").textContent = d.title;
       }
-      await refreshStatus();
-      await loadSessions();
-      if (state.activeSession) {
-        await loadSession(state.activeSession.id);
-      }
+      try {
+        await refreshStatus();
+        await loadSessions();
+        if (state.activeSession) {
+          await loadSession(state.activeSession.id);
+        }
+      } catch (_: any) {}
       if (typeof coloModEmit === "function") coloModEmit("sse", { type: "done", data: d });
     });
   }

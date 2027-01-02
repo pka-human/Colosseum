@@ -79,11 +79,25 @@ static void unlink_with_retry(const char *path) {
 #endif
 }
 
+static gint g_tmp_seq = 0;
+static gint next_tmp_seq(void) {
+    return g_atomic_int_add(&g_tmp_seq, 1) + 1;
+}
+
 static int stat_nofollow(const char *path, struct stat *st, bool *is_link) {
     if (is_link) {
         *is_link = false;
     }
 #ifdef _WIN32
+    g_autofree gunichar2 *wp = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (wp) {
+        DWORD attr = GetFileAttributesW((LPCWSTR)wp);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (is_link) {
+                *is_link = true;
+            }
+        }
+    }
     return stat(path, st);
 #else
     int r = lstat(path, st);
@@ -1530,31 +1544,55 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
         return NULL;
     }
     g_autofree char *real = resolve_tool_realpath_best_effort(full);
+    g_autofree char *resolved_full = NULL;
     if (real) {
-        if (!check_tool_segments_policy(real, for_write)) {
+        resolved_full = normalize_abs_path(real);
+        if (!check_tool_segments_policy(resolved_full, for_write)) {
             return NULL;
         }
     } else {
         g_autofree char *probe = g_strdup(full);
+        g_autofree char *tail = g_strdup("");
         for (int depth = 0; depth < 32; depth++) {
             g_autofree char *parent = g_path_get_dirname(probe);
             if (!parent || g_str_equal(parent, probe)) {
                 break;
             }
+            g_autofree char *base = g_path_get_basename(probe);
+            g_autofree char *new_tail =
+                *tail ? g_strconcat(base, "/", tail, NULL) : g_strdup(base);
             g_autofree char *preal = resolve_tool_realpath_best_effort(parent);
             if (preal) {
-                if (!check_tool_segments_policy(preal, for_write)) {
+                g_autofree char *pnorm = normalize_abs_path(preal);
+                g_autofree char *combined =
+                    *new_tail ? g_strconcat(pnorm, "/", new_tail, NULL) : g_strdup(pnorm);
+                resolved_full = normalize_abs_path(combined);
+                if (!check_tool_segments_policy(resolved_full, for_write)) {
                     return NULL;
                 }
                 break;
             }
+            g_free(tail);
+            tail = g_steal_pointer(&new_tail);
             g_free(probe);
             probe = g_steal_pointer(&parent);
         }
     }
+    if (for_write) {
+        struct stat lst;
+        bool is_link = false;
+        (void)stat_nofollow(full, &lst, &is_link);
+        if (is_link) {
+            return NULL;
+        }
+    }
 
     size_t rlen = strlen(tc->root_path);
+#ifdef _WIN32
+    bool is_root_dir = g_ascii_strcasecmp(full, tc->root_path) == 0;
+#else
     bool is_root_dir = g_str_equal(full, tc->root_path);
+#endif
     if (is_root_dir) {
         if (!allow_dot || for_write) {
             return NULL;
@@ -1564,8 +1602,24 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
         }
         return g_strdup(".");
     }
+#ifdef _WIN32
+    bool inside = g_ascii_strncasecmp(full, tc->root_path, rlen) == 0 && full[rlen] == '/';
+#else
     bool inside = !strncmp(full, tc->root_path, rlen) && full[rlen] == '/';
+#endif
     g_autofree char *disp = inside ? g_strdup(full + rlen + 1) : g_strdup(full);
+
+    g_autofree char *real_root_raw = resolve_tool_realpath_best_effort(tc->root_path);
+    g_autofree char *real_root = real_root_raw ? normalize_abs_path(real_root_raw)
+                                               : g_strdup(tc->root_path);
+    size_t rrlen = strlen(real_root);
+    const char *chk = resolved_full ? resolved_full : full;
+#ifdef _WIN32
+    bool rinside = g_ascii_strncasecmp(chk, real_root, rrlen) == 0 && chk[rrlen] == '/';
+#else
+    bool rinside = !strncmp(chk, real_root, rrlen) && chk[rrlen] == '/';
+#endif
+    g_autofree char *real_disp = rinside ? g_strdup(chk + rrlen + 1) : g_strdup(chk);
 
     if (for_write) {
         if (tc->read_only) {
@@ -1574,8 +1628,12 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
             }
             return NULL;
         }
-        bool is_scratch_tmp = g_str_has_prefix(disp, ".colosseum/tmp/");
-        bool is_scratch_pad = g_str_has_prefix(disp, ".colosseum/sketchpad/");
+        bool is_scratch_tmp =
+            g_str_has_prefix(disp, ".colosseum/tmp/") &&
+            g_str_has_prefix(real_disp, ".colosseum/tmp/");
+        bool is_scratch_pad =
+            g_str_has_prefix(disp, ".colosseum/sketchpad/") &&
+            g_str_has_prefix(real_disp, ".colosseum/sketchpad/");
         if (tc->review_mode && !is_scratch_tmp) {
             if (deny_reason) {
                 *deny_reason = "denied review";
@@ -1583,14 +1641,17 @@ static char *resolve_tool_path(const ToolContext *tc, const char *raw, bool for_
             return NULL;
         }
         if (tc->owns_globs && tc->owns_globs->len > 0 && !is_scratch_tmp && !is_scratch_pad) {
-            bool matched = false;
+            bool matched_disp = false;
+            bool matched_real = false;
             for (guint i = 0; i < tc->owns_globs->len; i++) {
                 if (tools_glob_match(tc->owns_globs->pdata[i], disp)) {
-                    matched = true;
-                    break;
+                    matched_disp = true;
+                }
+                if (tools_glob_match(tc->owns_globs->pdata[i], real_disp)) {
+                    matched_real = true;
                 }
             }
-            if (!matched) {
+            if (!matched_disp || !matched_real) {
                 if (deny_reason) {
                     *deny_reason = "denied owns";
                 }
@@ -1654,7 +1715,7 @@ static char *do_read(ToolContext *tc, const char *arg, const char **kind) {
     }
     struct stat st;
     bool is_reg = stat(abs, &st) == 0 && S_ISREG(st.st_mode);
-    g_autofree char *hash = is_reg ? sha256_file(abs) : NULL;
+    g_autofree char *hash = (is_reg && st.st_size <= 2 * 1024 * 1024) ? sha256_file(abs) : NULL;
     if (is_reg && hash) {
         g_autofree char *rkey = g_strdup_printf("%s:%lu-%lu", key, first, last);
         ReadCacheEntry *prev = g_hash_table_lookup(tc->read_ranges, rkey);
@@ -1716,6 +1777,8 @@ static char *do_write(ToolContext *tc, const char *arg, const char *body, const 
 typedef struct {
     GString *search;
     GString *replace;
+    bool search_started;
+    bool replace_started;
 } EditPair;
 
 static void edit_pair_free(gpointer data) {
@@ -1836,15 +1899,17 @@ static char *do_edit(ToolContext *tc, const char *arg, const char *body, const c
             }
             mode = 2;
         } else if (cur && mode == 1) {
-            if (cur->search->len) {
+            if (cur->search_started) {
                 g_string_append_c(cur->search, '\n');
             }
             g_string_append(cur->search, *lp);
+            cur->search_started = true;
         } else if (cur && mode == 2) {
-            if (cur->replace->len) {
+            if (cur->replace_started) {
                 g_string_append_c(cur->replace, '\n');
             }
             g_string_append(cur->replace, *lp);
+            cur->replace_started = true;
         }
     }
     if (!pairs->len || mode != 2) {
@@ -1934,8 +1999,8 @@ static bool is_ignored_dir(const char *name) {
 }
 
 static void find_walk(const char *abs_dir, const char *rel_prefix, GPatternSpec *spec,
-                      bool match_full, bool include_ignored, GPtrArray *results) {
-    if (results->len >= 5000) {
+                      bool match_full, bool include_ignored, GPtrArray *results, int depth) {
+    if (depth > 32 || results->len >= 5000) {
         return;
     }
     DIR *d = opendir(abs_dir);
@@ -1964,7 +2029,7 @@ static void find_walk(const char *abs_dir, const char *rel_prefix, GPatternSpec 
             if (!include_ignored && is_ignored_dir(e->d_name)) {
                 continue;
             }
-            find_walk(child_abs, child_rel, spec, match_full, include_ignored, results);
+            find_walk(child_abs, child_rel, spec, match_full, include_ignored, results, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
             const char *target = match_full ? child_rel : e->d_name;
             if (g_pattern_spec_match_string(spec, target)) {
@@ -2010,7 +2075,7 @@ static char *do_find(ToolContext *tc, const char *arg, const char **kind) {
     bool match_full = strchr(eff_pat, '/') != NULL;
     GPatternSpec *spec = g_pattern_spec_new(eff_pat);
     g_autoptr(GPtrArray) results = g_ptr_array_new_with_free_func(g_free);
-    find_walk(abs_base, rel_base, spec, match_full, include_ignored, results);
+    find_walk(abs_base, rel_base, spec, match_full, include_ignored, results, 0);
     g_pattern_spec_free(spec);
     g_ptr_array_sort(results, cmp_str_ptr);
 
@@ -2038,12 +2103,15 @@ static int grep_cmp_str(gconstpointer a, gconstpointer b) {
 }
 
 static bool grep_skip_dir(const char *name) {
-    return !name || !*name || !strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") ||
-           !strcmp(name, ".colosseum") || !strcmp(name, "node_modules");
+    return !name || !*name || !strcmp(name, ".") || !strcmp(name, "..") ||
+           g_ascii_strcasecmp(name, ".git") == 0 ||
+           g_ascii_strcasecmp(name, ".colosseum") == 0 ||
+           g_ascii_strcasecmp(name, "node_modules") == 0;
 }
 
 static bool grep_skip_file(const char *name) {
-    return !name || !*name || g_str_equal(name, ".env") || g_str_has_prefix(name, ".env.");
+    return !name || !*name || g_ascii_strcasecmp(name, ".env") == 0 ||
+           g_ascii_strncasecmp(name, ".env.", 5) == 0;
 }
 
 static void grep_collect_files(const char *abs_path, const char *rel_prefix, const char *glob,
@@ -2073,11 +2141,16 @@ static void grep_collect_files(const char *abs_path, const char *rel_prefix, con
             (rel_prefix && *rel_prefix && !g_str_equal(rel_prefix, "."))
                 ? g_strdup_printf("%s/%s", rel_prefix, ent)
                 : g_strdup(ent);
-        if (g_file_test(child_abs, G_FILE_TEST_IS_DIR)) {
-            if (!grep_skip_dir(ent) && !g_file_test(child_abs, G_FILE_TEST_IS_SYMLINK)) {
+        struct stat cst;
+        bool cis_link = false;
+        if (stat_nofollow(child_abs, &cst, &cis_link) != 0 || cis_link) {
+            continue;
+        }
+        if (S_ISDIR(cst.st_mode)) {
+            if (!grep_skip_dir(ent)) {
                 grep_collect_files(child_abs, child_rel, glob, files, depth + 1);
             }
-        } else if (g_file_test(child_abs, G_FILE_TEST_IS_REGULAR)) {
+        } else if (S_ISREG(cst.st_mode)) {
             if (!grep_skip_file(ent) && (!glob || !*glob || g_pattern_match_simple(glob, ent) ||
                                          g_pattern_match_simple(glob, child_rel))) {
                 g_ptr_array_add(files, g_steal_pointer(&child_rel));
@@ -2279,6 +2352,12 @@ static char *do_grep(ToolContext *tc, const char *arg, const char *body, const c
         g_ptr_array_add(argv, g_strdup("!.env"));
         g_ptr_array_add(argv, g_strdup("-g"));
         g_ptr_array_add(argv, g_strdup("!.env.*"));
+        g_ptr_array_add(argv, g_strdup("-g"));
+        g_ptr_array_add(argv, g_strdup("!.git/**"));
+        if (!strstr(key, ".colosseum/")) {
+            g_ptr_array_add(argv, g_strdup("-g"));
+            g_ptr_array_add(argv, g_strdup("!.colosseum/**"));
+        }
         g_ptr_array_add(argv, g_strdup("--"));
         g_ptr_array_add(argv, g_strdup(pattern));
         g_ptr_array_add(argv, g_strdup(key));
@@ -2430,8 +2509,8 @@ static char *do_rm(ToolContext *tc, const char *arg, const char **kind) {
     }
     notify_before_mutate(tc, abs);
     g_autofree char *trash_dir =
-        g_strdup_printf("%s%ccolosseum-trash%c%d-%d", g_get_tmp_dir(), G_DIR_SEPARATOR,
-                        G_DIR_SEPARATOR, (int)getpid(), tc->step);
+        g_strdup_printf("%s%ccolosseum-trash%c%d-%d-%d", g_get_tmp_dir(), G_DIR_SEPARATOR,
+                        G_DIR_SEPARATOR, (int)getpid(), next_tmp_seq(), tc->step);
     if (g_mkdir_with_parents(trash_dir, 0700) < 0) {
         *kind = "err";
         return g_strdup_printf("rm io: %s", g_strerror(errno));
@@ -2667,8 +2746,8 @@ static char *format_bash_output(ToolContext *tc, const char *raw, int max_lines,
         g_build_filename(g_get_tmp_dir(), "colosseum-out", NULL);
     if (g_mkdir_with_parents(out_dir, 0700) == 0) {
         g_autofree char *spill_abs =
-            g_strdup_printf("%s%cstep-%d-%d.log", out_dir, G_DIR_SEPARATOR, (int)getpid(),
-                            tc->step);
+            g_strdup_printf("%s%cstep-%d-%d-%d.log", out_dir, G_DIR_SEPARATOR, (int)getpid(),
+                            next_tmp_seq(), tc->step);
         if (g_file_set_contents(spill_abs, valid, -1, NULL)) {
             g_autofree char *norm = g_strdup(spill_abs);
             for (char *p = norm; *p; p++) {
@@ -2754,7 +2833,8 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
 
     g_autofree char *run_dir = colosseum_temp_run_dir();
     g_autofree char *log_path = g_strdup_printf("%s/bash-%d-%d.log", run_dir, (int)getpid(),
-                                                ++tc->bg_seq);
+                                                next_tmp_seq());
+    ++tc->bg_seq;
 
     gint64 t0 = g_get_monotonic_time();
     gint64 deadline = t0 + (gint64)timeout_sec * G_USEC_PER_SEC;
@@ -2871,6 +2951,9 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
 
     if (cancelled) {
         unlink_with_retry(log_path);
+#ifdef _WIN32
+        if (ps_file) unlink_with_retry(ps_file);
+#endif
         *kind = "err";
         return g_strdup_printf("bash cancelled after %.1fs", dt);
     }
@@ -2887,6 +2970,9 @@ static char *do_bash(ToolContext *tc, const char *arg, const char *body, const c
             }
 #endif
             unlink_with_retry(log_path);
+#ifdef _WIN32
+            if (ps_file) unlink_with_retry(ps_file);
+#endif
             *kind = "out";
             return g_strdup_printf("bash: sleep interrupted by incoming message after %.1fs", dt);
         }
@@ -3027,7 +3113,8 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     g_autofree char *run_dir = g_build_filename(g_get_tmp_dir(), "colosseum-run", NULL);
     g_mkdir_with_parents(run_dir, 0700);
     g_autofree char *log_path =
-        g_strdup_printf("%s%cbg-%d-%s.log", run_dir, G_DIR_SEPARATOR, (int)getpid(), name);
+        g_strdup_printf("%s%cbg-%d-%d-%s.log", run_dir, G_DIR_SEPARATOR, (int)getpid(),
+                        next_tmp_seq(), name);
     GPid child_pid = (GPid)0;
     int display_pid = 0;
 #ifdef _WIN32
@@ -3035,6 +3122,7 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     g_autofree char *spawn_err = NULL;
     if (!win_spawn_shell_to_log(tc->root_path, body, log_path, &child_pid, &bg_ps_file,
                                 &spawn_err)) {
+        unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bg io: %s", spawn_err ? spawn_err : "spawn failed");
     }
@@ -3048,6 +3136,7 @@ static char *do_bg(ToolContext *tc, const char *arg, const char *body, const cha
     pid_t pid = fork();
     if (pid < 0) {
         close(logfd);
+        unlink_with_retry(log_path);
         *kind = "err";
         return g_strdup_printf("bg io: fork failed");
     }
@@ -3279,6 +3368,15 @@ bool tool_context_attach_image(ToolContext *tc, const char *path_or_url, const c
         }
         return false;
     }
+    struct stat ist;
+    if (stat(abs, &ist) != 0 || !S_ISREG(ist.st_mode)) {
+        if (err && err_size) snprintf(err, err_size, "image file not found: %s", path_or_url);
+        return false;
+    }
+    if (ist.st_size > 8 * 1024 * 1024) {
+        if (err && err_size) snprintf(err, err_size, "image exceeds 8 MiB: %s", path_or_url);
+        return false;
+    }
     g_autofree char *bytes = NULL;
     gsize len = 0;
     if (!g_file_get_contents(abs, &bytes, &len, NULL)) {
@@ -3329,6 +3427,19 @@ static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
             *kind = "err";
             return g_strdup_printf("look %s: %s", reason, t);
         }
+        struct stat lst;
+        if (stat(abs, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
+            g_string_free(summary, true);
+            *kind = "err";
+            return g_strdup_printf("look notfound: %s", key);
+        }
+        if (lst.st_size > 8 * 1024 * 1024) {
+            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
+            g_string_free(summary, true);
+            *kind = "err";
+            return g_strdup_printf("look limit: %s exceeds 8 MiB", key);
+        }
         g_autofree char *bytes = NULL;
         gsize len = 0;
         if (!g_file_get_contents(abs, &bytes, &len, NULL)) {
@@ -3336,12 +3447,6 @@ static char *do_look(ToolContext *tc, const char *arg, const char **kind) {
             g_string_free(summary, true);
             *kind = "err";
             return g_strdup_printf("look notfound: %s", key);
-        }
-        if (len > 8 * 1024 * 1024) {
-            if (tc->pending_images) g_ptr_array_set_size(tc->pending_images, saved_len);
-            g_string_free(summary, true);
-            *kind = "err";
-            return g_strdup_printf("look limit: %s exceeds 8 MiB", key);
         }
         const char *mime = detect_image_mime(key, (const unsigned char *)bytes, len);
         if (!mime) {
@@ -3715,7 +3820,8 @@ static char *do_fetch(ToolContext *tc, const char *arg, const char *body, const 
         g_autofree char *out_dir = g_build_filename(g_get_tmp_dir(), "colosseum-out", NULL);
         if (g_mkdir_with_parents(out_dir, 0700) == 0) {
             g_autofree char *spill_abs = g_strdup_printf(
-                "%s%cfetch-%d-%d.txt", out_dir, G_DIR_SEPARATOR, (int)getpid(), tc ? tc->step : 0);
+                "%s%cfetch-%d-%d-%d.txt", out_dir, G_DIR_SEPARATOR, (int)getpid(), next_tmp_seq(),
+                tc ? tc->step : 0);
             if (g_file_set_contents(spill_abs, text, (gssize)text_len, NULL)) {
                 for (char *sp = spill_abs; *sp; sp++) {
                     if (*sp == '\\') {
@@ -4786,7 +4892,8 @@ static char *do_custom_exec(ToolContext *tc, const CommandSpec *spec, const char
     }
     int timeout_sec = spec->timeout_sec >= 0 ? spec->timeout_sec : 30;
     g_autofree char *run_dir = colosseum_temp_run_dir();
-    int seq = ++tc->bg_seq;
+    int seq = next_tmp_seq();
+    ++tc->bg_seq;
     g_autofree char *in_path = g_strdup_printf("%s/custom-in-%d-%d.txt", run_dir, (int)getpid(), seq);
     g_autofree char *log_path = g_strdup_printf("%s/custom-out-%d-%d.log", run_dir, (int)getpid(), seq);
     if (!g_file_set_contents(in_path, body ? body : "", -1, NULL)) {

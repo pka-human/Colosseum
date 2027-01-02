@@ -267,11 +267,34 @@ static const char *validate(const ProtocolProfile *profile, Block *b, int *order
     return NULL;
 }
 
+static char *utf8_preview_dup(const char *s, size_t max_bytes) {
+    if (!s) {
+        return g_strdup("");
+    }
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return g_strdup(s);
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (((unsigned char)s[cut]) & 0xC0) == 0x80) {
+        cut--;
+    }
+    return g_strndup(s, cut);
+}
+
 Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                                    const ProtocolProfile *profile) {
     Batch *b = g_new0(Batch, 1);
     b->blocks = g_ptr_array_new_with_free_func(block_free);
+    if (!raw) {
+        raw = "";
+        size = 0;
+    }
     b->kept_bytes = size;
+    if (!profile) {
+        diagnostic(b, "parse", 1, "missing protocol profile");
+        return b;
+    }
     if (size > MESSAGE_LIMIT) {
         diagnostic(b, "parse", 1, "message exceeds 256 KiB");
         return b;
@@ -369,7 +392,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     post_end_start = b->blocks->len;
                     saved_kept_before_post_end = end_offset;
                     g_free(post_end_preview);
-                    post_end_preview = g_strndup(text, 80);
+                    post_end_preview = utf8_preview_dup(text, 80);
                     ended = false;
                 } else if (post_end_active && spec && spec->enabled &&
                            spec->group != CMD_GROUP_END) {
@@ -378,7 +401,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                     // Ignore trailing text after &end in lenient mode (commands before &end execute).
                     b->trailing_after_end = true;
                     if (!b->trailing_preview) {
-                        b->trailing_preview = g_strndup(text, 80);
+                        b->trailing_preview = utf8_preview_dup(text, 80);
                     }
                     break;
                 }
@@ -617,6 +640,7 @@ Batch *protocol_parse_with_profile(const char *raw, size_t size, Finish finish,
                 while (b->blocks->len > post_end_start) {
                     g_ptr_array_remove_index(b->blocks, b->blocks->len - 1);
                 }
+                b->kept_bytes = saved_kept_before_post_end;
                 b->trailing_after_end = true;
                 if (!b->trailing_preview && post_end_preview) {
                     b->trailing_preview = g_steal_pointer(&post_end_preview);

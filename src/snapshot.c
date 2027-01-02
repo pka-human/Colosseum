@@ -18,6 +18,12 @@
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
+static bool snap_stat_nofollow(const char *path, gint64 *mtime_out, gint64 *size_out,
+                               bool *is_dir_out, bool *is_reg_out, bool *is_link_out);
 
 #define UNDO_MAX_FILE_BYTES (16 * 1024 * 1024)
 
@@ -54,8 +60,13 @@ static bool copy_file_exact(const char *src, const char *dst) {
         close(in_fd);
         return false;
     }
+    bool dst_is_link = false;
+    (void)snap_stat_nofollow(dst, NULL, NULL, NULL, NULL, &dst_is_link);
+    if (dst_is_link) {
+        unlink(dst);
+    }
     int mode = (st.st_mode & 0777) ? (int)(st.st_mode & 0777) : 0644;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, mode);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | O_BINARY, mode);
     if (out_fd < 0) {
         close(in_fd);
         return false;
@@ -102,18 +113,16 @@ UndoEntry *undo_capture_file(const char *root_path, int user_turn, const char *a
     if (!root_path || !abs_path || !*abs_path) {
         return NULL;
     }
-    struct stat st;
-#ifdef _WIN32
-    if (stat(abs_path, &st) < 0) {
-#else
-    if (lstat(abs_path, &st) < 0) {
-#endif
-        if (errno == ENOENT) {
+    gint64 size = 0;
+    bool is_reg = false;
+    bool is_link = false;
+    if (!snap_stat_nofollow(abs_path, NULL, &size, NULL, &is_reg, &is_link)) {
+        if (!is_link && errno == ENOENT) {
             return undo_entry_new(abs_path, false, NULL);
         }
         return NULL;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size > UNDO_MAX_FILE_BYTES) {
+    if (is_link || !is_reg || size > UNDO_MAX_FILE_BYTES) {
         return NULL;
     }
     g_autofree char *ws_hash =
@@ -185,18 +194,16 @@ UndoEntry *undo_capture_redo_file(const char *root_path, int redo_batch, const c
     if (!root_path || !abs_path || !*abs_path || redo_batch <= 0) {
         return NULL;
     }
-    struct stat st;
-#ifdef _WIN32
-    if (stat(abs_path, &st) < 0) {
-#else
-    if (lstat(abs_path, &st) < 0) {
-#endif
-        if (errno == ENOENT) {
+    gint64 size = 0;
+    bool is_reg = false;
+    bool is_link = false;
+    if (!snap_stat_nofollow(abs_path, NULL, &size, NULL, &is_reg, &is_link)) {
+        if (!is_link && errno == ENOENT) {
             return undo_entry_new(abs_path, false, NULL);
         }
         return NULL;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size > UNDO_MAX_FILE_BYTES) {
+    if (is_link || !is_reg || size > UNDO_MAX_FILE_BYTES) {
         return NULL;
     }
     g_autofree char *dir = redo_batch_dir(root_path, redo_batch);
@@ -283,17 +290,17 @@ bool undo_restore_entries(const char *root_path, GPtrArray *entries, GPtrArray *
             if (redo) {
                 g_autofree char *rdir = redo_batch_dir(root_path, 0);
                 UndoEntry *re = NULL;
-                struct stat rst;
-#ifdef _WIN32
-                int rstat_rc = stat(e->abs_path, &rst);
-#else
-                int rstat_rc = lstat(e->abs_path, &rst);
-#endif
-                if (rstat_rc < 0) {
-                    if (errno == ENOENT) {
+                gint64 rsize = 0;
+                bool ris_reg = false;
+                bool ris_link = false;
+                errno = 0;
+                bool rstat_ok =
+                    snap_stat_nofollow(e->abs_path, NULL, &rsize, NULL, &ris_reg, &ris_link);
+                if (!rstat_ok) {
+                    if (!ris_link && errno == ENOENT) {
                         re = undo_entry_new(e->abs_path, false, NULL);
                     }
-                } else if (S_ISREG(rst.st_mode) && rst.st_size <= UNDO_MAX_FILE_BYTES &&
+                } else if (!ris_link && ris_reg && rsize <= UNDO_MAX_FILE_BYTES &&
                            g_mkdir_with_parents(rdir, 0700) >= 0) {
                     g_autofree char *rbak =
                         g_strdup_printf("%s%c%d.bak", rdir, G_DIR_SEPARATOR, ++redo_seq);

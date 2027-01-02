@@ -257,21 +257,22 @@
       toast("Cannot undo while a turn is running", "err");
       return;
     }
+    const sid = state.activeSession.id;
     try {
-      const res = await api(`/api/sessions/${state.activeSession.id}/undo`, {
+      const res = await api(`/api/sessions/${sid}/undo`, {
         method: "POST",
         body: { ...(turn > 0 ? { turn } : {}), ...(force ? { force: true } : {}) },
       });
-      if (state.activeSession) {
+      pruneActivityForSession(sid, turn > 0 ? turn : 0);
+      if (state.activeSession && state.activeSession.id === sid) {
         state.activeSession.redo_available = !!res.redo_available;
-        pruneActivityForSession(state.activeSession.id, turn > 0 ? turn : 0);
-      }
-      await loadSession(state.activeSession.id);
-      refreshDiff();
-      if (res.prompt) {
-        $("composer-input").value = res.prompt;
-        $("composer-input").dispatchEvent(new Event("input"));
-        $("composer-input").focus();
+        await loadSession(sid);
+        refreshDiff();
+        if (res.prompt) {
+          $("composer-input").value = res.prompt;
+          $("composer-input").dispatchEvent(new Event("input"));
+          $("composer-input").focus();
+        }
       }
       const base = `Undid ${res.turns_removed || 1} turn(s) (${res.files_restored || 0} file(s) restored)`;
       toast(res.notice ? `${base} · ${res.notice}` : base);

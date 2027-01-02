@@ -1199,7 +1199,7 @@ bool models_db_refresh_sync_url(const char *url, char **err_out) {
             g_free(g_live_etag);
             g_live_etag = g_steal_pointer(&fb.etag);
         }
-        if (!g_custom_file) {
+        if (!g_custom_file && g_live_entries && g_live_len > 0) {
             write_catalog_tsv(path, g_live_fetched_sec, g_live_etag, g_live_entries, g_live_len,
                               NULL);
         }

@@ -656,8 +656,8 @@ static gpointer daemon_stdin_thread(gpointer data) {
             break;
         }
         if (srv) {
-            g_mutex_unlock(&ctx->lock);
             colo_server_trigger_event(srv, "user", buf, NULL);
+            g_mutex_unlock(&ctx->lock);
         } else if (ag && ctx->busy) {
             agent_queue_push(ag, buf);
             g_mutex_unlock(&ctx->lock);
@@ -800,7 +800,14 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
                 g_string_append_printf(msg, "%s§wake %s", i ? "\n" : "",
                                        (const char *)fired->pdata[i]);
             }
+            g_mutex_lock(&sctx->lock);
+            sctx->busy = true;
+            g_mutex_unlock(&sctx->lock);
             AgentOutcome out = agent_run_event(agent, "timer", msg->str, &cb);
+            g_mutex_lock(&sctx->lock);
+            sctx->busy = false;
+            g_mutex_unlock(&sctx->lock);
+            persist_gladius_rollover(cfg, agent);
             g_autofree char *say = session_latest(s, "say");
             g_autofree char *ts = daemon_timestamp();
             if (say && *say) {
@@ -846,7 +853,14 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
                         lua_pack_run_watcher(pk->source_path, pk->name, s->path, &g_daemon_stop);
                     if (alert && *alert) {
                         g_autofree char *src = g_strdup_printf("watch:%s", pk->name);
+                        g_mutex_lock(&sctx->lock);
+                        sctx->busy = true;
+                        g_mutex_unlock(&sctx->lock);
                         AgentOutcome out = agent_run_event(agent, src, alert, &cb);
+                        g_mutex_lock(&sctx->lock);
+                        sctx->busy = false;
+                        g_mutex_unlock(&sctx->lock);
+                        persist_gladius_rollover(cfg, agent);
                         g_autofree char *say = session_latest(s, "say");
                         g_autofree char *ts = daemon_timestamp();
                         if (say && *say) {
@@ -873,7 +887,14 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
                 eff_prompt
                     ? eff_prompt
                     : "Scheduled periodic check. Inspect current state, act if needed, or confirm status.";
+            g_mutex_lock(&sctx->lock);
+            sctx->busy = true;
+            g_mutex_unlock(&sctx->lock);
             AgentOutcome out = agent_run_event(agent, "schedule", wp, &cb);
+            g_mutex_lock(&sctx->lock);
+            sctx->busy = false;
+            g_mutex_unlock(&sctx->lock);
+            persist_gladius_rollover(cfg, agent);
             g_autofree char *say = session_latest(s, "say");
             g_autofree char *ts = daemon_timestamp();
             if (say && *say) {
@@ -892,6 +913,12 @@ static int run_daemon(Session *s, ColoConfig *cfg, ProtocolProfile *prof, GPtrAr
 
     g_autofree char *tse = daemon_timestamp();
     fprintf(stderr, "[%s] Colosseum Harness daemon stopped.\n", tse);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(daemon_ctrl_handler, FALSE);
+#else
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+#endif
     g_daemon_agent = NULL;
     daemon_stdin_ctx_detach(sctx);
     if (sth) {
@@ -2290,7 +2317,7 @@ int main(int argc, char **argv) {
         tools_cleanup_stale_workspace_tmp(s.path);
     }
 #ifndef COLOSSEUM_SERVER_ONLY
-    theme_reload(s.path);
+    theme_reload(prof->no_workspace ? NULL : s.path);
 #endif
     mcp_reload(prof->no_workspace ? NULL : s.path);
 

@@ -123,6 +123,9 @@ static bool install_addon_internal(ProtocolProfile *p, const char *source_path_o
         llm_configure_curl_ssl(curl);
         g_autoptr(GString) buf = g_string_new(NULL);
         curl_easy_setopt(curl, CURLOPT_URL, src);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, pack_dl_cb);

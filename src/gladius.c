@@ -113,27 +113,39 @@ static bool managed_pid_exited(GPid pid) {
     return WaitForSingleObject((HANDLE)pid, 0) == WAIT_OBJECT_0;
 #else
     int st = 0;
-    return waitpid((pid_t)pid, &st, WNOHANG) != 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    return r == (pid_t)pid || (r < 0 && errno == ECHILD);
 #endif
 }
 
-static ssize_t read_fd_from_start(int fd, char *buf, size_t max) {
+static ssize_t read_fd_from_start(int fd, const char *path_win, char *buf, size_t max) {
 #ifdef _WIN32
-    if (lseek(fd, 0, SEEK_SET) < 0) {
+    (void)fd;
+    if (!path_win || !*path_win) {
         return -1;
     }
-    return read(fd, buf, (unsigned int)max);
+    wchar_t *wp = g_utf8_to_utf16(path_win, -1, NULL, NULL, NULL);
+    if (!wp) {
+        return -1;
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    g_free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)MIN(max, (size_t)G_MAXINT32), &got, NULL);
+    CloseHandle(h);
+    return ok ? (ssize_t)got : -1;
 #else
+    (void)path_win;
     return pread(fd, buf, max, 0);
 #endif
-}
-
-static void ensure_curl_global(void) {
-    static gsize inited = 0;
-    if (g_once_init_enter(&inited)) {
-        curl_global_init(CURL_GLOBAL_DEFAULT);
-        g_once_init_leave(&inited, 1);
-    }
 }
 
 void gladius_status_free(GladiusStatus *st) {
@@ -355,7 +367,7 @@ static gint64 json_int_or(JsonObject *o, const char *key, gint64 fallback) {
 static bool http_request_json(const char *base_url, const char *token, const char *method,
                               const char *path, const char *json_body, long timeout_s,
                               long *status_out, char **body_out, char **err_out) {
-    ensure_curl_global();
+    llm_ensure_curl_init();
     if (status_out) {
         *status_out = 0;
     }
@@ -530,15 +542,15 @@ bool gladius_is_managed_running(void) {
     return alive;
 }
 
-static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int timeout_ms,
-                                      bool *exited_out) {
+static bool read_startup_line_from_fd(int fd, const char *path_win, GPid pid, char **line_out,
+                                      int timeout_ms, bool *exited_out) {
     if (exited_out) {
         *exited_out = false;
     }
     char buf[8192];
     gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
     while (g_get_monotonic_time() < deadline) {
-        ssize_t n = read_fd_from_start(fd, buf, sizeof(buf) - 1);
+        ssize_t n = read_fd_from_start(fd, path_win, buf, sizeof(buf) - 1);
         if (n > 0) {
             buf[n] = '\0';
             char *nl = strchr(buf, '\n');
@@ -556,7 +568,7 @@ static bool read_startup_line_from_fd(int fd, GPid pid, char **line_out, int tim
                 *exited_out = true;
             }
             // Child exited — check once more if it flushed a line right before exit.
-            n = read_fd_from_start(fd, buf, sizeof(buf) - 1);
+            n = read_fd_from_start(fd, path_win, buf, sizeof(buf) - 1);
             if (n > 0) {
                 buf[n] = '\0';
                 char *nl = strchr(buf, '\n');
@@ -735,12 +747,12 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
 
     g_autofree char *line = NULL;
     bool child_exited = false;
-    bool got_line = read_startup_line_from_fd(stdout_fd, pid, &line, 15000, &child_exited);
+    bool got_line = read_startup_line_from_fd(stdout_fd, out_path, pid, &line, 15000, &child_exited);
     close(stdout_fd);
 
     if (!got_line || !line) {
         char ebuf[512] = {0};
-        ssize_t n = read_fd_from_start(stderr_fd, ebuf, sizeof(ebuf) - 1);
+        ssize_t n = read_fd_from_start(stderr_fd, err_path, ebuf, sizeof(ebuf) - 1);
         if (n > 0) {
             ebuf[n] = '\0';
         }
@@ -769,6 +781,16 @@ bool gladius_ensure_ready(const ColoConfig *cfg, char **url_out, char **token_ou
     g_managed_out_path = g_steal_pointer(&out_path);
     g_managed_err_path = g_steal_pointer(&err_path);
 #endif
+    if (child_exited) {
+        g_spawn_close_pid(pid);
+        g_managed_pid = (GPid)0;
+        stop_managed_locked();
+        g_mutex_unlock(&g_mgr_lock);
+        if (err_out) {
+            *err_out = g_strdup_printf("`gladius serve` exited early: %s", line);
+        }
+        return false;
+    }
 
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, line, -1, NULL)) {
@@ -1219,9 +1241,13 @@ static size_t sse_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
         }
         return n;
     }
+    const size_t line_cap = 8u * 1024u * 1024u;
+    if (st->line_buf->len + n > line_cap) {
+        return 0;
+    }
     g_string_append_len(st->line_buf, ptr, (gssize)n);
     for (;;) {
-        char *nl = strchr(st->line_buf->str, '\n');
+        char *nl = memchr(st->line_buf->str, '\n', st->line_buf->len);
         if (!nl) {
             break;
         }
@@ -1313,7 +1339,8 @@ static bool gladius_recover_turn_stream(const char *base_url, const char *token,
     g_autofree char *payload = json_generator_to_data(gen, NULL);
     json_node_unref(jroot);
 
-    g_autofree char *url = g_strdup_printf("%s/v1/sessions/%s/recover", base_url, session_id);
+    g_autofree char *esc_sid = g_uri_escape_string(session_id, NULL, FALSE);
+    g_autofree char *url = g_strdup_printf("%s/v1/sessions/%s/recover", base_url, esc_sid);
     GladiusSseState rst = {
         .resp = resp,
         .cb = cb,
@@ -1414,7 +1441,7 @@ static void gladius_stop_aborted_turn(const ColoConfig *cfg, const LlmResponse *
 
 LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
                                  const GladiusTurnOpts *opts, const LlmCallbacks *cb) {
-    ensure_curl_global();
+    llm_ensure_curl_init();
     LlmResponse *resp = g_new0(LlmResponse, 1);
     resp->finish = UNKNOWN;
     resp->retry_after_ms = -1;
@@ -1498,9 +1525,10 @@ LlmResponse *gladius_turn_stream(const ColoConfig *cfg, GPtrArray *messages,
     g_autofree char *payload = json_generator_to_data(gen, NULL);
     json_node_unref(jroot);
 
+    g_autofree char *esc_asid = arena_sid ? g_uri_escape_string(arena_sid, NULL, FALSE) : NULL;
     g_autofree char *url =
-        arena_sid ? g_strdup_printf("%s/v1/sessions/%s/turns", base_url, arena_sid)
-                  : g_strdup_printf("%s/v1/sessions", base_url);
+        esc_asid ? g_strdup_printf("%s/v1/sessions/%s/turns", base_url, esc_asid)
+                 : g_strdup_printf("%s/v1/sessions", base_url);
 
     int max_retries = (cb && cb->max_retries < 0) ? 0 : (cb && cb->max_retries > 0 ? cb->max_retries : 3);
 
@@ -2232,9 +2260,14 @@ typedef struct {
 
 static void flush_job_chunk(JobSseState *st, const char *kind, GString *partial, const char *text,
                             size_t len) {
+    const size_t line_cap = 8u * 1024u * 1024u;
+    if (partial->len + len > line_cap) {
+        g_string_truncate(partial, 0);
+        return;
+    }
     g_string_append_len(partial, text, (gssize)len);
     for (;;) {
-        char *nl = strchr(partial->str, '\n');
+        char *nl = memchr(partial->str, '\n', partial->len);
         if (!nl) {
             break;
         }
@@ -2254,9 +2287,13 @@ static size_t job_sse_write_cb(char *ptr, size_t size, size_t nmemb, void *userd
     if (st->should_cancel && st->should_cancel(st->ud)) {
         return 0;
     }
+    const size_t line_cap = 8u * 1024u * 1024u;
+    if (st->line_buf->len + n > line_cap) {
+        return 0;
+    }
     g_string_append_len(st->line_buf, ptr, (gssize)n);
     for (;;) {
-        char *nl = strchr(st->line_buf->str, '\n');
+        char *nl = memchr(st->line_buf->str, '\n', st->line_buf->len);
         if (!nl) {
             break;
         }
@@ -2324,7 +2361,7 @@ bool gladius_stream_job_events(const ColoConfig *cfg, const char *job_id,
                                void (*on_line)(const char *stream, const char *line, void *ud),
                                bool (*should_cancel)(void *ud), void *ud, int *exit_code_out,
                                char **err_out) {
-    ensure_curl_global();
+    llm_ensure_curl_init();
     if (exit_code_out) {
         *exit_code_out = -1;
     }
@@ -2333,7 +2370,8 @@ bool gladius_stream_job_events(const ColoConfig *cfg, const char *job_id,
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *url = g_strdup_printf("%s/v1/jobs/%s/events", base_url, job_id);
+    g_autofree char *esc_jid = g_uri_escape_string(job_id ? job_id : "", NULL, FALSE);
+    g_autofree char *url = g_strdup_printf("%s/v1/jobs/%s/events", base_url, esc_jid);
     JobSseState st = {
         .on_line = on_line,
         .should_cancel = should_cancel,
@@ -2410,7 +2448,8 @@ bool gladius_cancel_job(const ColoConfig *cfg, const char *job_id, char **err_ou
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *path = g_strdup_printf("/v1/jobs/%s/cancel", job_id);
+    g_autofree char *esc_jid = g_uri_escape_string(job_id ? job_id : "", NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/jobs/%s/cancel", esc_jid);
     long status = 0;
     g_autofree char *body = NULL;
     if (!http_request_json(base_url, token, "POST", path, "{}", 10, &status, &body, err_out)) {
@@ -2437,7 +2476,8 @@ bool gladius_remove_prepared(const ColoConfig *cfg, const char *session_id, bool
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *path = g_strdup_printf("/v1/prepared/%s%s", session_id,
+    g_autofree char *esc_sid = g_uri_escape_string(session_id ? session_id : "", NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/prepared/%s%s", esc_sid,
                                             keep_remote ? "?keepRemote=true" : "");
     long status = 0;
     g_autofree char *body = NULL;
@@ -2512,7 +2552,8 @@ bool gladius_session_undo(const ColoConfig *cfg, const char *arena_session_id, c
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *path = g_strdup_printf("/v1/sessions/%s/undo", arena_session_id);
+    g_autofree char *esc_asid = g_uri_escape_string(arena_session_id, NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/sessions/%s/undo", esc_asid);
     long status = 0;
     g_autofree char *body = NULL;
     if (!http_request_json(base_url, token, "POST", path, "{}", 45, &status, &body, err_out)) {
@@ -2542,7 +2583,8 @@ bool gladius_session_stop(const ColoConfig *cfg, const char *arena_session_id, c
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *path = g_strdup_printf("/v1/sessions/%s/stop", arena_session_id);
+    g_autofree char *esc_asid = g_uri_escape_string(arena_session_id, NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/sessions/%s/stop", esc_asid);
     long status = 0;
     g_autofree char *body = NULL;
     if (!http_request_json(base_url, token, "POST", path, "{}", 20, &status, &body, err_out)) {
@@ -2723,7 +2765,8 @@ bool gladius_session_delete(const ColoConfig *cfg, const char *arena_session_id,
     if (!gladius_ensure_ready(cfg, &base_url, &token, err_out)) {
         return false;
     }
-    g_autofree char *path = g_strdup_printf("/v1/sessions/%s%s", arena_session_id,
+    g_autofree char *esc_asid = g_uri_escape_string(arena_session_id, NULL, FALSE);
+    g_autofree char *path = g_strdup_printf("/v1/sessions/%s%s", esc_asid,
                                             delete_remote ? "?deleteRemote=true" : "");
     long status = 0;
     g_autofree char *body = NULL;

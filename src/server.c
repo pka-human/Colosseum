@@ -129,6 +129,7 @@ struct ColoServer {
     char *pending_ask_body;
 
     GPtrArray *sse_clients; // SseClient*
+    GPtrArray *ephemeral_agents; // active ephemeral Agent* (run / AI builders) for shutdown cancel
     GHashTable *ext_calls;  // call_id -> PendingExtCall*
     int ext_seq;
     int last_swarm_seq;
@@ -999,6 +1000,44 @@ static void cb_on_todo_stream(const char *todo, void *ud) {
     broadcast_sse(srv, srv->session->id, "todo", js);
 }
 
+static char *srv_utf8_strndup_safe(const char *s, size_t max_bytes) {
+    if (!s) {
+        return g_strdup("");
+    }
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return g_strdup(s);
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (((unsigned char)s[cut]) & 0xC0) == 0x80) {
+        cut--;
+    }
+    return g_strndup(s, cut);
+}
+
+static void srv_track_ephemeral_agent(ColoServer *srv, Agent *ag) {
+    if (!srv || !ag) {
+        return;
+    }
+    g_mutex_lock(&srv->lock);
+    if (!srv->ephemeral_agents) {
+        srv->ephemeral_agents = g_ptr_array_new();
+    }
+    g_ptr_array_add(srv->ephemeral_agents, ag);
+    g_mutex_unlock(&srv->lock);
+}
+
+static void srv_untrack_ephemeral_agent(ColoServer *srv, Agent *ag) {
+    if (!srv || !ag) {
+        return;
+    }
+    g_mutex_lock(&srv->lock);
+    if (srv->ephemeral_agents) {
+        g_ptr_array_remove_fast(srv->ephemeral_agents, ag);
+    }
+    g_mutex_unlock(&srv->lock);
+}
+
 static void cb_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
     ColoServer *srv = ud;
     g_mutex_lock(&srv->lock);
@@ -1013,7 +1052,7 @@ static void cb_on_tool_start(const char *name, const char *arg, const char *body
     json_builder_set_member_name(b, "argument");
     json_builder_add_string_value(b, arg ? arg : "");
     if (body && *body) {
-        g_autofree char *snip = g_strndup(body, 2000);
+        g_autofree char *snip = srv_utf8_strndup_safe(body, 2000);
         json_builder_set_member_name(b, "body");
         json_builder_add_string_value(b, snip);
     }
@@ -1061,7 +1100,7 @@ static void json_add_subagent_obj(JsonBuilder *b, const SubAgentSnapshot *sn, gi
     json_builder_set_member_name(b, "verdict");
     json_builder_add_string_value(b, sn->verdict ? sn->verdict : "");
     if (sn->brief && *sn->brief) {
-        g_autofree char *bs = g_strndup(sn->brief, 1200);
+        g_autofree char *bs = srv_utf8_strndup_safe(sn->brief, 1200);
         json_builder_set_member_name(b, "brief");
         json_builder_add_string_value(b, bs);
     }
@@ -1070,7 +1109,7 @@ static void json_add_subagent_obj(JsonBuilder *b, const SubAgentSnapshot *sn, gi
         json_builder_add_string_value(b, sn->report_path);
     }
     if (sn->report_body && *sn->report_body) {
-        g_autofree char *rb = g_strndup(sn->report_body, 4000);
+        g_autofree char *rb = srv_utf8_strndup_safe(sn->report_body, 4000);
         json_builder_set_member_name(b, "report_body");
         json_builder_add_string_value(b, rb);
     }
@@ -1138,7 +1177,7 @@ static void cb_on_tool_result(const char *name, const char *arg, const char *kin
     json_builder_add_string_value(b, arg ? arg : "");
     json_builder_set_member_name(b, "kind");
     json_builder_add_string_value(b, kind ? kind : "out");
-    g_autofree char *snip = g_strndup(output ? output : "", 4000);
+    g_autofree char *snip = srv_utf8_strndup_safe(output ? output : "", 4000);
     json_builder_set_member_name(b, "output");
     json_builder_add_string_value(b, snip);
     json_builder_end_object(b);
@@ -3236,6 +3275,8 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         if (no_ws && prof) {
             prof->no_workspace = true;
+            profile_set_pack_enabled(prof, "fs", false);
+            profile_set_pack_enabled(prof, "exec", false);
         }
     }
     const char *sys_ov = jstr(obj, "system_prompt");
@@ -3302,11 +3343,13 @@ static void handle_api_run(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
 
     gint64 t0 = g_get_monotonic_time();
     Agent *ag = agent_new(&tmp_s, run_cfg, prof);
+    srv_track_ephemeral_agent(srv, ag);
     SrvExtHookCtx run_hctx = {.srv = srv, .agent = ag, .session_key = NULL};
     agent_set_external_tool_hook(ag, srv_external_tool_hook, &run_hctx);
     session_note(&tmp_s, prompt);
     AgentCallbacks cb = {0};
     AgentOutcome out = agent_run_user(ag, prompt, &cb);
+    srv_untrack_ephemeral_agent(srv, ag);
     gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
     g_autofree char *say = session_latest(&tmp_s, "say");
 
@@ -3398,6 +3441,8 @@ typedef struct {
     gint64 last_say_emit_us;
     size_t last_reason_len;
     size_t last_say_len;
+    char *last_reason_text;
+    char *last_say_text;
     int step_num;
     bool client_gone;
 } PackBuilderCtx;
@@ -3449,68 +3494,78 @@ static void pack_builder_on_status(const char *status, void *ud) {
     pack_builder_emit_sse(ctx, "status", js);
 }
 
-static void pack_builder_on_reasoning(const char *text, void *ud) {
-    PackBuilderCtx *ctx = ud;
+static void pack_builder_emit_stream(PackBuilderCtx *ctx, const char *event, const char *text,
+                                     gint64 *last_emit_us, size_t *last_len, char **last_text,
+                                     bool include_step) {
     if (!ctx || !ctx->stream_sse || ctx->client_gone) {
         return;
     }
     size_t len = text ? strlen(text) : 0;
-    if (len == 0 || len == ctx->last_reason_len) {
+    if (len == 0) {
+        if (*last_len > 0 || *last_text) {
+            *last_len = 0;
+            *last_emit_us = 0;
+            g_clear_pointer(last_text, g_free);
+            g_autoptr(JsonBuilder) rb = json_builder_new();
+            json_builder_begin_object(rb);
+            json_builder_set_member_name(rb, "text");
+            json_builder_add_string_value(rb, "");
+            if (include_step) {
+                json_builder_set_member_name(rb, "step");
+                json_builder_add_int_value(rb, ctx->step_num + 1);
+            }
+            json_builder_set_member_name(rb, "elapsed_ms");
+            json_builder_add_int_value(rb, (g_get_monotonic_time() - ctx->t0) / 1000);
+            json_builder_end_object(rb);
+            g_autofree char *rjs = json_build_to_string(rb);
+            pack_builder_emit_sse(ctx, event, rjs);
+        }
+        return;
+    }
+    if (len == *last_len && *last_text && strcmp(text, *last_text) == 0) {
         return;
     }
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 100000) {
+    if (*last_emit_us > 0 && (now - *last_emit_us) < 100000) {
         return;
     }
-    ctx->last_reason_emit_us = now;
+    *last_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    if (ctx->last_reason_len > 0 && len > ctx->last_reason_len) {
+    if (*last_len > 0 && *last_text && len > *last_len &&
+        strncmp(text, *last_text, *last_len) == 0) {
         json_builder_set_member_name(b, "delta");
-        json_builder_add_string_value(b, text + ctx->last_reason_len);
+        json_builder_add_string_value(b, text + *last_len);
     } else {
         json_builder_set_member_name(b, "text");
-        json_builder_add_string_value(b, text ? text : "");
+        json_builder_add_string_value(b, text);
     }
-    ctx->last_reason_len = len;
-    json_builder_set_member_name(b, "step");
-    json_builder_add_int_value(b, ctx->step_num + 1);
+    g_free(*last_text);
+    *last_text = g_strdup(text);
+    *last_len = len;
+    if (include_step) {
+        json_builder_set_member_name(b, "step");
+        json_builder_add_int_value(b, ctx->step_num + 1);
+    }
     json_builder_set_member_name(b, "elapsed_ms");
     json_builder_add_int_value(b, (now - ctx->t0) / 1000);
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
-    pack_builder_emit_sse(ctx, "reasoning", js);
+    pack_builder_emit_sse(ctx, event, js);
+}
+
+static void pack_builder_on_reasoning(const char *text, void *ud) {
+    PackBuilderCtx *ctx = ud;
+    if (!ctx) return;
+    pack_builder_emit_stream(ctx, "reasoning", text, &ctx->last_reason_emit_us,
+                             &ctx->last_reason_len, &ctx->last_reason_text, true);
 }
 
 static void pack_builder_on_say(const char *text, void *ud) {
     PackBuilderCtx *ctx = ud;
-    if (!ctx || !ctx->stream_sse || ctx->client_gone) {
-        return;
-    }
-    size_t len = text ? strlen(text) : 0;
-    if (len == 0 || len == ctx->last_say_len) {
-        return;
-    }
-    gint64 now = g_get_monotonic_time();
-    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 100000) {
-        return;
-    }
-    ctx->last_say_emit_us = now;
-    g_autoptr(JsonBuilder) b = json_builder_new();
-    json_builder_begin_object(b);
-    if (ctx->last_say_len > 0 && len > ctx->last_say_len) {
-        json_builder_set_member_name(b, "delta");
-        json_builder_add_string_value(b, text + ctx->last_say_len);
-    } else {
-        json_builder_set_member_name(b, "text");
-        json_builder_add_string_value(b, text ? text : "");
-    }
-    ctx->last_say_len = len;
-    json_builder_set_member_name(b, "elapsed_ms");
-    json_builder_add_int_value(b, (now - ctx->t0) / 1000);
-    json_builder_end_object(b);
-    g_autofree char *js = json_build_to_string(b);
-    pack_builder_emit_sse(ctx, "say", js);
+    if (!ctx) return;
+    pack_builder_emit_stream(ctx, "say", text, &ctx->last_say_emit_us, &ctx->last_say_len,
+                             &ctx->last_say_text, false);
 }
 
 static void pack_builder_on_tool_start(const char *name, const char *arg, const char *body,
@@ -3549,7 +3604,7 @@ static void pack_builder_on_tool_result(const char *name, const char *arg, const
     json_builder_add_string_value(b, arg ? arg : "");
     json_builder_set_member_name(b, "kind");
     json_builder_add_string_value(b, kind ? kind : "out");
-    g_autofree char *snip = g_strndup(output ? output : "", 800);
+    g_autofree char *snip = srv_utf8_strndup_safe(output ? output : "", 800);
     json_builder_set_member_name(b, "output");
     json_builder_add_string_value(b, snip);
     json_builder_set_member_name(b, "step");
@@ -3571,6 +3626,8 @@ static void pack_builder_on_step_done(void *ud) {
     ctx->last_say_emit_us = 0;
     ctx->last_reason_len = 0;
     ctx->last_say_len = 0;
+    g_clear_pointer(&ctx->last_reason_text, g_free);
+    g_clear_pointer(&ctx->last_say_text, g_free);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "step");
@@ -4298,6 +4355,7 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         ag->tools->lua_sandbox_confined = true;
     }
     bctx.agent = ag;
+    srv_track_ephemeral_agent(srv, ag);
     agent_set_external_tool_hook(ag, pack_builder_tool_hook, &bctx);
     session_note(&tmp_s, user_prompt);
     AgentCallbacks cb = {
@@ -4310,6 +4368,9 @@ static void handle_api_packs_ai_build(ColoServer *srv, srv_sock_t fd, const Http
         .userdata = &bctx,
     };
     AgentOutcome out = bctx.client_gone ? AGENT_CANCELLED : agent_run_user(ag, msg->str, &cb);
+    srv_untrack_ephemeral_agent(srv, ag);
+    g_clear_pointer(&bctx.last_reason_text, g_free);
+    g_clear_pointer(&bctx.last_say_text, g_free);
     gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
     g_autofree char *say = session_latest(&tmp_s, "say");
     g_autofree char *ask_question = NULL;
@@ -4460,6 +4521,8 @@ typedef struct {
     gint64 last_say_emit_us;
     size_t last_reason_len;
     size_t last_say_len;
+    char *last_reason_text;
+    char *last_say_text;
     int step_num;
     bool client_gone;
 } WebModBuilderCtx;
@@ -4509,56 +4572,72 @@ static void wmb_on_status(const char *status, void *ud) {
     wmb_emit_sse(ctx, "status", js);
 }
 
-static void wmb_on_reasoning(const char *text, void *ud) {
-    WebModBuilderCtx *ctx = ud;
+static void wmb_emit_stream(WebModBuilderCtx *ctx, const char *event, const char *text,
+                            gint64 *last_emit_us, size_t *last_len, char **last_text,
+                            bool include_step) {
     if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
     size_t len = text ? strlen(text) : 0;
-    if (len == 0 || len == ctx->last_reason_len) return;
+    if (len == 0) {
+        if (*last_len > 0 || *last_text) {
+            *last_len = 0;
+            *last_emit_us = 0;
+            g_clear_pointer(last_text, g_free);
+            g_autoptr(JsonBuilder) rb = json_builder_new();
+            json_builder_begin_object(rb);
+            json_builder_set_member_name(rb, "text");
+            json_builder_add_string_value(rb, "");
+            if (include_step) {
+                json_builder_set_member_name(rb, "step");
+                json_builder_add_int_value(rb, ctx->step_num + 1);
+            }
+            json_builder_set_member_name(rb, "elapsed_ms");
+            json_builder_add_int_value(rb, (g_get_monotonic_time() - ctx->t0) / 1000);
+            json_builder_end_object(rb);
+            g_autofree char *rjs = json_build_to_string(rb);
+            wmb_emit_sse(ctx, event, rjs);
+        }
+        return;
+    }
+    if (len == *last_len && *last_text && strcmp(text, *last_text) == 0) return;
     gint64 now = g_get_monotonic_time();
-    if (ctx->last_reason_emit_us > 0 && (now - ctx->last_reason_emit_us) < 100000) return;
-    ctx->last_reason_emit_us = now;
+    if (*last_emit_us > 0 && (now - *last_emit_us) < 100000) return;
+    *last_emit_us = now;
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
-    if (ctx->last_reason_len > 0 && len > ctx->last_reason_len) {
+    if (*last_len > 0 && *last_text && len > *last_len &&
+        strncmp(text, *last_text, *last_len) == 0) {
         json_builder_set_member_name(b, "delta");
-        json_builder_add_string_value(b, text + ctx->last_reason_len);
+        json_builder_add_string_value(b, text + *last_len);
     } else {
         json_builder_set_member_name(b, "text");
-        json_builder_add_string_value(b, text ? text : "");
+        json_builder_add_string_value(b, text);
     }
-    ctx->last_reason_len = len;
-    json_builder_set_member_name(b, "step");
-    json_builder_add_int_value(b, ctx->step_num + 1);
+    g_free(*last_text);
+    *last_text = g_strdup(text);
+    *last_len = len;
+    if (include_step) {
+        json_builder_set_member_name(b, "step");
+        json_builder_add_int_value(b, ctx->step_num + 1);
+    }
     json_builder_set_member_name(b, "elapsed_ms");
     json_builder_add_int_value(b, (now - ctx->t0) / 1000);
     json_builder_end_object(b);
     g_autofree char *js = json_build_to_string(b);
-    wmb_emit_sse(ctx, "reasoning", js);
+    wmb_emit_sse(ctx, event, js);
+}
+
+static void wmb_on_reasoning(const char *text, void *ud) {
+    WebModBuilderCtx *ctx = ud;
+    if (!ctx) return;
+    wmb_emit_stream(ctx, "reasoning", text, &ctx->last_reason_emit_us, &ctx->last_reason_len,
+                    &ctx->last_reason_text, true);
 }
 
 static void wmb_on_say(const char *text, void *ud) {
     WebModBuilderCtx *ctx = ud;
-    if (!ctx || !ctx->stream_sse || ctx->client_gone) return;
-    size_t len = text ? strlen(text) : 0;
-    if (len == 0 || len == ctx->last_say_len) return;
-    gint64 now = g_get_monotonic_time();
-    if (ctx->last_say_emit_us > 0 && (now - ctx->last_say_emit_us) < 100000) return;
-    ctx->last_say_emit_us = now;
-    g_autoptr(JsonBuilder) b = json_builder_new();
-    json_builder_begin_object(b);
-    if (ctx->last_say_len > 0 && len > ctx->last_say_len) {
-        json_builder_set_member_name(b, "delta");
-        json_builder_add_string_value(b, text + ctx->last_say_len);
-    } else {
-        json_builder_set_member_name(b, "text");
-        json_builder_add_string_value(b, text ? text : "");
-    }
-    ctx->last_say_len = len;
-    json_builder_set_member_name(b, "elapsed_ms");
-    json_builder_add_int_value(b, (now - ctx->t0) / 1000);
-    json_builder_end_object(b);
-    g_autofree char *js = json_build_to_string(b);
-    wmb_emit_sse(ctx, "say", js);
+    if (!ctx) return;
+    wmb_emit_stream(ctx, "say", text, &ctx->last_say_emit_us, &ctx->last_say_len,
+                    &ctx->last_say_text, false);
 }
 
 static void wmb_on_tool_start(const char *name, const char *arg, const char *body, void *ud) {
@@ -4592,7 +4671,7 @@ static void wmb_on_tool_result(const char *name, const char *arg, const char *ki
     json_builder_add_string_value(b, arg ? arg : "");
     json_builder_set_member_name(b, "kind");
     json_builder_add_string_value(b, kind ? kind : "out");
-    g_autofree char *snip = g_strndup(output ? output : "", 800);
+    g_autofree char *snip = srv_utf8_strndup_safe(output ? output : "", 800);
     json_builder_set_member_name(b, "output");
     json_builder_add_string_value(b, snip);
     json_builder_set_member_name(b, "step");
@@ -4612,6 +4691,8 @@ static void wmb_on_step_done(void *ud) {
     ctx->last_say_emit_us = 0;
     ctx->last_reason_len = 0;
     ctx->last_say_len = 0;
+    g_clear_pointer(&ctx->last_reason_text, g_free);
+    g_clear_pointer(&ctx->last_say_text, g_free);
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "step");
@@ -5184,6 +5265,7 @@ static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const H
     tmp_s.interactive = true;
     Agent *ag = agent_new(&tmp_s, &run_cfg, prof);
     bctx.agent = ag;
+    srv_track_ephemeral_agent(srv, ag);
     agent_set_external_tool_hook(ag, wmb_tool_hook, &bctx);
     session_note(&tmp_s, user_prompt);
     AgentCallbacks cb = {
@@ -5196,6 +5278,9 @@ static void handle_api_web_mods_ai_build(ColoServer *srv, srv_sock_t fd, const H
         .userdata = &bctx,
     };
     AgentOutcome out = bctx.client_gone ? AGENT_CANCELLED : agent_run_user(ag, msg->str, &cb);
+    srv_untrack_ephemeral_agent(srv, ag);
+    g_clear_pointer(&bctx.last_reason_text, g_free);
+    g_clear_pointer(&bctx.last_say_text, g_free);
     gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
     g_autofree char *say = session_latest(&tmp_s, "say");
     g_autofree char *ask_question = NULL;
@@ -6155,6 +6240,11 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 send_json_error(srv, fd, 404, "Unknown agent");
                 return;
             }
+            if (server_no_workspace_locked(srv)) {
+                srv->prof->no_workspace = true;
+                profile_set_pack_enabled(srv->prof, "fs", false);
+                profile_set_pack_enabled(srv->prof, "exec", false);
+            }
             config_set_active_agent(srv->cfg, srv->prof->active_agent);
             if (g_str_equal(srv->prof->active_agent, "coding")) {
                 config_set_agent_identity(srv->cfg, "", "");
@@ -7103,13 +7193,14 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if (!tname) {
             tname = jstr(obj, "name");
         }
+        g_mutex_lock(&srv->lock);
         int idx = tname ? theme_find(tname) : (int)jint(obj, "index", -1);
         g_object_unref(parser);
         if (idx < 0 || idx >= theme_total_count()) {
+            g_mutex_unlock(&srv->lock);
             send_json_error(srv, fd, 400, "Unknown theme");
             return;
         }
-        g_mutex_lock(&srv->lock);
         srv->active_theme = idx;
         g_autoptr(GError) gerr = NULL;
         theme_save(idx, &gerr);
@@ -7340,7 +7431,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_mkdir_with_parents(gdir, 0700);
         }
         g_mutex_lock(&srv->lock);
-        g_autofree char *wdir = profile_workspace_skills_dir(srv->session->path);
+        bool no_ws = server_no_workspace_locked(srv);
+        const char *sk_root = no_ws ? NULL : srv->session->path;
+        g_autofree char *wdir = no_ws ? NULL : profile_workspace_skills_dir(srv->session->path);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "ok");
@@ -7350,7 +7443,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         json_builder_set_member_name(b, "workspace_skills_dir");
         json_builder_add_string_value(b, wdir ? wdir : "");
         json_builder_set_member_name(b, "skills");
-        json_add_skills_array(b, srv->session->path, srv->prof);
+        json_add_skills_array(b, sk_root, srv->prof);
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
         g_mutex_unlock(&srv->lock);
@@ -7401,7 +7494,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             json_builder_set_member_name(b, "path");
             json_builder_add_string_value(b, inst_path ? inst_path : "");
             json_builder_set_member_name(b, "skills");
-            json_add_skills_array(b, srv->session->path, srv->prof);
+            json_add_skills_array(b, server_no_workspace_locked(srv) ? NULL : srv->session->path,
+                                  srv->prof);
         }
         json_builder_end_object(b);
         g_autofree char *js = json_build_to_string(b);
@@ -7422,7 +7516,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             g_autofree char *src = NULL;
             bool readonly = false;
             char serr[256] = {0};
-            bool ok = tools_read_skill_source_for_profile(srv->session->path, srv->prof, sk_name,
+            const char *sk_root = server_no_workspace_locked(srv) ? NULL : srv->session->path;
+            bool ok = tools_read_skill_source_for_profile(sk_root, srv->prof, sk_name,
                                                           scope_q, &content, &spath, &src,
                                                           &readonly, serr, sizeof serr);
             g_mutex_unlock(&srv->lock);
@@ -7452,8 +7547,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         if (g_str_equal(m, "DELETE") && !slash) {
             g_autofree char *sk_name = srv_url_decode(sk_rest, strlen(sk_rest));
             g_mutex_lock(&srv->lock);
+            bool no_ws = server_no_workspace_locked(srv);
+            if (no_ws && scope_q && g_ascii_strcasecmp(scope_q, "workspace") == 0) {
+                g_mutex_unlock(&srv->lock);
+                send_json_error(srv, fd, 403,
+                                "Workspace skill mutations are disabled (--no-workspace)");
+                return;
+            }
+            const char *sk_root = no_ws ? NULL : srv->session->path;
             char derr[256] = {0};
-            bool ok = tools_delete_skill(srv->session->path, sk_name, scope_q, derr, sizeof derr);
+            bool ok = tools_delete_skill(sk_root, sk_name, scope_q, derr, sizeof derr);
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "ok");
@@ -7463,7 +7566,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 json_builder_add_string_value(b, derr[0] ? derr : "Failed to delete skill");
             } else {
                 json_builder_set_member_name(b, "skills");
-                json_add_skills_array(b, srv->session->path, srv->prof);
+                json_add_skills_array(b, sk_root, srv->prof);
             }
             json_builder_end_object(b);
             g_autofree char *js = json_build_to_string(b);
@@ -7585,7 +7688,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
     if (g_str_equal(m, "GET") && g_str_equal(p, "/api/agents")) {
         g_autofree char *gdir = profile_agents_dir();
         g_mutex_lock(&srv->lock);
-        g_autofree char *wdir = profile_workspace_agents_dir(srv->session->path);
+        bool no_ws = server_no_workspace_locked(srv);
+        g_autofree char *wdir = no_ws ? NULL : profile_workspace_agents_dir(srv->session->path);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "ok");
@@ -7617,7 +7721,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json_error(srv, fd, 409, "Cannot reload agents while a turn is running");
             return;
         }
-        profile_load_default_packs(srv->prof, srv->session->path);
+        profile_load_default_packs(srv->prof,
+                                   server_no_workspace_locked(srv) ? NULL : srv->session->path);
         agent_refresh_system_prompt(srv->agent);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -7763,7 +7868,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             bool ok = profile_delete_custom_pack(srv->prof, pname, true, derr, sizeof derr);
             if (ok) {
                 if (was_active) {
-                    config_set_active_agent(srv->cfg, srv->prof->active_agent);
+                    if (server_no_workspace_locked(srv)) {
+                srv->prof->no_workspace = true;
+                profile_set_pack_enabled(srv->prof, "fs", false);
+                profile_set_pack_enabled(srv->prof, "exec", false);
+            }
+            config_set_active_agent(srv->cfg, srv->prof->active_agent);
                     config_save(srv->cfg, NULL);
                 }
                 agent_refresh_system_prompt(srv->agent);
@@ -7796,8 +7906,9 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         g_autofree char *gdir = profile_packs_dir();
         g_autofree char *gadir = profile_agents_dir();
         g_mutex_lock(&srv->lock);
-        g_autofree char *wdir = profile_workspace_packs_dir(srv->session->path);
-        g_autofree char *wadir = profile_workspace_agents_dir(srv->session->path);
+        bool no_ws = server_no_workspace_locked(srv);
+        g_autofree char *wdir = no_ws ? NULL : profile_workspace_packs_dir(srv->session->path);
+        g_autofree char *wadir = no_ws ? NULL : profile_workspace_agents_dir(srv->session->path);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "ok");
@@ -7829,7 +7940,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             send_json_error(srv, fd, 409, "Cannot reload packs while a turn is running");
             return;
         }
-        profile_load_default_packs(srv->prof, srv->session->path);
+        profile_load_default_packs(srv->prof,
+                                   server_no_workspace_locked(srv) ? NULL : srv->session->path);
         agent_refresh_system_prompt(srv->agent);
         g_autoptr(JsonBuilder) b = json_builder_new();
         json_builder_begin_object(b);
@@ -8016,8 +8128,16 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         const char *lua_code = jstr(obj, "lua_code");
         const char *arg = jstr(obj, "argument");
         const char *body_txt = jstr(obj, "body");
+        g_autofree char *arg_dup = g_strdup(arg ? arg : "");
+        g_autofree char *body_dup = g_strdup(body_txt ? body_txt : "");
 
         g_mutex_lock(&srv->lock);
+        if (server_no_workspace_locked(srv)) {
+            g_mutex_unlock(&srv->lock);
+            g_object_unref(parser);
+            send_json_error(srv, fd, 403, "Pack Lua testing is disabled (--no-workspace)");
+            return;
+        }
         g_autofree char *root_dup = g_strdup(srv->session->path ? srv->session->path : ".");
         CommandSpec tmp = {0};
         bool found = false;
@@ -8048,8 +8168,7 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
         }
         const char *rkind = "err";
         g_autofree char *out =
-            lua_pack_execute(NULL, &tmp, root_dup, arg ? arg : "", body_txt ? body_txt : "", NULL,
-                             &rkind);
+            lua_pack_execute(NULL, &tmp, root_dup, arg_dup, body_dup, NULL, &rkind);
         g_free(tmp.name);
         g_free(tmp.pack_name);
         g_free(tmp.handler_target);
@@ -8230,7 +8349,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             bool ok = profile_delete_custom_pack(srv->prof, decoded_name, true, derr, sizeof derr);
             if (ok) {
                 if (was_active) {
-                    config_set_active_agent(srv->cfg, srv->prof->active_agent);
+                    if (server_no_workspace_locked(srv)) {
+                srv->prof->no_workspace = true;
+                profile_set_pack_enabled(srv->prof, "fs", false);
+                profile_set_pack_enabled(srv->prof, "exec", false);
+            }
+            config_set_active_agent(srv->cfg, srv->prof->active_agent);
                     config_save(srv->cfg, NULL);
                 }
                 agent_refresh_system_prompt(srv->agent);
@@ -9081,6 +9205,8 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
             if (ok && deleting_active) {
                 agent_reset(srv->agent);
                 agent_rebuild_from_session(srv->agent);
+                agent_queue_clear(srv->agent);
+                detect_pending_ask_locked(srv);
             }
             int active_id = srv->session->id;
             g_mutex_unlock(&srv->lock);
@@ -9189,6 +9315,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
             }
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "Session changed while preparing request");
+                return;
+            }
             if (srv->busy) {
                 agent_queue_push_ex(srv->agent, text, model_text);
                 guint qlen = agent_queue_len(srv->agent);
@@ -9282,6 +9414,12 @@ static void handle_api(ColoServer *srv, srv_sock_t fd, const HttpReq *req) {
                 g_mutex_unlock(&srv->lock);
                 g_thread_join(old);
                 g_mutex_lock(&srv->lock);
+            }
+            if (sid != srv->session->id) {
+                g_mutex_unlock(&srv->lock);
+                g_object_unref(parser);
+                send_json_error(srv, fd, 409, "Session changed while preparing request");
+                return;
             }
             if (srv->busy || srv->pending_ask_id <= 0) {
                 g_mutex_unlock(&srv->lock);
@@ -9936,6 +10074,7 @@ ColoServer *colo_server_new(Session *session, ColoConfig *cfg, ProtocolProfile *
     // Give agent a clone of prof? Wait: agent_free frees its profile; keep shared ownership safe
     // by having server own srv->prof via srv->agent->profile!
     srv->agent = agent_new(session, cfg, profile_clone(prof));
+    srv->agent->shared_state_lock = &srv->lock;
     srv->prof = srv->agent->profile;
     srv->ext_hook_ctx.srv = srv;
     srv->ext_hook_ctx.agent = srv->agent;
@@ -10383,6 +10522,9 @@ void colo_server_stop(ColoServer *srv) {
         g_mutex_unlock(&srv->pool_lock);
     }
     g_mutex_lock(&srv->lock);
+    for (guint i = 0; srv->ephemeral_agents && i < srv->ephemeral_agents->len; i++) {
+        agent_cancel(srv->ephemeral_agents->pdata[i]);
+    }
     for (guint i = 0; srv->sse_clients && i < srv->sse_clients->len; i++) {
         SseClient *c = srv->sse_clients->pdata[i];
         g_mutex_lock(&c->lock);
@@ -10421,7 +10563,7 @@ void colo_server_free(ColoServer *srv) {
         srv->scheduler_thread = NULL;
     }
     if (srv->http_pool) {
-        g_thread_pool_free(srv->http_pool, TRUE, TRUE);
+        g_thread_pool_free(srv->http_pool, FALSE, TRUE);
         srv->http_pool = NULL;
     }
     if (srv->turn_thread) {
@@ -10458,6 +10600,7 @@ void colo_server_free(ColoServer *srv) {
     server_free_ext_hook_ctx(&srv->ext_hook_ctx);
     agent_free(srv->agent);
     g_hash_table_unref(srv->ext_calls);
+    g_clear_pointer(&srv->ephemeral_agents, g_ptr_array_unref);
     g_ptr_array_unref(srv->sse_clients);
     g_mutex_clear(&srv->lock);
     g_cond_clear(&srv->busy_cond);

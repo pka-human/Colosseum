@@ -475,7 +475,9 @@
     s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
     // 7. Restore stashed HTML tokens (top-level only so nested slots stay protected)
     if (isTop) {
-      s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)]);
+      for (let pass = 0; pass < 8 && s.includes("\u0000"); pass++) {
+        s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[Number(i)] ?? "");
+      }
     }
     return s;
   }

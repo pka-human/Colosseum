@@ -5876,11 +5876,34 @@ static gpointer mock_cdp_ws_thread(gpointer data) {
         test_sock_close(cfd);
         return NULL;
     }
-    const char *resp =
+    char ws_key[256] = {0};
+    const char *kh = g_strrstr(req, "Sec-WebSocket-Key:");
+    if (kh) {
+        kh += strlen("Sec-WebSocket-Key:");
+        while (*kh == ' ' || *kh == '\t') {
+            kh++;
+        }
+        size_t kl = strcspn(kh, "\r\n");
+        if (kl < sizeof ws_key) {
+            memcpy(ws_key, kh, kl);
+            ws_key[kl] = '\0';
+        }
+    }
+    g_autofree char *acc_src =
+        g_strconcat(ws_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", NULL);
+    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA1);
+    g_checksum_update(sha, (const guchar *)acc_src, (gssize)strlen(acc_src));
+    guint8 dig[20];
+    gsize dlen = sizeof dig;
+    g_checksum_get_digest(sha, dig, &dlen);
+    g_checksum_free(sha);
+    g_autofree char *acc_b64 = g_base64_encode(dig, dlen);
+    g_autofree char *resp = g_strdup_printf(
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Accept: dummy\r\n\r\n";
+        "Sec-WebSocket-Accept: %s\r\n\r\n",
+        acc_b64);
     test_sock_write_all(cfd, resp, strlen(resp));
 
     char msg[8192];
@@ -6155,11 +6178,34 @@ static gpointer mock_cdp_readiness_thread(gpointer data) {
         test_sock_close(cfd);
         return NULL;
     }
-    const char *resp =
+    char ws_key[256] = {0};
+    const char *kh = g_strrstr(req, "Sec-WebSocket-Key:");
+    if (kh) {
+        kh += strlen("Sec-WebSocket-Key:");
+        while (*kh == ' ' || *kh == '\t') {
+            kh++;
+        }
+        size_t kl = strcspn(kh, "\r\n");
+        if (kl < sizeof ws_key) {
+            memcpy(ws_key, kh, kl);
+            ws_key[kl] = '\0';
+        }
+    }
+    g_autofree char *acc_src =
+        g_strconcat(ws_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", NULL);
+    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA1);
+    g_checksum_update(sha, (const guchar *)acc_src, (gssize)strlen(acc_src));
+    guint8 dig[20];
+    gsize dlen = sizeof dig;
+    g_checksum_get_digest(sha, dig, &dlen);
+    g_checksum_free(sha);
+    g_autofree char *acc_b64 = g_base64_encode(dig, dlen);
+    g_autofree char *resp = g_strdup_printf(
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Accept: dummy\r\n\r\n";
+        "Sec-WebSocket-Accept: %s\r\n\r\n",
+        acc_b64);
     test_sock_write_all(cfd, resp, strlen(resp));
     g_mutex_lock(&mr->send_mu);
     mr->cfd = cfd;
@@ -9566,6 +9612,60 @@ static void lua_sandbox_confined_test(void) {
     }
 }
 
+static void audit_security_and_tools_regressions_test(void) {
+    g_autofree char *tmp = test_make_tmp("colo-audit-reg-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    int root_fd = workspace_open_root(tmp);
+    g_assert_cmpint(root_fd, >=, 0);
+    ToolContext *tc = tool_context_new(root_fd, tmp);
+
+    // 1. do_edit preserves leading blank lines inside &search / &replace.
+    const char *kind = NULL;
+    g_autofree char *f = g_build_filename(tmp, "blank.txt", NULL);
+    g_assert_true(g_file_set_contents(f, "alpha\nbeta\n", -1, NULL));
+    Block rd = {.name = "read", .argument = "blank.txt", .body = g_string_new("")};
+    g_autofree char *rout = tool_execute(tc, &rd, &kind);
+    g_string_free(rd.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    (void)rout;
+    Block ed = {.name = "edit",
+                .argument = "blank.txt",
+                .body = g_string_new("&search\nalpha\n&replace\n\nalpha")};
+    g_autofree char *eout = tool_execute(tc, &ed, &kind);
+    g_string_free(ed.body, true);
+    g_assert_cmpstr(kind, ==, "out");
+    (void)eout;
+    g_autofree char *after = NULL;
+    g_assert_true(g_file_get_contents(f, &after, NULL, NULL));
+    g_assert_cmpstr(after, ==, "\nalpha\nbeta\n");
+
+    // 2. &lua sandbox blocks os.getenv for secret env vars, os.tmpname, and io.read.
+    const char *prev_key = g_getenv("OPENAI_API_KEY");
+    g_autofree char *saved_key = g_strdup(prev_key);
+    g_setenv("OPENAI_API_KEY", "sk-audit-secret-test", TRUE);
+    g_autofree char *lout = lua_run_tool(
+        tc, "",
+        "assert(os.getenv('OPENAI_API_KEY') == nil, 'secret leaked')\n"
+        "assert(not pcall(os.tmpname), 'tmpname allowed')\n"
+        "assert(not pcall(io.read), 'io.read allowed')\n"
+        "assert(io.stdin == nil and io.stdout == nil and io.stderr == nil)\n"
+        "io.write('captured-io')\n"
+        "return 'sandbox-ok'",
+        &kind);
+    if (saved_key) {
+        g_setenv("OPENAI_API_KEY", saved_key, TRUE);
+    } else {
+        g_unsetenv("OPENAI_API_KEY");
+    }
+    g_assert_cmpstr(kind, ==, "out");
+    g_assert_nonnull(strstr(lout, "captured-io"));
+    g_assert_nonnull(strstr(lout, "sandbox-ok"));
+
+    tool_context_free(tc);
+    workspace_close_root(root_fd);
+    test_rm_tree(tmp);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -9659,6 +9759,8 @@ int main(int argc, char **argv) {
     g_test_add_func("/web-mods/registry-and-security", web_mods_registry_and_security_test);
     g_test_add_func("/server/web-mods-http-and-static", server_web_mods_http_and_static_test);
     g_test_add_func("/lua/sandbox-confined", lua_sandbox_confined_test);
+    g_test_add_func("/audit/security-and-tools-regressions",
+                    audit_security_and_tools_regressions_test);
     int rc = g_test_run();
     if (g_test_tmp_dirs) {
         for (guint i = 0; i < g_test_tmp_dirs->len; i++) {

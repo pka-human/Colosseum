@@ -222,6 +222,7 @@
         });
       }
     } catch (e: any) {
+      if (seq !== wsBrowseSeq) return;
       listEl.innerHTML = `<div class="session-empty" style="color:var(--removed)">${esc(e.message)}</div>`;
     }
   }

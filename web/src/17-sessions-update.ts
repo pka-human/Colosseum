@@ -319,8 +319,9 @@
     if (curEl) curEl.textContent = `v${u.current_version || ""}`;
     if (newEl) newEl.textContent = u.latest_version ? `v${u.latest_version}` : "latest";
     if (linkEl) {
-      linkEl.href = u.release_url || "https://github.com/pka-human/Colosseum/releases";
-      linkEl.hidden = !u.release_url;
+      const safeReleaseUrl = sanitizeHref(u.release_url);
+      linkEl.href = safeReleaseUrl || "https://github.com/pka-human/Colosseum/releases";
+      linkEl.hidden = !safeReleaseUrl;
     }
 
     if (u.state === "available" || inProgress) {

@@ -92,7 +92,7 @@ int palette(UI *u, int *matches) {
     }
     int n = 0;
     bool gladius = config_is_gladius(u->config);
-    for (int i = 0; commands[i].name && n < 48; i++) {
+    for (int i = 0; commands[i].name && n < MAX_PALETTE_MATCHES; i++) {
         if (!u->gladius_available && is_gladius_cmd(commands[i].name)) {
             continue;
         }
@@ -734,6 +734,8 @@ static ColoConfig *config_clone_minimal(const ColoConfig *src) {
     c->gladius_bin = g_strdup(src->gladius_bin ? src->gladius_bin : "");
     c->gladius_account = g_strdup(src->gladius_account ? src->gladius_account : "");
     c->gladius_auto_start = src->gladius_auto_start;
+    const char *ua = config_effective_user_agent(src);
+    c->user_agent = g_strdup(ua ? ua : "");
     c->effort = g_strdup(src->effort ? src->effort : "off");
     return c;
 }
@@ -1571,9 +1573,11 @@ void work_tick(UI *u, gint64 now) {
                     u->prepare_status = g_strdup_printf("Recycle failed: %s", perr);
                     notice(u, u->prepare_status);
                 } else {
-                    if (u->agent && acc_done && u->agent->gladius_account_id &&
+                    if (u->agent && acc_done && !u->work && u->agent->gladius_account_id &&
                         g_str_equal(u->agent->gladius_account_id, acc_done)) {
                         agent_clear_gladius_session(u->agent);
+                    } else if (u->work) {
+                        u->pending_gladius_clear = true;
                     }
                     u->prepare_status = g_strdup_printf("Recycled account %s (exit %d).",
                                                         acc_done ? acc_done : "?", pexit);
@@ -1701,6 +1705,10 @@ void finish_work(UI *u) {
         agent_cancel(u->agent);
     }
     g_thread_join(work->thread);
+    if (u->pending_gladius_clear) {
+        u->pending_gladius_clear = false;
+        agent_clear_gladius_session(u->agent);
+    }
     WorkKind kind = work->kind;
     int user_turn = work->user_turn;
     AgentOutcome outcome = work->outcome;
@@ -2039,7 +2047,7 @@ static void show_status_notice(UI *u) {
                                    ? u->config->base_url
                                    : "managed local gladius serve";
         g_autofree char *arena_line = NULL;
-        if (u->agent->gladius_session_id && *u->agent->gladius_session_id) {
+        if (!u->work && u->agent->gladius_session_id && *u->agent->gladius_session_id) {
             g_autofree char *zb =
                 u->agent->gladius_zebench_score >= 0.0
                     ? g_strdup_printf(" · ZeBench %.2f", u->agent->gladius_zebench_score)
@@ -2185,7 +2193,7 @@ static bool dispatch_user_message(UI *u, const char *s) {
 
 void submit(UI *u) {
     int previous_session = u->session->id;
-    int matches[48], count = palette(u, matches);
+    int matches[MAX_PALETTE_MATCHES], count = palette(u, matches);
     if (count) {
         const Command *cmd = &commands[matches[MIN(u->selection, count - 1)]];
         complete_command(u, cmd);
@@ -2318,48 +2326,68 @@ void submit(UI *u) {
                         start_gladius_info(u, true);
                     }
                 } else if (g_ascii_strcasecmp(sub, "frontier") == 0) {
-                    ensure_gladius_provider_selected(u, NULL);
-                    config_set_model(u->config, "frontier");
-                    agent_clear_gladius_session(u->agent);
-                    agent_sync_profile(u->agent);
-                    save_config_with_notice(
-                        u, "Gladius model set to frontier (claims best ZeBench prepared, "
-                           "falls back to single-channel battle)");
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        ensure_gladius_provider_selected(u, NULL);
+                        config_set_model(u->config, "frontier");
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        save_config_with_notice(
+                            u, "Gladius model set to frontier (claims best ZeBench prepared, "
+                               "falls back to single-channel battle)");
+                    }
                 } else if (g_ascii_strcasecmp(sub, "battle") == 0) {
-                    const char *ch = (toks->len >= 2 &&
-                                      g_ascii_strcasecmp(toks->pdata[1], "b") == 0)
-                                         ? "b"
-                                         : "a";
-                    g_autofree char *mod = g_strdup_printf("battle:%s", ch);
-                    ensure_gladius_provider_selected(u, NULL);
-                    config_set_model(u->config, mod);
-                    agent_clear_gladius_session(u->agent);
-                    agent_sync_profile(u->agent);
-                    g_autofree char *ok = g_strdup_printf(
-                        "Gladius single-channel battle enabled (%s · keeps channel %s only)", mod,
-                        g_ascii_strcasecmp(ch, "b") == 0 ? "B" : "A");
-                    save_config_with_notice(u, ok);
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        const char *ch = (toks->len >= 2 &&
+                                          g_ascii_strcasecmp(toks->pdata[1], "b") == 0)
+                                             ? "b"
+                                             : "a";
+                        g_autofree char *mod = g_strdup_printf("battle:%s", ch);
+                        ensure_gladius_provider_selected(u, NULL);
+                        config_set_model(u->config, mod);
+                        agent_clear_gladius_session(u->agent);
+                        agent_sync_profile(u->agent);
+                        g_autofree char *ok = g_strdup_printf(
+                            "Gladius single-channel battle enabled (%s · keeps channel %s only)",
+                            mod, g_ascii_strcasecmp(ch, "b") == 0 ? "B" : "A");
+                        save_config_with_notice(u, ok);
+                    }
                 } else if (g_ascii_strcasecmp(sub, "account") == 0 && toks->len >= 2) {
-                    const char *acc = toks->pdata[1];
-                    bool is_auto = g_ascii_strcasecmp(acc, "auto") == 0 ||
-                                   g_ascii_strcasecmp(acc, "none") == 0 ||
-                                   g_ascii_strcasecmp(acc, "clear") == 0;
-                    ensure_gladius_provider_selected(u, "frontier");
-                    config_set_gladius_account(u->config, is_auto ? "" : acc);
-                    agent_clear_gladius_session(u->agent);
-                    g_autofree char *ok = g_strdup_printf(
-                        "Gladius account routing: %s", is_auto ? "auto (round-robin)" : acc);
-                    save_config_with_notice(u, ok);
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        const char *acc = toks->pdata[1];
+                        bool is_auto = g_ascii_strcasecmp(acc, "auto") == 0 ||
+                                       g_ascii_strcasecmp(acc, "none") == 0 ||
+                                       g_ascii_strcasecmp(acc, "clear") == 0;
+                        ensure_gladius_provider_selected(u, "frontier");
+                        config_set_gladius_account(u->config, is_auto ? "" : acc);
+                        agent_clear_gladius_session(u->agent);
+                        g_autofree char *ok = g_strdup_printf(
+                            "Gladius account routing: %s", is_auto ? "auto (round-robin)" : acc);
+                        save_config_with_notice(u, ok);
+                    }
                 } else if (g_ascii_strcasecmp(sub, "bin") == 0 && toks->len >= 2) {
-                    const char *bin = toks->pdata[1];
-                    ensure_gladius_provider_selected(u, "frontier");
-                    config_set_gladius_bin(u->config, bin);
-                    g_autofree char *ok = g_strdup_printf("Gladius binary path: %s", bin);
-                    save_config_with_notice(u, ok);
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        const char *bin = toks->pdata[1];
+                        ensure_gladius_provider_selected(u, "frontier");
+                        config_set_gladius_bin(u->config, bin);
+                        g_autofree char *ok = g_strdup_printf("Gladius binary path: %s", bin);
+                        save_config_with_notice(u, ok);
+                    }
                 } else if (g_ascii_strcasecmp(sub, "stop") == 0) {
-                    gladius_shutdown();
-                    agent_clear_gladius_session(u->agent);
-                    notice(u, "Stopped Colosseum-managed Gladius server.");
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        gladius_shutdown();
+                        agent_clear_gladius_session(u->agent);
+                        notice(u, "Stopped Colosseum-managed Gladius server.");
+                    }
                 } else {
                     notice(u, "Usage: /gladius [connect [url] [token] | status | accounts "
                               "[refresh] | frontier | battle [a|b] | account <id|auto> | bin "
@@ -2424,6 +2452,8 @@ void submit(UI *u) {
             if (!arg || !*arg) {
                 if (config_is_gladius(u->config)) {
                     open_page(u, MODELS);
+                } else if (u->work) {
+                    notice(u, "Stop the current turn first.");
                 } else {
                     ensure_gladius_provider_selected(u, "frontier");
                     save_config_with_notice(u, "Switched to Gladius — showing prepared chats.");
@@ -2980,7 +3010,9 @@ void submit(UI *u) {
                                                                 : "Reasoning display hidden");
             refresh(u);
         } else if (!strcmp(copy, "/memo")) {
-            if (config_is_gladius(u->config)) {
+            if (u->work) {
+                notice(u, "Stop the current turn first.");
+            } else if (config_is_gladius(u->config)) {
                 agent_sync_profile(u->agent);
                 notice(u, "Protocol &memo is always forced ON for Gladius stateful chats.");
             } else {
@@ -3071,11 +3103,15 @@ void submit(UI *u) {
                 const char *verb = (toks && toks->len >= 1) ? toks->pdata[0] : "";
                 const char *sname = (toks && toks->len >= 2) ? toks->pdata[1] : NULL;
                 if (g_ascii_strcasecmp(verb, "test") == 0 && sname) {
-                    const char *kind = "err";
-                    g_autofree char *cmd_arg = g_strdup_printf("tools %s", sname);
-                    g_autofree char *out = mcp_execute_command(
-                        u->agent ? u->agent->tools : NULL, cmd_arg, "", &kind);
-                    notice(u, out ? out : "MCP test finished");
+                    if (u->work) {
+                        notice(u, "Stop the current turn first.");
+                    } else {
+                        const char *kind = "err";
+                        g_autofree char *cmd_arg = g_strdup_printf("tools %s", sname);
+                        g_autofree char *out = mcp_execute_command(
+                            u->agent ? u->agent->tools : NULL, cmd_arg, "", &kind);
+                        notice(u, out ? out : "MCP test finished");
+                    }
                 } else if ((g_ascii_strcasecmp(verb, "enable") == 0 ||
                             g_ascii_strcasecmp(verb, "disable") == 0) &&
                            sname) {
@@ -4156,6 +4192,10 @@ static void connect_apply_preset(UI *u, int idx) {
         return;
     }
     if (idx == 3 && u->gladius_available) {
+        if (u->work) {
+            notice(u, "Stop the current turn first.");
+            return;
+        }
         ProviderConfig *p = config_upsert_gladius(u->config, u->connect_edit_id, "Gladius", "", "",
                                                   "", NULL, NULL, true);
         if (p) {
@@ -4509,6 +4549,8 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             }
             g_autofree char *id = g_steal_pointer(&u->pending_delete_provider);
             config_delete_provider(u->config, id);
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
             save_config_with_notice(u, "Deleted provider.");
             open_page(u, PROVIDERS);
         }
@@ -4528,6 +4570,7 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
             open_page(u, ok ? SESSIONS : CHAT);
             if (ok) {
                 if (deleting_open) {
+                    close_subagent_chat(u);
                     agent_reset(u->agent);
                     reset_input(u);
                 }
@@ -4567,6 +4610,10 @@ static void modal_key(UI *u, ot_input_event e, const uint8_t *payload) {
     }
     if (u->page == GLADIUS) {
         if (lkey == 'm') {
+            if (u->work) {
+                notice(u, "Stop the current turn first.");
+                return;
+            }
             ensure_gladius_provider_selected(u, "frontier");
             open_page(u, MODELS);
             return;
@@ -4844,8 +4891,9 @@ static void confirm_pending_delete(UI *u) {
         }
         g_autofree char *del_id = g_steal_pointer(&u->pending_delete_provider);
         if (config_delete_provider(u->config, del_id)) {
+            agent_clear_gladius_session(u->agent);
+            agent_sync_profile(u->agent);
             save_config_with_notice(u, "Provider removed.");
-            notice(u, NULL);
         }
         open_page(u, PROVIDERS);
     } else if (u->pending_delete) {
@@ -4897,7 +4945,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
             }
             u->dirty = true;
         }
-        int matches[48];
+        int matches[MAX_PALETTE_MATCHES];
         int count = u->page == CHAT ? palette(u, matches) : 0;
         int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
         if (count || mcount) {
@@ -5042,7 +5090,9 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         close_pack_commands(u);
                         break;
                     case HIT_PACK_RELOAD:
-                        if (u->agent && u->agent->profile) {
+                        if (u->work) {
+                            notice(u, "Stop the current turn first.");
+                        } else if (u->agent && u->agent->profile) {
                             profile_load_default_packs(u->agent->profile,
                                                        u->session ? u->session->path : ".");
                             agent_refresh_system_prompt(u->agent);
@@ -5202,6 +5252,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         break;
                     }
                     case HIT_GLADIUS_FRONTIER:
+                        if (u->work) {
+                            notice(u, "Stop the current turn first.");
+                            break;
+                        }
                         ensure_gladius_provider_selected(u, NULL);
                         config_set_model(u->config, "frontier");
                         agent_clear_gladius_session(u->agent);
@@ -5210,6 +5264,10 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
                         g_clear_pointer(&u->rows, g_ptr_array_unref);
                         break;
                     case HIT_GLADIUS_BATTLE:
+                        if (u->work) {
+                            notice(u, "Stop the current turn first.");
+                            break;
+                        }
                         ensure_gladius_provider_selected(u, NULL);
                         config_set_model(u->config, "battle:a");
                         agent_clear_gladius_session(u->agent);
@@ -5313,7 +5371,7 @@ void key_event(UI *u, ot_input_event e, const uint8_t *payload) {
     if (e.kind != OT_INPUT_KEY || e.action == OT_INPUT_KEY_RELEASE) {
         return;
     }
-    int matches[48], count = palette(u, matches);
+    int matches[MAX_PALETTE_MATCHES], count = palette(u, matches);
     int mcount = (!count && u->page == CHAT) ? mention_candidates(u) : 0;
     bool ctrl = (e.modifiers & OT_INPUT_MOD_CTRL) != 0;
     uint32_t ckey = ctrl ? ctrl_latin_key(e.code) : e.code;

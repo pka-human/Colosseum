@@ -38,7 +38,8 @@
       }
       const e = entry.event;
       if (e.kind === "reasoning" || e.kind === "memo") {
-        if (e.body && e.body.trim()) {
+        const allowReasoning = !state.status || state.status.show_reasoning !== false;
+        if (allowReasoning && e.body && e.body.trim()) {
           pushRailItem(`th-${e.id}`, { kind: "thought", html: renderThoughtRow(e) });
         }
         continue;
@@ -480,7 +481,8 @@
       }
       const e = entry.event;
       if (e.kind === "reasoning" || e.kind === "memo") {
-        if (e.body && e.body.trim()) {
+        const allowReasoning = !state.status || state.status.show_reasoning !== false;
+        if (allowReasoning && e.body && e.body.trim()) {
           pushRailItem(`sth-${e.id}`, { kind: "thought", html: renderThoughtRow({ ...e, id: `sub-${e.id}` }) });
         }
         continue;
@@ -533,13 +535,15 @@
     if (isWorking && (data.live_status || data.live_reasoning || data.live_tool)) {
       liveEl.hidden = false;
       const parts: string[] = [];
+      const allowReasoning = !state.status || state.status.show_reasoning !== false;
       const hasTool = !!(data.live_tool && data.live_tool.name);
+      const showLiveThink = allowReasoning && !!data.live_reasoning;
       const thinkOnly = !!(
-        data.live_reasoning &&
+        showLiveThink &&
         !hasTool &&
         (!data.live_status || /^Thinking/i.test(data.live_status))
       );
-      if (data.live_reasoning) {
+      if (showLiveThink) {
         parts.push(`
           <div class="work-rail live live-think-rail">
             <div class="think think-live open${thinkOnly ? "" : " done"}">
@@ -628,6 +632,7 @@
   }
 
   function closeSubagentChat(rerender = true) {
+    subagentChatSeq++;
     if (state.subagentChatTimer) {
       clearTimeout(state.subagentChatTimer);
       state.subagentChatTimer = null;
@@ -654,9 +659,10 @@
     }
     const el = $("live-region");
     const busy = !!(state.status && state.status.busy);
+    const allowReasoning = !state.status || state.status.show_reasoning !== false;
     const allSubs: any[] = (state.activeSession && state.activeSession.subagents) || [];
     const activeSubs: any[] = allSubs.filter((s: any) => s.state === "working" || (busy && s.state === "idle"));
-    if (!busy && !state.streamSay && !state.streamReasoning && !state.liveTools.length && !activeSubs.length) {
+    if (!busy && !state.streamSay && !(allowReasoning && state.streamReasoning) && !state.liveTools.length && !activeSubs.length) {
       el.hidden = true;
       el.innerHTML = "";
       el.dataset.toolsSig = "";
@@ -669,7 +675,7 @@
     ensureLiveRegionShell(el);
 
     const actCount = state.liveTools.length;
-    const hasThink = !!state.streamReasoning;
+    const hasThink = allowReasoning && !!state.streamReasoning;
     const liveStatus = (state.status && state.status.live_status) || "";
     const thinkDone = !!(
       state.streamSay ||

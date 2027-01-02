@@ -453,7 +453,7 @@ static void cb_tool_result(const char *n, const char *a, const char *kind, const
                            void *ud) {
     CoreCbWrap *w = ud;
     if (w->inner && w->inner->on_tool_result) {
-        bool is_err = kind && g_str_equal(kind, "err");
+        bool is_err = kind && !g_str_equal(kind, "out");
         w->inner->on_tool_result(n, a, is_err, out, w->inner->userdata);
     }
 }

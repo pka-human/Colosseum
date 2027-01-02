@@ -75,6 +75,7 @@ typedef struct {
     ColoConfig *config;
     ProtocolProfile *profile;
     ToolContext *tools;
+    GMutex *shared_state_lock; // optional external lock (e.g. &srv->lock) for profile/config writes
     GMutex hash_lock;          // guards shared read_hashes across main agent + subagents
     GMutex swarm_lock;         // guards subagents, timers, async_events
     GMutex undo_lock;          // guards per-turn copy-on-write undo backups

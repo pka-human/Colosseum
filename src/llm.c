@@ -125,7 +125,6 @@ void llm_ensure_curl_init(void) {
         if (sh) {
             curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
             curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
-            curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
             curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
             curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
             g_llm_curl_share = sh;
@@ -1869,9 +1868,13 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
     } else if (st->raw_error->len < 4096) {
         g_string_append_len(st->raw_error, ptr, (gssize)MIN(n, 4096 - st->raw_error->len));
     }
+    const size_t line_cap = 8u * 1024u * 1024u;
+    if (st->line_buf->len + n > line_cap) {
+        return 0;
+    }
     g_string_append_len(st->line_buf, ptr, (gssize)n);
     char *nl;
-    while ((nl = strchr(st->line_buf->str, '\n')) != NULL) {
+    while ((nl = memchr(st->line_buf->str, '\n', st->line_buf->len)) != NULL) {
         size_t len = (size_t)(nl - st->line_buf->str);
         g_autofree char *line = g_strndup(st->line_buf->str, len);
         g_string_erase(st->line_buf, 0, (gssize)(len + 1));
@@ -2679,10 +2682,8 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         }
 
         // OpenAI-compatible models that reject reasoning_effort:"none" with HTTP 400/422.
-        if (send_effort_none &&
-            (resp->http_status == 400 || resp->http_status == 422 ||
-             resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
-            param_fallbacks < 8) {
+        if (send_effort_none && resp->error_kind == LLM_ERR_INVALID_REQUEST &&
+            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             send_effort_none = false;
             proto_cache_add(&g_no_effort_none_models, url, cfg->model);
             param_fallbacks++;
@@ -2690,10 +2691,8 @@ LlmResponse *llm_chat_stream(const ColoConfig *cfg, GPtrArray *messages,
         }
 
         // OpenAI-compatible toggle-reasoning models that reject reasoning:{enabled:false}.
-        if (send_disable_reasoning &&
-            (resp->http_status == 400 || resp->http_status == 422 ||
-             resp->error_kind == LLM_ERR_INVALID_REQUEST) &&
-            param_fallbacks < 8) {
+        if (send_disable_reasoning && resp->error_kind == LLM_ERR_INVALID_REQUEST &&
+            (resp->http_status == 400 || resp->http_status == 422) && param_fallbacks < 8) {
             send_disable_reasoning = false;
             proto_cache_add(&g_no_disable_reasoning_models, url, cfg->model);
             param_fallbacks++;

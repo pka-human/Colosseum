@@ -194,7 +194,7 @@ static void add_hit(UI *u, int x, int y, int w, HitAction action, int arg, const
     }
     Hit h = {.x = x, .y = y, .w = w, .arg = arg, .action = action, .cmd = cmd};
     g_array_append_val(u->hits, h);
-    int matches[48];
+    int matches[MAX_PALETTE_MATCHES];
     bool popup_open = u->page == CHAT && (u->notice || palette(u, matches) > 0 ||
                                           (u->mention_matches && u->mention_matches->len > 0));
     if (hover_bg && hovered(u, x, y, w) && (modal_hit || !popup_open)) {
@@ -1544,6 +1544,12 @@ static void activity_rows(UI *u, GPtrArray *details, GPtrArray *rows, int width)
     }
 }
 static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool chat) {
+    if (!rows || h <= 0) {
+        if (!chat || u->page == CHAT) {
+            u->max_scroll = 0;
+        }
+        return;
+    }
     int max = MAX(0, (int)rows->len - h);
     if (!chat || u->page == CHAT) {
         u->max_scroll = max;
@@ -1610,7 +1616,7 @@ static void timeline(UI *u, GPtrArray *rows, int x, int y, int w, int h, bool ch
             paint_row(u, r, x, y + i, w, !chat);
         }
     }
-    if (max) {
+    if (max && rows->len > 0) {
         int rail = chat ? (u->side_area.h > 2 ? u->side_area.x - 1 : u->canvas.w - 2) : x + w;
         int track_h = (chat && u->side_area.h > 2) ? u->side_area.h : h;
         int thumb = CLAMP((int)((gint64)h * track_h / (int)rows->len), 1, MAX(1, track_h - 1));
@@ -1750,16 +1756,20 @@ static void clip_images_above(UI *u, int cutoff_y, int box_x, int box_w) {
 }
 static void overlays(UI *u, int x, int base, int width, gint64 now) {
     Canvas *c = &u->canvas;
-    int list[48], n = palette(u, list);
+    int list[MAX_PALETTE_MATCHES], n = palette(u, list);
     int mn = (!n && u->page == CHAT) ? mention_candidates(u) : 0;
     int w = MIN(width, 68);
     if (n || mn) {
+        if (base < 5) {
+            u->command_items = (Area){0};
+            return;
+        }
         int total = n ? n : mn;
         int sel = MIN(n ? u->selection : u->mention_sel, total - 1);
         if (!u->palette_opened) {
             u->palette_opened = now;
         }
-        int shown = MIN(total, MIN(8, base - 4));
+        int shown = MIN(total, MIN(8, MAX(1, base - 4)));
         double p = u->motion ? CLAMP((now - u->palette_opened) / 220000., 0., 1.) : 1.;
         double ease = 1. - pow(1. - p, 3);
         int height = 1 + (int)lround((shown + 1) * ease), y = base - height;
@@ -1804,13 +1814,13 @@ static void overlays(UI *u, int x, int base, int width, gint64 now) {
         }
     } else {
         u->palette_opened = 0;
-        if (!u->notice) {
+        if (!u->notice || base < 4) {
             u->notice_area = (Area){0};
             return;
         }
         g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
         wrap(lines, u->notice, w - 4, (Style){.color = TEXT});
-        int full_h = MIN((int)lines->len, base - 3) + 1;
+        int full_h = MIN((int)lines->len, MAX(1, base - 3)) + 1;
         double p =
             u->motion && u->notice_opened ? CLAMP((now - u->notice_opened) / 160000., 0., 1.) : 1.;
         double ease = 1. - pow(1. - p, 3);
@@ -1954,7 +1964,7 @@ static int composer(UI *u, int x, int bottom, int w, int max_lines, double dt) {
     } else {
         u->composer_lines = lines;
     }
-    int box_lines = MAX(1, (int)lround(u->composer_lines));
+    int box_lines = CLAMP((int)lround(u->composer_lines), 1, MAX(1, max_lines));
     int y = bottom - box_lines - 2;
     u->composer_area = (Area){x, y, w, box_lines + 2};
     rect(c, x, y, w, box_lines + 2, PANEL);
@@ -2299,7 +2309,7 @@ static void gladius_dashboard_rows(UI *u, GPtrArray *rows, int width, gint64 now
     gap(rows);
     wrap(rows, "Active Arena.ai Session", width,
          (Style){.mark = "▸", .color = ACCENT, .ink = ACCENT, .indent = 2, .bold = true});
-    if (u->agent && u->agent->gladius_session_id && *u->agent->gladius_session_id) {
+    if (!u->work && u->agent && u->agent->gladius_session_id && *u->agent->gladius_session_id) {
         g_autofree char *zb =
             u->agent->gladius_zebench_score >= 0.0
                 ? g_strdup_printf("  ·  ZeBench %.2f", u->agent->gladius_zebench_score)
@@ -4263,7 +4273,7 @@ void view(UI *u, gint64 now) {
             u->prev_chat_len = new_len;
         }
         timeline(u, u->chat_rows, dx + 1, top, chat_width, available, true);
-        int pmatch[48];
+        int pmatch[MAX_PALETTE_MATCHES];
         bool popup_up = palette(u, pmatch) > 0 || mention_candidates(u) > 0;
         if (u->page == CHAT && u->chat_scroll > 0 && !asking && !u->notice && !popup_up &&
             available >= 2) {

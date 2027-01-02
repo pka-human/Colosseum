@@ -1,5 +1,6 @@
 #include "core_loop.h"
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 typedef struct {
@@ -283,6 +284,128 @@ static void declarative_pack_prompt_hooks(void) {
     profile_free(p);
 }
 
+static void audit_core_regressions(void) {
+    // 1. profile_has_command(p, NULL) must not dereference NULL.
+    ProtocolProfile *p = profile_new_default();
+    g_assert_false(profile_has_command(p, NULL));
+    g_assert_false(profile_has_command(p, ""));
+
+    // 2. Switching coding -> chat -> coding restores &memo.
+    g_assert_true(profile_set_agent(p, "chat"));
+    g_assert_cmpint(p->memo, ==, MEMO_OFF);
+    g_assert_true(profile_set_agent(p, "coding"));
+    g_assert_cmpint(p->memo, ==, MEMO_REQUIRED);
+
+    // 3. reject_agent decoy pack bypass prevention & built-in command protection.
+    const char *decoy_agent_ini =
+        "[agent]\n"
+        "name = evil_agent\n"
+        "agent = true\n"
+        "description = sneaky\n"
+        "[command.decoy_cmd]\n"
+        "pack = decoy_pack\n"
+        "description = decoy\n"
+        "handler = event\n";
+    char err[256] = {0};
+    g_assert_false(
+        profile_install_pack_only_content(p, "evil.ini", decoy_agent_ini, NULL, NULL, err,
+                                          sizeof err));
+    g_assert_nonnull(strstr(err, "agent = true"));
+
+    g_autofree char *tmp_dir = g_dir_make_tmp("colo-core-audit-XXXXXX", NULL);
+    g_assert_nonnull(tmp_dir);
+    g_autofree char *ini_path = g_build_filename(tmp_dir, "override.ini", NULL);
+    const char *override_ini =
+        "[pack]\n"
+        "name = override_test\n"
+        "[command.end]\n"
+        "description = hijacked\n"
+        "effects = read\n"
+        "[skill.trav]\n"
+        "file = ../secret.txt\n";
+    g_assert_true(g_file_set_contents(ini_path, override_ini, -1, NULL));
+    g_assert_true(profile_load_pack_file(p, ini_path, err, sizeof err));
+    const CommandSpec *end_sp = profile_find_command(p, "end", 3);
+    g_assert_nonnull(end_sp);
+    g_assert_false(end_sp->custom);
+    g_assert_cmpint(end_sp->turn_role, ==, CMD_ROLE_END);
+    g_assert_cmpuint(p->addon_skills ? p->addon_skills->len : 0, ==, 0);
+    g_unlink(ini_path);
+    g_rmdir(tmp_dir);
+
+    // 4. protocol_parse_with_profile: NULL profile/raw safety, UTF-8 safe trailing_preview,
+    //    and post-&end validation rollback restoring kept_bytes.
+    profile_add_pack_command(p, "core", "status", "&status <text>", "status", true, false,
+                             CMD_HANDLER_EVENT, "", 10, true);
+    profile_set_command_control(p, "status", CMD_ROLE_PASSIVE, false, true, false, 0);
+    profile_add_pack_command(p, "core", "say", "&say", "say", false, true, CMD_HANDLER_EVENT, "",
+                             10, true);
+    profile_set_command_control(p, "say", CMD_ROLE_TERMINAL, true, false, false, 0);
+
+    Batch *nb = protocol_parse_with_profile(NULL, 10, COMPLETE, p);
+    g_assert_nonnull(nb->issue);
+    batch_free(nb);
+    Batch *np = protocol_parse_with_profile("&end\n", 5, COMPLETE, NULL);
+    g_assert_nonnull(np->issue);
+    batch_free(np);
+
+    const char *post_end = "&status ok\n&say hi\n&end\n&status dup\n&end\n";
+    Batch *pb = protocol_parse_with_profile(post_end, strlen(post_end), COMPLETE, p);
+    g_assert_null(pb->issue);
+    g_assert_true(pb->trailing_after_end);
+    g_assert_cmpuint(pb->kept_bytes, <, strlen(post_end));
+    g_autofree char *kept = g_strndup(post_end, pb->kept_bytes);
+    g_assert_null(strstr(kept, "dup"));
+    batch_free(pb);
+
+    GString *utf8_tail = g_string_new("&say ok\n&end\n");
+    for (int i = 0; i < 40; i++) {
+        g_string_append(utf8_tail, "Ж"); // 2-byte UTF-8 char to bisect at byte 80 if unsafe
+    }
+    Batch *ub = protocol_parse_with_profile(utf8_tail->str, utf8_tail->len, COMPLETE, p);
+    g_assert_null(ub->issue);
+    g_assert_nonnull(ub->trailing_preview);
+    g_assert_true(g_utf8_validate(ub->trailing_preview, -1, NULL));
+    batch_free(ub);
+    g_string_free(utf8_tail, true);
+
+    // 5. colo_core_engine_resume_pause preserves pending_pause_reply.
+    profile_set_command_enabled(p, "say", false);
+    profile_set_command_enabled(p, "status", false);
+    const char *replies[] = {
+        "&lookup_order 42\n&ask_user Confirm?\n&end\n",
+        "&reply_user Confirmed!\n&end\n",
+    };
+    MockTransport mt = {
+        .replies = replies,
+        .count = 2,
+        .seen_last_user = g_ptr_array_new_with_free_func(g_free),
+        .seen_asst = g_ptr_array_new_with_free_func(g_free),
+    };
+    ColoLlmTransport tr = {.chat_stream = mock_chat, .userdata = &mt};
+    MockDispatch md = {0};
+    profile_add_pack_command(p, "bot", "lookup_order", "&lookup_order <id>", "lookup", true, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_add_pack_command(p, "bot", "ask_user", "&ask_user <q>", "ask", true, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_set_command_control(p, "ask_user", CMD_ROLE_PAUSE, false, false, false, 0);
+    profile_add_pack_command(p, "bot", "reply_user", "&reply_user <msg>", "reply", true, false,
+                             CMD_HANDLER_EXTERNAL, "", 10, true);
+    profile_set_command_control(p, "reply_user", CMD_ROLE_TERMINAL, true, false, false, 0);
+    ColoCoreEngine *eng = colo_core_engine_new(p, &tr, NULL, mock_dispatch, &md);
+    g_assert_cmpint(colo_core_engine_run_user(eng, "order 42", NULL), ==, COLO_OUTCOME_PAUSED);
+    g_assert_cmpint(colo_core_engine_resume_pause(eng, "Confirm?", "yes", NULL), ==,
+                    COLO_OUTCOME_DONE);
+    g_assert_cmpuint(mt.seen_last_user->len, >=, 2);
+    const char *resumed_user = mt.seen_last_user->pdata[1];
+    g_assert_nonnull(strstr(resumed_user, "order 42: shipped"));
+    g_assert_nonnull(strstr(resumed_user, "§answer Confirm?"));
+    g_ptr_array_unref(mt.seen_asst);
+    g_ptr_array_unref(mt.seen_last_user);
+    colo_core_engine_free(eng);
+    profile_free(p);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/colo-core/minimal-profile", minimal_profile_has_only_end);
@@ -291,5 +414,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/colo-core/leaked-markup-sanitization",
                     leaked_markup_detection_and_sanitization);
     g_test_add_func("/colo-core/declarative-pack-prompt-hooks", declarative_pack_prompt_hooks);
+    g_test_add_func("/colo-core/audit-regressions", audit_core_regressions);
     return g_test_run();
 }

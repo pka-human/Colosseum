@@ -548,6 +548,7 @@ static ColoCoreOutcome run_plain_chat(ColoCoreEngine *eng, const ColoCoreCallbac
     LlmCallbacks lcb = {
         .on_status = live_on_status,
         .on_reasoning = live_on_reasoning,
+        .on_reset = live_on_reset,
         .should_cancel = live_should_cancel,
         .max_retries = 3,
         .userdata = &lp,
@@ -593,7 +594,12 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
         eng->last_error = g_strdup("No LLM transport configured");
         return COLO_OUTCOME_ERROR;
     }
-    if (eng->profile && eng->profile->plain_chat) {
+    if (!eng->profile) {
+        g_free(eng->last_error);
+        eng->last_error = g_strdup("No protocol profile configured");
+        return COLO_OUTCOME_ERROR;
+    }
+    if (eng->profile->plain_chat) {
         return run_plain_chat(eng, cb);
     }
 
@@ -657,38 +663,38 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
         g_autoptr(GString) reply = g_string_new(NULL);
 
         TurnEndPolicy eff_policy = core_effective_turn_end_policy(eng->profile);
-        if (batch->only_end) {
+        bool allow_empty_end = eff_policy == TURN_END_SINGLE_STEP ||
+                               (eff_policy == TURN_END_NO_ACTIONS && eng->profile &&
+                                eng->profile->allow_empty_end);
+        g_autofree char *kept_raw = g_strndup(raw, batch->kept_bytes);
+        if (batch->only_end && allow_empty_end) {
             int queued_n = drain_queued_users(eng, reply);
-            if (queued_n == 0 &&
-                (eff_policy == TURN_END_SINGLE_STEP ||
-                 (eff_policy == TURN_END_NO_ACTIONS && eng->profile &&
-                  eng->profile->allow_empty_end))) {
-                append_message(eng, "assistant", raw, NULL);
-                if (eng->has_store && eng->store.commit_turn) {
-                    bool st_acc = true;
-                    eng->store.commit_turn(raw, batch, resp->finish, resp->reasoning, tool_outputs,
-                                           elapsed, &st_acc, eng->store.userdata);
-                }
-                if (cb && cb->on_step_done) {
-                    cb->on_step_done(cb->userdata);
-                }
+            append_message(eng, "assistant", kept_raw, NULL);
+            if (eng->has_store && eng->store.commit_turn) {
+                bool st_acc = true;
+                eng->store.commit_turn(kept_raw, batch, resp->finish, resp->reasoning, tool_outputs,
+                                       elapsed, &st_acc, eng->store.userdata);
+            }
+            if (cb && cb->on_step_done) {
+                cb->on_step_done(cb->userdata);
+            }
+            if (queued_n == 0) {
                 batch_free(batch);
                 llm_response_free(resp);
                 return COLO_OUTCOME_DONE;
             }
-            if (queued_n > 0) {
-                append_message(eng, "assistant", raw, NULL);
-                append_message(eng, "user", reply->str, NULL);
-                batch_free(batch);
-                llm_response_free(resp);
-                continue;
-            }
+            parse_errors = 0;
+            trunc_errors = 0;
+            append_message(eng, "user", reply->str, NULL);
+            batch_free(batch);
+            llm_response_free(resp);
+            continue;
         }
 
         if (!accepted) {
             if (eng->has_store && eng->store.commit_turn) {
                 bool st_acc = false;
-                eng->store.commit_turn(raw, batch, resp->finish, resp->reasoning, tool_outputs,
+                eng->store.commit_turn(kept_raw, batch, resp->finish, resp->reasoning, tool_outputs,
                                        elapsed, &st_acc, eng->store.userdata);
             }
             if (cb && cb->on_step_done) {
@@ -718,7 +724,7 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
                 protocol_has_leaked_tool_markup(raw)
                     ? "[rejected: response used unsupported native tool-call markup instead of "
                       "plain-text & commands]"
-                    : raw;
+                    : kept_raw;
             append_message(eng, "assistant", hist_asst, NULL);
             g_autofree char *esc_detail = tools_escape_sigils(batch->detail ? batch->detail : "");
             g_string_append_printf(reply, "§err %s: %s\n", batch->issue, esc_detail);
@@ -812,11 +818,11 @@ static ColoCoreOutcome run_core_loop(ColoCoreEngine *eng, const ColoCoreCallback
             }
         }
 
-        append_message(eng, "assistant", raw, NULL);
+        append_message(eng, "assistant", kept_raw, NULL);
         if (eng->has_store && eng->store.commit_turn) {
             bool st_acc = true;
-            eng->store.commit_turn(raw, batch, resp->finish, resp->reasoning, tool_outputs, elapsed,
-                                   &st_acc, eng->store.userdata);
+            eng->store.commit_turn(kept_raw, batch, resp->finish, resp->reasoning, tool_outputs,
+                                   elapsed, &st_acc, eng->store.userdata);
         }
         if (cb && cb->on_step_done) {
             cb->on_step_done(cb->userdata);
@@ -935,8 +941,6 @@ ColoCoreOutcome colo_core_engine_resume_pause(ColoCoreEngine *eng, const char *p
     }
     g_atomic_int_set(&eng->cancel, 0);
     g_clear_pointer(&eng->last_error, g_free);
-    g_clear_pointer(&eng->pending_pause_reply, g_free);
-    g_clear_pointer(&eng->pending_pause_images, g_ptr_array_unref);
     ensure_epoch_prefix(eng);
     g_autofree char *esc_q = tools_escape_sigils(prompt_title ? prompt_title : "");
     g_autofree char *esc_a = tools_escape_sigils(answer ? answer : "");

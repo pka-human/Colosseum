@@ -432,6 +432,7 @@
   }
 
   function stopAiBuilderRun() {
+    state.aiBuilderRunSeq++;
     if (state.aiBuilderAbort) {
       try {
         state.aiBuilderAbort.abort();
@@ -501,6 +502,7 @@
     }
 
     state.aiBuilderBusy = true;
+    const runSeq = ++state.aiBuilderRunSeq;
     const controller = new AbortController();
     state.aiBuilderAbort = controller;
     const sendBtn = $("btn-pi-ai-send");
@@ -600,6 +602,7 @@
         let buf = "";
 
         const handleSseBlock = (block: string) => {
+          if (runSeq !== state.aiBuilderRunSeq) return;
           if (!block.trim()) return;
           let evName = "message";
           const dataLines = [];
@@ -699,6 +702,7 @@
 
         while (true) {
           const { value, done } = await reader.read();
+          if (runSeq !== state.aiBuilderRunSeq) return;
           if (done) break;
           buf += dec.decode(value, { stream: true });
           let idx;
@@ -708,11 +712,13 @@
             handleSseBlock(blk);
           }
         }
+        if (runSeq !== state.aiBuilderRunSeq) return;
         buf += dec.decode();
         if (buf.trim()) handleSseBlock(buf);
       } else {
         res = await resp.json();
       }
+      if (runSeq !== state.aiBuilderRunSeq) return;
 
       if (!res) {
         throw new Error("AI builder stream ended without a final response");
@@ -779,6 +785,7 @@
         }
       }
     } catch (err: any) {
+      if (runSeq !== state.aiBuilderRunSeq) return;
       state.aiBuilderLive = null;
       if (err && err.name === "AbortError") {
         state.aiBuilderHistory.push({
@@ -800,21 +807,23 @@
         toast(err.message, "err");
       }
     } finally {
-      if (state.aiBuilderTimer) {
-        clearInterval(state.aiBuilderTimer);
-        state.aiBuilderTimer = null;
+      if (runSeq === state.aiBuilderRunSeq) {
+        if (state.aiBuilderTimer) {
+          clearInterval(state.aiBuilderTimer);
+          state.aiBuilderTimer = null;
+        }
+        state.aiBuilderAbort = null;
+        state.aiBuilderLive = null;
+        state.aiBuilderBusy = false;
+        if (sendBtn) {
+          sendBtn.disabled = false;
+          sendBtn.textContent = "Build with AI";
+          sendBtn.classList.remove("danger-stop");
+        }
+        if (stEl) stEl.textContent = "";
+        updateAiBuilderUndoBtn();
+        renderAiBuilderLog();
       }
-      state.aiBuilderAbort = null;
-      state.aiBuilderLive = null;
-      state.aiBuilderBusy = false;
-      if (sendBtn) {
-        sendBtn.disabled = false;
-        sendBtn.textContent = "Build with AI";
-        sendBtn.classList.remove("danger-stop");
-      }
-      if (stEl) stEl.textContent = "";
-      updateAiBuilderUndoBtn();
-      renderAiBuilderLog();
     }
   }
 
@@ -880,6 +889,7 @@
     if ($("pi-source-wrap")) $("pi-source-wrap").hidden = true;
     // Start EMPTY for new packs/agents so template buttons appear safely and never overwrite code!
     $("pi-content").value = opts.content !== undefined ? opts.content : "";
+    stopAiBuilderRun();
     state.aiBuilderHistory = [];
     state.aiBuilderPendingAsk = null;
     state.aiBuilderUndoStack = [];
@@ -920,7 +930,7 @@
         <label>Timeout (sec)<input type="number" class="field-input cmd-timeout" value="${esc(cmd.timeout || 30)}" min="1" max="600"></label>
       </div>
       <label><span class="cmd-target-lbl">${isLua ? "LuaJIT Script (receives global ctx &amp; colo)" : h === "event" ? "Optional static confirmation reply (leave blank for default ok)" : "Target (shell command or URL)"}</span>
-        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : h === "event" ? 'Recorded in journal.' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook'}">${esc(cmd.target || "")}</textarea>
+        <textarea class="field-input mono-textarea cmd-target" rows="${isLua ? 4 : 1}" spellcheck="false" placeholder="${esc(isLua ? 'if ctx.arg == "" then return colo.err("missing arg") end\nreturn colo.ok("Got: " .. ctx.arg)' : h === "event" ? 'Recorded in journal.' : 'echo $COLO_ARG  OR  http://127.0.0.1:9000/hook')}">${esc(cmd.target || "")}</textarea>
       </label>
       <div class="lua-test-out" hidden></div>
       <div class="section-row">

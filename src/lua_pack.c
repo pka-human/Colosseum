@@ -560,6 +560,70 @@ static bool lua_is_blocked_read_path(const LuaExecCtx *ctx, const char *full,
     return false;
 }
 
+static char *lua_resolve_best_effort_with_tail(const char *norm_full) {
+    if (!norm_full || !*norm_full) {
+        return NULL;
+    }
+    char *direct = lua_realpath_best_effort(norm_full);
+    if (direct) {
+        return direct;
+    }
+    g_autofree char *probe = g_strdup(norm_full);
+    g_autofree char *tail = g_strdup("");
+    for (int depth = 0; depth < 32; depth++) {
+        g_autofree char *parent = g_path_get_dirname(probe);
+        if (!parent || g_str_equal(parent, probe)) {
+            break;
+        }
+        g_autofree char *base = g_path_get_basename(probe);
+        g_autofree char *new_tail =
+            *tail ? g_strconcat(base, "/", tail, NULL) : g_strdup(base);
+        g_autofree char *preal = lua_realpath_best_effort(parent);
+        if (preal) {
+            g_autofree char *pnorm = lua_canonical_path(preal);
+            g_autofree char *combined =
+                *new_tail ? g_strconcat(pnorm, "/", new_tail, NULL) : g_strdup(pnorm);
+            return lua_canonical_path(combined);
+        }
+        g_free(tail);
+        tail = g_steal_pointer(&new_tail);
+        g_free(probe);
+        probe = g_steal_pointer(&parent);
+    }
+    return NULL;
+}
+
+static bool lua_path_is_symlink(const char *path) {
+    if (!path || !*path) {
+        return false;
+    }
+#ifdef _WIN32
+    g_autofree gunichar2 *wp = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    if (!wp) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW((LPCWSTR)wp);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return g_file_test(path, G_FILE_TEST_IS_SYMLINK);
+#endif
+}
+
+static bool lua_path_rel_to(const char *full, const char *root, char **rel_out) {
+    if (!full || !root || !*root) {
+        return false;
+    }
+    size_t rlen = strlen(root);
+    if (rlen > 0 && g_ascii_strncasecmp(full, root, rlen) == 0 &&
+        (full[rlen] == '/' || full[rlen] == '\0')) {
+        if (rel_out) {
+            *rel_out = g_strdup(full[rlen] == '/' ? full + rlen + 1 : "");
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool lua_is_blocked_write_path(const LuaExecCtx *ctx, const char *full,
                                       const char **reason_out) {
     if (!ctx) {
@@ -582,40 +646,76 @@ static bool lua_is_blocked_write_path(const LuaExecCtx *ctx, const char *full,
         return true;
     }
     g_autofree char *norm_full = lua_canonical_path(full);
-    g_autofree char *real_full = lua_realpath_best_effort(norm_full);
-    const char *check_path = real_full ? real_full : norm_full;
-    g_autofree char *norm_root = lua_canonical_path(ctx->root_path ? ctx->root_path : ".");
-    g_autofree char *low_full = g_ascii_strdown(check_path, -1);
-    g_autofree char *base = g_path_get_basename(check_path);
-    g_autofree char *low_base = g_ascii_strdown(base ? base : "", -1);
+    if (lua_path_is_symlink(norm_full)) {
+        if (reason_out) {
+            *reason_out = "writing through symlink target is forbidden";
+        }
+        return true;
+    }
+    g_autofree char *real_full = lua_resolve_best_effort_with_tail(norm_full);
+    const char *policy_root_raw =
+        (ctx->tc && ctx->tc->root_path && *ctx->tc->root_path) ? ctx->tc->root_path
+                                                               : (ctx->root_path ? ctx->root_path : ".");
+    g_autofree char *norm_root = lua_canonical_path(policy_root_raw);
+    g_autofree char *real_root_raw = lua_realpath_best_effort(norm_root);
+    g_autofree char *real_root =
+        real_root_raw ? lua_canonical_path(real_root_raw) : g_strdup(norm_root);
 
-    if (strstr(low_full, "/.git/") || g_str_has_suffix(low_full, "/.git") ||
-        g_str_equal(low_base, ".git")) {
-        if (reason_out) {
-            *reason_out = "writing inside .git is forbidden";
+    const char *candidates[2] = {norm_full, real_full};
+    bool in_tmp = true;
+    bool in_sketch = true;
+    for (int ci = 0; ci < 2; ci++) {
+        const char *cp = candidates[ci];
+        if (!cp || !*cp) {
+            if (ci == 0) {
+                in_tmp = false;
+                in_sketch = false;
+            }
+            continue;
         }
-        return true;
-    }
-    if (g_str_equal(low_base, ".env") || g_str_has_prefix(low_base, ".env.")) {
-        if (reason_out) {
-            *reason_out = "writing .env files is forbidden";
+        g_autofree char *low_full = g_ascii_strdown(cp, -1);
+        g_autofree char *base = g_path_get_basename(cp);
+        g_autofree char *low_base = g_ascii_strdown(base ? base : "", -1);
+        if (strstr(low_full, "/.git/") || g_str_has_suffix(low_full, "/.git") ||
+            g_str_equal(low_base, ".git")) {
+            if (reason_out) {
+                *reason_out = "writing inside .git is forbidden";
+            }
+            return true;
         }
-        return true;
-    }
-    const char *col = strstr(low_full, "/.colosseum/");
-    bool in_tmp = col && g_str_has_prefix(col, "/.colosseum/tmp/");
-    bool in_sketch = col && g_str_has_prefix(col, "/.colosseum/sketchpad/");
-    if (col && !in_tmp && !in_sketch) {
-        if (reason_out) {
-            *reason_out = "only .colosseum/tmp/ and .colosseum/sketchpad/ are writable";
+        if (g_str_equal(low_base, ".env") || g_str_has_prefix(low_base, ".env.")) {
+            if (reason_out) {
+                *reason_out = "writing .env files is forbidden";
+            }
+            return true;
         }
-        return true;
-    }
-    if (g_str_has_suffix(low_full, "/.colosseum")) {
-        if (reason_out) {
-            *reason_out = "reserved .colosseum path is not writable";
+        const char *col = strstr(low_full, "/.colosseum/");
+        bool c_tmp = col && g_str_has_prefix(col, "/.colosseum/tmp/");
+        bool c_sketch = col && g_str_has_prefix(col, "/.colosseum/sketchpad/");
+        if (col && !c_tmp && !c_sketch) {
+            if (reason_out) {
+                *reason_out = "only .colosseum/tmp/ and .colosseum/sketchpad/ are writable";
+            }
+            return true;
         }
-        return true;
+        if (g_str_has_suffix(low_full, "/.colosseum")) {
+            if (reason_out) {
+                *reason_out = "reserved .colosseum path is not writable";
+            }
+            return true;
+        }
+        g_autofree char *rel_ws = NULL;
+        const char *ws_r = (ci == 1) ? real_root : norm_root;
+        bool inside_ws = lua_path_rel_to(cp, ws_r, &rel_ws);
+        g_autofree char *low_rel = inside_ws && rel_ws ? g_ascii_strdown(rel_ws, -1) : NULL;
+        bool rel_in_tmp = low_rel && g_str_has_prefix(low_rel, ".colosseum/tmp/");
+        bool rel_in_sketch = low_rel && g_str_has_prefix(low_rel, ".colosseum/sketchpad/");
+        if (!rel_in_tmp) {
+            in_tmp = false;
+        }
+        if (!rel_in_sketch) {
+            in_sketch = false;
+        }
     }
     if (ctx->review_mode && !in_tmp) {
         if (reason_out) {
@@ -623,23 +723,29 @@ static bool lua_is_blocked_write_path(const LuaExecCtx *ctx, const char *full,
         }
         return true;
     }
-    if (ctx->tc && ctx->tc->owns_globs && ctx->tc->owns_globs->len > 0) {
-        g_autofree char *rel = NULL;
-        size_t rlen = strlen(norm_root);
-        if (rlen > 0 && g_ascii_strncasecmp(check_path, norm_root, rlen) == 0 &&
-            (check_path[rlen] == '/' || check_path[rlen] == '\0')) {
-            rel = g_strdup(check_path[rlen] == '/' ? check_path + rlen + 1 : check_path + rlen);
-        } else {
-            rel = g_strdup(check_path);
+    if (ctx->tc && ctx->tc->owns_globs && ctx->tc->owns_globs->len > 0 && !in_tmp && !in_sketch) {
+        g_autofree char *rel_lex = NULL;
+        if (!lua_path_rel_to(norm_full, norm_root, &rel_lex)) {
+            rel_lex = g_strdup(norm_full);
         }
-        bool allowed = false;
-        for (guint i = 0; i < ctx->tc->owns_globs->len; i++) {
-            if (tools_glob_match(ctx->tc->owns_globs->pdata[i], rel)) {
-                allowed = true;
-                break;
+        g_autofree char *rel_real = NULL;
+        if (real_full) {
+            if (!lua_path_rel_to(real_full, real_root, &rel_real)) {
+                rel_real = g_strdup(real_full);
             }
         }
-        if (!allowed && !in_tmp) {
+        bool allowed_lex = false;
+        bool allowed_real = (rel_real == NULL);
+        for (guint i = 0; i < ctx->tc->owns_globs->len; i++) {
+            const char *g = ctx->tc->owns_globs->pdata[i];
+            if (tools_glob_match(g, rel_lex)) {
+                allowed_lex = true;
+            }
+            if (rel_real && tools_glob_match(g, rel_real)) {
+                allowed_real = true;
+            }
+        }
+        if (!allowed_lex || !allowed_real) {
             if (reason_out) {
                 *reason_out = "path is outside subagent owns= globs";
             }
@@ -688,7 +794,11 @@ static int l_colo_write(lua_State *L) {
             g_autofree char *hash =
                 g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, len);
             g_autofree char *norm_full = lua_canonical_path(full);
-            g_autofree char *norm_root = lua_canonical_path(ctx->root_path ? ctx->root_path : ".");
+            const char *ws_root_raw =
+                (ctx->tc->root_path && *ctx->tc->root_path)
+                    ? ctx->tc->root_path
+                    : (ctx->root_path ? ctx->root_path : ".");
+            g_autofree char *norm_root = lua_canonical_path(ws_root_raw);
             size_t rlen = strlen(norm_root);
             g_autofree char *hkey = NULL;
             if (rlen > 0 && g_ascii_strncasecmp(norm_full, norm_root, rlen) == 0 &&
@@ -697,13 +807,13 @@ static int l_colo_write(lua_State *L) {
             } else {
                 hkey = g_strdup(norm_full);
             }
+            g_autofree char *rprefix = g_strdup_printf("%s:", hkey);
             if (ctx->tc->hash_lock) {
                 g_mutex_lock(ctx->tc->hash_lock);
             }
             g_hash_table_replace(ctx->tc->read_hashes, g_steal_pointer(&hkey),
                                  g_steal_pointer(&hash));
             if (ctx->tc->read_ranges) {
-                g_autofree char *rprefix = g_strdup_printf("%s\n", path);
                 GHashTableIter rit;
                 gpointer rk, rv;
                 g_hash_table_iter_init(&rit, ctx->tc->read_ranges);
@@ -724,6 +834,10 @@ static int l_colo_write(lua_State *L) {
 
 static int l_colo_exists(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     const char *path = luaL_checkstring(L, 1);
     g_autofree char *full = resolve_lua_path(ctx, path);
     if (ctx && ctx->confined && !lua_path_within_root(ctx, full)) {
@@ -890,6 +1004,7 @@ static int l_colo_exec(lua_State *L) {
             cwd, argv, envp, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, lua_posix_setsid_cb,
             NULL, &pid, &fd_in, &fd_out, &fd_err, &gerr);
 #endif
+        g_clear_pointer(&envp, g_strfreev);
         if (spawned) {
             if (fd_in >= 0) {
                 close(fd_in);
@@ -1497,6 +1612,11 @@ static int l_colo_regex_replace(lua_State *L) {
 
 static int l_colo_stat(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushnil(L);
+        lua_pushstring(L, "colo.stat is disabled during validation");
+        return 2;
+    }
     const char *path = luaL_checkstring(L, 1);
     g_autofree char *full = resolve_lua_path(ctx, path);
     if (ctx && ctx->confined && !lua_path_within_root(ctx, full)) {
@@ -1754,6 +1874,11 @@ static gint lua_cmp_str_ptr(gconstpointer a, gconstpointer b) {
 
 static int l_colo_glob(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushnil(L);
+        lua_pushstring(L, "colo.glob is disabled during validation");
+        return 2;
+    }
     const char *raw_pat = luaL_checkstring(L, 1);
     const char *dir = ".";
     int opts_idx = 0;
@@ -2214,6 +2339,12 @@ static int l_colo_sqlite(lua_State *L) {
     int open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     if (!is_mem && ctx && ctx->sandbox_tool) {
         if (ctx->read_only) {
+            const char *deny_reason = NULL;
+            if (lua_is_blocked_read_path(ctx, full, &deny_reason)) {
+                lua_pushnil(L);
+                lua_pushstring(L, deny_reason ? deny_reason : "read denied by workspace policy");
+                return 2;
+            }
             open_flags = SQLITE_OPEN_READONLY;
         } else {
             const char *deny_reason = NULL;
@@ -2472,6 +2603,10 @@ static char *pack_state_path(const LuaExecCtx *ctx) {
 
 static int l_colo_state_get(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushnil(L);
+        return 1;
+    }
     const char *key = luaL_checkstring(L, 1);
     g_autofree char *path = pack_state_path(ctx);
     g_autofree char *data = NULL;
@@ -2501,6 +2636,10 @@ static int l_colo_state_get(lua_State *L) {
 
 static int l_colo_state_set(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     const char *key = luaL_checkstring(L, 1);
     g_autofree char *path = pack_state_path(ctx);
 
@@ -2540,6 +2679,11 @@ static int l_colo_state_set(lua_State *L) {
 
 static int l_colo_attach_image(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushnil(L);
+        lua_pushstring(L, "image attachment is disabled during validation");
+        return 2;
+    }
     const char *src = luaL_checkstring(L, 1);
     const char *detail = lua_isstring(L, 2) ? lua_tostring(L, 2) : NULL;
     if (!ctx || !ctx->tc) {
@@ -2552,6 +2696,11 @@ static int l_colo_attach_image(lua_State *L) {
     if (!g_str_has_prefix(src, "data:image/") && !g_str_has_prefix(src, "https://") &&
         !g_str_has_prefix(src, "http://")) {
         resolved = resolve_lua_path(ctx, src);
+        if (ctx->confined && !lua_path_within_root(ctx, resolved)) {
+            lua_pushnil(L);
+            lua_pushstring(L, "path escapes builder sandbox");
+            return 2;
+        }
         target = resolved;
     }
     char err[256] = {0};
@@ -2566,6 +2715,11 @@ static int l_colo_attach_image(lua_State *L) {
 
 static int l_colo_attach_image_bytes(lua_State *L) {
     LuaExecCtx *ctx = get_exec_ctx(L);
+    if (ctx && ctx->validate_only) {
+        lua_pushnil(L);
+        lua_pushstring(L, "image attachment is disabled during validation");
+        return 2;
+    }
     size_t len = 0;
     const char *data = luaL_checklstring(L, 1, &len);
     const char *hint = lua_isstring(L, 2) ? lua_tostring(L, 2) : "image/png";
@@ -3168,14 +3322,24 @@ static bool lua_pack_load_file_impl(ProtocolProfile *p, const char *path, bool v
                     }
                     sbody = lua_field_dup_str(L, val_idx, "body");
                     g_autofree char *sfile = lua_field_dup_str(L, val_idx, "file");
-                    if ((!sbody || !*sbody) && sfile && *sfile) {
-                        g_autofree char *fp =
-                            g_path_is_absolute(sfile)
-                                ? g_strdup(sfile)
-                                : g_build_filename(pack_dir, sfile, NULL);
-                        g_free(sbody);
-                        sbody = NULL;
-                        g_file_get_contents(fp, &sbody, NULL, NULL);
+                    if ((!sbody || !*sbody) && sfile && *sfile && !validate_only) {
+                        bool bad_rel =
+                            g_path_is_absolute(sfile) || sfile[0] == '/' || sfile[0] == '\\' ||
+                            (g_ascii_isalpha((guchar)sfile[0]) && sfile[1] == ':') ||
+                            strstr(sfile, "..") != NULL;
+                        if (!bad_rel) {
+                            g_autofree char *fp = g_build_filename(pack_dir, sfile, NULL);
+                            g_autofree char *canon_dir = lua_canonical_path(pack_dir);
+                            g_autofree char *canon_fp = lua_canonical_path(fp);
+                            size_t dlen = canon_dir ? strlen(canon_dir) : 0;
+                            if (canon_dir && canon_fp && dlen > 0 &&
+                                g_ascii_strncasecmp(canon_fp, canon_dir, dlen) == 0 &&
+                                canon_fp[dlen] == '/' && !lua_path_is_symlink(fp)) {
+                                g_free(sbody);
+                                sbody = NULL;
+                                g_file_get_contents(fp, &sbody, NULL, NULL);
+                            }
+                        }
                     }
                 }
                 if (sbody && *sbody) {
@@ -3696,6 +3860,7 @@ static int l_tool_policy_io_open(lua_State *L) {
     }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_pushstring(L, full);
+    g_clear_pointer(&full, g_free);
     if (orig_top >= 2) {
         lua_pushvalue(L, 2);
         lua_call(L, 2, LUA_MULTRET);
@@ -3713,10 +3878,12 @@ static int l_tool_policy_io_input_or_lines(lua_State *L) {
         if (ctx && ctx->sandbox_tool) {
             const char *deny_reason = NULL;
             if (lua_is_blocked_read_path(ctx, full, &deny_reason)) {
+                g_clear_pointer(&full, g_free);
                 return luaL_error(L, "%s", deny_reason ? deny_reason : "read denied");
             }
         }
         lua_pushstring(L, full);
+        g_clear_pointer(&full, g_free);
         lua_replace(L, 1);
     }
     int nargs = lua_gettop(L);
@@ -3746,6 +3913,7 @@ static int l_tool_policy_loadfile(lua_State *L) {
     int orig_top = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_pushstring(L, full);
+    g_clear_pointer(&full, g_free);
     for (int i = 2; i <= orig_top; i++) {
         lua_pushvalue(L, i);
     }
@@ -3763,14 +3931,112 @@ static int l_tool_policy_dofile(lua_State *L) {
     if (ctx && ctx->sandbox_tool) {
         const char *deny_reason = NULL;
         if (lua_is_blocked_read_path(ctx, full, &deny_reason)) {
+            g_clear_pointer(&full, g_free);
             return luaL_error(L, "%s", deny_reason ? deny_reason : "read denied by workspace policy");
         }
     }
     int orig_top = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_pushstring(L, full);
+    g_clear_pointer(&full, g_free);
     lua_call(L, 1, LUA_MULTRET);
     return lua_gettop(L) - orig_top;
+}
+
+static int l_tool_io_write(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    if (!ctx || !ctx->stdout_buf) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    int n = lua_gettop(L);
+    for (int i = 1; i <= n; i++) {
+        size_t len = 0;
+        const char *s = lua_tolstring(L, i, &len);
+        if (s && ctx->stdout_buf->len < 512 * 1024) {
+            gsize take = MIN(len, (size_t)(512 * 1024 - ctx->stdout_buf->len));
+            g_string_append_len(ctx->stdout_buf, s, (gssize)take);
+        }
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_tool_io_flush(lua_State *L) {
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_tool_policy_lua_loader(lua_State *L) {
+    LuaExecCtx *ctx = get_exec_ctx(L);
+    const char *modname = luaL_checkstring(L, 1);
+    if (g_str_equal(modname, "ffi") || g_str_has_prefix(modname, "ffi.") ||
+        g_str_equal(modname, "debug") || g_str_has_prefix(modname, "debug.")) {
+        lua_pushstring(L, "\n\tdisabled in &lua sandbox");
+        return 1;
+    }
+    bool raise_err = false;
+    bool loaded = false;
+    {
+        lua_getglobal(L, "package");
+        g_autofree char *ppath = NULL;
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "path");
+            if (lua_isstring(L, -1)) {
+                ppath = g_strdup(lua_tostring(L, -1));
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        if (!ppath || !*ppath) {
+            lua_pushstring(L, "\n\tno package.path");
+            return 1;
+        }
+        g_autofree char *relmod = g_strdup(modname);
+        for (char *c = relmod; *c; c++) {
+            if (*c == '.') {
+                *c = '/';
+            }
+        }
+        g_auto(GStrv) tmpls = g_strsplit(ppath, ";", -1);
+        g_autoptr(GString) errbuf = g_string_new(NULL);
+        for (char **tp = tmpls; tp && *tp; tp++) {
+            if (!**tp) {
+                continue;
+            }
+            g_auto(GStrv) parts = g_strsplit(*tp, "?", -1);
+            g_autofree char *cand = g_strjoinv(relmod, parts);
+            g_autofree char *full = resolve_lua_path(ctx, cand);
+            if (!g_file_test(full, G_FILE_TEST_IS_REGULAR)) {
+                g_string_append_printf(errbuf, "\n\tno file '%s'", cand);
+                continue;
+            }
+            const char *deny_reason = NULL;
+            if (ctx && ctx->sandbox_tool && lua_is_blocked_read_path(ctx, full, &deny_reason)) {
+                g_string_append_printf(errbuf, "\n\tblocked '%s': %s", cand,
+                                       deny_reason ? deny_reason : "policy");
+                continue;
+            }
+            int rc = luaL_loadfile(L, full);
+            if (rc == 0) {
+                loaded = true;
+                break;
+            }
+            const char *lerr = lua_tostring(L, -1);
+            lua_pushfstring(L, "error loading module '%s' from file '%s':\n\t%s", modname, cand,
+                            lerr ? lerr : "syntax error");
+            lua_remove(L, -2);
+            raise_err = true;
+            break;
+        }
+        if (!loaded && !raise_err) {
+            lua_pushstring(L, errbuf->str);
+        }
+    }
+    if (raise_err) {
+        return lua_error(L);
+    }
+    return 1;
 }
 
 static void sandbox_lua_tool_state(lua_State *L, bool read_only, const LuaExecCtx *ctx) {
@@ -3820,7 +4086,9 @@ static void sandbox_lua_tool_state(lua_State *L, bool read_only, const LuaExecCt
         lua_pop(L, 1);
         lua_getfield(L, -1, "loaders");
         if (lua_istable(L, -1)) {
-            // Remove C library loaders (entries 3 and 4 in LuaJIT).
+            // Policy-wrap the Lua file loader (entry 2) and remove C library loaders (3 and 4).
+            lua_pushcfunction(L, l_tool_policy_lua_loader);
+            lua_rawseti(L, -2, 2);
             lua_pushnil(L);
             lua_rawseti(L, -2, 3);
             lua_pushnil(L);
@@ -3852,21 +4120,27 @@ static void sandbox_lua_tool_state(lua_State *L, bool read_only, const LuaExecCt
         lua_pop(L, 1);
     }
 
-    // Intercept os.exit and disable raw os.execute/remove/rename (use colo.exec/colo.write).
+    // Intercept os.exit and disable raw os.execute/remove/rename/tmpname; route os.getenv through
+    // l_colo_env so scrubbed API keys cannot leak.
     lua_getglobal(L, "os");
     if (lua_istable(L, -1)) {
         lua_pushcfunction(L, l_tool_os_exit);
         lua_setfield(L, -2, "exit");
+        lua_pushcfunction(L, l_colo_env);
+        lua_setfield(L, -2, "getenv");
         lua_pushcfunction(L, l_tool_sandbox_deny);
         lua_setfield(L, -2, "execute");
         lua_pushcfunction(L, l_tool_sandbox_deny);
         lua_setfield(L, -2, "remove");
         lua_pushcfunction(L, l_tool_sandbox_deny);
         lua_setfield(L, -2, "rename");
+        lua_pushcfunction(L, l_tool_sandbox_deny);
+        lua_setfield(L, -2, "tmpname");
     }
     lua_pop(L, 1);
 
-    // Disable io.output/popen/tmpfile and policy-wrap io.open/input/lines via C upvalues.
+    // Disable io.output/popen/tmpfile/read/stdhandles, capture io.write/flush, and policy-wrap
+    // io.open/input/lines via C upvalues.
     lua_getglobal(L, "io");
     if (lua_istable(L, -1)) {
         lua_pushcfunction(L, l_tool_sandbox_deny);
@@ -3875,6 +4149,18 @@ static void sandbox_lua_tool_state(lua_State *L, bool read_only, const LuaExecCt
         lua_setfield(L, -2, "popen");
         lua_pushcfunction(L, l_tool_sandbox_deny);
         lua_setfield(L, -2, "tmpfile");
+        lua_pushcfunction(L, l_tool_sandbox_deny);
+        lua_setfield(L, -2, "read");
+        lua_pushcfunction(L, l_tool_io_write);
+        lua_setfield(L, -2, "write");
+        lua_pushcfunction(L, l_tool_io_flush);
+        lua_setfield(L, -2, "flush");
+        lua_pushnil(L);
+        lua_setfield(L, -2, "stdin");
+        lua_pushnil(L);
+        lua_setfield(L, -2, "stdout");
+        lua_pushnil(L);
+        lua_setfield(L, -2, "stderr");
 
         lua_getfield(L, -1, "open");
         if (lua_isfunction(L, -1)) {
@@ -3978,11 +4264,12 @@ char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, cons
 
     const char *base_root = (tc && tc->root_path && *tc->root_path) ? tc->root_path : ".";
     bool confined = tc ? tc->lua_sandbox_confined : false;
-    LuaExecCtx tmp_root_ctx = {.root_path = base_root, .confined = confined};
+    LuaExecCtx tmp_root_ctx = {.root_path = base_root, .confined = confined, .sandbox_tool = true};
     g_autofree char *eff_root =
         (cwd_arg && *cwd_arg) ? resolve_lua_path(&tmp_root_ctx, cwd_arg) : g_strdup(base_root);
-    if (confined && !lua_path_within_root(&tmp_root_ctx, eff_root)) {
-        return g_strdup("lua policy: cwd escapes builder sandbox");
+    const char *deny_reason = NULL;
+    if (lua_is_blocked_read_path(&tmp_root_ctx, eff_root, &deny_reason)) {
+        return g_strdup_printf("lua policy: %s", deny_reason ? deny_reason : "cwd denied");
     }
     if (!g_file_test(eff_root, G_FILE_TEST_IS_DIR)) {
         return g_strdup_printf("lua io: invalid cwd '%s'", cwd_arg ? cwd_arg : eff_root);
@@ -3990,10 +4277,14 @@ char *lua_run_tool(ToolContext *tc, const char *argument, const char *body, cons
 
     g_autofree char *resolved_file = NULL;
     if (file_arg && *file_arg) {
-        LuaExecCtx fctx = {.root_path = eff_root, .confined = confined};
+        LuaExecCtx fctx = {.root_path = eff_root, .confined = confined, .sandbox_tool = true};
         resolved_file = resolve_lua_path(&fctx, file_arg);
+        const char *fdeny = NULL;
         if (confined && !lua_path_within_root(&tmp_root_ctx, resolved_file)) {
             return g_strdup("lua policy: file escapes builder sandbox");
+        }
+        if (lua_is_blocked_read_path(&tmp_root_ctx, resolved_file, &fdeny)) {
+            return g_strdup_printf("lua policy: %s", fdeny ? fdeny : "file denied");
         }
         if (!g_file_test(resolved_file, G_FILE_TEST_IS_REGULAR)) {
             return g_strdup_printf("lua io: script not found: %s", file_arg);
@@ -4204,8 +4495,7 @@ static lua_State *open_prompt_lua_state(const PackInfo *pk, LuaExecCtx *ctx, GSt
         .stdout_buf = stdout_buf,
     };
     register_colo_lib(L, ctx);
-    lua_pushcfunction(L, l_tool_print);
-    lua_setglobal(L, "print");
+    sandbox_lua_tool_state(L, true, ctx);
     lua_sethook(L, lua_watchdog_hook, LUA_MASKCOUNT, 10000);
 
     if (luaL_loadfile(L, pk->source_path) != 0 || lua_pcall(L, 0, 1, 0) != 0 || !lua_istable(L, -1)) {

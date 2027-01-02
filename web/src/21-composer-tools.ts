@@ -350,7 +350,18 @@
         updateMentionMenu();
       });
       ta.addEventListener("click", () => updateMentionMenu());
-      ta.addEventListener("keyup", () => updateMentionMenu());
+      ta.addEventListener("keyup", (e: KeyboardEvent) => {
+        if (
+          e.key === "Escape" ||
+          e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "Enter" ||
+          e.key === "Tab"
+        ) {
+          return;
+        }
+        updateMentionMenu();
+      });
       ta.addEventListener("scroll", () => updateMentionHighlight());
       ta.addEventListener("blur", () => setTimeout(() => hideMentionMenu(), 120));
       ta.addEventListener("paste", (e: any) => {

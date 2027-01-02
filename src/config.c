@@ -15,6 +15,8 @@
 
 static const char *const EFFORTS[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
 
+static char *sanitize_user_agent(const char *ua);
+
 char *config_path(void) {
     const char *xdg = g_getenv("XDG_CONFIG_HOME");
     const char *base = (xdg && *xdg) ? xdg : g_get_user_config_dir();
@@ -495,7 +497,7 @@ ColoConfig *config_load(void) {
                 g_autofree char *pua = g_key_file_get_string(kf, *g, "user_agent", NULL);
                 if (pua && *pua) {
                     g_free(p->user_agent);
-                    p->user_agent = g_strstrip(g_strdup(pua));
+                    p->user_agent = sanitize_user_agent(pua);
                 }
                 load_recent_csv(p->recent_models, recent);
             }
@@ -601,7 +603,7 @@ ColoConfig *config_load(void) {
         }
         if (gua && *gua) {
             g_free(cfg->user_agent);
-            cfg->user_agent = g_strstrip(g_strdup(gua));
+            cfg->user_agent = sanitize_user_agent(gua);
         }
         bool has_cwm = g_key_file_has_key(kf, sec, "context_window_manual", NULL);
         bool cwm = false;
@@ -1288,7 +1290,11 @@ const char *config_effective_user_agent(const ColoConfig *cfg) {
     }
     const char *env = g_getenv("COLOSSEUM_USER_AGENT");
     if (env && *env) {
-        return env;
+        if (!strpbrk(env, "\r\n") && strlen(env) <= 256) {
+            return env;
+        }
+        g_autofree char *clean = sanitize_user_agent(env);
+        return (clean && *clean) ? g_intern_string(clean) : NULL;
     }
     return NULL;
 }

@@ -242,7 +242,8 @@
       for (let i = first; i < end; i++) {
         const e = events[i];
         if (e.kind === "memo" || e.kind === "reasoning") {
-          if (e.body && e.body.trim()) {
+          const allowReasoning = !state.status || state.status.show_reasoning !== false;
+          if (allowReasoning && e.body && e.body.trim()) {
             if (hasWorkInTurn && !hasSayInTurn) {
               pendingThoughts.push(e);
             } else {

@@ -13,6 +13,9 @@ static bool fail(Session *s, const char *message) {
     return false;
 }
 static bool sql(Session *s, const char *q) {
+    if (!s || !s->db) {
+        return false;
+    }
     return sqlite3_exec(s->db, q, NULL, NULL, NULL) == SQLITE_OK || fail(s, sqlite3_errmsg(s->db));
 }
 static sqlite3_stmt *prepare(Session *s, const char *q) {
@@ -144,7 +147,7 @@ static void purge_tree_in(const char *dir) {
     const char *name = NULL;
     while ((name = g_dir_read_name(d)) != NULL) {
         g_autofree char *path = g_build_filename(dir, name, NULL);
-        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        if (!g_file_test(path, G_FILE_TEST_IS_SYMLINK) && g_file_test(path, G_FILE_TEST_IS_DIR)) {
             purge_tree_in(path);
             g_rmdir(path);
         } else {
@@ -443,7 +446,10 @@ bool session_switch_root(Session *s, const char *new_root, char *err, size_t err
         }
         return false;
     }
-    g_autofree char *target = resolve_switch_path(s->path, new_root);
+    g_mutex_lock(&s->lock);
+    g_autofree char *cur_path = g_strdup(s->path);
+    g_mutex_unlock(&s->lock);
+    g_autofree char *target = resolve_switch_path(cur_path, new_root);
     if (!target || !*target) {
         if (err && err_size) {
             g_strlcpy(err, "Invalid directory path", err_size);
@@ -493,10 +499,11 @@ bool session_switch_root(Session *s, const char *new_root, char *err, size_t err
     s->db_path = next.db_path;
     next.db_path = NULL;
     s->error[0] = '\0';
+    g_autofree char *chdir_path = g_strdup(s->path);
     g_mutex_clear(&next.lock);
     g_mutex_unlock(&s->lock);
 
-    (void)g_chdir(s->path);
+    (void)g_chdir(chdir_path);
     return true;
 }
 static void redo_add_trash_path_locked(Session *s, const char *path) {
@@ -732,6 +739,8 @@ bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t
             next.path = NULL;
             next.db_path = NULL;
             session_close(&next);
+        } else {
+            session_close(&next);
         }
         g_mutex_unlock(&s->lock);
         return false;
@@ -744,13 +753,14 @@ bool session_full_reset(Session *s, bool purge_all_workspaces, char *err, size_t
     s->db_path = next.db_path;
     s->interactive = was_interactive;
     s->error[0] = '\0';
+    g_autofree char *chdir_path = g_strdup(s->path);
     next.db = NULL;
     next.root = -1;
     next.path = NULL;
     next.db_path = NULL;
     session_close(&next);
     g_mutex_unlock(&s->lock);
-    (void)g_chdir(s->path);
+    (void)g_chdir(chdir_path);
     return true;
 }
 
@@ -829,7 +839,7 @@ bool session_has_custom_title(Session *s, int sid) {
 }
 bool session_record_undo_file(Session *s, int user_turn, const char *abs_path, bool existed,
                               const char *backup_path) {
-    if (user_turn <= 0 || !abs_path || !*abs_path) {
+    if (!s || !s->db || user_turn <= 0 || !abs_path || !*abs_path) {
         return false;
     }
     g_mutex_lock(&s->lock);
@@ -943,6 +953,10 @@ bool session_undo_from_turn_ex(Session *s, int from_turn, char **prompt_out,
         *redo_batch_out = 0;
     }
     g_mutex_lock(&s->lock);
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
     sqlite3_stmt *q = NULL;
     if (from_turn > 0) {
         q = prepare(s, "SELECT id, raw FROM turns WHERE sid=? AND role='user' AND id<=? "
@@ -982,6 +996,7 @@ bool session_undo_from_turn_ex(Session *s, int from_turn, char **prompt_out,
         }
     }
     if (!target_turn) {
+        sql(s, "ROLLBACK");
         g_mutex_unlock(&s->lock);
         return fail(s, "Nothing to undo in this session.");
     }
@@ -1012,12 +1027,7 @@ bool session_undo_from_turn_ex(Session *s, int from_turn, char **prompt_out,
         sqlite3_finalize(q);
     }
 
-    bool ok = sql(s, "BEGIN IMMEDIATE");
-    if (!ok) {
-        g_clear_pointer(&entries, g_ptr_array_unref);
-        g_mutex_unlock(&s->lock);
-        return false;
-    }
+    bool ok = true;
     int redo_batch = 0;
     if (ok) {
         ok = archive_redo_batch_locked(s, target_turn, prompt, &redo_batch);
@@ -1199,6 +1209,10 @@ bool session_redo(Session *s, GPtrArray **redo_files_out, int *turns_restored_ou
         *redo_batch_out = 0;
     }
     g_mutex_lock(&s->lock);
+    if (!sql(s, "BEGIN IMMEDIATE")) {
+        g_mutex_unlock(&s->lock);
+        return false;
+    }
     sqlite3_stmt *q = prepare(s, "SELECT id FROM redo_batches WHERE sid=? ORDER BY id DESC LIMIT 1");
     int batch = 0;
     if (q) {
@@ -1209,6 +1223,7 @@ bool session_redo(Session *s, GPtrArray **redo_files_out, int *turns_restored_ou
         sqlite3_finalize(q);
     }
     if (!batch) {
+        sql(s, "ROLLBACK");
         fail(s, "Nothing to redo in this session.");
         g_mutex_unlock(&s->lock);
         return false;
@@ -1235,12 +1250,7 @@ bool session_redo(Session *s, GPtrArray **redo_files_out, int *turns_restored_ou
         }
         sqlite3_finalize(q);
     }
-    bool ok = sql(s, "BEGIN IMMEDIATE");
-    if (!ok) {
-        g_clear_pointer(&files, g_ptr_array_unref);
-        g_mutex_unlock(&s->lock);
-        return false;
-    }
+    bool ok = true;
     if (ok) {
         ok = redo_batch_exec1(s,
                               "INSERT INTO turns(id,sid,role,raw,finish) "

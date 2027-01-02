@@ -390,17 +390,29 @@
           }
           state.webModRuntime.set(m.id, { status: "loaded" });
         } catch (err: any) {
+          qsa(`link[data-colo-mod="${CSS.escape(m.id)}"]`, document.head).forEach((el) => el.remove());
           const msg = err && err.message ? err.message : String(err);
           console.error(`[mod:${m.id}] load failed:`, err);
           state.webModRuntime.set(m.id, { status: "error", error: msg });
         }
       }
     }
+    if (
+      state.activeSession &&
+      (coloModToolRenderers.size > 0 || coloModMessageDecorators.length > 0)
+    ) {
+      if (coloModToolRenderers.size > 0) {
+        renderChat();
+      } else {
+        coloRunMessageDecorators($("chat-messages"), state.activeSession);
+      }
+    }
     if (state.view === "mods") renderModsView();
     coloModEmit("ready", (window as any).ColoUI.getState());
   }
 
-  async function loadWebMods() {
+  async function loadWebMods(): Promise<boolean> {
+    let ok = false;
     try {
       const res = await api("/api/web-mods");
       state.webMods = Array.isArray(res.mods) ? res.mods : [];
@@ -410,10 +422,12 @@
       };
       const badge = $("badge-mods");
       if (badge) badge.textContent = String(state.webMods.length);
+      ok = true;
     } catch (e: any) {
       toast(e.message, "err");
     }
     renderModsView();
+    return ok;
   }
 
   function renderModsView() {
@@ -669,7 +683,10 @@
     renderModAiLog();
   }
 
+  let openModSeq = 0;
+
   function openNewModWithAI() {
+    openModSeq++;
     const defaultFiles: Record<string, string> = {
       "mod.json": JSON.stringify(
         {
@@ -709,8 +726,10 @@
   }
 
   async function openModEditor(id: string, opts: { openAI?: boolean } = {}) {
+    const seq = ++openModSeq;
     try {
       const res = await api(`/api/web-mods/${encodeURIComponent(id)}`);
+      if (seq !== openModSeq) return;
       const files: Record<string, string> = res.files || {};
       const editable = modEditorSortFiles(Object.keys(files));
       if (!editable.length) {
@@ -1164,6 +1183,7 @@
   }
 
   function stopModAiRun() {
+    state.modAiRunSeq++;
     if (state.modAiAbort) {
       try {
         state.modAiAbort.abort();
@@ -1203,6 +1223,7 @@
     if (ta) modEditorState.files[modEditorState.activeFile] = ta.value;
 
     state.modAiBusy = true;
+    const runSeq = ++state.modAiRunSeq;
     const controller = new AbortController();
     state.modAiAbort = controller;
     const sendBtn = $("btn-mod-ai-send");
@@ -1302,6 +1323,7 @@
         let buf = "";
 
         const handleSseBlock = (block: string) => {
+          if (runSeq !== state.modAiRunSeq) return;
           if (!block.trim()) return;
           let evName = "message";
           const dataLines: string[] = [];
@@ -1401,6 +1423,7 @@
 
         while (true) {
           const { value, done } = await reader.read();
+          if (runSeq !== state.modAiRunSeq) return;
           if (done) break;
           buf += dec.decode(value, { stream: true });
           let idx: number;
@@ -1410,11 +1433,13 @@
             handleSseBlock(blk);
           }
         }
+        if (runSeq !== state.modAiRunSeq) return;
         buf += dec.decode();
         if (buf.trim()) handleSseBlock(buf);
       } else {
         res = await resp.json();
       }
+      if (runSeq !== state.modAiRunSeq) return;
 
       if (!res) {
         throw new Error("AI builder stream ended without a final response");
@@ -1473,6 +1498,7 @@
         }
       }
     } catch (err: any) {
+      if (runSeq !== state.modAiRunSeq) return;
       state.modAiLive = null;
       if (err && err.name === "AbortError") {
         state.modAiHistory.push({
@@ -1494,27 +1520,33 @@
         toast(err.message, "err");
       }
     } finally {
-      if (state.modAiTimer) {
-        clearInterval(state.modAiTimer);
-        state.modAiTimer = null;
+      if (runSeq === state.modAiRunSeq) {
+        if (state.modAiTimer) {
+          clearInterval(state.modAiTimer);
+          state.modAiTimer = null;
+        }
+        state.modAiAbort = null;
+        state.modAiLive = null;
+        state.modAiBusy = false;
+        if (sendBtn) {
+          sendBtn.disabled = false;
+          sendBtn.textContent = "Build with AI";
+          sendBtn.classList.remove("danger-stop");
+        }
+        if (stEl) stEl.textContent = "";
+        updateModAiUndoBtn();
+        renderModAiLog();
       }
-      state.modAiAbort = null;
-      state.modAiLive = null;
-      state.modAiBusy = false;
-      if (sendBtn) {
-        sendBtn.disabled = false;
-        sendBtn.textContent = "Build with AI";
-        sendBtn.classList.remove("danger-stop");
-      }
-      if (stEl) stEl.textContent = "";
-      updateModAiUndoBtn();
-      renderModAiLog();
     }
   }
 
   function initModsUI() {
     const reloadBtn = $("btn-mods-reload");
-    if (reloadBtn) reloadBtn.addEventListener("click", () => loadWebMods().then(() => toast("Reloaded mods from disk")));
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", async () => {
+        if (await loadWebMods()) toast("Reloaded mods from disk");
+      });
+    }
 
     const aiNewBtn = $("btn-mod-ai-new");
     if (aiNewBtn) aiNewBtn.addEventListener("click", () => openNewModWithAI());
@@ -1590,9 +1622,9 @@
     }
     if ($("mod-ai-prompt")) {
       $("mod-ai-prompt").addEventListener("keydown", (e: any) => {
-        if (e.key === "Enter" && !e.shiftKey) {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
-          runModAiBuilder();
+          if (!state.modAiBusy) runModAiBuilder();
         }
       });
     }

@@ -1,6 +1,8 @@
 #include "ui.h"
+#include <glib/gstdio.h>
 #include <math.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define MAX_IMAGE_FILE_BYTES (16 * 1024 * 1024)
 #define MAX_THUMB_W 480u
@@ -104,7 +106,10 @@ static ImageCacheEntry *get_or_load_image(UI *u, const char *raw_path) {
     g_autofree char *abs = resolve_image_path(u, raw_path);
     g_autofree char *bytes = NULL;
     gsize len = 0;
-    if (!abs || !g_file_get_contents(abs, &bytes, &len, NULL) || len == 0 ||
+    GStatBuf st;
+    if (!abs || g_stat(abs, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > MAX_IMAGE_FILE_BYTES ||
+        !g_file_get_contents(abs, &bytes, &len, NULL) || len == 0 ||
         len > MAX_IMAGE_FILE_BYTES) {
         e->failed = true;
         g_hash_table_insert(u->image_cache, g_strdup(raw_path), e);

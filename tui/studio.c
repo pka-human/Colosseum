@@ -215,6 +215,7 @@ static ColoConfig *cfg_copy_snapshot(const ColoConfig *src) {
     c->model_title = g_strdup(src->model_title);
     c->gladius_bin = g_strdup(src->gladius_bin);
     c->gladius_account = g_strdup(src->gladius_account);
+    c->gladius_auto_start = src->gladius_auto_start;
     const char *ua = config_effective_user_agent(src);
     c->user_agent = g_strdup(ua ? ua : "");
     c->effort = g_strdup(src->effort ? src->effort : "medium");
@@ -557,11 +558,22 @@ static void editor_revalidate(StudioState *st) {
                                        st->ed_filename->str, st->ed_buf->str);
 }
 
+static void editor_leave(UI *u) {
+    StudioState *st = u ? u->studio : NULL;
+    if (!st) {
+        return;
+    }
+    st->ed_session_id++;
+    if (st->ai_job) {
+        g_atomic_int_set(&st->ai_job->cancel, 1);
+    }
+}
+
 static void editor_open_content(UI *u, StudioKind kind, bool prefer_ini, bool ws_scope,
                                 const char *orig_name, const char *filename, const char *code,
                                 bool readonly_view) {
     StudioState *st = u->studio;
-    st->ed_session_id++;
+    editor_leave(u);
     st->ed_follow_cursor = true;
     st->ed_kind = kind;
     st->ed_prefer_ini = prefer_ini;
@@ -574,7 +586,8 @@ static void editor_open_content(UI *u, StudioKind kind, bool prefer_ini, bool ws
     st->ed_orig_name = g_strdup(orig_name);
     g_string_assign(st->ed_filename, filename && *filename ? filename : "draft");
     st->ed_filename_cursor = st->ed_filename->len;
-    g_string_assign(st->ed_buf, code ? code : "");
+    g_autofree char *valid_code = code ? g_utf8_make_valid(code, -1) : g_strdup("");
+    g_string_assign(st->ed_buf, valid_code);
     st->ed_cursor = 0;
     st->ed_scroll_y = 0;
     st->ed_scroll_x = 0;
@@ -681,15 +694,17 @@ static void studio_edit_card(UI *u, int idx) {
             return;
         }
         g_autofree char *data = NULL;
-        if (!g_file_get_contents(c->path, &data, NULL, NULL)) {
+        gsize dlen = 0;
+        if (!g_file_get_contents(c->path, &data, &dlen, NULL)) {
             studio_set_status(st, "Failed to read file from disk.", true);
             return;
         }
+        g_autofree char *valid_data = data ? g_utf8_make_valid(data, (gssize)dlen) : g_strdup("");
         g_autofree char *base = g_path_get_basename(c->path);
         bool is_ini = g_str_has_suffix(base, ".ini");
         bool ws = strstr(c->path, ".colosseum") != NULL;
         editor_open_content(u, c->kind == ST_TAB_AGENTS ? STUDIO_KIND_AGENT : STUDIO_KIND_PACK,
-                            is_ini, ws, c->name, base, data, false);
+                            is_ini, ws, c->name, base, valid_data, false);
         return;
     }
 
@@ -710,6 +725,10 @@ static void studio_edit_card(UI *u, int idx) {
             return;
         }
         // Built-in or addon skill: open strictly read-only (no AI builder, no saving).
+        if (u->work) {
+            studio_set_status(st, "Stop the current turn before inspecting skills.", true);
+            return;
+        }
         if (!u->agent || !u->agent->tools || !u->agent->profile) {
             studio_set_status(st, "Agent tools unavailable — cannot load skill.", true);
             return;
@@ -1016,6 +1035,11 @@ static void editor_start_ai_build(UI *u) {
     if (!st || st->ed_readonly_view || st->ai_job) {
         return;
     }
+    if (u->work) {
+        editor_set_banner(st, "Stop the current turn before running AI Builder.", true);
+        u->dirty = true;
+        return;
+    }
     g_autofree char *prompt = g_strstrip(g_strdup(st->ai_input->str));
     if (!*prompt) {
         return;
@@ -1127,8 +1151,13 @@ bool studio_tick(UI *u, gint64 now) {
             j->draft_dirty = false;
             if (!stale) {
                 if (j->live_code) {
-                    g_string_assign(st->ed_buf, j->live_code);
+                    g_autofree char *valid_live = g_utf8_make_valid(j->live_code, -1);
+                    g_string_assign(st->ed_buf, valid_live);
                     st->ed_cursor = MIN(st->ed_cursor, st->ed_buf->len);
+                    while (st->ed_cursor > 0 &&
+                           (((unsigned char)st->ed_buf->str[st->ed_cursor]) & 0xC0) == 0x80) {
+                        st->ed_cursor--;
+                    }
                     st->ed_dirty = true;
                     st->ed_follow_cursor = true;
                 }
@@ -1206,6 +1235,7 @@ static void editor_save(UI *u) {
         u->dirty = true;
         return;
     }
+    editor_leave(u);
     editor_revalidate(st);
     if (!st->ed_val || !st->ed_val->valid) {
         editor_set_banner(st,
@@ -1655,7 +1685,18 @@ void studio_scroll(UI *u, int delta) {
     StudioState *st = u->studio;
     if (!st) return;
     if (st->drill_pack) {
-        st->drill_sel = MAX(0, st->drill_sel + delta);
+        int max_cmd = 0;
+        if (u->agent && u->agent->profile && u->agent->profile->commands) {
+            for (guint i = 0; i < u->agent->profile->commands->len; i++) {
+                const CommandSpec *cs = u->agent->profile->commands->pdata[i];
+                if (cs->pack_name && g_ascii_strcasecmp(cs->pack_name, st->drill_pack) == 0 &&
+                    !g_str_equal(cs->name, "report")) {
+                    max_cmd++;
+                }
+            }
+        }
+        st->drill_sel = CLAMP(st->drill_sel + delta, 0, MAX(0, max_cmd - 1));
+        u->dirty = true;
         return;
     }
     int step = delta * MAX(1, st->cols);
@@ -1710,6 +1751,10 @@ void studio_key(UI *u, ot_input_event e, const uint8_t *payload) {
             if (cmds->len > 0) st->drill_sel = MIN((int)cmds->len - 1, st->drill_sel + 1);
         } else if ((code == ' ' || code == OT_INPUT_KEY_ENTER) &&
                    st->drill_sel >= 0 && st->drill_sel < (int)cmds->len) {
+            if (u->work) {
+                studio_set_status(st, "Stop the current turn before toggling commands.", true);
+                return;
+            }
             CommandSpec *cs = cmds->pdata[st->drill_sel];
             profile_set_command_enabled(prof, cs->name, !cs->enabled);
             agent_refresh_system_prompt(u->agent);
@@ -2055,6 +2100,8 @@ void editor_render(UI *u, gint64 now) {
     if (nlines == 0) nlines = 1;
     if (st->ed_readonly_view) {
         st->ed_scroll_y = CLAMP(st->ed_scroll_y, 0, MAX(0, nlines - code_h));
+    } else {
+        st->ed_scroll_y = CLAMP(st->ed_scroll_y, 0, MAX(0, nlines - 1));
     }
 
     for (int r = 0; r < code_h; r++) {
@@ -2095,7 +2142,7 @@ void editor_render(UI *u, gint64 now) {
                     if (g_unichar_iszerowidth(ch)) {
                         continue;
                     }
-                    seg_w += g_unichar_iswide(ch) ? 2 : 1;
+                    seg_w += (ch == '\t') ? 2 : (g_unichar_iswide(ch) ? 2 : 1);
                 }
                 if (seg_w > 0) {
                     label(c, draw_x + col_used, sy, MIN(seg_w, text_w - col_used), style_id, false, seg);
@@ -2110,7 +2157,7 @@ void editor_render(UI *u, gint64 now) {
             for (int k = 0; k < cur_col && *ch_p; k++) {
                 gunichar ch = g_utf8_get_char(ch_p);
                 if (!g_unichar_iszerowidth(ch)) {
-                    cell_x += g_unichar_iswide(ch) ? 2 : 1;
+                    cell_x += (ch == '\t') ? 2 : (g_unichar_iswide(ch) ? 2 : 1);
                 }
                 ch_p = g_utf8_next_char(ch_p);
             }
@@ -2119,7 +2166,7 @@ void editor_render(UI *u, gint64 now) {
             for (int k = 0; k < st->ed_scroll_x && *sp; k++) {
                 gunichar ch = g_utf8_get_char(sp);
                 if (!g_unichar_iszerowidth(ch)) {
-                    scroll_cell += g_unichar_iswide(ch) ? 2 : 1;
+                    scroll_cell += (ch == '\t') ? 2 : (g_unichar_iswide(ch) ? 2 : 1);
                 }
                 sp = g_utf8_next_char(sp);
             }
@@ -2217,7 +2264,7 @@ void editor_render(UI *u, gint64 now) {
         }
         // Prompt box row
         int py = ay + ai_h - 2;
-        if (st->ai_job) {
+        if (st->ai_job && st->ai_job->session_id == st->ed_session_id) {
             static const char *const sp[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
             g_mutex_lock(&st->ai_job->lock);
             g_autofree char *ls = g_strdup(st->ai_job->live_status ? st->ai_job->live_status : "Thinking…");
@@ -2289,6 +2336,7 @@ void editor_paste(UI *u, const char *clean, size_t len) {
         g_string_insert_len(st->ed_buf, (gssize)st->ed_cursor, clean, (gssize)len);
         st->ed_cursor += len;
         st->ed_dirty = true;
+        st->ed_follow_cursor = true;
     }
     u->dirty = true;
 }
@@ -2302,7 +2350,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
 
     if (st->ed_readonly_view) {
         if (code == OT_INPUT_KEY_ESCAPE || lkey == 'q') {
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
             return;
         }
@@ -2335,7 +2383,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         if (lkey == 'y' || code == OT_INPUT_KEY_ENTER) {
             st->ed_confirm_discard = false;
             st->ed_dirty = false;
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
         } else if (lkey == 'n' || code == OT_INPUT_KEY_ESCAPE) {
             st->ed_confirm_discard = false;
@@ -2388,7 +2436,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
 
     if (st->ai_focus) {
         if (code == OT_INPUT_KEY_ESCAPE) {
-            if (st->ai_job) {
+            if (st->ai_job && st->ai_job->session_id == st->ed_session_id) {
                 g_atomic_int_set(&st->ai_job->cancel, 1);
             } else {
                 st->ai_focus = false;
@@ -2419,7 +2467,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         if (st->ed_dirty) {
             st->ed_confirm_discard = true;
         } else {
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
         }
         return;
@@ -2433,22 +2481,27 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         g_string_erase(b, (gssize)ls, (gssize)(le - ls));
         st->ed_cursor = MIN(ls, b->len);
         st->ed_dirty = true;
+        st->ed_follow_cursor = true;
         return;
     }
     if (ctrl && code == OT_INPUT_KEY_HOME) {
         st->ed_cursor = 0;
+        st->ed_follow_cursor = true;
         return;
     }
     if (ctrl && code == OT_INPUT_KEY_END) {
         st->ed_cursor = b->len;
+        st->ed_follow_cursor = true;
         return;
     }
     if (code == OT_INPUT_KEY_HOME) {
         st->ed_cursor = ed_line_start(b, st->ed_cursor);
+        st->ed_follow_cursor = true;
         return;
     }
     if (code == OT_INPUT_KEY_END) {
         st->ed_cursor = ed_line_end(b, st->ed_cursor);
+        st->ed_follow_cursor = true;
         return;
     }
     if (code == OT_INPUT_KEY_PAGE_UP || code == OT_INPUT_KEY_PAGE_DOWN) {
@@ -2457,12 +2510,14 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
         int jump = MAX(1, st->ed_vis_lines - 2);
         row = MAX(0, row + (code == OT_INPUT_KEY_PAGE_UP ? -jump : jump));
         st->ed_cursor = ed_pos_from_row_col(b, row, col);
+        st->ed_follow_cursor = true;
         return;
     }
     if (code == OT_INPUT_KEY_TAB) {
         g_string_insert_len(b, (gssize)st->ed_cursor, "  ", 2);
         st->ed_cursor += 2;
         st->ed_dirty = true;
+        st->ed_follow_cursor = true;
         return;
     }
     if (code == OT_INPUT_KEY_ENTER) {
@@ -2478,6 +2533,7 @@ void editor_key(UI *u, ot_input_event e, const uint8_t *payload) {
             st->ed_cursor += strlen(nl);
         }
         st->ed_dirty = true;
+        st->ed_follow_cursor = true;
         editor_set_banner(st, NULL, false);
         return;
     }
@@ -2496,12 +2552,12 @@ bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
     if (!st) return false;
     if (hit.action == HIT_EDITOR_CLOSE) {
         if (st->ed_readonly_view) {
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
         } else if (st->ed_dirty) {
             st->ed_confirm_discard = true;
         } else {
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
         }
         return true;
@@ -2568,7 +2624,7 @@ bool editor_handle_hit(UI *u, Hit hit, ot_input_event e) {
         st->ed_confirm_discard = false;
         if (hit.arg) {
             st->ed_dirty = false;
-            st->ed_session_id++;
+            editor_leave(u);
             ui_open_page(u, STUDIO);
         }
         return true;

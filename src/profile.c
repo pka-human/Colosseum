@@ -878,6 +878,7 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
         p->enable_todo = true;
         p->enable_ask = true;
         p->enable_scratch = true;
+        p->memo = MEMO_REQUIRED;
         p->vision = VISION_NATIVE;
         p->turn_end_policy = TURN_END_AUTO;
         p->allow_empty_end = false;
@@ -919,6 +920,7 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
             p->enable_todo = true;
             p->enable_ask = true;
             p->enable_scratch = true;
+            p->memo = MEMO_REQUIRED;
             p->vision = VISION_NATIVE;
             profile_set_packs(p, PACK_ALL);
             profile_set_command_enabled(p, "report", false);
@@ -952,6 +954,7 @@ bool profile_set_agent(ProtocolProfile *p, const char *agent_name) {
     p->require_final_say = true;
     p->enable_todo = true;
     p->enable_ask = true;
+    p->memo = MEMO_REQUIRED;
     p->vision = VISION_NATIVE;
     p->turn_end_policy = TURN_END_AUTO;
     p->allow_empty_end = false;
@@ -1030,6 +1033,9 @@ void profile_set_packs(ProtocolProfile *p, unsigned pack_mask) {
         p->require_final_say = true;
         p->enable_todo = true;
         p->enable_ask = true;
+        if (p->memo == MEMO_OFF) {
+            p->memo = MEMO_REQUIRED;
+        }
     }
     if (!(pack_mask & PACK_VISION)) {
         p->vision = VISION_NONE;
@@ -1057,6 +1063,8 @@ bool profile_set_pack_enabled(ProtocolProfile *p, const char *pack_name, bool en
             p->enable_ask = enabled;
             if (!enabled) {
                 p->memo = MEMO_OFF;
+            } else if (p->memo == MEMO_OFF) {
+                p->memo = MEMO_REQUIRED;
             }
         } else if (pk->builtin_bit == PACK_VISION) {
             p->vision = enabled ? (p->vision == VISION_NONE ? VISION_NATIVE : p->vision)
@@ -1563,6 +1571,26 @@ void profile_clear_pack_commands(ProtocolProfile *p, const char *pack_name) {
     }
 }
 
+static void profile_rm_tree_bounded(const char *path, int depth) {
+    if (!path || !*path || depth > 16) {
+        return;
+    }
+    if (!g_file_test(path, G_FILE_TEST_IS_SYMLINK) && g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        GDir *gd = g_dir_open(path, 0, NULL);
+        if (gd) {
+            const char *fn;
+            while ((fn = g_dir_read_name(gd)) != NULL) {
+                g_autofree char *fp = g_build_filename(path, fn, NULL);
+                profile_rm_tree_bounded(fp, depth + 1);
+            }
+            g_dir_close(gd);
+        }
+        g_rmdir(path);
+    } else {
+        g_unlink(path);
+    }
+}
+
 bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool delete_file,
                                 char *err, size_t err_size) {
     if (!p || !pack_name || !*pack_name) {
@@ -1598,17 +1626,8 @@ bool profile_delete_custom_pack(ProtocolProfile *p, const char *pack_name, bool 
                     (g_ascii_strcasecmp(parent_base, "packs") == 0 ||
                      g_ascii_strcasecmp(parent_base, "agents") == 0);
                 if (is_addon_subdir) {
-                    // Folder-based addon: remove all files inside the addon folder and the folder itself.
-                    GDir *gd = g_dir_open(adir, 0, NULL);
-                    if (gd) {
-                        const char *fn;
-                        while ((fn = g_dir_read_name(gd)) != NULL) {
-                            g_autofree char *fp = g_build_filename(adir, fn, NULL);
-                            g_unlink(fp);
-                        }
-                        g_dir_close(gd);
-                    }
-                    g_rmdir(adir);
+                    // Folder-based addon: remove all files and subdirs inside the addon folder.
+                    profile_rm_tree_bounded(adir, 0);
                 } else if (g_file_test(pk->source_path, G_FILE_TEST_EXISTS) &&
                            g_unlink(pk->source_path) != 0) {
                     if (err && err_size) {
@@ -1914,6 +1933,9 @@ const CommandSpec *profile_find_command(const ProtocolProfile *p, const char *na
 }
 
 bool profile_has_command(const ProtocolProfile *p, const char *name) {
+    if (!p || !name || !*name) {
+        return false;
+    }
     const CommandSpec *c = profile_find_command(p, name, strlen(name));
     return c && c->enabled;
 }
@@ -1967,6 +1989,10 @@ unsigned profile_parse_pack_list(const char *csv, bool *ok) {
 
 static void parse_command_group(GKeyFile *kf, const char *group, const char *cname,
                                 ProtocolProfile *p, const char *default_pack, bool pack_enabled) {
+    const CommandSpec *existing = profile_find_command(p, cname, strlen(cname));
+    if (existing && !existing->custom) {
+        return;
+    }
     g_autofree char *sig = g_key_file_get_string(kf, group, "signature", NULL);
     g_autofree char *desc = g_key_file_get_string(kf, group, "description", NULL);
     g_autofree char *cpack = g_key_file_get_string(kf, group, "pack", NULL);
@@ -2413,12 +2439,31 @@ bool profile_load_pack_file(ProtocolProfile *p, const char *path, char *err, siz
             g_autofree char *sbody = g_key_file_get_string(kf, *g, "body", NULL);
             g_autofree char *sfile = g_key_file_get_string(kf, *g, "file", NULL);
             if ((!sbody || !*sbody) && sfile && *sfile) {
-                g_autofree char *fp =
-                    g_path_is_absolute(sfile) ? g_strdup(sfile)
-                                              : g_build_filename(pack_dir, sfile, NULL);
-                g_free(sbody);
-                sbody = NULL;
-                g_file_get_contents(fp, &sbody, NULL, NULL);
+                bool bad_rel =
+                    g_path_is_absolute(sfile) || sfile[0] == '/' || sfile[0] == '\\' ||
+                    (g_ascii_isalpha((guchar)sfile[0]) && sfile[1] == ':') ||
+                    strstr(sfile, "..") != NULL;
+                if (!bad_rel) {
+                    g_autofree char *fp = g_build_filename(pack_dir, sfile, NULL);
+                    g_autofree char *canon_dir = g_canonicalize_filename(pack_dir, NULL);
+                    g_autofree char *canon_fp = g_canonicalize_filename(fp, NULL);
+                    size_t dlen = canon_dir ? strlen(canon_dir) : 0;
+                    bool inside = canon_dir && canon_fp && dlen > 0 &&
+                                  g_str_has_prefix(canon_fp, canon_dir) &&
+                                  (canon_fp[dlen] == '/' || canon_fp[dlen] == '\\');
+#ifdef _WIN32
+                    if (!inside && canon_dir && canon_fp && dlen > 0 &&
+                        g_ascii_strncasecmp(canon_fp, canon_dir, dlen) == 0 &&
+                        (canon_fp[dlen] == '/' || canon_fp[dlen] == '\\')) {
+                        inside = true;
+                    }
+#endif
+                    if (inside && !g_file_test(fp, G_FILE_TEST_IS_SYMLINK)) {
+                        g_free(sbody);
+                        sbody = NULL;
+                        g_file_get_contents(fp, &sbody, NULL, NULL);
+                    }
+                }
             }
             if (sbody && *sbody) {
                 g_autofree char *fm_name = NULL;
@@ -2745,6 +2790,9 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
                                      const char *workspace_root_or_null, bool force_agent,
                                      bool reject_agent, char **installed_name_out, char *err,
                                      size_t err_size) {
+    if (err && err_size) {
+        err[0] = '\0';
+    }
     if (!content || !*content) {
         if (err && err_size) {
             snprintf(err, err_size, "%s content is empty", force_agent ? "agent" : "pack");
@@ -2790,9 +2838,15 @@ static bool install_content_internal(ProtocolProfile *p, const char *filename, c
     g_autofree char *pack_name = NULL;
     bool actually_agent = force_agent;
     if (valid && probe->packs->len > before_n) {
-        PackInfo *added = probe->packs->pdata[probe->packs->len - 1];
-        pack_name = g_strdup(added->name);
-        actually_agent = added->is_agent;
+        PackInfo *primary = probe->packs->pdata[before_n];
+        pack_name = g_strdup(primary->name);
+        actually_agent = primary->is_agent;
+        for (guint i = before_n; i < probe->packs->len; i++) {
+            PackInfo *pk = probe->packs->pdata[i];
+            if (pk->is_agent) {
+                actually_agent = true;
+            }
+        }
     }
     profile_free(probe);
     g_unlink(tmp_file);
@@ -2903,11 +2957,17 @@ bool profile_install_agent_content(ProtocolProfile *p, const char *filename, con
 }
 
 bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t err_size) {
+    if (!p || !path || !*path) {
+        if (err && err_size) {
+            snprintf(err, err_size, "invalid profile path");
+        }
+        return false;
+    }
     g_autoptr(GKeyFile) kf = g_key_file_new();
     g_autoptr(GError) gerr = NULL;
     if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &gerr)) {
         if (err && err_size) {
-            snprintf(err, err_size, "%s", gerr->message);
+            snprintf(err, err_size, "%s", gerr ? gerr->message : "failed to load profile");
         }
         return false;
     }
@@ -3031,7 +3091,7 @@ bool profile_load_file(ProtocolProfile *p, const char *path, char *err, size_t e
             continue;
         }
         const char *cname = *g + strlen("command.");
-        if (!*cname) {
+        if (!*cname || !profile_valid_slug(cname)) {
             continue;
         }
         g_autofree char *cpack = g_key_file_get_string(kf, *g, "pack", NULL);

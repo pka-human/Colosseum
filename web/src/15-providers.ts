@@ -215,6 +215,7 @@
         if (!silent) toast(`Loaded ${state.provFormModels.length} models`);
       }
     } catch (err: any) {
+      if (seq !== provFormModelsSeq) return;
       state.provModelsError = err.message;
       if (st) st.textContent = "";
       if (!silent) toast(err.message, "err");
@@ -499,9 +500,13 @@
       b.addEventListener("click", async (ev: any) => {
         ev.stopPropagation();
         if (!(await uiConfirm(`Delete provider '${b.dataset.id}'?`, { danger: true, okLabel: "Delete" }))) return;
-        await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-        await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
-        toast("Provider deleted");
+        try {
+          await api(`/api/providers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          await Promise.all([refreshStatus(), loadProviders(), loadPacks()]);
+          toast("Provider deleted");
+        } catch (e: any) {
+          toast(e.message, "err");
+        }
       });
     });
 

@@ -233,6 +233,7 @@
 
     $("btn-compact").addEventListener("click", async () => {
       if (!state.activeSession) return;
+      const sid = state.activeSession.id;
       const btn = $("btn-compact");
       if (btn.disabled) return;
       btn.disabled = true;
@@ -240,9 +241,11 @@
       btn.textContent = "Compacting…";
       try {
         toast("Compacting context…");
-        const res = await api(`/api/sessions/${state.activeSession.id}/compact`, { method: "POST" });
+        const res = await api(`/api/sessions/${sid}/compact`, { method: "POST" });
         await refreshStatus();
-        await loadSession(state.activeSession.id);
+        if (state.activeSession && state.activeSession.id === sid) {
+          await loadSession(sid);
+        }
         toast(res.summary || "Context compacted");
       } catch (e: any) {
         toast(e.message, "err");
@@ -445,6 +448,7 @@
           }
         }
         if (!state.activeSession) return;
+        const sid = state.activeSession.id;
         const wasBusyBefore = !!(state.status && state.status.busy);
         ta.value = "";
         clearComposerAttachments();
@@ -463,16 +467,18 @@
           updateBusyUI(true, "Thinking...");
         }
         try {
-          const res = await api(`/api/sessions/${state.activeSession.id}/message`, {
+          const res = await api(`/api/sessions/${sid}/message`, {
             method: "POST",
             body: { text: displayText, model_text: text },
           });
           if (res.queued) {
             const ql = res.queue_len || 1;
-            updateQueueUI(ql, res.queued_text || displayText);
+            if (state.activeSession && state.activeSession.id === sid) {
+              updateQueueUI(ql, res.queued_text || displayText);
+            }
             toast(ql > 1 ? `Added to queued message (${ql} grouped)` : "Queued message to steer active turn");
-          } else {
-            await loadSession(state.activeSession.id, { forceScroll: true });
+          } else if (state.activeSession && state.activeSession.id === sid) {
+            await loadSession(sid, { forceScroll: true });
           }
         } catch (err: any) {
           if (!wasBusyBefore) updateBusyUI(false);
@@ -496,8 +502,12 @@
       if (btn.dataset.mode !== "stop") return;
       e.preventDefault();
       if (!state.activeSession) return;
-      await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });
-      toast("Cancellation requested");
+      try {
+        await api(`/api/sessions/${state.activeSession.id}/cancel`, { method: "POST" });
+        toast("Cancellation requested");
+      } catch (err: any) {
+        toast(err.message, "err");
+      }
     });
 
     // Studio controls
@@ -511,10 +521,14 @@
       toast(ok ? "System prompt copied" : "Failed to copy", ok ? "ok" : "err");
     });
     $("btn-packs-reload").addEventListener("click", async () => {
-      await api("/api/packs/reload", { method: "POST" });
-      await Promise.all([loadProfile(), loadPacks()]);
-      if (!$("prompt-preview-card").hidden) await loadPromptPreview();
-      toast("Reloaded packs, agents & skills from disk");
+      try {
+        await api("/api/packs/reload", { method: "POST" });
+        await Promise.all([loadProfile(), loadPacks()]);
+        if (!$("prompt-preview-card").hidden) await loadPromptPreview();
+        toast("Reloaded packs, agents & skills from disk");
+      } catch (err: any) {
+        toast(err.message, "err");
+      }
     });
 
     // Direct upload + drag-and-drop for Agents & Packs separately
@@ -604,6 +618,7 @@
     }
     if ($("btn-sk-ai-reset")) {
       $("btn-sk-ai-reset").addEventListener("click", () => {
+        stopSkillAiRun();
         state.skillAiHistory = [];
         state.skillAiPendingAsk = null;
         state.skillAiUndoStack = [];
@@ -815,6 +830,7 @@
     }
     if ($("btn-pi-ai-reset")) {
       $("btn-pi-ai-reset").addEventListener("click", () => {
+        stopAiBuilderRun();
         state.aiBuilderHistory = [];
         state.aiBuilderPendingAsk = null;
         state.aiBuilderUndoStack = [];
@@ -1108,10 +1124,14 @@
 
     // MCP Servers controls
     $("btn-mcp-reload").addEventListener("click", async () => {
-      await api("/api/mcp/reload", { method: "POST" });
-      state.mcpToolsCache.clear();
-      await loadMcpServers();
-      toast("Reloaded MCP servers from disk");
+      try {
+        await api("/api/mcp/reload", { method: "POST" });
+        state.mcpToolsCache.clear();
+        await loadMcpServers();
+        toast("Reloaded MCP servers from disk");
+      } catch (err: any) {
+        toast(err.message, "err");
+      }
     });
     $("btn-mcp-add").addEventListener("click", () => openMcpModal(null));
     $("mcp-transport").addEventListener("change", syncMcpTransportFields);
@@ -1306,7 +1326,9 @@
     });
     $("prov-model").addEventListener("blur", () => {
       setTimeout(() => {
-        closeProvModelMenu();
+        if (document.activeElement !== $("prov-model")) {
+          closeProvModelMenu();
+        }
       }, 150);
     });
     $("btn-prov-model-toggle").addEventListener("click", (e: any) => {
@@ -1415,6 +1437,8 @@
         },
       });
       await Promise.all([refreshStatus(), loadProviders()]);
+      renderChat();
+      renderLiveRegion();
       state.routingSnapshot = captureRoutingFormState();
       syncProvidersUnsavedUI();
       toast("Model routing & settings saved");
@@ -1475,12 +1499,12 @@
         $("slot-title").value = state.status.model_title || "";
         if ($("cfg-context-window")) {
           $("cfg-context-window").value =
-            state.status.context_window_manual && Number(state.status.context_window) > 0
+            state.status.context_window && !state.status.context_window_auto
               ? String(state.status.context_window)
               : "";
         }
         if ($("cfg-user-agent")) {
-          $("cfg-user-agent").value = state.status.user_agent_global || "";
+          $("cfg-user-agent").value = state.status.user_agent || "";
         }
         syncEffortOptions(state.status.effort_levels, state.status.effort || "medium");
         $("cfg-show-reasoning").checked = !!state.status.show_reasoning;

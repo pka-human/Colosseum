@@ -878,17 +878,17 @@ int theme_load(void) {
 }
 
 bool theme_save(int index, GError **error) {
-    int total = theme_total_count();
-    if (index < 0 || index >= total) {
+    Theme snap = {0};
+    g_autofree char *tname = NULL;
+    if (!theme_copy_by_index(index, &snap, &tname, NULL, NULL) || !tname || !*tname) {
         g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_INVAL, "Invalid theme index");
         return false;
     }
-    const Theme *t = theme_get(index);
     g_autofree char *dir = g_build_filename(theme_config_base(), "colosseum", NULL);
     if (g_mkdir_with_parents(dir, 0700) < 0) {
         g_set_error_literal(error, G_FILE_ERROR, g_file_error_from_errno(errno), g_strerror(errno));
         return false;
     }
     g_autofree char *file = g_build_filename(dir, "theme", NULL);
-    return g_file_set_contents_full(file, t->name, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+    return g_file_set_contents_full(file, tname, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
 }

@@ -125,7 +125,8 @@ static bool br_cancelled(const ToolContext *tc) {
 }
 
 static void br_rm_tree(const char *path) {
-    if (!path || !*path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
+    if (!path || !*path ||
+        (!g_file_test(path, G_FILE_TEST_EXISTS) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK))) {
         return;
     }
     if (g_file_test(path, G_FILE_TEST_IS_DIR) && !g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
@@ -451,12 +452,18 @@ static bool br_send_all(br_sock_t sock, const void *data, size_t len) {
     while (len > 0) {
 #ifdef _WIN32
         int sent = send(sock, (const char *)p, (int)MIN(len, 65536u), 0);
-#else
-        ssize_t sent = send(sock, p, MIN(len, 65536u), MSG_NOSIGNAL);
-#endif
         if (sent <= 0) {
             return false;
         }
+#else
+        ssize_t sent = send(sock, p, MIN(len, 65536u), MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent <= 0) {
+            return false;
+        }
+#endif
         p += sent;
         len -= (size_t)sent;
     }
@@ -522,6 +529,9 @@ static int br_recv_more(BrowserSession *bs, const ToolContext *tc, gint64 deadli
         int r = recv(bs->sock, (char *)tmp, (int)sizeof tmp, 0);
 #else
         ssize_t r = recv(bs->sock, tmp, sizeof tmp, 0);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
 #endif
         if (r <= 0) {
             if (err_out) {
@@ -671,7 +681,9 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
                 g_byte_array_append(bs->ws_frag, payload, (guint)plen);
             }
             if (fin) {
-                *msg_out = g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len);
+                *msg_out = bs->ws_frag->len
+                               ? g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len)
+                               : g_strdup("");
                 g_byte_array_set_size(bs->ws_frag, 0);
                 bs->ws_in_frag = false;
                 return true;
@@ -689,7 +701,9 @@ static bool br_ws_read_text(BrowserSession *bs, const ToolContext *tc, gint64 de
                 g_byte_array_append(bs->ws_frag, payload, (guint)plen);
             }
             if (fin) {
-                *msg_out = g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len);
+                *msg_out = bs->ws_frag->len
+                               ? g_strndup((const char *)bs->ws_frag->data, bs->ws_frag->len)
+                               : g_strdup("");
                 g_byte_array_set_size(bs->ws_frag, 0);
                 bs->ws_in_frag = false;
                 return true;
@@ -725,7 +739,8 @@ static bool br_ws_connect(BrowserSession *bs, const ToolContext *tc, const char 
     addr.sin_port = htons((uint16_t)port);
     if (g_str_equal(host, "localhost") || g_str_equal(host, "127.0.0.1")) {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
+               (ntohl(addr.sin_addr.s_addr) >> 24) != 127) {
         br_close_sock(sock);
         if (err_out) {
             *err_out = g_strdup_printf("unsupported CDP host (loopback only): %s", host);
@@ -759,6 +774,16 @@ static bool br_ws_connect(BrowserSession *bs, const ToolContext *tc, const char 
         return false;
     }
 
+    g_autofree char *accept_src =
+        g_strconcat(ws_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", NULL);
+    GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA1);
+    g_checksum_update(sha, (const guchar *)accept_src, (gssize)strlen(accept_src));
+    guint8 digest[20];
+    gsize dlen = sizeof digest;
+    g_checksum_get_digest(sha, digest, &dlen);
+    g_checksum_free(sha);
+    g_autofree char *expected_accept = g_base64_encode(digest, dlen);
+
     bs->sock = sock;
     g_byte_array_set_size(bs->ws_rx, 0);
     gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
@@ -769,9 +794,25 @@ static bool br_ws_connect(BrowserSession *bs, const ToolContext *tc, const char 
             hdr_end = strstr(tmp, "\r\n\r\n");
             if (hdr_end) {
                 size_t consumed = (size_t)(hdr_end - tmp) + 4;
-                bool ok101 = strstr(tmp, " 101 ") != NULL || strstr(tmp, " 101\r\n") != NULL;
+                bool ok101 = g_str_has_prefix(tmp, "HTTP/1.1 101 ") ||
+                             g_str_has_prefix(tmp, "HTTP/1.1 101\r\n");
+                bool ok_accept = false;
+                g_autofree char *hdr_only = g_strndup(tmp, (size_t)(hdr_end - tmp));
+                g_auto(GStrv) hlines = g_strsplit(hdr_only, "\r\n", -1);
+                for (char **hl = hlines; hl && *hl; hl++) {
+                    if (g_ascii_strncasecmp(*hl, "Sec-WebSocket-Accept:", 21) == 0) {
+                        const char *val = *hl + 21;
+                        while (*val == ' ' || *val == '\t') {
+                            val++;
+                        }
+                        if (g_str_equal(val, expected_accept)) {
+                            ok_accept = true;
+                        }
+                        break;
+                    }
+                }
                 g_byte_array_remove_range(bs->ws_rx, 0, (guint)consumed);
-                if (!ok101) {
+                if (!ok101 || !ok_accept) {
                     br_ws_close(bs);
                     if (err_out) {
                         *err_out = g_strdup("CDP server rejected WebSocket upgrade");
@@ -794,8 +835,10 @@ static bool br_ws_connect(BrowserSession *bs, const ToolContext *tc, const char 
         }
     }
     bs->ws_open = true;
-    g_free(bs->ws_url);
-    bs->ws_url = g_strdup(ws_url);
+    if (bs->ws_url != ws_url) {
+        g_free(bs->ws_url);
+        bs->ws_url = g_strdup(ws_url);
+    }
     return true;
 }
 
@@ -1224,6 +1267,7 @@ static char *br_fetch_page_ws_url(int port) {
         g_autoptr(GString) buf = g_string_new(NULL);
         g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d%s", port, endpoints[e]);
         curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
         if (e == 1) {
             curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
         }
@@ -1398,9 +1442,6 @@ static bool br_ensure_launched(ToolContext *tc, char **err_out) {
     }
     if (pid == 0) {
         setsid();
-#ifdef __linux__
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-#endif
         int dn = open("/dev/null", O_RDONLY);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -1763,6 +1804,14 @@ static bool br_eval_console(BrowserSession *bs, const ToolContext *tc, const cha
                     } else {
                         eval_ok = false;
                         eval_err = g_steal_pointer(&cerr);
+                    }
+                } else if (res && JSON_NODE_HOLDS_OBJECT(res)) {
+                    JsonObject *ro2 = json_node_get_object(res);
+                    if (json_object_has_member(ro2, "exceptionDetails") &&
+                        JSON_NODE_HOLDS_OBJECT(json_object_get_member(ro2, "exceptionDetails"))) {
+                        eval_ok = false;
+                        eval_err = br_format_exception_details(
+                            json_object_get_object_member(ro2, "exceptionDetails"));
                     }
                 }
             } else {
@@ -2721,15 +2770,123 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             for (char *p = norm; *p; p++) {
                 if (*p == '\\') *p = '/';
             }
-            g_autofree char *low = g_ascii_strdown(norm, -1);
-            g_autofree char *base = g_path_get_basename(low);
-            const char *col = strstr(low, "/.colosseum/");
-            bool in_col_tmp = (col && g_str_has_prefix(col, "/.colosseum/tmp/"));
-            bool in_col_sketch = (col && g_str_has_prefix(col, "/.colosseum/sketchpad/"));
-            bool blocked = strstr(low, "/.git/") || g_str_has_suffix(low, "/.git") ||
-                           g_str_equal(base, ".env") || g_str_has_prefix(base, ".env.") ||
-                           (col && !in_col_tmp && !in_col_sketch) ||
-                           g_str_has_suffix(low, "/.colosseum");
+            bool leaf_is_link = false;
+#ifdef _WIN32
+            g_autofree gunichar2 *wout = g_utf8_to_utf16(norm, -1, NULL, NULL, NULL);
+            if (wout) {
+                DWORD attr = GetFileAttributesW((LPCWSTR)wout);
+                leaf_is_link =
+                    (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+            }
+#else
+            leaf_is_link = g_file_test(norm, G_FILE_TEST_IS_SYMLINK);
+#endif
+            // Resolve deepest existing ancestor realpath + remaining tail so symlinks cannot
+            // bypass .git/.env/.colosseum/review_mode/owns_globs checks.
+            g_autofree char *resolved = NULL;
+            {
+                g_autofree char *probe = g_strdup(norm);
+                g_autofree char *tail = g_strdup("");
+                for (int depth = 0; depth < 32; depth++) {
+                    g_autofree char *rp_raw = NULL;
+#ifdef _WIN32
+                    g_autofree gunichar2 *wp = g_utf8_to_utf16(probe, -1, NULL, NULL, NULL);
+                    if (wp) {
+                        HANDLE h = CreateFileW((LPCWSTR)wp, 0,
+                                               FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                                   FILE_SHARE_DELETE,
+                                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                                               NULL);
+                        if (h != INVALID_HANDLE_VALUE) {
+                            wchar_t rbuf[MAX_PATH * 4];
+                            DWORD rn = GetFinalPathNameByHandleW(h, rbuf, (DWORD)G_N_ELEMENTS(rbuf),
+                                                                 FILE_NAME_NORMALIZED);
+                            CloseHandle(h);
+                            if (rn > 0 && rn < G_N_ELEMENTS(rbuf)) {
+                                const wchar_t *rp_p = rbuf;
+                                if (wcsncmp(rp_p, L"\\\\?\\", 4) == 0 &&
+                                    g_ascii_isalpha((char)rp_p[4]) && rp_p[5] == L':') {
+                                    rp_p += 4;
+                                }
+                                rp_raw = g_utf16_to_utf8((const gunichar2 *)rp_p, -1, NULL, NULL,
+                                                         NULL);
+                            }
+                        }
+                    }
+#else
+                    char *rp = realpath(probe, NULL);
+                    if (rp) {
+                        rp_raw = g_strdup(rp);
+                        free(rp);
+                    }
+#endif
+                    if (rp_raw) {
+                        for (char *p = rp_raw; *p; p++) {
+                            if (*p == '\\') *p = '/';
+                        }
+                        resolved = *tail ? g_strconcat(rp_raw, "/", tail, NULL) : g_strdup(rp_raw);
+                        break;
+                    }
+                    g_autofree char *parent = g_path_get_dirname(probe);
+                    if (!parent || g_str_equal(parent, probe)) {
+                        break;
+                    }
+                    g_autofree char *bname = g_path_get_basename(probe);
+                    g_autofree char *new_tail =
+                        *tail ? g_strconcat(bname, "/", tail, NULL) : g_strdup(bname);
+                    g_free(tail);
+                    tail = g_steal_pointer(&new_tail);
+                    g_free(probe);
+                    probe = g_steal_pointer(&parent);
+                }
+            }
+            const char *chk_path = resolved ? resolved : norm;
+            g_autofree char *root_c =
+                g_canonicalize_filename(tc->root_path ? tc->root_path : ".", NULL);
+            g_autofree char *root_n = g_strdup(root_c ? root_c : ".");
+            for (char *p = root_n; *p; p++) {
+                if (*p == '\\') *p = '/';
+            }
+            size_t rlen = strlen(root_n);
+            const char *rel_norm =
+                (rlen > 0 && g_ascii_strncasecmp(norm, root_n, rlen) == 0 && norm[rlen] == '/')
+                    ? norm + rlen + 1
+                    : norm;
+            const char *rel_res = (rlen > 0 && g_ascii_strncasecmp(chk_path, root_n, rlen) == 0 &&
+                                   chk_path[rlen] == '/')
+                                      ? chk_path + rlen + 1
+                                      : chk_path;
+
+            bool blocked = leaf_is_link;
+            bool in_col_tmp = true;
+            bool in_col_sketch = true;
+            const char *cands[2] = {norm, resolved};
+            const char *cand_rels[2] = {rel_norm, rel_res};
+            for (int ci = 0; ci < 2 && !blocked; ci++) {
+                if (!cands[ci]) {
+                    continue;
+                }
+                g_autofree char *low = g_ascii_strdown(cands[ci], -1);
+                g_autofree char *base = g_path_get_basename(low);
+                const char *col = strstr(low, "/.colosseum/");
+                bool c_col_tmp = (col && g_str_has_prefix(col, "/.colosseum/tmp/"));
+                bool c_col_sketch = (col && g_str_has_prefix(col, "/.colosseum/sketchpad/"));
+                if (strstr(low, "/.git/") || g_str_has_suffix(low, "/.git") ||
+                    g_str_equal(base, ".env") || g_str_has_prefix(base, ".env.") ||
+                    (col && !c_col_tmp && !c_col_sketch) ||
+                    g_str_has_suffix(low, "/.colosseum")) {
+                    blocked = true;
+                    break;
+                }
+                g_autofree char *low_rel = g_ascii_strdown(cand_rels[ci], -1);
+                if (!g_str_has_prefix(low_rel, ".colosseum/tmp/")) {
+                    in_col_tmp = false;
+                }
+                if (!g_str_has_prefix(low_rel, ".colosseum/sketchpad/")) {
+                    in_col_sketch = false;
+                }
+            }
+            g_autofree char *low = g_ascii_strdown(chk_path, -1);
             g_autofree char *tmp_canon = g_canonicalize_filename(g_get_tmp_dir(), NULL);
             g_autofree char *tmp_norm = g_strdup(tmp_canon ? tmp_canon : g_get_tmp_dir());
             for (char *p = tmp_norm; tmp_norm && *p; p++) {
@@ -2746,26 +2903,18 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
                 blocked = true;
             }
             if (!blocked && tc->owns_globs && tc->owns_globs->len > 0 && !in_tmp && !in_col_tmp) {
-                g_autofree char *root_c =
-                    g_canonicalize_filename(tc->root_path ? tc->root_path : ".", NULL);
-                g_autofree char *root_n = g_strdup(root_c ? root_c : ".");
-                for (char *p = root_n; *p; p++) {
-                    if (*p == '\\') *p = '/';
-                }
-                size_t rlen = strlen(root_n);
-                const char *rel = norm;
-                if (rlen > 0 && g_ascii_strncasecmp(norm, root_n, rlen) == 0 &&
-                    norm[rlen] == '/') {
-                    rel = norm + rlen + 1;
-                }
-                bool allowed = false;
+                bool allowed_n = false;
+                bool allowed_r = (resolved == NULL);
                 for (guint gi = 0; gi < tc->owns_globs->len; gi++) {
-                    if (tools_glob_match(tc->owns_globs->pdata[gi], rel)) {
-                        allowed = true;
-                        break;
+                    const char *g = tc->owns_globs->pdata[gi];
+                    if (tools_glob_match(g, rel_norm)) {
+                        allowed_n = true;
+                    }
+                    if (resolved && tools_glob_match(g, rel_res)) {
+                        allowed_r = true;
                     }
                 }
-                if (!allowed) {
+                if (!allowed_n || !allowed_r) {
                     blocked = true;
                 }
             }
@@ -2776,7 +2925,7 @@ char *browser_execute_command(ToolContext *tc, const char *argument, const char 
             if (in_col_tmp || in_col_sketch) {
                 workspace_ensure_git_exclude(tc->root_path);
             }
-            if (tc->on_before_mutate && !col) {
+            if (tc->on_before_mutate && !in_col_tmp && !in_col_sketch) {
                 tc->on_before_mutate(norm, tc->mutate_userdata);
             }
             g_free(out_path);

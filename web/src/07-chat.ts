@@ -824,7 +824,9 @@
 
     for (const turn of orderedTurns) {
       const stepParts: string[] = [];
-      const thList = (entry && entry.turnThoughts && entry.turnThoughts.get(turn)) || [];
+      const allowReasoning = !state.status || state.status.show_reasoning !== false;
+      const thList =
+        (allowReasoning && entry && entry.turnThoughts && entry.turnThoughts.get(turn)) || [];
       for (const th of thList) {
         stepParts.push(renderThoughtRow(th));
       }

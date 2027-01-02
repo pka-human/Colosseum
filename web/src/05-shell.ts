@@ -192,8 +192,12 @@
             const cur = state.sessions.find((x) => x.id === sid);
             const next = await uiPrompt("Rename Session", (cur && cur.title) || "", { okLabel: "Rename" });
             if (next && next.trim()) {
-              await api(`/api/sessions/${sid}`, { method: "PATCH", body: { title: next.trim() } });
-              await refreshAll();
+              try {
+                await api(`/api/sessions/${sid}`, { method: "PATCH", body: { title: next.trim() } });
+                await refreshAll();
+              } catch (e: any) {
+                toast(e.message, "err");
+              }
             }
           } else if (actBtn.dataset.act === "delete") {
             if (await uiConfirm(`Delete session #${sid}?`, { danger: true, okLabel: "Delete" })) {

@@ -575,6 +575,7 @@
   }
 
   function stopSkillAiRun() {
+    state.skillAiRunSeq++;
     if (state.skillAiAbort) {
       try {
         state.skillAiAbort.abort();
@@ -612,6 +613,7 @@
     }
 
     state.skillAiBusy = true;
+    const runSeq = ++state.skillAiRunSeq;
     const controller = new AbortController();
     state.skillAiAbort = controller;
     const sendBtn = $("btn-sk-ai-send");
@@ -699,6 +701,7 @@
         let buf = "";
 
         const handleSseBlock = (block: string) => {
+          if (runSeq !== state.skillAiRunSeq) return;
           if (!block.trim()) return;
           let evName = "message";
           const dataLines = [];
@@ -792,6 +795,7 @@
 
         while (true) {
           const { value, done } = await reader.read();
+          if (runSeq !== state.skillAiRunSeq) return;
           if (done) break;
           buf += dec.decode(value, { stream: true });
           let idx;
@@ -801,11 +805,13 @@
             handleSseBlock(blk);
           }
         }
+        if (runSeq !== state.skillAiRunSeq) return;
         buf += dec.decode();
         if (buf.trim()) handleSseBlock(buf);
       } else {
         res = await resp.json();
       }
+      if (runSeq !== state.skillAiRunSeq) return;
 
       if (!res) {
         throw new Error("AI skill builder stream ended without a final response");
@@ -863,6 +869,7 @@
         }
       }
     } catch (err: any) {
+      if (runSeq !== state.skillAiRunSeq) return;
       state.skillAiLive = null;
       if (err && err.name === "AbortError") {
         state.skillAiHistory.push({
@@ -884,21 +891,23 @@
         toast(err.message, "err");
       }
     } finally {
-      if (state.skillAiTimer) {
-        clearInterval(state.skillAiTimer);
-        state.skillAiTimer = null;
+      if (runSeq === state.skillAiRunSeq) {
+        if (state.skillAiTimer) {
+          clearInterval(state.skillAiTimer);
+          state.skillAiTimer = null;
+        }
+        state.skillAiAbort = null;
+        state.skillAiLive = null;
+        state.skillAiBusy = false;
+        if (sendBtn) {
+          sendBtn.disabled = false;
+          sendBtn.textContent = "Build with AI";
+          sendBtn.classList.remove("danger-stop");
+        }
+        if (stEl) stEl.textContent = "";
+        updateSkillAiUndoBtn();
+        renderSkillAiLog();
       }
-      state.skillAiAbort = null;
-      state.skillAiLive = null;
-      state.skillAiBusy = false;
-      if (sendBtn) {
-        sendBtn.disabled = false;
-        sendBtn.textContent = "Build with AI";
-        sendBtn.classList.remove("danger-stop");
-      }
-      if (stEl) stEl.textContent = "";
-      updateSkillAiUndoBtn();
-      renderSkillAiLog();
     }
   }
 
@@ -933,6 +942,7 @@
         : "Tab indents · Ctrl+S saves · Drop .md / SKILL.md onto editor";
     }
 
+    stopSkillAiRun();
     state.skillAiHistory = [];
     state.skillAiPendingAsk = null;
     state.skillAiUndoStack = [];
