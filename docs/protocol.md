@@ -23,6 +23,7 @@ Put `&memo` first when present. The default lenient parser tolerates a misplaced
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
 - **Single-instance blocks:** each message may contain at most one `&memo`, `&status`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
 - **Persistent `&memo`:** Enabled by default (`memo_protocol = true`; toggle with `/memo` or `--no-memo`). Record new facts, decisions or constraints needed on later turns in English, usually in 1–3 short lines. Keep code in the action blocks. Routine action batches can start with `&status` alone. Provider `reasoning_content` streams to the UI and is excluded from subsequent model requests. `/reasoning` controls display independently of `/memo`.
+- **Checkpoint lifetime:** During a live turn, the next request includes `&memo` as part of the assistant's previous batch. When rebuilding a session from SQLite or compacting it, Colosseum includes up to five recent checkpoints in chronological order (3,500 bytes each, 8,192 bytes total before escaping). The session rebuild reads the latest 2,000 events and skips checkpoints in plain chat or when Memo is disabled. Provider reasoning is stored separately for display.
 
 ---
 

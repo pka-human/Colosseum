@@ -95,7 +95,7 @@ typedef struct {
     GPtrArray *history;        // LlmMessage* (append-only inside an epoch)
     GPtrArray *user_requests;  // char* (for §compact section A)
     GPtrArray *recent_actions; // char* (for §compact section E)
-    GPtrArray *recent_memos;   // char* (for §compact section H)
+    GPtrArray *recent_memos;   // bounded protocol checkpoints for resume and compaction
     char *last_compact_summary; // previous LLM summary (for merging on repeat compact)
     char *cache_key;
     bool epoch_started;

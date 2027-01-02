@@ -1132,6 +1132,37 @@ void agent_sync_workspace(Agent *a) {
     agent_rebuild_from_session(a);
 }
 
+// Only explicit protocol checkpoints belong in restored context. Provider reasoning
+// is a separate display event and must never be copied into a model request.
+static void remember_memo(Agent *a, const char *body) {
+    if (a->recent_memos->len >= 16) {
+        g_ptr_array_remove_index(a->recent_memos, 0);
+    }
+    g_ptr_array_add(a->recent_memos, utf8_strndup_safe(body, 3500));
+}
+
+static void append_recent_memos(const Agent *a, GString *out, const char *heading) {
+    if (!a->recent_memos->len || a->profile->plain_chat || a->profile->memo == MEMO_OFF) {
+        return;
+    }
+    // Keep the newest five within the handover budget, in chronological order.
+    guint start = a->recent_memos->len;
+    size_t remaining = 8192;
+    while (start && a->recent_memos->len - start < 5) {
+        size_t len = strlen(a->recent_memos->pdata[start - 1]);
+        if (len > remaining) {
+            break;
+        }
+        remaining -= len;
+        start--;
+    }
+    g_string_append(out, heading);
+    for (guint i = start; i < a->recent_memos->len; i++) {
+        g_autofree char *escaped = tools_escape_sigils(a->recent_memos->pdata[i]);
+        g_string_append_printf(out, "- %s\n", escaped);
+    }
+}
+
 void agent_rebuild_from_session(Agent *a) {
     if (!a || !a->session) {
         return;
@@ -1176,6 +1207,9 @@ void agent_rebuild_from_session(Agent *a) {
         const Event *e = evs->pdata[i];
         if (g_str_equal(e->kind, "compact")) {
             last_compact_idx = (int)i;
+        } else if (g_str_equal(e->kind, "memo") && e->body && *e->body &&
+                   !a->profile->plain_chat && a->profile->memo != MEMO_OFF) {
+            remember_memo(a, e->body);
         }
     }
     guint start_idx = last_compact_idx >= 0 ? (guint)last_compact_idx + 1 : 0;
@@ -1408,6 +1442,22 @@ void agent_rebuild_from_session(Agent *a) {
         }
     }
     g_ptr_array_unref(pending_notes);
+    // Compaction can be the last event, leaving no user turn to consume the preamble.
+    if (!have_any && resume_preamble && !a->profile->plain_chat) {
+        g_autofree char *env = build_env_section(a);
+        g_autofree char *ctx = agent_build_ctx_section(a);
+        append_message(a, "user", env, NULL);
+        if (ctx) {
+            append_message(a, "user", ctx, NULL);
+        }
+        append_message(a, "user", resume_preamble, NULL);
+        a->epoch_started = true;
+    }
+    if (a->epoch_started && a->recent_memos->len) {
+        g_autoptr(GString) notes = g_string_new(NULL);
+        append_recent_memos(a, notes, "§resumed recent checkpoints:\n");
+        append_message(a, "user", notes->str, NULL);
+    }
 }
 
 void agent_after_redo(Agent *a) {
@@ -6381,29 +6431,7 @@ bool agent_compact(Agent *a, const char *reason, const AgentCallbacks *cb, char 
                             "state, todo, recent memos, and tail below.\n");
     }
 
-    if (a->recent_memos->len > 0) {
-        g_string_append(ho, "\n## H. Recent memos\n");
-        const guint total_budget = 8192;
-        guint used = 0;
-        guint start = a->recent_memos->len;
-        guint count = 0;
-        // Walk backwards from newest to oldest to prioritize recent architectural blueprints.
-        while (start > 0 && count < 5 && used < total_budget) {
-            guint len = (guint)strlen((const char *)a->recent_memos->pdata[start - 1]);
-            guint take = MIN(len, (guint)3500);
-            if (used + take > total_budget && count > 0) {
-                break;
-            }
-            used += take;
-            start--;
-            count++;
-        }
-        for (guint i = start; i < a->recent_memos->len; i++) {
-            g_autofree char *th = utf8_strndup_safe(a->recent_memos->pdata[i], 3500);
-            g_autofree char *eth = tools_escape_sigils(th);
-            g_string_append_printf(ho, "- %s\n", eth);
-        }
-    }
+    append_recent_memos(a, ho, "\n## H. Recent memos\n");
 
     g_string_append(ho,
                     "\n## I. Continue\n"
@@ -6857,10 +6885,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 Block *blk = batch->blocks->pdata[i];
                 if (g_str_equal(blk->name, "memo") && blk->body->len > 0) {
                     has_memo = true;
-                    if (a->recent_memos->len >= 16) {
-                        g_ptr_array_remove_index(a->recent_memos, 0);
-                    }
-                    g_ptr_array_add(a->recent_memos, g_strdup(blk->body->str));
+                    remember_memo(a, blk->body->str);
                     continue;
                 }
                 if (g_str_equal(blk->name, "status")) {

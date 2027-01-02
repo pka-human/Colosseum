@@ -6881,7 +6881,8 @@ static void todo_and_status_reminders_test(void) {
     g_mutex_init(&srv.lock);
     MockReply r1 = {200, "&read note.txt\n&end"};
     MockReply r2 = {200, "&read note.txt\n&end"};
-    MockReply r3 = {200, "&status Checking again\n&read note.txt\n&end"};
+    MockReply r3 = {200, "&memo\nUnique checkpoint: note is current.\n"
+                         "&status Checking again\n&read note.txt\n&end"};
     MockReply r4 = {200, "&final\nDone.\n&end"};
     g_ptr_array_add(srv.replies, &r1);
     g_ptr_array_add(srv.replies, &r2);
@@ -6915,6 +6916,10 @@ static void todo_and_status_reminders_test(void) {
     g_assert_null(strstr(srv.requests->pdata[2], "remind todo:"));
     // After step 3 (had &status, still no &todo): todo reminder fires.
     g_assert_nonnull(strstr(srv.requests->pdata[3], "remind todo:"));
+    // The next real HTTP request carries the checkpoint once, inside the assistant batch.
+    const char *checkpoint = strstr(srv.requests->pdata[3], "&memo\\nUnique checkpoint:");
+    g_assert_nonnull(checkpoint);
+    g_assert_null(strstr(checkpoint + 1, "&memo\\nUnique checkpoint:"));
     // Only the single earlier status reminder from step 2 should exist (step 3 reset it).
     const char *first_sr = strstr(srv.requests->pdata[3], "remind status:");
     g_assert_nonnull(first_sr);
@@ -7554,6 +7559,54 @@ static void resume_mid_batch_and_hist_subagents_test(void) {
     g_assert_true(saw_say_not_final);
     g_assert_true(saw_from_report);
 
+    agent_free(a);
+    config_free(cfg);
+    session_close(&s);
+}
+
+static void memo_resume_test(void) {
+    Session s;
+    g_assert_true(session_open(&s, ".", ":memory:"));
+    g_assert_true(session_note(&s, "Continue the migration"));
+    ColoConfig *cfg = config_load();
+    ProtocolProfile *prof = profile_new_default();
+    Agent *a = agent_new(&s, cfg, prof);
+    for (int i = 0; i < 7; i++) {
+        g_autofree char *raw = g_strdup_printf("&memo\nCheckpoint %d.\n&status Working\n&end", i);
+        Batch *b = protocol_parse_with_profile(raw, strlen(raw), COMPLETE, prof);
+        g_assert_null(b->issue);
+        g_assert_true(session_commit_agent_turn(&s, raw, b, COMPLETE, "provider-only marker",
+                                                NULL, 1000, NULL));
+        batch_free(b);
+    }
+    for (int compacted = 0; compacted < 2; compacted++) {
+        if (compacted) {
+            g_assert_true(session_compact_note(&s, "Saved summary."));
+        }
+        agent_rebuild_from_session(a);
+        g_assert_true(a->epoch_started);
+        g_assert_cmpuint(a->recent_memos->len, ==, 7);
+        const LlmMessage *last = a->history->pdata[a->history->len - 1];
+        g_assert_cmpstr(last->role, ==, "user");
+        g_assert_nonnull(strstr(last->content, "Continue the migration"));
+        if (compacted) {
+            g_assert_nonnull(strstr(last->content, "Saved summary."));
+        }
+        g_assert_null(strstr(last->content, "Checkpoint 1."));
+        g_assert_nonnull(strstr(last->content, "Checkpoint 2.\n- Checkpoint 3."));
+        g_assert_nonnull(strstr(last->content, "Checkpoint 6."));
+        for (guint i = 0; i < a->history->len; ++i) {
+            const LlmMessage *msg = a->history->pdata[i];
+            g_assert_null(strstr(msg->content, "provider-only marker"));
+        }
+    }
+    profile_set_memo(prof, MEMO_OFF);
+    agent_rebuild_from_session(a);
+    g_assert_cmpuint(a->recent_memos->len, ==, 0);
+    for (guint i = 0; i < a->history->len; ++i) {
+        const LlmMessage *msg = a->history->pdata[i];
+        g_assert_null(strstr(msg->content, "Checkpoint 6."));
+    }
     agent_free(a);
     config_free(cfg);
     session_close(&s);
@@ -9731,6 +9784,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/protocol/declarative-turn-control", declarative_turn_control_test);
     g_test_add_func("/protocol/dsml-markup-and-recovery", dsml_markup_and_recovery_test);
     g_test_add_func("/agent/todo-and-status-reminders", todo_and_status_reminders_test);
+    g_test_add_func("/agent/memo-resume", memo_resume_test);
     g_test_add_func("/agent/critic-and-agents-md", critic_and_agents_md_test);
     g_test_add_func("/updater/sanitize-exe-path", updater_sanitize_exe_path_test);
     g_test_add_func("/optimizations/dup-end-wal-etag", dup_end_and_wal_and_etag_test);
