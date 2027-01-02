@@ -20,7 +20,7 @@ The harness executes the batch in order and replies with `§` sections (`§out`,
 
 - **Completion gate:** Only turns that finish cleanly with `&end` execute (if truncated on `finish=length`, the last incomplete command is dropped and the rest is reported accurately).
 - **Single-instance blocks:** each message may contain at most one `&memo`, `&status`, `&todo`, `&final`, and `&report`. Repeating one is a protocol error (`§err parse`) and the entire batch is rejected; after repeated violations the turn stops. Batch multiple action commands instead of spamming `&status`. `&say` and `&ask` may repeat (`&ask` is capped at 4).
-- **Persistent `&memo` vs. hidden reasoning:** Provider `reasoning_content` is NOT preserved across turns and streams natively into the UI (hidden by default; toggleable via `/reasoning`). Protocol `&memo` is **enabled by default** (`memo_protocol = true`, toggleable via `/memo` or `--no-memo`) and serves as a **factual English engineering checkpoint** (NOT a reasoning trace) persisted across turns (2–4 concise lines on routine steps; structured blueprint with decisions, invariants, micro-plan, and brief code sketches on complex work). The composed default system prompt stays compact (`< 15 KB`).
+- **Persistent `&memo`:** Enabled by default (`memo_protocol = true`; toggle with `/memo` or `--no-memo`). Record new facts, decisions or constraints needed on later turns in English, usually in 1–3 short lines. Keep code in the action blocks. Routine action batches can start with `&status` alone. Provider `reasoning_content` streams to the UI and is excluded from subsequent model requests. `/reasoning` controls display independently of `/memo`.
 
 ---
 

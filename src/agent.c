@@ -511,9 +511,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a1 = g_strdup_printf(
             "%s%s&read version.txt\n&end",
-            th ? "&memo\nNeed to inspect version.txt first to confirm its current value and "
-                 "format before editing.\n"
-               : "",
+            th && !st ? "&memo\nTarget version: 2.\n" : "",
             st ? "&status Checking version.txt\n" : "");
         append_message_to(history, "assistant", a1, NULL);
 
@@ -521,10 +519,7 @@ static void init_primer_prefix(GPtrArray *history, const ProtocolProfile *prof,
 
         g_autofree char *a2 = g_strdup_printf(
             "%s%s&edit version.txt\n&search\n1\n&replace\n2\n&bash 30\ncat version.txt\n&end",
-            th ? "&memo\nFindings: version.txt:1 currently holds '1' (single line). Decision: "
-                 "use &edit to bump 1 -> 2 rather than overwriting the file, then verify with "
-                 "cat.\n"
-               : "",
+            th ? "&memo\nversion.txt:1 contains only the version number.\n" : "",
             st ? "&status Updating version.txt\n" : "");
         append_message_to(history, "assistant", a2, NULL);
 
@@ -7164,8 +7159,7 @@ static AgentOutcome run_loop(Agent *a, const AgentCallbacks *cb) {
                 g_string_append_printf(
                     reply,
                     "§remind memo: %d action steps without &memo. Start your next action batch "
-                    "with &memo (English) recording verified findings, design decisions, and next "
-                    "steps.\n",
+                    "with a brief &memo (English): new findings or constraints needed later.\n",
                     action_steps_since_memo);
             }
         }

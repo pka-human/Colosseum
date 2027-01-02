@@ -434,6 +434,9 @@ static void composable_profiles(void) {
     g_assert_null(strstr(prompt, "not a chat assistant"));
     g_assert_nonnull(strstr(prompt, "&memo"));
     g_assert_nonnull(strstr(prompt, "factual engineering checkpoint"));
+    g_assert_nonnull(strstr(prompt, "1-3 short lines"));
+    g_assert_null(strstr(prompt, "150-500 words"));
+    g_assert_nonnull(strstr(prompt, "after the last action result"));
     g_assert_nonnull(strstr(prompt, "very first token"));
     g_assert_nonnull(strstr(prompt, "No closing &end per edit"));
     g_assert_nonnull(strstr(prompt, "&look <path|url>"));

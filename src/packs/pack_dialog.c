@@ -84,8 +84,7 @@ static const ColoBuiltinPackDef dialog_pack = {
 
 static const ColoBuiltinCmdDef dialog_cmds[] = {
     {"memo", "&memo",
-     "English engineering checkpoint for later turns (NOT a reasoning trace). 2-4 lines routine; "
-     "structured blueprint (~150-500 words) for design/debug.",
+     "Brief English checkpoint: new facts needed later.",
      CMD_GROUP_MEMO, PACK_CORE, "core", false, true,
      .turn_role = CMD_ROLE_PASSIVE, .singleton = true},
     {"status", "&status <≤8 words>",

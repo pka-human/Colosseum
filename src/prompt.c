@@ -134,16 +134,13 @@ char *prompt_build(const ProtocolProfile *p) {
                     ". Start line 1 at column 0 with `&` — zero preamble, greeting, fences, "
                     "or narration between commands.\n");
     if (p->memo == MEMO_REQUIRED) {
-        g_string_append(
+        g_string_append_printf(
             format_rules,
-            "- **First line (`&memo`):** Emit `&memo` (or `&status`) as your very first token on "
-            "every action turn — NEVER jump straight into `<...>` tags even for parallel batches. "
-            "`&memo` is a **factual engineering checkpoint** persisted in the transcript for later "
-            "turns (English, NOT a reasoning trace): 2-4 concise lines on routine steps; structured "
-            "blueprint (~150-500 words) for design/refactoring/debugging (goal, chosen design vs "
-            "rejected alternatives, files/symbols/invariants, micro-plan, key signatures or 5-15 "
-            "line sketches — never full files — and verification commands). Do not paraphrase "
-            "`&status`.\n");
+            "- **First line:** Emit `&memo`%s as your very first token on action turns, even in "
+            "parallel batches. `&memo` is a **factual engineering checkpoint** for later turns "
+            "(English, NOT a reasoning trace). Record only new findings, decisions or constraints "
+            "needed later, usually 1-3 short lines. Keep code in action blocks.\n",
+            p->enable_status ? " or `&status`" : "");
     } else {
         g_string_append_printf(
             format_rules,
@@ -229,10 +226,11 @@ char *prompt_build(const ProtocolProfile *p) {
             if (p->enable_say && p->require_final_say) {
                 g_string_append_printf(
                     identity,
-                    "- Lead final answers with the outcome. %s`&say` is for real discoveries, "
+                    "- Lead with the outcome. Keep routine reports brief: changes, checks, limitations. "
+                    "%s`&say` is for real discoveries, "
                     "non-trivial choices, phase checkpoints, or blockers so the user can steer "
                     "mid-task (pair with actions; never narrate routine steps; never ends turn); "
-                    "`&final` (no actions) ends turn once complete.\n",
+                    "Send `&final` in a separate batch after the last action result.\n",
                     p->enable_status ? "Add `&status` (<8 words, user's language) on action turns "
                                        "(skip in `&final`). "
                                      : "");
