@@ -1269,7 +1269,9 @@ int main(int argc, char **argv) {
     const char *srv_web_dir = NULL;
     int srv_max_sessions = 0;
     bool no_workspace_opt = false;
+#ifndef COLOSSEUM_SERVER_ONLY
     bool no_web_mods_opt = false;
+#endif
     int wake_interval_sec = 0;
     const char *wake_prompt = NULL;
 
@@ -1678,7 +1680,9 @@ int main(int argc, char **argv) {
         OPT_WAKE_PROMPT,
         OPT_NO_STDIN,
         OPT_NO_WORKSPACE,
+#ifndef COLOSSEUM_SERVER_ONLY
         OPT_NO_WEB_MODS,
+#endif
         OPT_MAX_SESSIONS
     };
     const struct option options[] = {
@@ -1754,7 +1758,9 @@ int main(int argc, char **argv) {
         {"wake-prompt", 1, NULL, OPT_WAKE_PROMPT},
         {"no-stdin", 0, NULL, OPT_NO_STDIN},
         {"no-workspace", 0, NULL, OPT_NO_WORKSPACE},
+#ifndef COLOSSEUM_SERVER_ONLY
         {"no-web-mods", 0, NULL, OPT_NO_WEB_MODS},
+#endif
         {"max-sessions", 1, NULL, OPT_MAX_SESSIONS},
         {"no-auto-title", 0, NULL, OPT_NO_AUTO_TITLE},
         {"auto-title", 0, NULL, OPT_AUTO_TITLE},
@@ -1955,9 +1961,11 @@ int main(int argc, char **argv) {
         case OPT_NO_WORKSPACE:
             no_workspace_opt = true;
             break;
+#ifndef COLOSSEUM_SERVER_ONLY
         case OPT_NO_WEB_MODS:
             no_web_mods_opt = true;
             break;
+#endif
         case OPT_MAX_SESSIONS:
             srv_max_sessions = atoi(optarg);
             if (srv_max_sessions < 1) {
@@ -2338,7 +2346,9 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
             .no_workspace = no_workspace_opt || prof->no_workspace,
+#ifndef COLOSSEUM_SERVER_ONLY
             .no_web_mods = no_web_mods_opt,
+#endif
             .max_concurrent_sessions = srv_max_sessions,
         };
         code = run_daemon(&s, cfg, prof, prompts, wake_interval_sec, wake_prompt, daemon_no_stdin,
@@ -2359,7 +2369,9 @@ int main(int argc, char **argv) {
             .wake_prompt = wake_prompt,
             .enable_scheduler = true,
             .no_workspace = no_workspace_opt || prof->no_workspace,
+#ifndef COLOSSEUM_SERVER_ONLY
             .no_web_mods = no_web_mods_opt,
+#endif
             .max_concurrent_sessions = srv_max_sessions,
         };
 #ifndef COLOSSEUM_SERVER_ONLY
