@@ -437,7 +437,7 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "1-3 short lines"));
     g_assert_nonnull(strstr(prompt, "Reuse previous checkpoints"));
     g_assert_nonnull(strstr(prompt, "Implement early"));
-    g_assert_nonnull(strstr(prompt, "Check the result"));
+    g_assert_nonnull(strstr(prompt, "Use more when correctness, safety or ambiguity"));
     g_assert_null(strstr(prompt, "150-500 words"));
     g_assert_nonnull(strstr(prompt, "after the last action result"));
     g_assert_nonnull(strstr(prompt, "very first token"));
@@ -450,6 +450,12 @@ static void composable_profiles(void) {
     g_assert_nonnull(strstr(prompt, "# Todo"));
     g_assert_nonnull(strstr(prompt, "Languages (strict):"));
     g_assert_nonnull(strstr(prompt, "MUST ALWAYS be written in English"));
+
+    ProtocolProfile *custom = profile_clone(def);
+    g_assert_true(profile_set_agent(custom, "custom"));
+    g_autofree char *custom_prompt = prompt_build(custom);
+    g_assert_null(strstr(custom_prompt, "Implement early"));
+    profile_free(custom);
 
     const char *look_msg = "&status Inspecting UI\n&look .colosseum/tmp/shot.png detail=high\n&end\n";
     Batch *b = protocol_parse_with_profile(look_msg, strlen(look_msg), COMPLETE, def);

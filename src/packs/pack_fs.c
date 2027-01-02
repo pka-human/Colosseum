@@ -113,8 +113,20 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
         return g_string_free(out, false);
     }
     if (slot == PROMPT_SLOT_COMM_STYLE) {
-        return g_strdup("- **Code citations:** Cite `file_path:line_number` when referring to code "
-                        "and list changed files in final reports.\n");
+        GString *out = g_string_new(NULL);
+        if ((has_edit || has_write) && has_bash && g_strcmp0(p->active_agent, "coding") == 0) {
+            g_string_append(
+                out,
+                "- **Implement early:** Work interactively. For well-specified edits aim for under "
+                "300 tokens of analysis before acting. Use more when correctness, safety or ambiguity "
+                "requires it. Write changes directly in action blocks, never draft them in analysis. "
+                "Make the smallest complete change and check it in the same batch when practical. "
+                "Trust passing checks for what they cover; add only focused tests for uncovered "
+                "requirements.\n");
+        }
+        g_string_append(out, "- **Code citations:** Cite `file_path:line_number` when referring to "
+                             "code and list changed files in final reports.\n");
+        return g_string_free(out, false);
     }
     if (slot == PROMPT_SLOT_PROTOCOL_ABORT) {
         return g_strdup_printf(
@@ -136,21 +148,6 @@ static char *fs_prompt_hook(const ProtocolProfile *p, PromptHookSlot slot, void 
                 "(auto-excluded in `.git/info/exclude`).\n\n");
         }
         g_string_append(out, "# Working rules\n");
-        if (profile_has_command(p, "edit") || profile_has_command(p, "write")) {
-            g_string_append(
-                out,
-                "- **Implement early:** Once the contract is clear, choose the simplest correct "
-                "design and write it directly. Avoid drafting the code twice or simulating a full "
-                "execution by hand. Spend extra analysis on concrete risks and ambiguous requirements.\n");
-            if (has_bash) {
-                g_string_append(
-                    out,
-                    "- **Check the result:** Batch edits with a focused check when practical. "
-                    "Use the existing tests first, then cover missing behavior with small targeted "
-                    "cases. Check assertions against the contract before changing code to fit them. "
-                    "Finish when the requested work is verified.\n");
-            }
-        }
         if (has_bash) {
             g_string_append_printf(
                 out,
